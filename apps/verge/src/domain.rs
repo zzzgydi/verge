@@ -375,6 +375,10 @@ pub enum AppCommand {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
+    CompareNodeRoutes {
+        node_id: String,
+        relays: Vec<String>,
+    },
     ProbeNodeIp {
         #[serde(default)]
         node_ids: Vec<String>,
@@ -388,6 +392,22 @@ pub enum AppCommand {
         node_refs: Vec<String>,
         url: String,
         timeout_ms: u32,
+    },
+    ApplyWithPendingRules {
+        request: Box<AppCommand>,
+    },
+    ListRuleSets,
+    SaveRuleSet {
+        rule: Box<RuleSet>,
+    },
+    DeleteRuleSet {
+        id: String,
+    },
+    GetComposition {
+        id: ProfileId,
+    },
+    PreviewComposition {
+        recipe: Box<ComposedRecipe>,
     },
     ComposeProfile {
         #[serde(default)]
@@ -413,58 +433,104 @@ pub enum AppCommand {
     },
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ComposedRecipe {
-    #[serde(default)]
-    pub fixed_nodes: Vec<ComposedFixedNode>,
-    #[serde(default)]
-    pub dynamic_sources: Vec<ComposedDynamicSource>,
-    #[serde(default)]
+    pub version: u32,
+    #[serde(rename = "verge-nodes")]
+    pub nodes: Vec<ComposedNode>,
+    #[serde(rename = "verge-groups")]
     pub groups: Vec<ComposedGroupSpec>,
-    #[serde(default)]
-    pub rule_suite: ComposedRuleSuite,
+    #[serde(rename = "verge-routing")]
+    pub routing: ComposedRouting,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ComposedFixedNode {
+impl Default for ComposedRecipe {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            nodes: Vec::new(),
+            groups: Vec::new(),
+            routing: ComposedRouting::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ComposedNode {
     pub node_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ComposedDynamicSource {
-    pub profile_id: String,
-    /// Exact names selected in this source. An explicit empty selection never expands the source.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_names: Option<Vec<String>>,
-    #[serde(default)]
-    pub include_regex: Option<String>,
-    #[serde(default)]
-    pub exclude_regex: Option<String>,
-    #[serde(default)]
-    pub protocols: Vec<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ComposedGroupSpec {
     pub name: String,
     #[serde(rename = "type")]
     pub group_type: String,
-    #[serde(default)]
-    pub include_buckets: Vec<String>,
-    #[serde(default)]
+    pub proxies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval: Option<u64>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ComposedRouting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_proxy: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<ComposedRoute>,
+    pub fallback: String,
+}
+
+impl Default for ComposedRouting {
+    fn default() -> Self {
+        Self {
+            download_proxy: None,
+            rules: Vec::new(),
+            fallback: "Proxy".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ComposedRuleSuite {
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ComposedRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruleset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_proxy: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RuleSet {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
-    pub preset: String,
+    pub category: String,
+    pub source: String,
+    pub behavior: String,
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
     #[serde(default)]
-    pub custom_rules: Vec<String>,
+    pub builtin: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -473,20 +539,18 @@ pub struct ComposedProfileResult {
     pub name: String,
     pub yaml: String,
     #[serde(default)]
-    pub fixed_count: usize,
-    #[serde(default)]
-    pub dynamic_count: usize,
+    pub node_count: usize,
     pub missing_node_ids: Vec<String>,
     pub warnings: Vec<String>,
     pub revision: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProfileSource {
     Local,
     Remote { url: String },
-    Composed { recipe: Box<ComposedRecipe> },
+    Composed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -571,19 +635,12 @@ impl Profile {
         match &self.source {
             ProfileSource::Local => "local",
             ProfileSource::Remote { .. } => "remote",
-            ProfileSource::Composed { .. } => "composed",
-        }
-    }
-
-    pub fn composed_recipe(&self) -> Option<&ComposedRecipe> {
-        match &self.source {
-            ProfileSource::Composed { recipe } => Some(recipe),
-            _ => None,
+            ProfileSource::Composed => "composed",
         }
     }
 
     pub fn is_composed(&self) -> bool {
-        self.composed_recipe().is_some()
+        matches!(self.source, ProfileSource::Composed)
     }
 }
 
@@ -669,6 +726,20 @@ pub enum AppCommandOutput {
     NodeDelayStarted {
         requested: usize,
         summary: String,
+    },
+    RuleSets {
+        rules: Vec<RuleSet>,
+        references: std::collections::BTreeMap<String, Vec<String>>,
+        unreadable: Vec<String>,
+    },
+    Composition {
+        id: ProfileId,
+        name: String,
+        recipe: Box<ComposedRecipe>,
+    },
+    CompositionPreview {
+        yaml: String,
+        warnings: Vec<String>,
     },
     CompositionReview {
         node_count: usize,
@@ -1484,6 +1555,7 @@ pub enum RealtimeEvent {
     McpAuthPending(PendingMcpAuthRequest),
     McpClientsUpdated(Vec<McpClientGrant>),
     TunFailureAlert(Option<TunFailureAlert>),
+    NodeRoutesCompared(Result<Vec<crate::config::NodeMetricsEntry>, AppError>),
     NodeProbeCompleted {
         revision: u64,
         items: Vec<NodeProbeCompletedItem>,
@@ -1535,8 +1607,8 @@ pub(crate) fn provider_node_ref(profile: &ProfileId, provider: &str, name: &str)
 }
 
 /// Parse a canonical node-pool delay target reference:
-/// - `manual:<node_id>`
-/// - `sub:<profile_id>:<name|content_fp>`
+/// - `manual:<id>`
+/// - `sub:<profile_id>:<id>`
 /// - `provider:<profile_id>:<provider>:<name>`
 pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
     let trimmed = raw.trim();
@@ -1563,7 +1635,7 @@ pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 format!(
-                    "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<name>'"
+                    "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<id>'"
                 ),
             ));
         };
@@ -1572,7 +1644,7 @@ pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 format!(
-                    "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<name>'"
+                    "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<id>'"
                 ),
             ));
         }
@@ -1619,7 +1691,7 @@ pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
     Err(AppError::new(
         ErrorCode::InvalidInput,
         format!(
-            "unsupported node_ref '{trimmed}'; expected 'manual:<node_id>', 'sub:<profile_id>:<name>', or 'provider:<profile_id>:<provider>:<name>'"
+            "unsupported node_ref '{trimmed}'; expected 'manual:<id>', 'sub:<profile_id>:<id>', or 'provider:<profile_id>:<provider>:<name>'"
         ),
     ))
 }
@@ -1627,14 +1699,16 @@ pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodeProbeCompletedItem {
     pub node_ref: String,
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialers: Vec<String>,
     pub ipv4: Option<crate::config::IpFamilyObservation>,
     pub ipv6: Option<crate::config::IpFamilyObservation>,
     pub ipv4_error: Option<String>,
     pub ipv6_error: Option<String>,
     pub probed_at: i64,
     pub provider_id: String,
-    pub node_revision: String,
-    pub chain_fingerprint: String,
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1850,6 +1924,9 @@ impl AppCommand {
             | Self::GetMcpSnapshot
             | Self::GetNetworkTestCache
             | Self::GetNodeYaml { .. }
+            | Self::ListRuleSets
+            | Self::GetComposition { .. }
+            | Self::PreviewComposition { .. }
             | Self::ListNodes { .. }
             | Self::GetPipelineConfig { .. } => CommandRisk::ReadOnly,
             Self::MoveProfile { .. }
@@ -1886,8 +1963,12 @@ impl AppCommand {
             | Self::UpsertManualNode { .. }
             | Self::SetNodeHidden { .. }
             | Self::DeleteManualNode { .. }
+            | Self::CompareNodeRoutes { .. }
             | Self::ProbeNodeIp { .. }
             | Self::TestNodeDelay { .. }
+            | Self::ApplyWithPendingRules { .. }
+            | Self::SaveRuleSet { .. }
+            | Self::DeleteRuleSet { .. }
             | Self::ComposeProfile { .. }
             | Self::RegenerateComposedProfile { .. }
             | Self::SavePipelineConfig { .. } => CommandRisk::LowRiskWrite,
@@ -1926,6 +2007,7 @@ pub enum ErrorCode {
     RequestTimeout,
     ProxyDelayFailed,
     CoreRejectedConfig,
+    RuleSetsUnavailable,
     /// A newer peer may introduce codes without breaking the enclosing error response.
     /// Keep its message, but do not infer core health or recovery actions from an unknown code.
     #[serde(other)]

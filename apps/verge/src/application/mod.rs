@@ -888,6 +888,7 @@ fn recovery_status(mut errors: Vec<AppError>) -> RecoveryStatus {
 pub struct SupervisorControl<'a> {
     supervisor: &'a mut CoreSupervisor,
     health_timeout: Duration,
+    check_rule_sets: bool,
 }
 
 impl<'a> SupervisorControl<'a> {
@@ -895,13 +896,23 @@ impl<'a> SupervisorControl<'a> {
         Self {
             supervisor,
             health_timeout,
+            check_rule_sets: false,
         }
+    }
+
+    pub(crate) fn check_rule_sets(mut self, enabled: bool) -> Self {
+        self.check_rule_sets = enabled;
+        self
     }
 }
 
 impl CoreControl for SupervisorControl<'_> {
     fn validate_candidate(&mut self, path: &Path) -> Result<(), AppError> {
-        self.supervisor.validate_candidate(path)
+        self.supervisor.validate_candidate(path)?;
+        if self.check_rule_sets {
+            self.supervisor.ensure_rule_sets(path)?;
+        }
+        Ok(())
     }
 
     fn apply_config(&mut self, path: &Path) -> Result<(), AppError> {
@@ -1139,8 +1150,9 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             )
             .map_err(no_recovery)?;
         let previous_runtime = self.snapshot_runtime().map_err(no_recovery)?;
-        self.profiles
-            .commit_candidate(candidate, now)
+        let previous_source = self
+            .profiles
+            .commit_candidate_with_snapshot(candidate, now)
             .map_err(no_recovery)?;
 
         let active_path = match runtime_candidate {
@@ -1152,7 +1164,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             Err(cause) => {
                 let recovery = self
                     .profiles
-                    .rollback_to_last_good(id, now)
+                    .restore_profile_source_snapshot(&previous_source)
                     .and_then(|()| {
                         if self.runtime_credentials.is_some() {
                             self.profiles
@@ -1168,28 +1180,25 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         if let Err(cause) = self.core.apply_config(&active_path) {
             return Err(self.recover(
                 cause,
-                id,
+                &previous_source,
                 previous_selected.as_ref(),
                 previous_runtime.as_deref(),
-                now,
             ));
         }
         if let Err(cause) = self.core.health() {
             return Err(self.recover(
                 cause,
-                id,
+                &previous_source,
                 previous_selected.as_ref(),
                 previous_runtime.as_deref(),
-                now,
             ));
         }
         if let Err(cause) = self.profiles.select(id) {
             return Err(self.recover(
                 cause,
-                id,
+                &previous_source,
                 previous_selected.as_ref(),
                 previous_runtime.as_deref(),
-                now,
             ));
         }
 
@@ -1637,217 +1646,38 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
     }
 
     /// 新配置已应用但健康检查失败时的回退:先恢复 merge 配置与启用覆盖标记,再重新应用旧运行配置。
-    /// Upsert a manual node in `NodeStore`. If the active profile's enabled
-    /// pipelines reference this `node_id`, recompile, validate with `verge-mihomo -t`,
-    /// reload Mihomo, and verify health — atomically rolling back `NodeStore` (and
-    /// reloading the previous runtime config if needed) on any failure.
+    /// Upsert a manual node in `NodeStore` without invoking core validation,
+    /// compiling affected profiles, or reloading Mihomo; the next normal
+    /// profile compilation reads the updated node.
     ///
-    /// Returns `(saved_record, reloaded_core)`.
+    /// Returns `(saved_record, reloaded_core)` where `reloaded_core` is always `false`.
     pub fn upsert_manual_node(
         &mut self,
         input: crate::config::UpsertManualNodeInput,
         expected_revision: Option<u64>,
         now: i64,
     ) -> Result<(crate::config::ManualNodeRecord, bool), CommandFailure> {
-        let previous_nodes = self.profiles.nodes().snapshot_file();
         let record = self
             .profiles
             .upsert_manual_node(input, expected_revision, now)
             .map_err(no_recovery)?;
-
-        // Compile-check every non-active profile whose enabled pipeline references
-        // this node; the active profile is compiled once below via the candidate path.
-        let selected = self.profiles.selected().cloned();
-        let active_refs_node = self
-            .profiles
-            .active_profile_references_node(&record.node_id);
-        let refs_global = crate::config::pipeline::referenced_node_ids(self.profiles.merge())
-            .into_iter()
-            .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
-        let profile_ids: Vec<ProfileId> =
-            self.profiles.list().iter().map(|p| p.id.clone()).collect();
-        for pid in &profile_ids {
-            if active_refs_node && selected.as_ref() == Some(pid) {
-                continue;
-            }
-            let refs_profile = !refs_global
-                && crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(pid))
-                    .into_iter()
-                    .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
-            if (refs_global || refs_profile)
-                && let Err(cause) = self.profiles.merged_yaml(pid)
-            {
-                return Err(self.restore_nodes_file_only(cause, previous_nodes));
-            }
-        }
-
-        if !active_refs_node {
-            return Ok((record, false));
-        }
-
-        let Some(selected) = selected else {
-            return Ok((record, false));
-        };
-        let source = self
-            .profiles
-            .yaml(&selected)
-            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        let candidate = match &self.runtime_credentials {
-            Some(credentials) => self.profiles.prepare_runtime_candidate(
-                &selected,
-                &source,
-                credentials.controller,
-                &credentials.secret,
-            ),
-            None => self.profiles.prepare_merge_candidate(&selected),
-        }
-        .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_nodes_file_only(cause, previous_nodes));
-        }
-        let previous_runtime = self
-            .snapshot_runtime()
-            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        let active_path = self
-            .commit_validated_candidate(&selected, candidate)
-            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_nodes(
-                cause,
-                &selected,
-                previous_nodes,
-                previous_runtime.as_deref(),
-            ));
-        }
-        if let Err(cause) = self.core.health() {
-            return Err(self.recover_nodes(
-                cause,
-                &selected,
-                previous_nodes,
-                previous_runtime.as_deref(),
-            ));
-        }
-        Ok((record, true))
+        Ok((record, false))
     }
 
-    /// Restore manual node pool contents (for MCP UndoRing v2) and reload Mihomo
-    /// if the active profile's compiled configuration changed, rolling back on error.
+    /// Restore manual node pool contents (for MCP UndoRing v2) without invoking
+    /// core validation, compiling affected profiles, or reloading Mihomo.
+    ///
+    /// Returns `(revision, reloaded_core)` where `reloaded_core` is always `false`.
     pub fn restore_nodes_contents(
         &mut self,
         nodes: Vec<crate::config::ManualNodeRecord>,
         hidden_refs: Vec<String>,
     ) -> Result<(u64, bool), CommandFailure> {
-        let previous_nodes = self.profiles.nodes().snapshot_file();
-        let selected = self.profiles.selected().cloned();
-        let active_node_changed = selected.as_ref().is_some_and(|id| {
-            let mut referenced: BTreeSet<String> =
-                crate::config::pipeline::referenced_node_ids(self.profiles.merge())
-                    .into_iter()
-                    .filter_map(|(_, _, enabled, ref_id)| enabled.then_some(ref_id))
-                    .collect();
-            referenced.extend(
-                crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(id))
-                    .into_iter()
-                    .filter_map(|(_, _, enabled, ref_id)| enabled.then_some(ref_id)),
-            );
-            referenced.iter().any(|ref_id| {
-                let prev = previous_nodes
-                    .nodes
-                    .iter()
-                    .find(|item| &item.node_id == ref_id)
-                    .map(|item| (item.effective_name(), item.proxy_mapping()));
-                let next = nodes
-                    .iter()
-                    .find(|item| &item.node_id == ref_id)
-                    .map(|item| (item.effective_name(), item.proxy_mapping()));
-                prev != next
-            })
-        });
-
         let revision = self
             .profiles
             .restore_nodes_contents(nodes, hidden_refs)
             .map_err(no_recovery)?;
-
-        let Some(selected) = selected else {
-            return Ok((revision, false));
-        };
-        if !active_node_changed {
-            return Ok((revision, false));
-        }
-
-        let source = self
-            .profiles
-            .yaml(&selected)
-            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        let candidate = match &self.runtime_credentials {
-            Some(credentials) => self.profiles.prepare_runtime_candidate(
-                &selected,
-                &source,
-                credentials.controller,
-                &credentials.secret,
-            ),
-            None => self.profiles.prepare_merge_candidate(&selected),
-        }
-        .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_nodes_file_only(cause, previous_nodes));
-        }
-        let previous_runtime = self
-            .snapshot_runtime()
-            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        let active_path = self
-            .commit_validated_candidate(&selected, candidate)
-            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
-        if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_nodes(
-                cause,
-                &selected,
-                previous_nodes,
-                previous_runtime.as_deref(),
-            ));
-        }
-        if let Err(cause) = self.core.health() {
-            return Err(self.recover_nodes(
-                cause,
-                &selected,
-                previous_nodes,
-                previous_runtime.as_deref(),
-            ));
-        }
-        Ok((revision, true))
-    }
-
-    fn restore_nodes_file_only(
-        &mut self,
-        cause: AppError,
-        previous_nodes: crate::config::NodesFile,
-    ) -> CommandFailure {
-        let recovery = match self.profiles.rollback_nodes_file(previous_nodes) {
-            Ok(()) => RecoveryStatus::Restored,
-            Err(error) => RecoveryStatus::Failed { error },
-        };
-        CommandFailure { cause, recovery }
-    }
-
-    fn recover_nodes(
-        &mut self,
-        cause: AppError,
-        selected: &ProfileId,
-        previous_nodes: crate::config::NodesFile,
-        previous_runtime: Option<&[u8]>,
-    ) -> CommandFailure {
-        let recovery = self
-            .profiles
-            .rollback_nodes_file(previous_nodes)
-            .and_then(|()| {
-                let path = self.restore_runtime_path(selected, previous_runtime)?;
-                self.core.apply_config(&path)?;
-                self.core.health()
-            })
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
+        Ok((revision, false))
     }
 
     fn recover_merge(
@@ -2137,13 +1967,12 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
     fn recover(
         &mut self,
         cause: AppError,
-        changed: &ProfileId,
+        previous_source: &crate::config::ProfileSourceSnapshot,
         previous_selected: Option<&ProfileId>,
         previous_runtime: Option<&[u8]>,
-        now: i64,
     ) -> CommandFailure {
         let recovery = self
-            .restore_file_and_runtime(changed, previous_selected, previous_runtime, now)
+            .restore_file_and_runtime(previous_source, previous_selected, previous_runtime)
             .map(|()| RecoveryStatus::Restored)
             .unwrap_or_else(|error| RecoveryStatus::Failed { error });
         CommandFailure { cause, recovery }
@@ -2151,12 +1980,12 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
 
     fn restore_file_and_runtime(
         &mut self,
-        changed: &ProfileId,
+        previous_source: &crate::config::ProfileSourceSnapshot,
         previous_selected: Option<&ProfileId>,
         previous_runtime: Option<&[u8]>,
-        now: i64,
     ) -> Result<(), AppError> {
-        self.profiles.rollback_to_last_good(changed, now)?;
+        self.profiles
+            .restore_profile_source_snapshot(previous_source)?;
         match previous_selected {
             Some(previous) => {
                 let path = self.restore_runtime_path(previous, previous_runtime)?;
@@ -3374,8 +3203,15 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::UpsertManualNode { .. }
             | AppCommand::SetNodeHidden { .. }
             | AppCommand::DeleteManualNode { .. }
+            | AppCommand::CompareNodeRoutes { .. }
             | AppCommand::ProbeNodeIp { .. }
             | AppCommand::TestNodeDelay { .. }
+            | AppCommand::ApplyWithPendingRules { .. }
+            | AppCommand::ListRuleSets
+            | AppCommand::SaveRuleSet { .. }
+            | AppCommand::DeleteRuleSet { .. }
+            | AppCommand::GetComposition { .. }
+            | AppCommand::PreviewComposition { .. }
             | AppCommand::ComposeProfile { .. }
             | AppCommand::RegenerateComposedProfile { .. }
             | AppCommand::GetPipelineConfig { .. }
@@ -5469,6 +5305,357 @@ mod tests {
     }
 
     #[test]
+    fn failed_active_subscription_and_yaml_updates_restore_exact_lock_node_ids_hidden_and_refs() {
+        let directory = TestDir::new("rollback-exact-lock-node-ids");
+        let paths = crate::config::DataPaths::new(&directory.0);
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let sub_id = ProfileId::parse("airport").unwrap();
+        let sub_v1 = r#"mode: rule
+proxies:
+  - name: "HK-Stay"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "hk-v1"
+  - name: "US-Rotate"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: "us-v1"
+  - name: "JP-Drop"
+    type: socks5
+    server: 198.51.100.3
+    port: 1080
+    password: "jp-v1"
+"#;
+        // Rotates US-Rotate credentials (forcing a fresh node ID on commit) and removes JP-Drop.
+        let sub_v2 = r#"mode: rule
+proxies:
+  - name: "HK-Stay"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "hk-v1"
+  - name: "US-Rotate"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: "us-v2"
+"#;
+        // Keeps all v1 nodes intact while adding SG-Extra so previous.yaml is populated.
+        let sub_v1_b = r#"mode: rule
+proxies:
+  - name: "HK-Stay"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "hk-v1"
+  - name: "US-Rotate"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: "us-v1"
+  - name: "JP-Drop"
+    type: socks5
+    server: 198.51.100.3
+    port: 1080
+    password: "jp-v1"
+  - name: "SG-Extra"
+    type: socks5
+    server: 198.51.100.4
+    port: 1080
+    password: "sg-v1"
+"#;
+
+        store
+            .import(
+                Profile::new(
+                    sub_id.clone(),
+                    "Airport",
+                    ProfileSource::Remote {
+                        url: "https://example.com/airport.yaml".into(),
+                    },
+                    UpdatePolicy::Interval { seconds: 300 },
+                    1_000,
+                    None,
+                )
+                .unwrap(),
+                sub_v1,
+            )
+            .unwrap();
+        store.select(&sub_id).unwrap();
+
+        let entries_v1 = store.subscription_nodes(Some(&sub_id)).unwrap();
+        let hk_v1 = entries_v1
+            .iter()
+            .find(|entry| entry.name == "HK-Stay")
+            .unwrap()
+            .clone();
+        let us_v1 = entries_v1
+            .iter()
+            .find(|entry| entry.name == "US-Rotate")
+            .unwrap()
+            .clone();
+        let jp_v1 = entries_v1
+            .iter()
+            .find(|entry| entry.name == "JP-Drop")
+            .unwrap()
+            .clone();
+
+        // Hide US-Rotate by its original unified node_id and reference both US-Rotate and JP-Drop
+        // from another profile's pipeline.
+        let (hidden_ref, changed) = store
+            .set_pool_node_hidden(&us_v1.node_id, true, None, 1_100)
+            .unwrap();
+        assert_eq!(hidden_ref, us_v1.node_ref);
+        assert!(changed);
+
+        let consumer_id = ProfileId::parse("consumer").unwrap();
+        store
+            .import(
+                Profile::new(
+                    consumer_id.clone(),
+                    "Consumer",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    1_100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\n",
+            )
+            .unwrap();
+        let pipeline_yaml = format!(
+            "version: 1\nsteps:\n  - id: add-us\n    name: Add US\n    op: proxy-node\n    with:\n      target:\n        node-id: '{}'\n      groups: [PROXY]\n  - id: add-jp\n    name: Add JP\n    op: proxy-node\n    with:\n      target:\n        node-id: '{}'\n      groups: [PROXY]\n",
+            us_v1.node_id, jp_v1.node_id
+        );
+        store
+            .set_profile_merge_yaml(&consumer_id, &pipeline_yaml)
+            .unwrap();
+        let compiled_before = store.merged_yaml(&consumer_id).unwrap();
+        assert!(compiled_before.contains("us-v1"));
+        assert!(compiled_before.contains("jp-v1"));
+
+        let lock_path = paths.profile_lock_file(sub_id.as_str());
+        let previous_path = paths.profile_previous_file(sub_id.as_str());
+        let orig_lock_bytes = fs::read(&lock_path).unwrap();
+        let orig_lock = store.profile_lock(&sub_id).unwrap().unwrap();
+        assert!(!previous_path.exists());
+
+        let credentials = RuntimeCredentials {
+            controller: "127.0.0.1:19091".parse().unwrap(),
+            secret: "test-secret".into(),
+        };
+        let runtime_path = store
+            .materialize_runtime(&sub_id, credentials.controller, &credentials.secret)
+            .unwrap();
+        let orig_runtime = fs::read_to_string(&runtime_path).unwrap();
+
+        // 1) Active remote subscription update: new lock committed, then core health fails.
+        //    Rollback must restore exact original lock.json and node IDs (never a third ID),
+        //    remove newly rotated previous.yaml, and preserve hidden flag + pipeline references.
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("health check failed")));
+        core.health.push_back(Ok(()));
+        let mut scheduler = UpdateScheduler::default();
+        let mut fetcher = FakeFetcher {
+            responses: VecDeque::from([Ok(sub_v2.into())]),
+        };
+        let err = ProfileUpdateCoordinator::new(
+            &mut store,
+            &mut core,
+            &mut scheduler,
+            &mut fetcher,
+            Some(credentials.clone()),
+        )
+        .update_manual(&sub_id, 2_000)
+        .unwrap_err();
+        assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert_eq!(store.selected(), Some(&sub_id));
+        assert_eq!(store.yaml(&sub_id).unwrap(), sub_v1);
+        assert_eq!(fs::read(&lock_path).unwrap(), orig_lock_bytes);
+        assert_eq!(store.profile_lock(&sub_id).unwrap().unwrap(), orig_lock);
+        assert!(!previous_path.exists());
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), orig_runtime);
+        assert_eq!(core.applied_yaml.len(), 2);
+        assert_eq!(core.applied_yaml[1], orig_runtime);
+
+        let after_sub_rollback = store.subscription_nodes(Some(&sub_id)).unwrap();
+        let hk_after = after_sub_rollback
+            .iter()
+            .find(|entry| entry.name == "HK-Stay")
+            .unwrap();
+        let us_after = after_sub_rollback
+            .iter()
+            .find(|entry| entry.name == "US-Rotate")
+            .unwrap();
+        let jp_after = after_sub_rollback
+            .iter()
+            .find(|entry| entry.name == "JP-Drop")
+            .unwrap();
+        assert_eq!(hk_after.node_id, hk_v1.node_id);
+        assert_eq!(us_after.node_id, us_v1.node_id);
+        assert!(us_after.hidden);
+        assert_eq!(jp_after.node_id, jp_v1.node_id);
+        assert!(
+            store
+                .node_yaml(&us_v1.node_ref, "US-Rotate")
+                .unwrap()
+                .contains("us-v1")
+        );
+        assert!(
+            store
+                .node_yaml(&jp_v1.node_ref, "JP-Drop")
+                .unwrap()
+                .contains("jp-v1")
+        );
+        let compiled_after_sub = store.merged_yaml(&consumer_id).unwrap();
+        assert!(compiled_after_sub.contains("us-v1"));
+        assert!(compiled_after_sub.contains("jp-v1"));
+
+        let sub_meta_after_fail = store
+            .list()
+            .iter()
+            .find(|profile| profile.id == sub_id)
+            .unwrap();
+        assert_eq!(sub_meta_after_fail.updated_at, 1_000);
+        assert_eq!(sub_meta_after_fail.consecutive_failures, 1);
+
+        // 2) Active YAML update when previous.yaml already exists and core.apply_config fails:
+        //    must restore exact lock.json, prior previous.yaml, manifest entry, and runtime.
+        let mut ok_core = FakeCore::default();
+        ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut ok_core,
+            credentials.clone(),
+        )
+        .update_profile_yaml(&sub_id, sub_v1_b, 2_500)
+        .unwrap();
+        let v1_b_lock_bytes = fs::read(&lock_path).unwrap();
+        let v1_b_previous_bytes = fs::read(&previous_path).unwrap();
+        let v1_b_profile = store
+            .list()
+            .iter()
+            .find(|profile| profile.id == sub_id)
+            .unwrap()
+            .clone();
+        let v1_b_runtime = fs::read_to_string(&runtime_path).unwrap();
+
+        let mut fail_apply_core = FakeCore::default();
+        fail_apply_core
+            .apply
+            .push_back(Err(failure("core apply failed")));
+        fail_apply_core.apply.push_back(Ok(()));
+        let err = ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut fail_apply_core,
+            credentials,
+        )
+        .update_profile_yaml(&sub_id, sub_v2, 3_000)
+        .unwrap_err();
+        assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert_eq!(store.yaml(&sub_id).unwrap(), sub_v1_b);
+        assert_eq!(fs::read(&lock_path).unwrap(), v1_b_lock_bytes);
+        assert_eq!(fs::read(&previous_path).unwrap(), v1_b_previous_bytes);
+        assert_eq!(
+            store
+                .list()
+                .iter()
+                .find(|profile| profile.id == sub_id)
+                .unwrap(),
+            &v1_b_profile
+        );
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), v1_b_runtime);
+
+        let after_yaml_rollback = store.subscription_nodes(Some(&sub_id)).unwrap();
+        let us_after_yaml = after_yaml_rollback
+            .iter()
+            .find(|entry| entry.name == "US-Rotate")
+            .unwrap();
+        let jp_after_yaml = after_yaml_rollback
+            .iter()
+            .find(|entry| entry.name == "JP-Drop")
+            .unwrap();
+        assert_eq!(us_after_yaml.node_id, us_v1.node_id);
+        assert!(us_after_yaml.hidden);
+        assert_eq!(jp_after_yaml.node_id, jp_v1.node_id);
+        let compiled_after_yaml = store.merged_yaml(&consumer_id).unwrap();
+        assert!(compiled_after_yaml.contains("us-v1"));
+        assert!(compiled_after_yaml.contains("jp-v1"));
+    }
+
+    #[test]
+    fn failed_yaml_update_rollback_without_runtime_credentials_skips_unrelated_runtime_artifact() {
+        let directory = TestDir::new("rollback-skips-unrelated-runtime");
+        let paths = crate::config::DataPaths::new(&directory.0);
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("local-sub").unwrap();
+        let yaml_v1 = r#"mode: rule
+proxies:
+  - name: "Node-A"
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: "p1"
+"#;
+        let yaml_v2 = r#"mode: rule
+proxies:
+  - name: "Node-A"
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: "p2"
+"#;
+        store
+            .import(
+                Profile::new(
+                    id.clone(),
+                    "Local Sub",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    1_000,
+                    None,
+                )
+                .unwrap(),
+                yaml_v1,
+            )
+            .unwrap();
+        store.select(&id).unwrap();
+
+        let lock_path = paths.profile_lock_file(id.as_str());
+        let orig_lock_bytes = fs::read(&lock_path).unwrap();
+        let orig_node_id = store.subscription_nodes(Some(&id)).unwrap()[0]
+            .node_id
+            .clone();
+
+        // Placing a directory at runtime-config.yaml guarantees any accidental fs::read fails with EISDIR.
+        fs::create_dir_all(paths.runtime_config_yaml()).unwrap();
+
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("unhealthy")));
+        core.health.push_back(Ok(()));
+        let err = ConfigCommandHandler::new(&mut store, &mut core)
+            .update_profile_yaml(&id, yaml_v2, 2_000)
+            .unwrap_err();
+        assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert_eq!(store.yaml(&id).unwrap(), yaml_v1);
+        assert_eq!(fs::read(&lock_path).unwrap(), orig_lock_bytes);
+        assert_eq!(
+            store.subscription_nodes(Some(&id)).unwrap()[0].node_id,
+            orig_node_id
+        );
+        assert!(paths.runtime_config_yaml().is_dir());
+    }
+
+    #[test]
     fn recovery_failure_is_reported_separately_from_primary_error() {
         let directory = TestDir::new("failed-recovery");
         let (mut store, _, second) = store_with_profiles(&directory.0);
@@ -6148,8 +6335,9 @@ mod tests {
             before_profile_toggle
         );
 
-        // 5. Manual node upsert & restore_nodes_contents: validated == applied, unreferenced restore skips reload,
-        //    and health failure restores exact previous runtime bytes.
+        // 5. Manual node upsert & restore_nodes_contents: never invoke core,
+        //    never auto-reload or reject due to affected profiles; next normal
+        //    compilation picks up the updated or restored node value.
         let proxy_a = serde_yaml::Value::Mapping(
             crate::config::parse_proxy_uri("socks5://u:p@198.51.100.10:1080#Exit-A")
                 .unwrap()
@@ -6162,7 +6350,7 @@ mod tests {
         );
         let (created_node, reloaded) = {
             let mut core = FakeCore::default();
-            ConfigCommandHandler::with_runtime_credentials(
+            let res = ConfigCommandHandler::with_runtime_credentials(
                 &mut store,
                 &mut core,
                 credentials.clone(),
@@ -6178,12 +6366,15 @@ mod tests {
                 None,
                 20,
             )
-            .unwrap()
+            .unwrap();
+            assert!(core.validated_yaml.is_empty());
+            assert!(core.applied_yaml.is_empty());
+            res
         };
         assert!(!reloaded);
         let node_id = created_node.node_id.clone();
         let node_pipeline = format!(
-            "version: 1\nsteps:\n  - id: add-node\n    name: Add Node\n    op: proxy-node\n    with:\n      target:\n        node-id: {node_id}\n  - id: p-rand\n    name: Profile Random\n    op: js\n    with:\n      code: |\n        function main(c){{c.pnonce=Math.random();return c}}\n"
+            "version: 1\nsteps:\n  - id: add-node\n    name: Add Node\n    op: proxy-node\n    with:\n      target:\n        node-id: '{node_id}'\n  - id: p-rand\n    name: Profile Random\n    op: js\n    with:\n      code: |\n        function main(c){{c.pnonce=Math.random();return c}}\n"
         );
         let mut core = FakeCore::default();
         ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials.clone())
@@ -6194,36 +6385,10 @@ mod tests {
         let snapshot_before_node_edit = store.nodes().snapshot_file();
         let runtime_before_node_edit = fs::read_to_string(&runtime_path).unwrap();
 
+        // Updating a referenced node persists in place without touching core or runtime.
         let mut core = FakeCore::default();
         core.health.push_back(Err(failure("node upsert unhealthy")));
-        assert!(
-            ConfigCommandHandler::with_runtime_credentials(
-                &mut store,
-                &mut core,
-                credentials.clone(),
-            )
-            .upsert_manual_node(
-                crate::config::UpsertManualNodeInput {
-                    node_id: Some(node_id.clone()),
-                    display_name: Some("Exit-B".into()),
-                    hidden: None,
-                    tags: None,
-                    proxy: proxy_b.clone(),
-                },
-                None,
-                22,
-            )
-            .is_err()
-        );
-        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(core.applied_yaml[1], runtime_before_node_edit);
-        assert_eq!(
-            fs::read_to_string(&runtime_path).unwrap(),
-            runtime_before_node_edit
-        );
-
-        let mut core = FakeCore::default();
-        let (_, reloaded) = ConfigCommandHandler::with_runtime_credentials(
+        let (updated_node, reloaded) = ConfigCommandHandler::with_runtime_credentials(
             &mut store,
             &mut core,
             credentials.clone(),
@@ -6237,17 +6402,23 @@ mod tests {
                 proxy: proxy_b,
             },
             None,
-            23,
+            22,
         )
         .unwrap();
-        assert!(reloaded);
-        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert!(!reloaded);
+        assert_eq!(updated_node.node_id, node_id);
+        assert!(core.validated_yaml.is_empty());
+        assert!(core.applied_yaml.is_empty());
         assert_eq!(
             fs::read_to_string(&runtime_path).unwrap(),
-            core.applied_yaml[0]
+            runtime_before_node_edit
         );
+        let compiled_after_edit = store.merged_yaml(&second).unwrap();
+        assert!(compiled_after_edit.contains("Exit-B"));
+        assert!(compiled_after_edit.contains("198.51.100.20"));
+        assert!(!compiled_after_edit.contains("198.51.100.10"));
 
-        // Restoring only hidden_refs (no referenced node changed) must skip reload completely.
+        // Restoring only hidden_refs skips core completely.
         let current_nodes = store.nodes().snapshot_file().nodes;
         let mut core = FakeCore::default();
         let (_, reloaded) = ConfigCommandHandler::with_runtime_credentials(
@@ -6261,30 +6432,10 @@ mod tests {
         assert!(core.validated_yaml.is_empty());
         assert!(core.applied_yaml.is_empty());
 
-        // Restoring the referenced node applies exact validated bytes and rolls back on health failure.
-        let runtime_before_restore = fs::read_to_string(&runtime_path).unwrap();
+        // Restoring the referenced node (Undo) is consistent: never invokes core or
+        // reloads, and next normal compilation picks up the restored node value.
         let mut core = FakeCore::default();
         core.health.push_back(Err(failure("restore unhealthy")));
-        assert!(
-            ConfigCommandHandler::with_runtime_credentials(
-                &mut store,
-                &mut core,
-                credentials.clone(),
-            )
-            .restore_nodes_contents(
-                snapshot_before_node_edit.nodes.clone(),
-                snapshot_before_node_edit.hidden_refs.clone(),
-            )
-            .is_err()
-        );
-        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(core.applied_yaml[1], runtime_before_restore);
-        assert_eq!(
-            fs::read_to_string(&runtime_path).unwrap(),
-            runtime_before_restore
-        );
-
-        let mut core = FakeCore::default();
         let (_, reloaded) =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials)
                 .restore_nodes_contents(
@@ -6292,11 +6443,16 @@ mod tests {
                     snapshot_before_node_edit.hidden_refs,
                 )
                 .unwrap();
-        assert!(reloaded);
-        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert!(!reloaded);
+        assert!(core.validated_yaml.is_empty());
+        assert!(core.applied_yaml.is_empty());
         assert_eq!(
             fs::read_to_string(&runtime_path).unwrap(),
-            core.applied_yaml[0]
+            runtime_before_node_edit
         );
+        let compiled_after_restore = store.merged_yaml(&second).unwrap();
+        assert!(compiled_after_restore.contains("Exit-A"));
+        assert!(compiled_after_restore.contains("198.51.100.10"));
+        assert!(!compiled_after_restore.contains("198.51.100.20"));
     }
 }

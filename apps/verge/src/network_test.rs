@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::telemetry::IpFamilyObservation,
+    config::metrics::IpFamilyObservation,
     domain::{
         AppError, Connection, CustomIpFieldMapping, CustomIpResponseFormat, ErrorCode,
         IpEndpointInfo, IpProviderKind, IpProviderSettings, MultiSourceProbe, NetworkTestSite,

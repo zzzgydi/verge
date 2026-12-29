@@ -40,6 +40,10 @@ impl FileProfileStore {
         for profile in self.list() {
             let dir = PathBuf::from("profiles").join(profile.id.as_str());
             paths.push(dir.join("source.yaml"));
+            paths.push(dir.join("lock.json"));
+            if profile.is_composed() {
+                paths.push(dir.join("composed.yaml"));
+            }
             paths.push(dir.join("pipeline.yaml"));
             paths.push(dir.join("script.js"));
             paths.push(dir.join("script.draft.js"));
@@ -96,7 +100,7 @@ impl FileProfileStore {
         store.root = root;
         let preview_paths_init = store.paths();
         store.nodes.rebind_paths(&preview_paths_init);
-        store.telemetry.rebind_paths(&preview_paths_init);
+        store.metrics.rebind_paths(&preview_paths_init);
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

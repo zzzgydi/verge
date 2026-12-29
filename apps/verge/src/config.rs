@@ -11,35 +11,38 @@ pub use mcp::{
 };
 pub mod composed;
 pub mod lock;
+pub mod metrics;
 mod network;
 pub mod network_test;
 pub mod nodes;
 pub mod paths;
 pub mod pipeline;
 mod preview;
-pub mod telemetry;
+pub mod rulesets;
 pub use composed::{
-    ComposedDynamicSource, ComposedFixedNode, ComposedGroupSpec, ComposedRecipe, ComposedRuleSuite,
+    ComposedGroupSpec, ComposedNode, ComposedRecipe, ComposedRoute, ComposedRouting,
     ComposedYamlOutput, compose_profile_yaml,
 };
 pub use lock::{
     PROFILE_LOCK_VERSION, ProfileLock, RenamedProxy, SelectorReselection, SubscriptionDiff,
-    compute_selector_reselections, diff_subscription_yamls, load_profile_lock, save_profile_lock,
+    compute_selector_reselections, diff_subscription_yamls, load_profile_lock,
+    reconcile_subscription_node_ids, save_profile_lock,
+};
+pub use metrics::{
+    IpFamilyObservation, MAX_NODE_METRICS_ENTRIES, NODE_METRICS_VERSION, NodeMetricsEntry,
+    NodeMetricsFile, NodeMetricsKey, NodeMetricsStore, compute_route_revision,
+    compute_route_revision_from_fps,
 };
 pub use nodes::{
-    ImportedProxy, ManualNodeRecord, NodePipelineReference, NodeStore, NodesFile,
+    ImportedProxy, ManualNodeRecord, NODE_ID_LEN, NodePipelineReference, NodeStore, NodesFile,
     UpsertManualNodeInput, compute_auto_name, compute_endpoint_fingerprint,
-    compute_proxy_content_fingerprint, parse_proxy_uri, parse_proxy_yaml,
+    compute_proxy_content_fingerprint, is_valid_node_id, parse_proxy_uri, parse_proxy_yaml,
     redact_manual_node_for_mcp, validate_agent_proxy_mapping,
 };
 pub use paths::DataPaths;
 pub use pipeline::{
     AGENT_ALLOWED_PIPELINE_KEYS, DANGEROUS_AGENT_INBOUND_CONTROL_KEYS, PINNED_ROUTES_STEP_ID,
     PROTECTED_AGENT_NETWORK_KEYS, PipelineConfig, PipelineOp, PipelineStep, RESERVED_PIPELINE_KEYS,
-};
-pub use telemetry::{
-    IpFamilyObservation, MAX_TELEMETRY_ENTRIES, NODE_TELEMETRY_VERSION, NodeTelemetryEntry,
-    NodeTelemetryFile, NodeTelemetryKey, NodeTelemetryStore,
 };
 mod scripts;
 pub use scripts::ScriptState;
@@ -1150,19 +1153,201 @@ pub struct DetailedNodeReference {
     pub step_enabled: bool,
 }
 
-pub(crate) fn subscription_ref(
-    profile: &str,
-    name: &str,
-    fingerprint: &str,
-    unique: bool,
-) -> String {
-    let selector = if unique { fingerprint } else { name };
-    format!("sub:{profile}:{selector}")
+pub(crate) fn subscription_node_ref(profile_id: &str, node_id: &str) -> String {
+    format!("sub:{profile_id}:{node_id}")
+}
+
+fn parse_source_proxies_by_name(
+    raw_yaml: &str,
+) -> std::collections::HashMap<String, serde_yaml::Mapping> {
+    let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(raw_yaml);
+    let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(cleaned) else {
+        return std::collections::HashMap::new();
+    };
+    let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
+        return std::collections::HashMap::new();
+    };
+    let mut by_name = std::collections::HashMap::with_capacity(proxies.len());
+    for item in proxies {
+        let Some(map) = item.as_mapping() else {
+            continue;
+        };
+        let Some(name) = map
+            .get(serde_yaml::Value::String("name".to_owned()))
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut normalized = map.clone();
+        normalized.insert(
+            serde_yaml::Value::String("name".to_owned()),
+            serde_yaml::Value::String(name.to_owned()),
+        );
+        by_name.insert(name.to_owned(), normalized);
+    }
+    by_name
+}
+
+pub(super) struct SubscriptionNodeIndex {
+    by_id: std::collections::HashMap<String, (ProfileId, String)>,
+    parsed_profiles:
+        std::collections::HashMap<String, std::collections::HashMap<String, serde_yaml::Mapping>>,
+}
+
+impl SubscriptionNodeIndex {
+    pub(super) fn build(store: &FileProfileStore) -> Self {
+        let mut by_id = std::collections::HashMap::new();
+        let paths = store.paths();
+        for profile in &store.manifest.profiles {
+            if profile.is_composed() {
+                continue;
+            }
+            let Ok(Some(lock)) =
+                lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))
+            else {
+                continue;
+            };
+            for (name, node_id) in lock.node_ids {
+                by_id
+                    .entry(node_id)
+                    .or_insert_with(|| (profile.id.clone(), name));
+            }
+        }
+        Self {
+            by_id,
+            parsed_profiles: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        store: &FileProfileStore,
+        node_id: &str,
+    ) -> Option<(String, String, serde_yaml::Mapping)> {
+        let (profile_id, proxy_name) = self.by_id.get(node_id)?.clone();
+        let pid_str = profile_id.as_str().to_owned();
+        let proxies = self
+            .parsed_profiles
+            .entry(pid_str.clone())
+            .or_insert_with(|| {
+                fs::read_to_string(store.profile_path(&profile_id))
+                    .map(|raw| parse_source_proxies_by_name(&raw))
+                    .unwrap_or_default()
+            });
+        let proxy = proxies.get(&proxy_name)?.clone();
+        Some((pid_str, proxy_name, proxy))
+    }
+}
+
+fn ensure_profile_locks_populated(
+    paths: &DataPaths,
+    profiles: &[Profile],
+    nodes: &NodeStore,
+) -> Result<(), AppError> {
+    if profiles.is_empty() {
+        return Ok(());
+    }
+    let mut loaded_locks: Vec<Option<lock::ProfileLock>> = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        if profile.is_composed() {
+            loaded_locks.push(None);
+            continue;
+        }
+        let existing = lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))?;
+        loaded_locks.push(existing);
+    }
+
+    for (idx, profile) in profiles.iter().enumerate() {
+        if profile.is_composed() {
+            continue;
+        }
+        let source_path = paths.profile_source_file(profile.id.as_str());
+        let Ok(source_bytes) = fs::read(&source_path) else {
+            continue;
+        };
+        let Ok(source_str) = std::str::from_utf8(&source_bytes) else {
+            continue;
+        };
+        let source_sha = lock::sha256_hex(&source_bytes);
+        let needs_reconcile = match &loaded_locks[idx] {
+            None => true,
+            Some(lock_file) => {
+                lock_file.source_sha256 != source_sha
+                    || (lock_file.node_ids.is_empty() && source_str.contains("proxies:"))
+            }
+        };
+        if !needs_reconcile {
+            continue;
+        }
+
+        let mut external_used: HashSet<String> = nodes
+            .list()
+            .iter()
+            .map(|record| record.node_id.clone())
+            .collect();
+        for (other_idx, other_lock) in loaded_locks.iter().enumerate() {
+            if other_idx == idx {
+                continue;
+            }
+            if let Some(lock_file) = other_lock {
+                for id in lock_file.node_ids.values() {
+                    external_used.insert(id.clone());
+                }
+            }
+        }
+
+        let existing_lock = loaded_locks[idx].as_ref();
+        let prev_yaml_owned: Option<String>;
+        let (prev_yaml, prev_ids) = match existing_lock {
+            Some(lock_file) if lock_file.source_sha256 == source_sha => {
+                (Some(source_str), Some(&lock_file.node_ids))
+            }
+            Some(lock_file) => {
+                let previous_path = paths.profile_previous_file(profile.id.as_str());
+                prev_yaml_owned = fs::read(&previous_path)
+                    .ok()
+                    .filter(|bytes| lock::sha256_hex(bytes) == lock_file.source_sha256)
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                match prev_yaml_owned.as_deref() {
+                    Some(prev_str) => (Some(prev_str), Some(&lock_file.node_ids)),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        };
+
+        let Ok(next_node_ids) = lock::reconcile_subscription_node_ids(
+            prev_yaml,
+            prev_ids,
+            source_str,
+            &nodes::compute_proxy_content_fingerprint,
+            &external_used,
+        ) else {
+            continue;
+        };
+
+        if let Some(lock_file) = existing_lock
+            && lock_file.source_sha256 == source_sha
+            && lock_file.node_ids == next_node_ids
+        {
+            continue;
+        }
+
+        let refreshed_at = existing_lock.map_or(profile.updated_at, |l| l.refreshed_at);
+        let next_lock =
+            lock::ProfileLock::for_source_with_node_ids(&source_bytes, refreshed_at, next_node_ids);
+        lock::save_profile_lock(&paths.profile_lock_file(profile.id.as_str()), &next_lock)?;
+        loaded_locks[idx] = Some(next_lock);
+    }
+    Ok(())
 }
 
 /// Static proxy node parsed from a profile's `source.yaml` (`proxies[]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionNodeEntry {
+    pub node_id: String,
     pub node_ref: String,
     pub profile_id: String,
     pub profile_name: String,
@@ -1201,7 +1386,7 @@ pub struct FileProfileStore {
     root: PathBuf,
     manifest: Manifest,
     nodes: NodeStore,
-    telemetry: NodeTelemetryStore,
+    metrics: NodeMetricsStore,
     merge: PipelineConfig,
     merge_draft: PipelineConfig,
     merge_raw: Option<String>,
@@ -1308,7 +1493,8 @@ impl FileProfileStore {
             }
         }
         let nodes = NodeStore::open(&paths)?;
-        let telemetry = NodeTelemetryStore::open(&paths)?;
+        ensure_profile_locks_populated(&paths, &manifest.profiles, &nodes)?;
+        let metrics = NodeMetricsStore::open(&paths)?;
         let network = network::load(&root, keychain_service.as_deref())?;
         let mut profile_instances = BTreeMap::new();
         let mut next_profile_instance = 0u64;
@@ -1323,7 +1509,7 @@ impl FileProfileStore {
             root,
             manifest,
             nodes,
-            telemetry,
+            metrics,
             merge,
             merge_draft,
             merge_raw,
@@ -1415,19 +1601,19 @@ impl FileProfileStore {
         &self.nodes
     }
 
-    pub fn telemetry(&self) -> &NodeTelemetryStore {
-        &self.telemetry
+    pub fn node_metrics(&self) -> &NodeMetricsStore {
+        &self.metrics
     }
 
-    pub(crate) fn record_observations_batch(
+    pub(crate) fn record_node_metrics_batch(
         &mut self,
-        observations: Vec<NodeTelemetryEntry>,
+        observations: Vec<NodeMetricsEntry>,
     ) -> Result<Vec<bool>, AppError> {
-        self.telemetry.record_observations_batch(observations)
+        self.metrics.record_batch(observations)
     }
 
-    pub fn remove_node_telemetry(&mut self, node_ref: &str) -> Result<usize, AppError> {
-        self.telemetry.remove_node(node_ref)
+    pub fn remove_node_metrics(&mut self, node_id: &str) -> Result<usize, AppError> {
+        self.metrics.remove_node(node_id)
     }
 
     pub fn upsert_manual_node(
@@ -1436,7 +1622,8 @@ impl FileProfileStore {
         expected_revision: Option<u64>,
         now: i64,
     ) -> Result<ManualNodeRecord, AppError> {
-        self.nodes.upsert(input, expected_revision, now)
+        let mut saved = self.upsert_manual_nodes_batch(vec![input], expected_revision, now)?;
+        Ok(saved.remove(0))
     }
 
     pub fn upsert_manual_nodes_batch(
@@ -1445,7 +1632,13 @@ impl FileProfileStore {
         expected_revision: Option<u64>,
         now: i64,
     ) -> Result<Vec<ManualNodeRecord>, AppError> {
-        self.nodes.upsert_batch(inputs, expected_revision, now)
+        let reserved = if inputs.iter().any(|item| item.node_id.is_none()) {
+            self.collect_pool_lock_node_ids(None)
+        } else {
+            HashSet::new()
+        };
+        self.nodes
+            .upsert_batch_avoiding(inputs, expected_revision, now, &reserved)
     }
 
     pub fn set_manual_node_hidden(
@@ -1467,6 +1660,69 @@ impl FileProfileStore {
     ) -> Result<bool, AppError> {
         self.nodes
             .set_ref_hidden(node_ref, hidden, expected_revision)
+    }
+
+    /// Hide or unhide any pool node (manual or non-Composed subscription) by its
+    /// unified 8-char hex `node_id`. Returns `(canonical_node_ref, changed)`.
+    pub fn set_pool_node_hidden(
+        &mut self,
+        node_id: &str,
+        hidden: bool,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<(String, bool), AppError> {
+        if let Some(existing) = self.nodes.get(node_id) {
+            let was_hidden = existing.hidden;
+            let node_ref = format!("manual:{node_id}");
+            if was_hidden == hidden {
+                if let Some(expected) = expected_revision
+                    && expected != self.nodes.revision()
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "nodes.json revision mismatch: expected {expected}, actual {}",
+                            self.nodes.revision()
+                        ),
+                    ));
+                }
+                return Ok((node_ref, false));
+            }
+            self.nodes
+                .set_manual_hidden(node_id, hidden, expected_revision, now)?;
+            return Ok((node_ref, true));
+        }
+
+        if nodes::is_valid_node_id(node_id) {
+            let paths = self.paths();
+            let mut matched_profile_id: Option<String> = None;
+            for profile in &self.manifest.profiles {
+                if profile.is_composed() {
+                    continue;
+                }
+                let Ok(Some(lock)) =
+                    lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))
+                else {
+                    continue;
+                };
+                if lock.node_ids.values().any(|id| id == node_id) {
+                    matched_profile_id = Some(profile.id.as_str().to_owned());
+                    break;
+                }
+            }
+            if let Some(profile_id) = matched_profile_id {
+                let node_ref = subscription_node_ref(&profile_id, node_id);
+                let changed = self
+                    .nodes
+                    .set_ref_hidden(&node_ref, hidden, expected_revision)?;
+                return Ok((node_ref, changed));
+            }
+        }
+
+        Err(AppError::new(
+            ErrorCode::NotFound,
+            format!("node '{node_id}' not found in node pool"),
+        ))
     }
 
     pub fn rollback_nodes_file(&mut self, previous: NodesFile) -> Result<(), AppError> {
@@ -1518,43 +1774,43 @@ impl FileProfileStore {
         self.nodes.restore_contents(nodes, hidden_refs)
     }
 
-    /// Scan `profiles/global-pipeline.yaml` and EVERY `profiles/<id>/pipeline.yaml`
-    /// (both enabled AND disabled pipelines and steps) for references to `node_id`.
     pub fn find_detailed_node_references(&self, node_id: &str) -> Vec<DetailedNodeReference> {
-        let mut refs = Vec::new();
-        let global_enabled = self.global_merge_enabled();
-        for (step_id, step_name, step_enabled, ref_id) in
-            pipeline::referenced_node_ids(&self.merge_draft)
-        {
-            if ref_id == node_id {
-                refs.push(DetailedNodeReference {
-                    scope: "global".to_owned(),
-                    profile_id: None,
-                    profile_name: None,
-                    pipeline_enabled: global_enabled,
-                    step_id,
-                    step_name,
-                    step_enabled,
-                });
-            }
-        }
-        for profile in &self.manifest.profiles {
-            let Some(draft) = self.profile_merge_drafts.get(profile.id.as_str()) else {
-                continue;
-            };
-            let pipeline_enabled = self.profile_merge_enabled(&profile.id);
-            for (step_id, step_name, step_enabled, ref_id) in pipeline::referenced_node_ids(draft) {
-                if ref_id == node_id {
-                    refs.push(DetailedNodeReference {
-                        scope: format!("profile:{}", profile.id.as_str()),
-                        profile_id: Some(profile.id.as_str().to_owned()),
-                        profile_name: Some(profile.name.clone()),
+        self.node_references_by_id()
+            .remove(node_id)
+            .unwrap_or_default()
+    }
+
+    /// Build once for the whole pool, including disabled steps so they can be repaired.
+    pub(crate) fn node_references_by_id(
+        &self,
+    ) -> std::collections::HashMap<String, Vec<DetailedNodeReference>> {
+        let mut refs = std::collections::HashMap::<String, Vec<DetailedNodeReference>>::new();
+        let global = std::iter::once((None, &self.merge_draft, self.global_merge_enabled()));
+        let profiles = self.manifest.profiles.iter().filter_map(|profile| {
+            let draft = self.profile_merge_drafts.get(profile.id.as_str())?;
+            Some((
+                Some(profile),
+                draft,
+                self.profile_merge_enabled(&profile.id),
+            ))
+        });
+        for (profile, draft, pipeline_enabled) in global.chain(profiles) {
+            for (step_id, step_name, step_enabled, node_id) in pipeline::referenced_node_ids(draft)
+            {
+                refs.entry(node_id)
+                    .or_default()
+                    .push(DetailedNodeReference {
+                        scope: profile.map_or_else(
+                            || "global".to_owned(),
+                            |profile| format!("profile:{}", profile.id.as_str()),
+                        ),
+                        profile_id: profile.map(|profile| profile.id.as_str().to_owned()),
+                        profile_name: profile.map(|profile| profile.name.clone()),
                         pipeline_enabled,
                         step_id,
                         step_name,
                         step_enabled,
                     });
-                }
             }
         }
         refs
@@ -1594,7 +1850,7 @@ impl FileProfileStore {
     }
 
     /// Delete a manual node after enforcing the full enabled + disabled pipeline
-    /// delete reference guard, and remove any cached telemetry entries for it.
+    /// delete reference guard, and remove any cached node metrics entries for it.
     pub fn delete_manual_node(
         &mut self,
         node_id: &str,
@@ -1602,10 +1858,9 @@ impl FileProfileStore {
     ) -> Result<(), AppError> {
         let references = self.find_node_references(node_id);
         self.nodes.delete(node_id, &references, expected_revision)?;
-        let node_ref = format!("manual:{node_id}");
-        if let Err(error) = self.telemetry.remove_node(&node_ref) {
+        if let Err(error) = self.metrics.remove_node(node_id) {
             eprintln!(
-                "[verge] warning: deleted {node_ref} but failed to remove its telemetry: {}",
+                "[verge] warning: deleted manual:{node_id} but failed to remove its node metrics: {}",
                 error.message
             );
         }
@@ -1641,23 +1896,65 @@ impl FileProfileStore {
     }
 
     /// Only the desktop details dialog requests an unredacted mapping.
-    pub(crate) fn node_yaml(&self, node_ref: &str, name: &str) -> Result<String, AppError> {
+    pub(crate) fn node_yaml(&self, node_ref: &str, _name: &str) -> Result<String, AppError> {
         let missing = || AppError::new(ErrorCode::NotFound, "Node changed or was removed");
         let proxy = if let Some(id) = node_ref.strip_prefix("manual:") {
             let record = self.nodes.get(id).ok_or_else(missing)?;
             let mut proxy = record.proxy.clone();
-            proxy["name"] = serde_yaml::Value::String(record.effective_name());
+            if let Some(map) = proxy.as_mapping_mut() {
+                map.insert(
+                    serde_yaml::Value::String("name".to_owned()),
+                    serde_yaml::Value::String(record.effective_name()),
+                );
+            }
             proxy
-        } else if let Some((profile, _)) = node_ref
+        } else if let Some((profile, node_id)) = node_ref
             .strip_prefix("sub:")
             .and_then(|s| s.split_once(':'))
         {
             let id = ProfileId::parse(profile)?;
-            self.subscription_nodes(Some(&id))?
-                .into_iter()
-                .find(|entry| entry.node_ref == node_ref && entry.name == name)
-                .ok_or_else(missing)?
-                .proxy
+            if !nodes::is_valid_node_id(node_id) {
+                return Err(missing());
+            }
+            let idx = self.profile_index(&id)?;
+            if self.manifest.profiles[idx].is_composed() {
+                return Err(missing());
+            }
+            let lock_path = self.paths().profile_lock_file(id.as_str());
+            if let Ok(Some(lock)) = lock::load_profile_lock(&lock_path) {
+                let target_name = lock
+                    .node_ids
+                    .iter()
+                    .find_map(|(proxy_name, mapped_id)| {
+                        (mapped_id == node_id).then_some(proxy_name.as_str())
+                    })
+                    .ok_or_else(missing)?;
+                let raw_yaml = fs::read_to_string(self.profile_path(&id)).map_err(|_| missing())?;
+                let by_name = parse_source_proxies_by_name(&raw_yaml);
+                let map = by_name.get(target_name).cloned().ok_or_else(missing)?;
+                serde_yaml::Value::Mapping(map)
+            } else {
+                self.subscription_nodes(Some(&id))?
+                    .into_iter()
+                    .find(|entry| entry.node_id == node_id)
+                    .ok_or_else(missing)?
+                    .proxy
+            }
+        } else if nodes::is_valid_node_id(node_ref) {
+            if let Some(record) = self.nodes.get(node_ref) {
+                let mut proxy = record.proxy.clone();
+                if let Some(map) = proxy.as_mapping_mut() {
+                    map.insert(
+                        serde_yaml::Value::String("name".to_owned()),
+                        serde_yaml::Value::String(record.effective_name()),
+                    );
+                }
+                proxy
+            } else {
+                let mut index = SubscriptionNodeIndex::build(self);
+                let (_, _, map) = index.resolve(self, node_ref).ok_or_else(missing)?;
+                serde_yaml::Value::Mapping(map)
+            }
         } else {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -1667,20 +1964,96 @@ impl FileProfileStore {
         serde_yaml::to_string(&proxy).map_err(storage_error)
     }
 
+    /// Return all unified node pool proxies (`manual` + non-Composed `Remote`/`Local`
+    /// profiles) keyed by their stable 8-char hex `node_id`, with `"name"` populated
+    /// on each mapping. Intended for one-shot Composed generation without O(n²) scans.
+    pub fn pool_proxies(
+        &self,
+    ) -> Result<std::collections::HashMap<String, serde_yaml::Mapping>, AppError> {
+        let mut out = std::collections::HashMap::with_capacity(self.nodes.list().len());
+        for record in self.nodes.list() {
+            let Some(map) = record.proxy_mapping() else {
+                continue;
+            };
+            let mut proxy = map.clone();
+            proxy.insert(
+                serde_yaml::Value::String("name".to_owned()),
+                serde_yaml::Value::String(record.effective_name()),
+            );
+            out.insert(record.node_id.clone(), proxy);
+        }
+
+        let paths = self.paths();
+        for profile in &self.manifest.profiles {
+            if profile.is_composed() {
+                continue;
+            }
+            let Ok(raw_yaml) = fs::read_to_string(self.profile_path(&profile.id)) else {
+                continue;
+            };
+            let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml);
+            let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(cleaned) else {
+                continue;
+            };
+            let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
+                continue;
+            };
+            let lock_ids = lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))?
+                .map(|l| l.node_ids)
+                .unwrap_or_default();
+            out.reserve(proxies.len());
+            for item in proxies {
+                let Some(map) = item.as_mapping() else {
+                    continue;
+                };
+                let Some(name) = map
+                    .get(serde_yaml::Value::String("name".to_owned()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let node_id = lock_ids
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| AppError::new(ErrorCode::StorageFailed, format!("Missing node ID for '{}' in profile '{}'. Refresh or save this profile.",name,profile.name)))?;
+                let mut proxy = map.clone();
+                proxy.insert(
+                    serde_yaml::Value::String("name".to_owned()),
+                    serde_yaml::Value::String(name.to_owned()),
+                );
+                out.entry(node_id).or_insert(proxy);
+            }
+        }
+
+        Ok(out)
+    }
+
     /// List static proxy nodes parsed from `profiles/<id>/source.yaml` across
-    /// one or all profiles, computing `content_fp`, `endpoint_fp`, and checking
-    /// `nodes.json`'s `hidden_refs`.
+    /// one or all non-Composed profiles, pairing each node with its stable 8-char
+    /// `node_id` from `lock.json`, `node_ref = sub:<profile_id>:<node_id>`,
+    /// `content_fp`, `endpoint_fp`, and `nodes.json`'s `hidden_refs`.
     pub fn subscription_nodes(
         &self,
         profile_id: Option<&ProfileId>,
     ) -> Result<Vec<SubscriptionNodeEntry>, AppError> {
         let targets: Vec<&Profile> = if let Some(pid) = profile_id {
             let idx = self.profile_index(pid)?;
-            vec![&self.manifest.profiles[idx]]
+            let profile = &self.manifest.profiles[idx];
+            if profile.is_composed() {
+                return Ok(Vec::new());
+            }
+            vec![profile]
         } else {
-            self.manifest.profiles.iter().collect()
+            self.manifest
+                .profiles
+                .iter()
+                .filter(|profile| !profile.is_composed())
+                .collect()
         };
 
+        let paths = self.paths();
         let mut entries = Vec::new();
         for profile in targets {
             let Ok(raw_yaml) = fs::read_to_string(self.profile_path(&profile.id)) else {
@@ -1693,8 +2066,9 @@ impl FileProfileStore {
             let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
                 continue;
             };
-            let start = entries.len();
-            let mut counts = BTreeMap::new();
+            let lock_ids = lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))?
+                .map(|l| l.node_ids)
+                .unwrap_or_default();
             for item in proxies {
                 let Some(map) = item.as_mapping() else {
                     continue;
@@ -1715,36 +2089,32 @@ impl FileProfileStore {
                     .unwrap_or_else(|| "unknown".to_owned());
                 let content_fp = nodes::compute_proxy_content_fingerprint(map);
                 let endpoint_fp = nodes::compute_endpoint_fingerprint(map);
-                *counts.entry(content_fp.clone()).or_insert(0usize) += 1;
+                let node_id = lock_ids
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| AppError::new(ErrorCode::StorageFailed, format!("Missing node ID for '{}' in profile '{}'. Refresh or save this profile.",name,profile.name)))?;
+                let node_ref = subscription_node_ref(profile.id.as_str(), &node_id);
+                let hidden = self.nodes.is_ref_hidden(&node_ref);
                 entries.push(SubscriptionNodeEntry {
-                    node_ref: String::new(),
+                    node_id,
+                    node_ref,
                     profile_id: profile.id.as_str().to_owned(),
                     profile_name: profile.name.clone(),
                     name: name.to_owned(),
                     protocol,
                     content_fp,
                     endpoint_fp,
-                    hidden: false,
+                    hidden,
                     proxy: item.clone(),
                 });
-            }
-            for entry in &mut entries[start..] {
-                // A shared endpoint can be routed via several distinct dialers.
-                entry.node_ref = subscription_ref(
-                    &entry.profile_id,
-                    &entry.name,
-                    &entry.content_fp,
-                    counts[&entry.content_fp] == 1,
-                );
-                entry.hidden = self.nodes.is_ref_hidden(&entry.node_ref);
             }
         }
         Ok(entries)
     }
 
     /// Execute a `PipelineConfig` with Verge's real 9-op compiler context
-    /// (NodeStore `node-id` resolver, URI parser, optional cross-stage `ManagedProxyRegistry`,
-    /// and Boa 0.22 sandbox for `op: js`).
+    /// (NodeStore + non-Composed subscription `node-id` resolver, URI parser,
+    /// optional cross-stage `ManagedProxyRegistry`, and Boa 0.22 sandbox for `op: js`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_pipeline_with_boa(
         &self,
@@ -1764,23 +2134,35 @@ impl FileProfileStore {
         AppError,
     > {
         let mut logs = Vec::new();
+        let sub_index = std::cell::RefCell::new(None::<SubscriptionNodeIndex>);
         let node_resolver = |node_id: &str| -> Result<pipeline::ResolvedPipelineNode, AppError> {
-            let record = self.nodes.get(node_id).ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::NotFound,
-                    format!("manual node '{node_id}' not found"),
-                )
-            })?;
-            let proxy = record.proxy_mapping().cloned().ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::StorageFailed,
-                    format!("manual node '{node_id}' has non-mapping proxy definition"),
-                )
-            })?;
-            Ok(pipeline::ResolvedPipelineNode {
-                effective_name: record.effective_name(),
-                proxy,
-            })
+            if let Some(record) = self.nodes.get(node_id) {
+                let proxy = record.proxy_mapping().cloned().ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::StorageFailed,
+                        format!("manual node '{node_id}' has non-mapping proxy definition"),
+                    )
+                })?;
+                return Ok(pipeline::ResolvedPipelineNode {
+                    effective_name: record.effective_name(),
+                    proxy,
+                });
+            }
+            if nodes::is_valid_node_id(node_id) {
+                let mut slot = sub_index.borrow_mut();
+                let index = slot.get_or_insert_with(|| SubscriptionNodeIndex::build(self));
+                if let Some((_, effective_name, mut proxy)) = index.resolve(self, node_id) {
+                    proxy.remove(serde_yaml::Value::String("name".to_owned()));
+                    return Ok(pipeline::ResolvedPipelineNode {
+                        effective_name,
+                        proxy,
+                    });
+                }
+            }
+            Err(AppError::new(
+                ErrorCode::NotFound,
+                format!("node '{node_id}' not found in node pool"),
+            ))
         };
         let uri_parser = |raw_uri: &str| -> Result<pipeline::ResolvedPipelineNode, AppError> {
             let imported = nodes::parse_proxy_uri(raw_uri)?;
@@ -3093,13 +3475,92 @@ impl FileProfileStore {
         candidate: CandidateConfig,
         now: i64,
     ) -> Result<(), AppError> {
-        let yaml = fs::read_to_string(candidate.path()).map_err(storage_error)?;
-        self.replace_yaml(candidate.id(), &yaml, now)
+        self.commit_candidate_with_snapshot(candidate, now)
+            .map(|_| ())
     }
 
-    fn write_profile_lock(&self, id: &ProfileId, yaml: &str, now: i64) -> Result<(), AppError> {
-        let lock = lock::ProfileLock::for_source(yaml.as_bytes(), now);
-        lock::save_profile_lock(&self.paths().profile_lock_file(id.as_str()), &lock)
+    pub(crate) fn commit_candidate_with_snapshot(
+        &mut self,
+        candidate: CandidateConfig,
+        now: i64,
+    ) -> Result<ProfileSourceSnapshot, AppError> {
+        let yaml = fs::read_to_string(candidate.path()).map_err(storage_error)?;
+        self.replace_yaml_with_snapshot(candidate.id(), &yaml, now)
+    }
+
+    fn collect_pool_lock_node_ids(&self, exclude_profile: Option<&ProfileId>) -> HashSet<String> {
+        let mut used = HashSet::new();
+        let paths = self.paths();
+        for profile in &self.manifest.profiles {
+            if profile.is_composed() || exclude_profile == Some(&profile.id) {
+                continue;
+            }
+            if let Ok(Some(lock)) =
+                lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))
+            {
+                used.extend(lock.node_ids.into_values());
+            }
+        }
+        used
+    }
+
+    fn collect_external_used_node_ids(
+        &self,
+        exclude_profile: Option<&ProfileId>,
+    ) -> HashSet<String> {
+        let mut used = self.collect_pool_lock_node_ids(exclude_profile);
+        for record in self.nodes.list() {
+            used.insert(record.node_id.clone());
+        }
+        used
+    }
+
+    fn build_profile_lock(
+        &self,
+        id: &ProfileId,
+        is_composed: bool,
+        old_source_bytes: Option<&[u8]>,
+        old_lock_bytes: Option<&[u8]>,
+        new_yaml: &str,
+        now: i64,
+    ) -> Result<lock::ProfileLock, AppError> {
+        if is_composed {
+            return Ok(lock::ProfileLock::for_source(new_yaml.as_bytes(), now));
+        }
+
+        let old_lock = old_lock_bytes.and_then(|bytes| lock::parse_profile_lock_bytes(bytes).ok());
+        let external_used = self.collect_external_used_node_ids(Some(id));
+
+        if old_source_bytes == Some(new_yaml.as_bytes())
+            && let Some(prev_lock) = &old_lock
+            && prev_lock.source_sha256 == lock::sha256_hex(new_yaml.as_bytes())
+            && (!prev_lock.node_ids.is_empty() || !new_yaml.contains("proxies:"))
+            && prev_lock
+                .node_ids
+                .values()
+                .all(|node_id| !external_used.contains(node_id))
+        {
+            return Ok(lock::ProfileLock::for_source_with_node_ids(
+                new_yaml.as_bytes(),
+                now,
+                prev_lock.node_ids.clone(),
+            ));
+        }
+
+        let old_source_str = old_source_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let old_node_ids = old_lock.as_ref().map(|lock| &lock.node_ids);
+        let next_node_ids = lock::reconcile_subscription_node_ids(
+            old_source_str,
+            old_node_ids,
+            new_yaml,
+            &nodes::compute_proxy_content_fingerprint,
+            &external_used,
+        )?;
+        Ok(lock::ProfileLock::for_source_with_node_ids(
+            new_yaml.as_bytes(),
+            now,
+            next_node_ids,
+        ))
     }
 
     /// Unified transactional update for an existing profile's `source.yaml`, `lock.json`,
@@ -3119,6 +3580,24 @@ impl FileProfileStore {
         rotate_previous: bool,
         mutate_profile: impl FnOnce(&mut Profile),
     ) -> Result<usize, AppError> {
+        self.commit_profile_source_update_with_snapshot(
+            id,
+            new_yaml,
+            now,
+            rotate_previous,
+            mutate_profile,
+        )
+        .map(|(index, _)| index)
+    }
+
+    fn commit_profile_source_update_with_snapshot(
+        &mut self,
+        id: &ProfileId,
+        new_yaml: &str,
+        now: i64,
+        rotate_previous: bool,
+        mutate_profile: impl FnOnce(&mut Profile),
+    ) -> Result<(usize, ProfileSourceSnapshot), AppError> {
         let index = self.profile_index(id)?;
         let paths = self.paths();
         let profile_dir = paths.profile_dir(id.as_str());
@@ -3135,6 +3614,14 @@ impl FileProfileStore {
         };
         let old_lock_bytes = read_optional_bytes(&lock_path)?;
         let old_profile = self.manifest.profiles[index].clone();
+        let new_lock = self.build_profile_lock(
+            id,
+            old_profile.is_composed(),
+            old_source_bytes.as_deref(),
+            old_lock_bytes.as_deref(),
+            new_yaml,
+            now,
+        )?;
 
         let mut wrote_previous = false;
         let mut wrote_source = false;
@@ -3149,7 +3636,7 @@ impl FileProfileStore {
             }
             atomic_write_private(&source_path, new_yaml.as_bytes()).map_err(storage_error)?;
             wrote_source = true;
-            self.write_profile_lock(id, new_yaml, now)?;
+            lock::save_profile_lock(&lock_path, &new_lock)?;
             wrote_lock = true;
             mutate_profile(&mut self.manifest.profiles[index]);
             manifest_mutated = true;
@@ -3180,7 +3667,69 @@ impl FileProfileStore {
             return Err(error);
         }
 
-        Ok(index)
+        Ok((
+            index,
+            ProfileSourceSnapshot {
+                profile: old_profile,
+                source_bytes: old_source_bytes,
+                lock_bytes: old_lock_bytes,
+                previous_bytes: old_previous_bytes,
+                rotated_previous: wrote_previous,
+            },
+        ))
+    }
+
+    /// Restores `source.yaml`, `lock.json`, optional rotated `previous.yaml`, and the
+    /// manifest profile entry from a snapshot captured by a profile source transaction.
+    ///
+    /// Restores exact original bytes (including `lock.json` `node_ids`) without re-diffing
+    /// against the failed update's lock or touching unrelated files.
+    pub(crate) fn restore_profile_source_snapshot(
+        &mut self,
+        snapshot: &ProfileSourceSnapshot,
+    ) -> Result<(), AppError> {
+        let id = &snapshot.profile.id;
+        let index = self.profile_index(id)?;
+        let paths = self.paths();
+        let source_path = self.profile_path(id);
+        let lock_path = paths.profile_lock_file(id.as_str());
+        let previous_path = self.snapshot_path(id);
+
+        let mut first_error: Option<AppError> = None;
+        let mut record = |res: Result<(), AppError>| {
+            if let Err(err) = res
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        };
+
+        record(restore_optional_bytes(
+            &lock_path,
+            snapshot.lock_bytes.as_deref(),
+        ));
+        record(restore_optional_bytes(
+            &source_path,
+            snapshot.source_bytes.as_deref(),
+        ));
+        if snapshot.rotated_previous {
+            record(restore_optional_bytes(
+                &previous_path,
+                snapshot.previous_bytes.as_deref(),
+            ));
+        }
+
+        let current_profile = self.manifest.profiles[index].clone();
+        self.manifest.profiles[index] = snapshot.profile.clone();
+        if let Err(err) = self.save_manifest() {
+            self.manifest.profiles[index] = current_profile;
+            record(Err(err));
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn import(&mut self, profile: Profile, yaml: &str) -> Result<(), AppError> {
@@ -3194,6 +3743,14 @@ impl FileProfileStore {
             return Err(AppError::new(ErrorCode::Conflict, "profile already exists"));
         }
         next_run(&profile.update_policy, profile.updated_at)?;
+        let new_lock = self.build_profile_lock(
+            &profile.id,
+            profile.is_composed(),
+            None,
+            None,
+            yaml,
+            profile.updated_at,
+        )?;
 
         let paths = self.paths();
         let key = profile.id.as_str().to_owned();
@@ -3221,7 +3778,7 @@ impl FileProfileStore {
             pipeline::ensure_pipeline_schema_file(&profile_dir)?;
             atomic_write_private(&self.profile_path(&profile.id), yaml.as_bytes())
                 .map_err(storage_error)?;
-            self.write_profile_lock(&profile.id, yaml, created_at)?;
+            lock::save_profile_lock(&paths.profile_lock_file(profile.id.as_str()), &new_lock)?;
 
             previous_merge_flag = self.manifest.profile_pipeline_enabled.remove(&key);
             previous_script_flag = self.manifest.profile_script_enabled.remove(&key);
@@ -3262,16 +3819,26 @@ impl FileProfileStore {
     }
 
     pub fn replace_yaml(&mut self, id: &ProfileId, yaml: &str, now: i64) -> Result<(), AppError> {
+        self.replace_yaml_with_snapshot(id, yaml, now).map(|_| ())
+    }
+
+    pub(crate) fn replace_yaml_with_snapshot(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+        now: i64,
+    ) -> Result<ProfileSourceSnapshot, AppError> {
         validate_yaml(yaml)?;
         let index = self.profile_index(id)?;
         let next_update_at = next_run(&self.manifest.profiles[index].update_policy, now)?;
-        self.commit_profile_source_update(id, yaml, now, true, |profile| {
-            profile.updated_at = now;
-            profile.next_update_at = next_update_at;
-            profile.consecutive_failures = 0;
-            profile.last_error = None;
-        })?;
-        Ok(())
+        let (_, snapshot) =
+            self.commit_profile_source_update_with_snapshot(id, yaml, now, true, |profile| {
+                profile.updated_at = now;
+                profile.next_update_at = next_update_at;
+                profile.consecutive_failures = 0;
+                profile.last_error = None;
+            })?;
+        Ok(snapshot)
     }
 
     pub fn rollback_to_last_good(&mut self, id: &ProfileId, now: i64) -> Result<(), AppError> {
@@ -3608,6 +4175,15 @@ impl Drop for CandidateConfig {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProfileSourceSnapshot {
+    profile: Profile,
+    source_bytes: Option<Vec<u8>>,
+    lock_bytes: Option<Vec<u8>>,
+    previous_bytes: Option<Vec<u8>>,
+    rotated_previous: bool,
 }
 
 fn next_run(policy: &UpdatePolicy, now: i64) -> Result<Option<i64>, AppError> {
@@ -6080,5 +6656,245 @@ proxy-groups:
         store.rollback_to_last_good(&id, 2_001).unwrap();
         assert_eq!(store.yaml(&id).unwrap(), "mode: rule\n");
         assert!(paths.runtime_config_yaml().is_dir());
+    }
+
+    #[test]
+    fn unified_pool_node_ids_persist_reconcile_exclude_composed_and_resolve_everywhere() {
+        let dir = TestDir::new("unified-pool-ids");
+        let paths = DataPaths::new(&dir.0);
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+
+        let manual = store
+            .upsert_manual_node(
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Manual-Exit".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: serde_yaml::from_str(
+                        "type: socks5\nserver: 198.51.100.9\nport: 1080\npassword: manual-secret\n",
+                    )
+                    .unwrap(),
+                },
+                None,
+                100,
+            )
+            .unwrap();
+        assert!(is_valid_node_id(&manual.node_id));
+
+        let sub_id = ProfileId::parse("airport").unwrap();
+        let sub_v1 = r#"
+proxies:
+  - name: "HK-Stay"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "hk-secret"
+  - name: "JP-Old"
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+    password: "jp-secret"
+  - name: "US-Rotate"
+    type: ss
+    server: 198.51.100.3
+    port: 8388
+    cipher: aes-128-gcm
+    password: "us-v1"
+"#;
+        store
+            .import(profile("airport", UpdatePolicy::Manual), sub_v1)
+            .unwrap();
+
+        let sub_entries_v1 = store.subscription_nodes(Some(&sub_id)).unwrap();
+        assert_eq!(sub_entries_v1.len(), 3);
+        let hk_v1 = sub_entries_v1.iter().find(|e| e.name == "HK-Stay").unwrap();
+        let jp_v1 = sub_entries_v1.iter().find(|e| e.name == "JP-Old").unwrap();
+        let us_v1 = sub_entries_v1
+            .iter()
+            .find(|e| e.name == "US-Rotate")
+            .unwrap();
+        for entry in [&hk_v1, &jp_v1, &us_v1] {
+            assert!(is_valid_node_id(&entry.node_id));
+            assert_eq!(entry.node_ref, format!("sub:airport:{}", entry.node_id));
+            assert_ne!(entry.node_id, manual.node_id);
+        }
+
+        // Composed profile must be excluded from subscription_nodes, pool_proxies, lock node_ids, and node_yaml.
+        let composed_id = ProfileId::parse("composed-main").unwrap();
+        let composed_profile = Profile::new(
+            composed_id.clone(),
+            "Composed Main",
+            ProfileSource::Composed,
+            UpdatePolicy::Manual,
+            100,
+            None,
+        )
+        .unwrap();
+        store
+            .import(
+                composed_profile,
+                "proxies:\n  - name: Composed-Node\n    type: ss\n    server: 203.0.113.9\n    port: 8388\n    cipher: aes-128-gcm\n    password: c\n",
+            )
+            .unwrap();
+        assert!(
+            store
+                .subscription_nodes(Some(&composed_id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .profile_lock(&composed_id)
+                .unwrap()
+                .unwrap()
+                .node_ids
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .node_yaml(
+                    &format!("sub:{}:12345678", composed_id.as_str()),
+                    "Composed-Node"
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // pool_proxies returns manual + non-Composed subscription nodes (all with `name`), excluding Composed.
+        let pool = store.pool_proxies().unwrap();
+        assert_eq!(pool.len(), 4);
+        assert_eq!(
+            pool[&manual.node_id]
+                .get("name")
+                .and_then(serde_yaml::Value::as_str),
+            Some("Manual-Exit")
+        );
+        assert_eq!(
+            pool[&jp_v1.node_id]
+                .get("name")
+                .and_then(serde_yaml::Value::as_str),
+            Some("JP-Old")
+        );
+        assert!(!pool.values().any(|m| {
+            m.get("name").and_then(serde_yaml::Value::as_str) == Some("Composed-Node")
+        }));
+
+        // Hide both manual and subscription nodes via unified node_id and verify persistence across rename & restart.
+        let (sub_ref_hidden, sub_changed) = store
+            .set_pool_node_hidden(&jp_v1.node_id, true, None, 150)
+            .unwrap();
+        assert_eq!(sub_ref_hidden, jp_v1.node_ref);
+        assert!(sub_changed);
+        let (manual_ref, changed) = store
+            .set_pool_node_hidden(&manual.node_id, true, None, 150)
+            .unwrap();
+        assert_eq!(manual_ref, format!("manual:{}", manual.node_id));
+        assert!(changed);
+
+        // Plaintext reveal works for manual, subscription refs, and bare 8-char node IDs.
+        let manual_yaml = store
+            .node_yaml(&format!("manual:{}", manual.node_id), "Manual-Exit")
+            .unwrap();
+        assert!(manual_yaml.contains("manual-secret"));
+        let jp_yaml = store.node_yaml(&jp_v1.node_ref, "JP-Old").unwrap();
+        assert!(jp_yaml.contains("jp-secret"));
+        let jp_bare_yaml = store.node_yaml(&jp_v1.node_id, "").unwrap();
+        assert!(jp_bare_yaml.contains("jp-secret"));
+
+        // Refresh subscription: HK unchanged, JP uniquely renamed, US password rotated.
+        let sub_v2 = r#"
+proxies:
+  - name: "HK-Stay"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "hk-secret"
+  - name: "JP-Renamed"
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+    password: "jp-secret"
+  - name: "US-Rotate"
+    type: ss
+    server: 198.51.100.3
+    port: 8388
+    cipher: aes-128-gcm
+    password: "us-v2"
+"#;
+        store.replace_yaml(&sub_id, sub_v2, 200).unwrap();
+
+        // Reopen store (restart) and verify IDs & hidden state survived intact.
+        let mut reopened = FileProfileStore::open(&dir.0).unwrap();
+        let sub_entries_v2 = reopened.subscription_nodes(Some(&sub_id)).unwrap();
+        let hk_v2 = sub_entries_v2.iter().find(|e| e.name == "HK-Stay").unwrap();
+        let jp_v2 = sub_entries_v2
+            .iter()
+            .find(|e| e.name == "JP-Renamed")
+            .unwrap();
+        let us_v2 = sub_entries_v2
+            .iter()
+            .find(|e| e.name == "US-Rotate")
+            .unwrap();
+        assert_eq!(hk_v2.node_id, hk_v1.node_id);
+        assert_eq!(jp_v2.node_id, jp_v1.node_id);
+        assert!(jp_v2.hidden);
+        assert_ne!(us_v2.node_id, us_v1.node_id);
+        // Plaintext reveal still works on renamed node using the preserved sub:<profile>:<id> ref.
+        assert!(
+            reopened
+                .node_yaml(&jp_v2.node_ref, "JP-Old")
+                .unwrap()
+                .contains("jp-secret")
+        );
+        // Old rotated node_ref fails closed.
+        assert_eq!(
+            reopened
+                .node_yaml(&us_v1.node_ref, "US-Rotate")
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Pipeline `proxy-node` `target.node-id` resolves BOTH manual and subscription nodes.
+        let target_id = ProfileId::parse("consumer").unwrap();
+        reopened
+            .import(
+                profile("consumer", UpdatePolicy::Manual),
+                "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\n",
+            )
+            .unwrap();
+        let pipeline_yaml = format!(
+            "version: 1\nsteps:\n  - id: add-manual\n    name: Add Manual\n    op: proxy-node\n    with:\n      target:\n        node-id: '{}'\n      groups: [PROXY]\n  - id: add-sub\n    name: Add Sub\n    op: proxy-node\n    with:\n      target:\n        node-id: '{}'\n      groups: [PROXY]\n",
+            manual.node_id, jp_v2.node_id
+        );
+        reopened
+            .set_profile_merge_yaml(&target_id, &pipeline_yaml)
+            .unwrap();
+        let compiled = reopened.merged_yaml(&target_id).unwrap();
+        assert!(compiled.contains("Manual-Exit"));
+        assert!(compiled.contains("JP-Renamed"));
+        assert!(compiled.contains("jp-secret"));
+
+        // Failed refresh restores lock.json node_ids atomically.
+        let lock_before_fail = fs::read(paths.profile_lock_file(sub_id.as_str())).unwrap();
+        let manifest_path = paths.profiles_manifest_file();
+        let saved_manifest = fs::read(&manifest_path).unwrap();
+        fs::remove_file(&manifest_path).unwrap();
+        fs::create_dir(&manifest_path).unwrap();
+        assert!(
+            reopened
+                .replace_yaml(&sub_id, "proxies: []\n", 300)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(paths.profile_lock_file(sub_id.as_str())).unwrap(),
+            lock_before_fail
+        );
+        fs::remove_dir(&manifest_path).unwrap();
+        fs::write(&manifest_path, saved_manifest).unwrap();
     }
 }
