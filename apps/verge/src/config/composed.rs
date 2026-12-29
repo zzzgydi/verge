@@ -655,20 +655,21 @@ impl FileProfileStore {
 
         let existing_index = self.profile_index(&id).ok();
         let Some(index) = existing_index else {
-            let mut profile = Profile::new(
+            let profile = Profile::new(
                 id,
                 name,
-                ProfileSource::Local,
+                ProfileSource::Composed {
+                    recipe: Box::new(recipe),
+                },
                 UpdatePolicy::Manual,
                 now,
                 None,
             )?;
-            profile.composed = Some(Box::new(recipe));
             self.import(profile.clone(), &output.yaml)?;
             return Ok((profile, output));
         };
 
-        if self.manifest.profiles[index].composed.is_none() {
+        if !self.manifest.profiles[index].is_composed() {
             return Err(AppError::new(
                 ErrorCode::Conflict,
                 "profile already exists and is not composed",
@@ -686,8 +687,9 @@ impl FileProfileStore {
             self.write_profile_lock(&id, &output.yaml, now)?;
             let updated = &mut self.manifest.profiles[index];
             updated.name = name;
-            updated.source = ProfileSource::Local;
-            updated.composed = Some(Box::new(recipe));
+            updated.source = ProfileSource::Composed {
+                recipe: Box::new(recipe),
+            };
             updated.updated_at = now;
             updated.next_update_at = None;
             updated.consecutive_failures = 0;
@@ -713,8 +715,7 @@ impl FileProfileStore {
     ) -> Result<ComposedYamlOutput, AppError> {
         let index = self.profile_index(id)?;
         let recipe = self.manifest.profiles[index]
-            .composed
-            .as_deref()
+            .composed_recipe()
             .cloned()
             .ok_or_else(|| {
                 AppError::new(
@@ -734,7 +735,7 @@ impl FileProfileStore {
         now: i64,
     ) -> Result<ComposedYamlOutput, AppError> {
         let index = self.profile_index(id)?;
-        if self.manifest.profiles[index].composed.is_none() {
+        if !self.manifest.profiles[index].is_composed() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 "profile is not composed and cannot be regenerated",
@@ -758,7 +759,9 @@ impl FileProfileStore {
                 .map_err(storage_error)?;
             self.write_profile_lock(id, &output.yaml, now)?;
             let updated = &mut self.manifest.profiles[index];
-            updated.composed = Some(Box::new(recipe));
+            updated.source = ProfileSource::Composed {
+                recipe: Box::new(recipe),
+            };
             updated.updated_at = now;
             updated.next_update_at = None;
             updated.consecutive_failures = 0;
@@ -1491,7 +1494,7 @@ rules:
         let snapshot = fs::read_to_string(store.snapshot_path(&id)).unwrap();
         assert_eq!(snapshot, original_source);
         let profile = store.list().iter().find(|p| p.id == id).unwrap();
-        assert!(profile.composed.as_ref().unwrap().fixed_nodes.is_empty());
+        assert!(profile.composed_recipe().unwrap().fixed_nodes.is_empty());
     }
 
     #[test]

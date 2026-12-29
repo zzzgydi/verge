@@ -807,12 +807,12 @@ impl FileProfileStore {
                 "Profile source type cannot be changed",
             ));
         }
-        if matches!(source, ProfileSource::Local)
+        if !matches!(source, ProfileSource::Remote { .. })
             && (!matches!(policy, UpdatePolicy::Manual) || user_agent.is_some())
         {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
-                "Local profiles cannot have subscription settings",
+                "Only remote profiles can have subscription settings",
             ));
         }
         if user_agent
@@ -824,6 +824,12 @@ impl FileProfileStore {
                 "User-Agent must be a single line",
             ));
         }
+        // A details dialog opened before regeneration may still carry the old recipe.
+        let source = if previous.is_composed() {
+            previous.source.clone()
+        } else {
+            source
+        };
         let mut profile = Profile::new(id.clone(), name.trim(), source, policy, now, user_agent)?;
         profile.updated_at = previous.updated_at;
         self.protect_compilation(id)?;

@@ -1217,7 +1217,7 @@ fn render_compose_drawer(
         .state
         .profiles
         .iter()
-        .filter(|p| p.composed.is_none())
+        .filter(|p| !p.is_composed())
         .map(|p| {
             let remote = matches!(p.source, crate::domain::ProfileSource::Remote { .. });
             (p.id.as_str().to_owned(), p.name.clone(), remote)

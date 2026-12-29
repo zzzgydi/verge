@@ -5142,11 +5142,11 @@ fn resolve_next_update_policy(
     auto_update_enabled: Option<bool>,
     update_interval_minutes: Option<u64>,
 ) -> Result<UpdatePolicy, AppError> {
-    if matches!(source, ProfileSource::Local) {
+    if !matches!(source, ProfileSource::Remote { .. }) {
         if auto_update_enabled == Some(true) || update_interval_minutes.is_some() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
-                "Local profiles do not support automatic subscription updates",
+                "Only remote profiles support automatic subscription updates",
             ));
         }
         return Ok(UpdatePolicy::Manual);

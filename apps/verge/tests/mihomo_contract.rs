@@ -277,7 +277,6 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             source_yaml,
         )
@@ -617,7 +616,6 @@ fn real_mihomo_validates_generated_composed_profile_yaml() {
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             r#"mode: rule
 proxies:

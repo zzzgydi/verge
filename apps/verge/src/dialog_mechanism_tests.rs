@@ -1091,7 +1091,6 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
                         consecutive_failures: 0,
                         last_error: None,
                         user_agent: None,
-                        composed: None,
                     }];
                     v.state.selected_profile = Some(profile_id);
                     v.state.rules = vec![
@@ -2798,7 +2797,6 @@ fn overview_profile_resource_counts_navigate_to_proxies_rules_and_profiles(
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             }];
             v.state.selected_profile = Some(profile_id);
             v.state.proxies = std::sync::Arc::new(ProxySnapshot {

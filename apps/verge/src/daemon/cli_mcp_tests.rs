@@ -6066,7 +6066,6 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             base_yaml,
         )
@@ -6536,7 +6535,6 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             base_yaml,
         )
@@ -6910,7 +6908,6 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             yaml_v1,
         )
@@ -7147,7 +7144,6 @@ fn mcp_undo_node_pool_blocks_removing_referenced_node_across_enabled_and_disable
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             "mixed-port: 7890\nproxies:\n  - name: Entry-JP\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [Entry-JP, DIRECT]\nrules:\n  - MATCH,Proxy\n",
         )
@@ -7382,7 +7378,6 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             &yaml_v1,
         )
@@ -7770,7 +7765,6 @@ fn phase4_composed_profile_gui_commands_end_to_end() {
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             r#"mode: rule
 proxies:
@@ -7870,12 +7864,25 @@ rules:
     assert_eq!(stored.kind_str(), "composed");
     assert_eq!(
         stored
-            .composed
-            .as_ref()
+            .composed_recipe()
             .and_then(|recipe| recipe.fixed_nodes.first())
             .map(|node| node.node_id.as_str()),
         Some(manual.node_id.as_str())
     );
+
+    backend
+        .execute_profile(AppCommand::UpdateProfileDetails {
+            id: composed_id.clone(),
+            name: "Renamed".into(),
+            source: stored.source.clone(),
+            update_policy: UpdatePolicy::Manual,
+            user_agent: None,
+        })
+        .unwrap();
+    let reopened = crate::config::FileProfileStore::open(&dir).unwrap();
+    let renamed = reopened.list().iter().find(|p| p.id == composed_id).unwrap();
+    assert_eq!(renamed.name, "Renamed");
+    assert_eq!(renamed.composed_recipe(), stored.composed_recipe());
 
     // Deep-copy guarantee: deleting the manual node must not mutate the existing source.yaml.
     let deleted = backend
@@ -7927,8 +7934,7 @@ rules:
         .unwrap();
     assert!(
         stored
-            .composed
-            .as_ref()
+            .composed_recipe()
             .is_some_and(|recipe| recipe.fixed_nodes.is_empty())
     );
 
@@ -7961,7 +7967,6 @@ fn phase4_pipeline_config_gui_commands_end_to_end() {
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             "mixed-port: 7897\nmode: rule\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,Proxy\n",
         )
@@ -8219,7 +8224,6 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             "mixed-port: 7897\nmode: rule\nproxies:\n  - name: Relay-JP\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n    password: relay-secret\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [Relay-JP, DIRECT]\nrules:\n  - MATCH,Proxy\n",
         )
@@ -8663,7 +8667,6 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
-                composed: None,
             },
             "mixed-port: 7897\nmode: rule\nproxies:\n  - name: Entry-JP\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n    password: entry-secret\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [Entry-JP, DIRECT]\nrules:\n  - MATCH,Proxy\n",
         )
@@ -9032,7 +9035,7 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
     );
     let manifest_profile = backend.profiles.list().iter().find(|p| p.id == id).unwrap();
     assert_eq!(manifest_profile.name, "Composed V1");
-    assert_eq!(manifest_profile.composed.as_deref(), Some(&recipe_v1));
+    assert_eq!(manifest_profile.composed_recipe(), Some(&recipe_v1));
 
     // 2) If core recovery itself fails, the error MUST explicitly report the recovery failure.
     let mut double_fail = FakeCore {

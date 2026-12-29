@@ -60,6 +60,7 @@ impl MainView {
             let ua = ua.clone();
             let view = view.clone();
             let id = profile.id.clone();
+            let original_source = profile.source.clone();
             let save: SaveDetails = {
                 let name = name.clone();
                 let url = url.clone();
@@ -90,7 +91,7 @@ impl MainView {
                                 url: url.read(cx).value().trim().to_owned(),
                             }
                         } else {
-                            ProfileSource::Local
+                            original_source.clone()
                         };
                         let agent = ua.read(cx).value().trim().to_owned();
                         let user_agent = (remote && !agent.is_empty()).then_some(agent);

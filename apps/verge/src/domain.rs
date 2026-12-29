@@ -473,6 +473,7 @@ pub struct ComposedProfileResult {
 pub enum ProfileSource {
     Local,
     Remote { url: String },
+    Composed { recipe: Box<ComposedRecipe> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -497,9 +498,6 @@ pub struct Profile {
     /// 订阅下载请求的自定义 User-Agent；None 使用默认 UA。
     #[serde(default)]
     pub user_agent: Option<String>,
-    /// 可复现的 Composed 配方；仅在 `composed` 配置上存在。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub composed: Option<Box<ComposedRecipe>>,
 }
 
 impl Profile {
@@ -553,23 +551,26 @@ impl Profile {
             consecutive_failures: 0,
             last_error: None,
             user_agent,
-            composed: None,
         })
     }
 
     pub fn kind_str(&self) -> &'static str {
-        if self.composed.is_some() {
-            "composed"
-        } else {
-            match &self.source {
-                ProfileSource::Local => "local",
-                ProfileSource::Remote { .. } => "remote",
-            }
+        match &self.source {
+            ProfileSource::Local => "local",
+            ProfileSource::Remote { .. } => "remote",
+            ProfileSource::Composed { .. } => "composed",
+        }
+    }
+
+    pub fn composed_recipe(&self) -> Option<&ComposedRecipe> {
+        match &self.source {
+            ProfileSource::Composed { recipe } => Some(recipe),
+            _ => None,
         }
     }
 
     pub fn is_composed(&self) -> bool {
-        self.composed.is_some()
+        self.composed_recipe().is_some()
     }
 }
 

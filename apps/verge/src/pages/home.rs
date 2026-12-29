@@ -1363,6 +1363,7 @@ fn profile_column(view: &MainView, group_count: usize, cx: &mut Context<MainView
                                     lang,
                                     match item.source {
                                         ProfileSource::Local => "profiles.source.local",
+                                        ProfileSource::Composed { .. } => "profiles.composed_badge",
                                         ProfileSource::Remote { .. } => "profiles.source.remote",
                                     },
                                 ),

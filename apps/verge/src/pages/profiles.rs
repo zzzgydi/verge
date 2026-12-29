@@ -858,7 +858,7 @@ fn render_master_pane(
             let is_inspected =
                 matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == &id);
             let remote = matches!(profile.source, ProfileSource::Remote { .. });
-            let is_composed = profile.composed.is_some();
+            let is_composed = profile.is_composed();
             let source_label = tr(
                 lang,
                 if is_composed {
@@ -1435,7 +1435,7 @@ fn render_profile_overview(
     let id = profile.id.clone();
     let is_active = view.state.selected_profile.as_ref() == Some(&id);
     let remote = matches!(profile.source, ProfileSource::Remote { .. });
-    let is_composed = profile.composed.is_some();
+    let is_composed = profile.is_composed();
     let source_badge = tr(
         lang,
         if is_composed {
@@ -1824,7 +1824,7 @@ fn render_profile_overview(
                 .into_any_element();
             (value, Some(copy_button))
         }
-        ProfileSource::Local => (
+        ProfileSource::Local | ProfileSource::Composed { .. } => (
             div()
                 .debug_selector(|| "profile-source-value".into())
                 .min_w_0()
@@ -1832,7 +1832,7 @@ fn render_profile_overview(
                 .text_right()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "profiles.source.local_cfg"))
+                .child(tr(lang, if is_composed { "profiles.composed_badge" } else { "profiles.source.local_cfg" }))
                 .into_any_element(),
             None,
         ),

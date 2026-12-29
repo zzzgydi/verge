@@ -574,7 +574,7 @@ impl Backend {
         runtime.set_sensitive_values(self.profiles.list().iter().filter_map(|profile| {
             match &profile.source {
                 crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
-                crate::domain::ProfileSource::Local => None,
+                crate::domain::ProfileSource::Local | crate::domain::ProfileSource::Composed { .. } => None,
             }
         }));
         Ok(Engine {
@@ -1516,7 +1516,7 @@ impl Backend {
             .find(|profile| profile.id == id)
             .cloned();
         if let Some(existing) = &existing
-            && existing.composed.is_none()
+            && !existing.is_composed()
         {
             return Err(AppError::new(
                 ErrorCode::Conflict,
@@ -1573,7 +1573,7 @@ impl Backend {
             .find(|profile| &profile.id == id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
-        let recipe = existing.composed.as_deref().cloned().ok_or_else(|| {
+        let recipe = existing.composed_recipe().cloned().ok_or_else(|| {
             AppError::new(
                 ErrorCode::InvalidInput,
                 "profile is not composed and cannot be regenerated",
@@ -3613,6 +3613,7 @@ impl Backend {
                     "name": self.redact_text(&profile.name),
                     "source": match profile.source {
                         crate::domain::ProfileSource::Local => "local",
+                        crate::domain::ProfileSource::Composed { .. } => "composed",
                         crate::domain::ProfileSource::Remote { .. } => "remote_redacted",
                     },
                     "updated_at": profile.updated_at,
@@ -4183,7 +4184,7 @@ impl Backend {
             .iter()
             .filter_map(|profile| match &profile.source {
                 crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
-                crate::domain::ProfileSource::Local => None,
+                crate::domain::ProfileSource::Local | crate::domain::ProfileSource::Composed { .. } => None,
             })
             .collect::<Vec<_>>();
         if let Some(settings) = self.profiles.network_override() {
