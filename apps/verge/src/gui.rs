@@ -669,6 +669,7 @@ pub fn run() {
                                     view.settings_dialog_response(&envelope, window, cx);
                                     view.profile_sheet_response(&envelope, window, cx);
                                     view.mitm_rules_response(&envelope, window, cx);
+                                    view.ruleset_dialog_response(&envelope, window, cx);
                                     let navigate_mitm = matches!(
                                         &envelope.response,
                                         UiResponse::Tap {
@@ -1204,6 +1205,7 @@ fn recovery_hint(lang: Lang, error: &crate::domain::AppError) -> Option<&'static
         ErrorCode::RequestTimeout => "hint.request_timeout",
         ErrorCode::ProxyDelayFailed => "hint.proxy_delay_failed",
         ErrorCode::CoreRejectedConfig => "hint.core_rejected",
+        ErrorCode::RuleSetsUnavailable => "profiles.rules_pending_note",
         ErrorCode::StorageFailed | ErrorCode::PlatformFailed | ErrorCode::Unknown => return None,
     };
     Some(tr(lang, key))
@@ -1278,6 +1280,14 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             };
             match result {
                 Ok(cmd_result) => match request {
+                    AppCommand::ListRuleSets | AppCommand::SaveRuleSet { .. } => match &cmd_result
+                        .output
+                    {
+                        AppCommandOutput::RuleSets { unreadable, .. } if !unreadable.is_empty() => {
+                            Some(Notification::warning(unreadable.join("\n")))
+                        }
+                        _ => success.map(ok),
+                    },
                     _ if matches!(
                         cmd_result.output,
                         AppCommandOutput::CompositionReview { .. }
