@@ -1,5 +1,7 @@
 mod actions;
 mod details;
+pub(crate) mod nodepool;
+pub(crate) mod pipeline_editor;
 pub(crate) mod scripts;
 mod sheets;
 #[cfg(test)]
@@ -22,8 +24,8 @@ use crate::{
     view::{MainView, SheetState},
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{EditorState, InputEvent},
@@ -53,6 +55,13 @@ pub enum ProfileInspectTarget {
     GlobalScript,
     SystemInject,
     RuntimeConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProfilesSubTab {
+    #[default]
+    Config,
+    NodePool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -151,6 +160,8 @@ fn editor_differs_from_baseline(editor: &EditorState, baseline: &str) -> bool {
 
 #[derive(Default)]
 pub struct ProfilesPageState {
+    pub sub_tab: ProfilesSubTab,
+    pub node_pool: nodepool::NodePoolState,
     pub target: Option<ProfileInspectTarget>,
     pub subview: ProfileDetailSubview,
     pub script_enabled: HashMap<Option<ProfileId>, bool>,
@@ -163,6 +174,7 @@ pub struct ProfilesPageState {
     pub(crate) merge_token: RopeSnapshotToken,
     pub(crate) merge_revision: u64,
     pub(crate) profile_merge_save_revisions: HashMap<u64, u64>,
+    pub(crate) pipeline_editor_revisions: HashMap<Option<ProfileId>, String>,
     pub(crate) last_auto_generated_id: Option<String>,
     editor_subscriptions: Vec<Subscription>,
 }
@@ -465,6 +477,29 @@ impl MainView {
         self.profiles_page.subview = ProfileDetailSubview::Overview;
         cx.notify();
     }
+
+    /// 切换配置页顶栏 `[ 配置 | 节点池 ]` 分段标签，进入节点池时自动拉取最新节点清单。
+    pub fn set_profiles_sub_tab(&mut self, tab: ProfilesSubTab, cx: &mut Context<Self>) {
+        if self.profiles_page.sub_tab == tab {
+            return;
+        }
+        if tab == ProfilesSubTab::NodePool {
+            self.stash_active_editor_draft(cx);
+        }
+        self.profiles_page.sub_tab = tab;
+        if tab == ProfilesSubTab::NodePool {
+            let include_hidden = self.state.nodes_include_hidden;
+            self.dispatch(
+                UiAction::ListNodes {
+                    source: "all".into(),
+                    include_hidden,
+                    profile_id: None,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
 }
 
 pub(super) fn global_merge_enabled(view: &MainView) -> Option<bool> {
@@ -532,7 +567,198 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let lang = view.lang();
     let dark = cx.theme().is_dark();
     let hairline = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
-    let refreshing = view.is_pending(&["profiles"]);
+    let sub_tab = view.profiles_page.sub_tab;
+
+    let subtab_switcher = h_flex()
+        .id("profiles-subtab-group")
+        .debug_selector(|| "profiles-subtab-group".into())
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(
+            [ProfilesSubTab::Config, ProfilesSubTab::NodePool].map(|tab| {
+                let active = sub_tab == tab;
+                let (id, label) = match tab {
+                    ProfilesSubTab::Config => {
+                        ("profiles-subtab-config", tr(lang, "profiles.subtab.config"))
+                    }
+                    ProfilesSubTab::NodePool => (
+                        "profiles-subtab-nodepool",
+                        tr(lang, "profiles.subtab.nodepool"),
+                    ),
+                };
+                Button::new(id)
+                    .debug_selector(move || id.into())
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .h_full()
+                    .px_2p5()
+                    .text_size(px(12.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .selected(active)
+                    .cursor_pointer()
+                    .when(!active, |button| {
+                        button.text_color(cx.theme().muted_foreground)
+                    })
+                    .when(active, |button| {
+                        button
+                            .bg(cx.theme().group_box)
+                            .text_color(cx.theme().accent_foreground)
+                            .border_color(cx.theme().list_active_border.opacity(0.75))
+                            .shadow(appearance::elevated_pill_shadows(cx))
+                            .font_medium()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_profiles_sub_tab(tab, cx);
+                    }))
+            }),
+        );
+
+    let header = PageHeader::new(tr(lang, "profiles.title")).title_suffix(subtab_switcher);
+    let topbar = match sub_tab {
+        ProfilesSubTab::Config => {
+            let refreshing = view.is_pending(&["profiles"]);
+            full_bleed_topbar("profiles-topbar", hairline).child(
+                header
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("refresh-profiles")
+                            .debug_selector(|| "refresh-profiles".into())
+                            .accessibility_label(tr(lang, "common.refresh"))
+                            .tooltip(tr(lang, "common.refresh"))
+                            .small()
+                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .ghost()
+                            .when(!refreshing, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::RefreshProfiles, cx)
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::RotateCw,
+                        px(14.),
+                        None,
+                        false,
+                        refreshing,
+                    ))
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("open-import-dialog")
+                            .debug_selector(|| "open-import-dialog".into())
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .px(px(10.))
+                            .text_size(px(12.))
+                            .primary()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_import_dialog(window, cx)
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::Plus,
+                        px(14.),
+                        Some(tr(lang, "profiles.import").into()),
+                        false,
+                        false,
+                    )),
+            )
+        }
+        ProfilesSubTab::NodePool => {
+            let loading = view.state.nodes_loading;
+            full_bleed_topbar("profiles-topbar", hairline).child(
+                header
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("refresh-nodepool")
+                            .debug_selector(|| "refresh-nodepool".into())
+                            .accessibility_label(tr(lang, "common.refresh"))
+                            .tooltip(tr(lang, "common.refresh"))
+                            .small()
+                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .ghost()
+                            .when(!loading, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let include_hidden = this.state.nodes_include_hidden;
+                                this.dispatch(
+                                    UiAction::ListNodes {
+                                        source: "all".into(),
+                                        include_hidden,
+                                        profile_id: None,
+                                    },
+                                    cx,
+                                );
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::RotateCw,
+                        px(14.),
+                        None,
+                        false,
+                        loading,
+                    ))
+                    .child(
+                        Button::new("nodepool-batch-delay")
+                            .debug_selector(|| "nodepool-batch-delay".into())
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .px(px(10.))
+                            .text_size(px(12.))
+                            .outline()
+                            .cursor_pointer()
+                            .label(tr(lang, "profiles.nodepool.batch_delay"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                nodepool::trigger_batch_delay_test(this, window, cx);
+                            })),
+                    )
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("nodepool-toggle-import")
+                            .debug_selector(|| "nodepool-toggle-import".into())
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .px(px(10.))
+                            .text_size(px(12.))
+                            .primary()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                nodepool::toggle_import_drawer(this, cx);
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::Plus,
+                        px(14.),
+                        Some(tr(lang, "profiles.nodepool.import.button").into()),
+                        false,
+                        false,
+                    )),
+            )
+        }
+    };
+
+    if sub_tab == ProfilesSubTab::NodePool {
+        return v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(topbar)
+            .child(nodepool::render_node_pool(view, window, hairline, cx))
+            .into_any_element();
+    }
+
     let sidebar_width = if view.sidebar_collapsed() {
         metrics::SIDEBAR_COLLAPSED_WIDTH
     } else {
@@ -547,55 +773,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         (content_width - MASTER_PANE_WIDTH).max(0.)
     };
     let (resolved_target, subview) = resolve_inspect_target(view);
-
-    let topbar = full_bleed_topbar("profiles-topbar", hairline).child(
-        PageHeader::new(tr(lang, "profiles.title"))
-            .child(crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("refresh-profiles")
-                    .debug_selector(|| "refresh-profiles".into())
-                    .accessibility_label(tr(lang, "common.refresh"))
-                    .tooltip(tr(lang, "common.refresh"))
-                    .small()
-                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .ghost()
-                    .when(!refreshing, |b| b.cursor_pointer())
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProfiles, cx)),
-                    ),
-                view.kubai_icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::Toolbar(
-                    crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
-                ),
-                crate::kubai_icons::KubaiLineIcon::RotateCw,
-                px(14.),
-                None,
-                false,
-                refreshing,
-            ))
-            .child(crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("open-import-dialog")
-                    .debug_selector(|| "open-import-dialog".into())
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .px(px(10.))
-                    .text_size(px(12.))
-                    .primary()
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_import_dialog(window, cx)),
-                    ),
-                view.kubai_icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::Toolbar(
-                    crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
-                ),
-                crate::kubai_icons::KubaiLineIcon::Plus,
-                px(14.),
-                Some(tr(lang, "profiles.import").into()),
-                false,
-                false,
-            )),
-    );
 
     let detail_pane = render_detail_pane(
         view,
@@ -681,9 +858,12 @@ fn render_master_pane(
             let is_inspected =
                 matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == &id);
             let remote = matches!(profile.source, ProfileSource::Remote { .. });
+            let is_composed = profile.composed.is_some();
             let source_label = tr(
                 lang,
-                if remote {
+                if is_composed {
+                    "profiles.composed_badge"
+                } else if remote {
                     "profiles.source.remote"
                 } else {
                     "profiles.source.local"
@@ -1255,9 +1435,12 @@ fn render_profile_overview(
     let id = profile.id.clone();
     let is_active = view.state.selected_profile.as_ref() == Some(&id);
     let remote = matches!(profile.source, ProfileSource::Remote { .. });
+    let is_composed = profile.composed.is_some();
     let source_badge = tr(
         lang,
-        if remote {
+        if is_composed {
+            "profiles.composed_badge"
+        } else if remote {
             "profiles.source.remote_sub"
         } else {
             "profiles.source.local_cfg"
@@ -1340,6 +1523,27 @@ fn render_profile_overview(
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
                                             UiAction::UpdateRemoteProfile(update_id.clone()),
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
+                        .when(is_composed, |row| {
+                            let regen_id = id.clone();
+                            row.child(
+                                Button::new(format!("regenerate-profile-{}", id.as_str()))
+                                    .debug_selector(|| "regenerate-profile-now".into())
+                                    .label(tr(lang, "profiles.action.regenerate"))
+                                    .small()
+                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                    .outline()
+                                    .loading(write_pending)
+                                    .when(!write_pending, |b| b.cursor_pointer())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(
+                                            UiAction::RegenerateComposedProfile {
+                                                id: regen_id.clone(),
+                                            },
                                             cx,
                                         )
                                     })),

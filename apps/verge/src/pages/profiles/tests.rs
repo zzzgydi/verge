@@ -1114,7 +1114,7 @@ fn profiles_left_pane_and_drill_in_state_machine(cx: &mut TestAppContext) {
     click("profiles-nav-merge", cx);
     assert!(matches!(
         rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetMergeConfig)
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: None })
     ));
     assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
     assert!(cx.debug_bounds("profiles-inline-merge").is_some());
@@ -1250,14 +1250,14 @@ fn profiles_active_chain_footer_jumps_between_stages_and_reflects_independent_me
     click("chain-node-merge", cx);
     assert!(matches!(
         rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetMergeConfig)
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: None })
     ));
     assert!(cx.debug_bounds("profiles-inline-merge").is_some());
 
     click("chain-node-profile-merge", cx);
     assert!(matches!(
         rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetProfileMergeConfig { ref id }) if id == &main_id
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: Some(ref id) }) if id == &main_id
     ));
     assert!(cx.debug_bounds("profiles-inline-profile-merge").is_some());
 
@@ -1311,7 +1311,7 @@ fn profiles_empty_state_keeps_global_layer_accessible(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(matches!(
         rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetMergeConfig)
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: None })
     ));
     assert!(cx.debug_bounds("profiles-inline-merge").is_some());
 }
@@ -1484,7 +1484,7 @@ fn inline_editors_keep_dirty_drafts_on_reclick_and_switch_until_saved_or_discard
     cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_merge(window, cx)));
     assert!(matches!(
         rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetMergeConfig)
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: None })
     ));
 
     // 3) Global Script: load -> edit -> re-click no-op -> switch away & back restores draft -> save clears draft.
@@ -2922,12 +2922,10 @@ fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
 
     // 1) Action card for Profile Merge exists in the 2x2 action band and opens inline editor.
     click("profile-action-merge", cx);
-    let load_req = rx
-        .try_recv()
-        .expect("GetProfileMergeConfig must be dispatched");
+    let load_req = rx.try_recv().expect("GetPipelineConfig must be dispatched");
     assert!(matches!(
         &load_req.request,
-        UiRequest::Profile(AppCommand::GetProfileMergeConfig { id }) if id == &main_id
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: Some(id) }) if id == &main_id
     ));
     assert!(cx.debug_bounds("profiles-inline-profile-merge").is_some());
 
@@ -3083,8 +3081,11 @@ fn profile_merge_actions_require_capability_and_fence_stale_save_responses(
         });
     });
     cx.run_until_parked();
-    let save_req = rx.try_recv().expect("UpdateProfileMergeConfig dispatched");
-    let _follow_up_get = rx.try_recv().expect("follow-up GetProfileMergeConfig");
+    let save_req = rx.try_recv().expect("SavePipelineConfig dispatched");
+    assert!(matches!(
+        &save_req.request,
+        UiRequest::Profile(AppCommand::SavePipelineConfig { id: Some(id), .. }) if id == &main_id
+    ));
 
     // Stale V1 save response arrives -> must preserve stashed V2 draft and advance baseline to V1.
     cx.update(|window, cx| {
@@ -3277,6 +3278,13 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
             assert_eq!(view.state.merge_config_enabled, Some(true));
         });
     });
+    let bg_global_refresh = rx
+        .try_recv()
+        .expect("SetMergeEnabled must trigger background GetPipelineConfig refresh");
+    assert!(matches!(
+        bg_global_refresh.request,
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: None })
+    ));
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("chain-node-merge-active-dot").is_some(),
@@ -3346,6 +3354,13 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
             assert_eq!(view.state.profile_merge_enabled(&main_id), Some(true));
         });
     });
+    let bg_profile_refresh = rx
+        .try_recv()
+        .expect("SetProfileMergeEnabled must trigger background GetPipelineConfig refresh");
+    assert!(matches!(
+        &bg_profile_refresh.request,
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: Some(id) }) if id == &main_id
+    ));
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("chain-node-profile-merge-active-dot")
@@ -3432,10 +3447,10 @@ fn undo_pinned_rule_refreshes_authoritative_off_state_and_preview_while_disabled
     });
     let refresh_req = rx
         .try_recv()
-        .expect("UndoLastPinnedRule must refresh ProfileMergeConfig");
+        .expect("UndoLastPinnedRule must refresh PipelineConfig");
     assert!(matches!(
         &refresh_req.request,
-        UiRequest::Profile(AppCommand::GetProfileMergeConfig { id }) if id == &main_id
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: Some(id) }) if id == &main_id
     ));
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
@@ -3443,10 +3458,13 @@ fn undo_pinned_rule_refreshes_authoritative_off_state_and_preview_while_disabled
                 view,
                 response(
                     &refresh_req,
-                    Ok(AppCommandOutput::ProfileMergeConfigYaml {
-                        id: main_id.clone(),
+                    Ok(AppCommandOutput::PipelineConfig {
+                        id: Some(main_id.clone()),
                         yaml: non_empty_draft.into(),
                         enabled: Some(false),
+                        revision: "rev-after-undo".into(),
+                        steps: Vec::new(),
+                        warnings: Vec::new(),
                     }),
                 ),
                 window,
@@ -3506,4 +3524,1007 @@ fn undo_pinned_rule_refreshes_authoritative_off_state_and_preview_while_disabled
         cx.debug_bounds("merge-preview-disabled-note").is_some(),
         "preview dialog must explain it previews as if enabled when switch is off"
     );
+}
+
+fn sample_node_entry(
+    origin: &str,
+    node_id: Option<&str>,
+    node_ref: &str,
+    name: &str,
+    protocol: &str,
+) -> crate::mcp::backend::McpNodePoolEntry {
+    let source_label = match origin {
+        "manual" => "Manual",
+        "provider" => "Provider",
+        _ => "Subscription",
+    };
+    crate::mcp::backend::McpNodePoolEntry {
+        source: origin.to_owned(),
+        source_label: source_label.to_owned(),
+        origin: origin.to_owned(),
+        node_id: node_id.map(str::to_owned),
+        node_ref: node_ref.to_owned(),
+        name: name.to_owned(),
+        display_name: node_id.map(|_| name.to_owned()),
+        protocol: protocol.to_owned(),
+        hidden: false,
+        read_only: origin != "manual",
+        tags: Vec::new(),
+        profile_id: (origin != "manual").then(|| "sub_main".to_owned()),
+        profile_name: (origin != "manual").then(|| "Airport Main".to_owned()),
+        provider: (origin == "provider").then(|| "hk-provider".to_owned()),
+        content_fp: (origin != "provider").then(|| "sha256:abcdef".to_owned()),
+        endpoint_fp: (origin != "provider").then(|| format!("{protocol}:1.2.3.4:443")),
+        proxy: None,
+        delay_ms: None,
+        telemetry: None,
+        references: Vec::new(),
+        created_at: None,
+        updated_at: None,
+    }
+}
+
+#[gpui_kit::test]
+fn profiles_topbar_subtab_switcher_and_nodepool_navigation(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.profiles = vec![
+                Profile::new(
+                    ProfileId::parse("main").unwrap(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            v.state.selected_profile = Some(ProfileId::parse("main").unwrap());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Default tab is Config: topbar renders [ 配置 | 节点池 ] and keeps master/detail + 7-stage pipeline.
+    let topbar = cx.debug_bounds("profiles-topbar").unwrap();
+    let cfg_tab = cx.debug_bounds("profiles-subtab-config").unwrap();
+    let pool_tab = cx.debug_bounds("profiles-subtab-nodepool").unwrap();
+    assert!(cfg_tab.top() >= topbar.top() && cfg_tab.bottom() <= topbar.bottom());
+    assert!(pool_tab.top() >= topbar.top() && pool_tab.bottom() <= topbar.bottom());
+    assert!(
+        cfg_tab.right() <= pool_tab.left(),
+        "Config subtab must sit immediately to the left of Node Pool subtab"
+    );
+    assert!(cx.debug_bounds("profiles-main-split").is_some());
+    assert!(cx.debug_bounds("profiles-active-chain").is_some());
+    assert!(cx.debug_bounds("profiles-nodepool-view").is_none());
+
+    // Clicking Node Pool switches to full-width table, dispatches ListNodes, and hides bottom pipeline.
+    cx.simulate_click(pool_tab.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    assert!(
+        dispatched.iter().any(|env| matches!(
+            &env.request,
+            UiRequest::Profile(AppCommand::ListNodes {
+                source,
+                include_hidden: false,
+                profile_id: None,
+            }) if source == "all"
+        )),
+        "entering Node Pool subtab must dispatch AppCommand::ListNodes(source=\"all\")"
+    );
+
+    let pool_view = cx.debug_bounds("profiles-nodepool-view").unwrap();
+    assert!(
+        (pool_view.left() - topbar.left()).abs() <= gpui_kit::px(1.)
+            && (pool_view.right() - topbar.right()).abs() <= gpui_kit::px(1.),
+        "Node Pool view must span full 100% width without master rail"
+    );
+    assert!(cx.debug_bounds("profiles-main-split").is_none());
+    assert!(cx.debug_bounds("profiles-active-chain").is_none());
+
+    let refresh_btn = cx.debug_bounds("refresh-nodepool").unwrap();
+    let delay_btn = cx.debug_bounds("nodepool-batch-delay").unwrap();
+    let import_btn = cx.debug_bounds("nodepool-toggle-import").unwrap();
+    assert!(
+        refresh_btn.right() < delay_btn.left() && delay_btn.right() < import_btn.left(),
+        "Node Pool topbar right actions must be ordered [Refresh] [Batch Delay] [Import Node]"
+    );
+
+    // Switching back to Config restores master/detail split and bottom pipeline strip.
+    let cfg_tab = cx.debug_bounds("profiles-subtab-config").unwrap();
+    cx.simulate_click(cfg_tab.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profiles-main-split").is_some());
+    assert!(cx.debug_bounds("profiles-active-chain").is_some());
+    assert!(cx.debug_bounds("profiles-nodepool-view").is_none());
+}
+
+#[gpui_kit::test]
+fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
+    cx: &mut TestAppContext,
+) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+
+    let mut manual_ref = sample_node_entry(
+        "manual",
+        Some("nd_us_home"),
+        "manual:nd_us_home",
+        "US Residential",
+        "socks5",
+    );
+    manual_ref.delay_ms = Some(123);
+    manual_ref.tags = vec!["residential".into()];
+    manual_ref.telemetry = Some(crate::mcp::backend::McpNodeTelemetrySummary {
+        chain_fingerprint: "direct".into(),
+        ipv4: Some(crate::mcp::backend::McpIpFamilyObservation {
+            ip: "104.28.41.91".into(),
+            country: Some("United States".into()),
+            country_code: Some("US".into()),
+            region: Some("California".into()),
+            city: Some("San Jose".into()),
+            asn: Some("AS7922".into()),
+            org: Some("Comcast".into()),
+            ip_type: Some("residential".into()),
+            probed_at: 1_766_904_000,
+            provider_id: "ipinfo".into(),
+        }),
+        ipv6: None,
+        probed_at: 1_766_904_000,
+        revision_stale: false,
+    });
+    manual_ref.references = vec![crate::mcp::backend::McpNodeReference {
+        scope: "profile:main".into(),
+        profile_id: Some("main".into()),
+        profile_name: Some("Main".into()),
+        pipeline_enabled: true,
+        step_id: "stp-chatgpt".into(),
+        step_name: "ChatGPT".into(),
+        step_enabled: true,
+    }];
+
+    let manual_unref = sample_node_entry(
+        "manual",
+        Some("nd_jp_free"),
+        "manual:nd_jp_free",
+        "JP Landing",
+        "vless",
+    );
+
+    let mut sub_stale = sample_node_entry(
+        "subscription",
+        None,
+        "sub:main:sha256:1111",
+        "HK-IEPL-01",
+        "ss",
+    );
+    sub_stale.delay_ms = Some(240);
+    sub_stale.telemetry = Some(crate::mcp::backend::McpNodeTelemetrySummary {
+        chain_fingerprint: "direct".into(),
+        ipv4: Some(crate::mcp::backend::McpIpFamilyObservation {
+            ip: "203.0.113.10".into(),
+            country: Some("Hong Kong".into()),
+            country_code: Some("HK".into()),
+            region: None,
+            city: None,
+            asn: Some("AS13335".into()),
+            org: Some("Example DC".into()),
+            ip_type: Some("datacenter".into()),
+            probed_at: 1_766_900_000,
+            provider_id: "ipinfo".into(),
+        }),
+        ipv6: None,
+        probed_at: 1_766_900_000,
+        revision_stale: true,
+    });
+
+    let provider_ro = sample_node_entry(
+        "provider",
+        None,
+        "provider:main:hk-provider:HK-P1",
+        "HK-P1",
+        "trojan",
+    );
+
+    let mut hidden_sub = sample_node_entry(
+        "subscription",
+        None,
+        "sub:main:sha256:9999",
+        "Expired-Traffic-Info",
+        "ss",
+    );
+    hidden_sub.hidden = true;
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes_revision = 7;
+            v.state.nodes_include_hidden = false;
+            v.state.nodes = vec![manual_ref, manual_unref, sub_stale, provider_ro, hidden_sub];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // 4 visible rows, hidden node filtered out while nodes_include_hidden == false.
+    assert!(cx.debug_bounds("nodepool-row-0").is_some());
+    assert!(cx.debug_bounds("nodepool-row-1").is_some());
+    assert!(cx.debug_bounds("nodepool-row-2").is_some());
+    assert!(cx.debug_bounds("nodepool-row-3").is_some());
+    assert!(cx.debug_bounds("nodepool-row-4").is_none());
+
+    // Fixed 66px delay column width (zero horizontal jitter).
+    let delay_bounds = cx.debug_bounds("nodepool-delay-0").unwrap();
+    assert!(
+        (delay_bounds.size.width - gpui_kit::px(super::nodepool::DELAY_COL_WIDTH)).abs()
+            <= gpui_kit::px(0.5),
+        "delay column must be locked to 66px, got {:?}",
+        delay_bounds.size.width
+    );
+
+    // Stale revision telemetry pill appears on stale subscription row.
+    assert!(cx.debug_bounds("nodepool-stale-2").is_some());
+
+    // Reference guard: delete on referenced manual node is disabled and dispatches nothing.
+    let del_referenced = cx.debug_bounds("nodepool-delete-0").unwrap();
+    cx.simulate_click(del_referenced.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        rx.try_recv().is_err(),
+        "referenced manual node delete button must be disabled"
+    );
+
+    // Delete on unreferenced manual node dispatches DeleteManualNode.
+    let del_unreferenced = cx.debug_bounds("nodepool-delete-1").unwrap();
+    cx.simulate_click(del_unreferenced.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        matches!(
+            rx.try_recv().expect("DeleteManualNode dispatched").request,
+            UiRequest::Profile(AppCommand::DeleteManualNode { .. })
+        ),
+        "unreferenced manual node delete button must dispatch DeleteManualNode"
+    );
+    assert!(
+        matches!(
+            rx.try_recv()
+                .expect("follow-up ListNodes dispatched after delete")
+                .request,
+            UiRequest::Profile(AppCommand::ListNodes {
+                include_hidden: false,
+                ..
+            })
+        ),
+        "follow-up ListNodes after delete must keep include_hidden=false"
+    );
+
+    // Provider row is read-only: no delete button, and checkbox does not select it.
+    assert!(cx.debug_bounds("nodepool-delete-3").is_none());
+    let provider_check = cx.debug_bounds("nodepool-check-3").unwrap();
+    cx.simulate_click(provider_check.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("nodepool-selection-bar").is_none(),
+        "provider rows must not be selectable"
+    );
+
+    // Checking a non-provider row reveals contextual selection bar with Probe IP + Compose actions.
+    let manual_check = cx.debug_bounds("nodepool-check-0").unwrap();
+    cx.simulate_click(manual_check.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-selection-bar").is_some());
+    assert!(cx.debug_bounds("nodepool-probe-selected").is_some());
+    assert!(cx.debug_bounds("nodepool-compose-selected").is_some());
+
+    // Toggling "Show Hidden" dispatches ListNodes(include_hidden: true) and reveals row 4.
+    let toggle_hidden = cx.debug_bounds("nodepool-toggle-hidden").unwrap();
+    cx.simulate_click(toggle_hidden.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let hidden_req = rx
+        .try_recv()
+        .expect("toggling Show Hidden must dispatch ListNodes");
+    assert!(matches!(
+        &hidden_req.request,
+        UiRequest::Profile(AppCommand::ListNodes {
+            include_hidden: true,
+            ..
+        })
+    ));
+    assert!(cx.debug_bounds("nodepool-row-4").is_some());
+
+    // Hiding a selected row dispatches SetNodeHidden and clears it from selected_refs.
+    let hide_row0 = cx.debug_bounds("nodepool-hide-0").unwrap();
+    cx.simulate_click(hide_row0.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_ok());
+    assert!(
+        cx.debug_bounds("nodepool-selection-bar").is_none(),
+        "hiding the only selected node must clear it from selection"
+    );
+}
+
+#[gpui_kit::test]
+fn nodepool_import_and_compose_drawers_validate_and_toggle(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Open Import Node drawer and verify empty submission shows inline validation error.
+    let import_toggle = cx.debug_bounds("nodepool-toggle-import").unwrap();
+    cx.simulate_click(import_toggle.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-import-drawer").is_some());
+    assert!(cx.debug_bounds("nodepool-compose-drawer").is_none());
+
+    let import_submit = cx.debug_bounds("nodepool-import-submit").unwrap();
+    cx.simulate_click(import_submit.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-drawer-error").is_some());
+    assert!(rx.try_recv().is_err());
+
+    // Opening Composed Wizard closes Import drawer and validates empty name.
+    let open_compose = cx.debug_bounds("nodepool-open-compose").unwrap();
+    cx.simulate_click(open_compose.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-compose-drawer").is_some());
+    assert!(cx.debug_bounds("nodepool-import-drawer").is_none());
+
+    let compose_submit = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(compose_submit.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-drawer-error").is_some());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
+    use super::nodepool::{
+        NodeSourceFilter, effective_node_name, matches_search, matches_source_filter,
+        parse_tags_csv, split_import_input,
+    };
+
+    assert_eq!(split_import_input("   "), (None, None));
+    assert_eq!(
+        split_import_input("socks5://u:p@1.2.3.4:1080#US: Home"),
+        (Some("socks5://u:p@1.2.3.4:1080#US: Home".into()), None)
+    );
+    assert_eq!(
+        split_import_input("type: socks5\nserver: 1.2.3.4\nport: 1080"),
+        (
+            None,
+            Some("type: socks5\nserver: 1.2.3.4\nport: 1080".into())
+        )
+    );
+    assert_eq!(
+        parse_tags_csv("residential, us， residential,  ai "),
+        vec!["residential", "us", "ai"]
+    );
+
+    let mut entry = sample_node_entry(
+        "manual",
+        Some("nd_1"),
+        "manual:nd_1",
+        "SOCKS5 · 1.2.3.4:1080",
+        "socks5",
+    );
+    entry.display_name = None;
+    assert_eq!(effective_node_name(&entry), "SOCKS5 · 1.2.3.4:1080");
+    entry.display_name = Some("US Home".into());
+    assert_eq!(effective_node_name(&entry), "US Home");
+
+    assert!(matches_source_filter("manual", NodeSourceFilter::All));
+    assert!(matches_source_filter("manual", NodeSourceFilter::Manual));
+    assert!(!matches_source_filter("manual", NodeSourceFilter::Provider));
+    assert!(matches_search(&entry, "socks5"));
+    assert!(matches_search(&entry, "us home"));
+    assert!(!matches_search(&entry, "AS99999"));
+}
+
+#[gpui_kit::test]
+fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_while_provider_stays_readonly(
+    cx: &mut TestAppContext,
+) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+
+    let sub_node = sample_node_entry(
+        "subscription",
+        None,
+        "sub:airport:sha256:sub1",
+        "Tokyo-SS",
+        "ss",
+    );
+    assert!(
+        sub_node.read_only,
+        "daemon returns read_only=true for subscription nodes"
+    );
+    let mut provider_node = sample_node_entry(
+        "provider",
+        None,
+        "provider:airport:hk:HK-01",
+        "HK-01",
+        "trojan",
+    );
+    provider_node.read_only = true;
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.core_status = crate::ui::CoreStatus::Running;
+            v.state.nodes = vec![sub_node, provider_node];
+            v.state.nodes_revision = 5;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Subscription node (row 0) renders Probe IP button & interactive checkbox + delay button.
+    let sub_check = cx
+        .debug_bounds("nodepool-check-0")
+        .expect("subscription checkbox must render");
+    cx.simulate_click(sub_check.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(
+            view.read(cx)
+                .profiles_page
+                .node_pool
+                .selected_refs
+                .contains("sub:airport:sha256:sub1"),
+            "subscription node must be selectable despite daemon read_only=true"
+        );
+    });
+
+    let sub_probe = cx
+        .debug_bounds("nodepool-probe-row-0")
+        .expect("subscription node must expose Exit Profile Probe IP button");
+    cx.simulate_click(sub_probe.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let probe_req = rx
+        .try_recv()
+        .expect("ProbeNodeIp must be dispatched for subscription node");
+    assert!(matches!(
+        probe_req.request,
+        UiRequest::Profile(AppCommand::ProbeNodeIp { ref node_refs, .. })
+            if node_refs == &["sub:airport:sha256:sub1"]
+    ));
+
+    let sub_delay = cx
+        .debug_bounds("nodepool-delay-0")
+        .expect("subscription node must expose Delay test button");
+    cx.simulate_click(sub_delay.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let delay_req = rx
+        .try_recv()
+        .expect("TestProxyDelay must be dispatched for subscription node");
+    assert!(matches!(
+        delay_req.request,
+        UiRequest::Runtime(crate::domain::RuntimeCommand::TestProxyDelay { ref proxy, .. })
+            if proxy == "Tokyo-SS"
+    ));
+
+    // Provider node (row 1) remains strictly read-only: no Probe IP button, checkbox ignores clicks.
+    assert!(
+        cx.debug_bounds("nodepool-probe-row-1").is_none(),
+        "provider node must not render Probe IP button"
+    );
+    let prov_check = cx.debug_bounds("nodepool-check-1").unwrap();
+    cx.simulate_click(prov_check.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(
+            !view
+                .read(cx)
+                .profiles_page
+                .node_pool
+                .selected_refs
+                .contains("provider:airport:hk:HK-01"),
+            "provider node must remain unselectable"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn nodepool_hidden_preference_hidden_count_and_loading_probe_error_states(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+
+    // 1) Deliver NodesList with include_hidden=false and hidden_filtered_count=2.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes_include_hidden = false;
+            v.state.apply_profile(
+                &AppCommand::ListNodes {
+                    source: "all".into(),
+                    include_hidden: false,
+                    profile_id: None,
+                },
+                AppCommandResult {
+                    output: AppCommandOutput::NodesList(crate::mcp::backend::McpNodesListOutput {
+                        revision: 3,
+                        source: "all".into(),
+                        include_hidden: false,
+                        total_count: 1,
+                        hidden_filtered_count: 2,
+                        nodes: vec![sample_node_entry(
+                            "manual",
+                            Some("nd_vis"),
+                            "manual:nd_vis",
+                            "Visible Exit",
+                            "socks5",
+                        )],
+                        warnings: Vec::new(),
+                    }),
+                    summary: String::new(),
+                },
+            );
+            assert_eq!(v.state.nodes_hidden_filtered_count, 2);
+            assert!(!v.state.nodes_include_hidden);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Clicking Hide on row 0 while nodes_include_hidden=false must follow up with ListNodes(include_hidden=false).
+    let hide_btn = cx.debug_bounds("nodepool-hide-0").unwrap();
+    cx.simulate_click(hide_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let hide_req = rx.try_recv().expect("SetNodeHidden dispatched");
+    assert!(matches!(
+        hide_req.request,
+        UiRequest::Profile(AppCommand::SetNodeHidden { hidden: true, .. })
+    ));
+    let follow_list = rx.try_recv().expect("follow-up ListNodes dispatched");
+    assert!(
+        matches!(
+            follow_list.request,
+            UiRequest::Profile(AppCommand::ListNodes {
+                include_hidden: false,
+                ..
+            })
+        ),
+        "follow-up ListNodes after Hide must preserve nodes_include_hidden=false"
+    );
+
+    // Even if a NodesList response reports include_hidden=true, user preference must NOT be overwritten.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.apply_profile(
+                &AppCommand::ListNodes {
+                    source: "all".into(),
+                    include_hidden: true,
+                    profile_id: None,
+                },
+                AppCommandResult {
+                    output: AppCommandOutput::NodesList(crate::mcp::backend::McpNodesListOutput {
+                        revision: 4,
+                        source: "all".into(),
+                        include_hidden: true,
+                        total_count: 0,
+                        hidden_filtered_count: 3,
+                        nodes: Vec::new(),
+                        warnings: Vec::new(),
+                    }),
+                    summary: String::new(),
+                },
+            );
+            assert!(
+                !v.state.nodes_include_hidden,
+                "NodesList response must never forcibly flip nodes_include_hidden"
+            );
+            cx.notify();
+        });
+    });
+
+    // 2) ListNodes begin sets nodes_loading, failure clears it, and disconnect clears both flags.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let list_req = UiRequest::Profile(AppCommand::ListNodes {
+                source: "all".into(),
+                include_hidden: false,
+                profile_id: None,
+            });
+            v.state.begin(&list_req);
+            assert!(v.state.nodes_loading);
+            v.state
+                .fail(&list_req, AppError::new(ErrorCode::PlatformFailed, "boom"));
+            assert!(!v.state.nodes_loading);
+
+            v.state.begin(&list_req);
+            v.state.node_probe_pending = true;
+            v.state.disconnect("offline".into());
+            assert!(!v.state.nodes_loading);
+            assert!(!v.state.node_probe_pending);
+
+            // 3) All-failed non-empty NodeProbeCompleted surfaces concise localized notice.
+            v.state
+                .apply_realtime(crate::domain::RealtimeEvent::NodeProbeCompleted {
+                    revision: 5,
+                    items: vec![crate::domain::NodeProbeCompletedItem {
+                        node_ref: "manual:nd_vis".into(),
+                        ipv4: None,
+                        ipv6: None,
+                        ipv4_error: Some("raw internal timeout".into()),
+                        ipv6_error: Some("raw internal timeout".into()),
+                        probed_at: 100,
+                        provider_id: "default".into(),
+                        node_revision: "sha256:abc".into(),
+                        chain_fingerprint: "direct".into(),
+                    }],
+                });
+            assert_eq!(v.state.node_probe_failed_batch_count, Some(1));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("nodepool-probe-failed-notice").is_some(),
+        "all-failed NodeProbeCompleted batch must render concise notice banner"
+    );
+}
+
+#[gpui_kit::test]
+fn pipeline_enable_toggle_refreshes_cas_without_clobbering_draft_and_guards_divergent_external_edits(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(main_id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Open Profile Pipeline -> loads baseline YAML with rev-1.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_inline_profile_merge(main_id.clone(), window, cx);
+        });
+    });
+    let load_req = rx.try_recv().expect("GetPipelineConfig dispatched");
+    let baseline = "version: 1
+steps: []
+";
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &load_req,
+                    Ok(AppCommandOutput::PipelineConfig {
+                        id: Some(main_id.clone()),
+                        yaml: baseline.into(),
+                        enabled: Some(false),
+                        revision: "rev-1".into(),
+                        steps: Vec::new(),
+                        warnings: Vec::new(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            // User edits draft locally before toggling enable switch.
+            v.merge_editor.update(cx, |ed, cx| {
+                ed.set_value(
+                    "version: 1
+steps:
+  - id: stp-1
+    name: S
+    enabled: true
+    op: prepend-rules
+    with:
+      rules:
+        - DOMAIN,a.com,DIRECT
+",
+                    window,
+                    cx,
+                );
+            });
+            v.refresh_inline_merge_dirty(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Toggle Enable switch ON -> delivers Ok(None) -> triggers background GetPipelineConfig.
+    let switch = cx.debug_bounds("profile-merge-enable-switch").unwrap();
+    cx.simulate_click(switch.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let toggle_req = rx.try_recv().expect("SetProfileMergeEnabled dispatched");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(&toggle_req, Ok(AppCommandOutput::None)),
+                window,
+                cx,
+            );
+        });
+    });
+    let bg_req = rx
+        .try_recv()
+        .expect("background GetPipelineConfig must refresh CAS revision after enable toggle");
+    assert!(matches!(
+        &bg_req.request,
+        UiRequest::Profile(AppCommand::GetPipelineConfig { id: Some(id) }) if id == &main_id
+    ));
+
+    // Background response returns SAME persisted YAML with new revision rev-2 ->
+    // editor CAS revision advances to rev-2 while unsaved draft stays intact!
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &bg_req,
+                    Ok(AppCommandOutput::PipelineConfig {
+                        id: Some(main_id.clone()),
+                        yaml: baseline.into(),
+                        enabled: Some(true),
+                        revision: "rev-2".into(),
+                        steps: Vec::new(),
+                        warnings: Vec::new(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            assert!(
+                v.merge_editor
+                    .read(cx)
+                    .value()
+                    .contains("DOMAIN,a.com,DIRECT"),
+                "unsaved draft must survive background metadata refresh"
+            );
+            v.dispatch_save_profile_merge(
+                main_id.clone(),
+                v.merge_editor.read(cx).value().to_string(),
+                cx,
+            );
+        });
+    });
+    let save_req = rx.try_recv().expect("SavePipelineConfig dispatched");
+    assert!(
+        matches!(
+            &save_req.request,
+            UiRequest::Profile(AppCommand::SavePipelineConfig {
+                expected_revision: Some(rev),
+                ..
+            }) if rev == "rev-2"
+        ),
+        "Save after enable toggle must use refreshed rev-2, got {:?}",
+        save_req.request
+    );
+
+    // Now simulate an external YAML edit arriving via background refresh (persisted YAML diverged!):
+    // editor CAS revision MUST stay at rev-2 so an unconfirmed Save never silently clobbers it!
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let fake_bg = UiRequestEnvelope {
+                request_id: 999_999,
+                operation_id: 999_999,
+                operation_index: 0,
+                operation_len: 1,
+                context: crate::domain::CommandContext {
+                    actor: crate::domain::CommandActor::UserInterface,
+                    approval: None,
+                },
+                request: UiRequest::Profile(AppCommand::GetPipelineConfig {
+                    id: Some(main_id.clone()),
+                }),
+            };
+            deliver(
+                v,
+                response(
+                    &fake_bg,
+                    Ok(AppCommandOutput::PipelineConfig {
+                        id: Some(main_id.clone()),
+                        yaml: "version: 1
+steps:
+  - id: external
+    name: Ext
+    enabled: true
+    op: prepend-rules
+    with:
+      rules:
+        - DOMAIN,ext.com,DIRECT
+"
+                        .into(),
+                        enabled: Some(true),
+                        revision: "rev-3-external".into(),
+                        steps: Vec::new(),
+                        warnings: Vec::new(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            assert!(v.has_profile_merge_external_conflict(&main_id));
+            v.dispatch_save_profile_merge(
+                main_id.clone(),
+                v.merge_editor.read(cx).value().to_string(),
+                cx,
+            );
+        });
+    });
+    let fenced_save = rx.try_recv().expect("fenced SavePipelineConfig dispatched");
+    assert!(
+        matches!(
+            &fenced_save.request,
+            UiRequest::Profile(AppCommand::SavePipelineConfig {
+                expected_revision: Some(rev),
+                ..
+            }) if rev == "rev-2"
+        ),
+        "divergent background refresh must NOT silently advance editor CAS revision: {:?}",
+        fenced_save.request
+    );
+}
+
+#[gpui_kit::test]
+fn pipeline_editor_rebuilds_expanded_step_form_after_raw_yaml_edit(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.open_inline_merge(window, cx);
+        });
+    });
+    let load_req = rx.try_recv().expect("GetPipelineConfig dispatched");
+    let initial_yaml = concat!(
+        "version: 1
+",
+        "steps:
+",
+        "  - id: stp-1
+",
+        "    name: Old Step Name
+",
+        "    enabled: true
+",
+        "    op: prepend-rules
+",
+        "    with:
+",
+        "      rules:
+",
+        "        - DOMAIN,old.example,DIRECT
+",
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &load_req,
+                    Ok(AppCommandOutput::PipelineConfig {
+                        id: None,
+                        yaml: initial_yaml.into(),
+                        enabled: Some(true),
+                        revision: "rev-raw-1".into(),
+                        steps: Vec::new(),
+                        warnings: Vec::new(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Expand stp-1 in Steps view.
+    let step_row = cx
+        .debug_bounds("pipeline-step-row-stp-1")
+        .expect("stp-1 row renders in Steps view");
+    cx.simulate_click(step_row.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pipeline-step-apply-stp-1").is_some());
+
+    // 2) Switch to Raw YAML -> edit stp-1 directly in merge_editor -> switch back to Steps.
+    let raw_tab = cx.debug_bounds("pipeline-tab-raw-yaml").unwrap();
+    cx.simulate_click(raw_tab.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pipeline-raw-yaml-view").is_some());
+
+    let edited_yaml = concat!(
+        "version: 1
+",
+        "steps:
+",
+        "  - id: stp-1
+",
+        "    name: Updated From Raw
+",
+        "    enabled: true
+",
+        "    op: prepend-rules
+",
+        "    with:
+",
+        "      rules:
+",
+        "        - DOMAIN,new.example,DIRECT
+",
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.merge_editor
+                .update(cx, |ed, cx| ed.set_value(edited_yaml, window, cx));
+        });
+    });
+    cx.run_until_parked();
+
+    let steps_tab = cx.debug_bounds("pipeline-tab-steps").unwrap();
+    cx.simulate_click(steps_tab.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+
+    // 3) Click Apply on the still-expanded stp-1 form: because active_form was cleared on
+    //    Raw YAML entry and rebuilt from edited_yaml, Apply must preserve Updated From Raw
+    //    and DOMAIN,new.example,DIRECT (never reverting to Old Step Name / old.example!).
+    let apply_btn = cx
+        .debug_bounds("pipeline-step-apply-stp-1")
+        .expect("stp-1 remains expanded with freshly rebuilt form");
+    cx.simulate_click(apply_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let final_yaml = view.read(cx).merge_editor.read(cx).value().to_string();
+        assert!(
+            final_yaml.contains("Updated From Raw")
+                && final_yaml.contains("DOMAIN,new.example,DIRECT"),
+            "Apply after Raw YAML edit must preserve new values, got:
+{final_yaml}"
+        );
+        assert!(
+            !final_yaml.contains("Old Step Name") && !final_yaml.contains("old.example"),
+            "stale pre-Raw form values must never overwrite Raw YAML edits:
+{final_yaml}"
+        );
+    });
 }

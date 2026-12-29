@@ -1,6 +1,7 @@
 use crate::{
     domain::{AppCommand, AppCommandOutput, ProfileId},
     i18n::tr,
+    pages::components::status_pill,
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
@@ -26,10 +27,24 @@ pub(crate) struct ScriptEditor {
     pub(super) loaded: bool,
     enabled: bool,
     has_published: bool,
+    published: Option<String>,
     has_draft: bool,
     revision: String,
     error: Option<String>,
     connected: bool,
+}
+
+pub(crate) fn draft_differs_from_published(
+    loaded: bool,
+    has_draft: bool,
+    dirty: bool,
+    published: Option<&str>,
+    current_source: &str,
+) -> bool {
+    if !loaded || (!has_draft && !dirty) {
+        return false;
+    }
+    published != Some(current_source)
 }
 
 impl MainView {
@@ -59,6 +74,7 @@ impl MainView {
             loaded: false,
             enabled: false,
             has_published: false,
+            published: None,
             has_draft: false,
             revision: String::new(),
             error: None,
@@ -161,6 +177,7 @@ impl MainView {
                     .language("javascript")
                     .default_value(draft.content)
             });
+            let published = enabled.then(|| draft.baseline.clone());
             let editor = cx.new(|_| ScriptEditor {
                 scope,
                 profile,
@@ -170,7 +187,8 @@ impl MainView {
                 loaded: true,
                 enabled,
                 has_published: enabled,
-                has_draft: false,
+                published,
+                has_draft: true,
                 revision: String::new(),
                 error: None,
                 connected: self.state.connection_notice.is_none(),
@@ -403,6 +421,7 @@ impl MainView {
         let source = state.source.read(cx).value().to_string();
         let expected_revision = state.revision.clone();
         let command = match operation {
+            "save_draft" => AppCommand::SaveScriptDraft { id, source },
             "save" => {
                 if state.enabled && state.profile.is_some() {
                     AppCommand::PublishScriptDraft {
@@ -472,8 +491,9 @@ impl MainView {
                     match &result.output {
                         AppCommandOutput::ProfileScript(script) => {
                             state.enabled = script.active.is_some();
-                            state.has_published =
-                                script.published.is_some() || script.active.is_some();
+                            state.published =
+                                script.published.clone().or_else(|| script.active.clone());
+                            state.has_published = state.published.is_some();
                             state.has_draft = script.has_draft;
                             state.revision = script.revision.clone();
                             updated_enabled = Some(state.enabled);
@@ -515,10 +535,12 @@ impl MainView {
                                 window.push_notification(
                                     Notification::success(tr(
                                         lang,
-                                        if matches!(request, AppCommand::SaveScriptDraft { .. }) {
-                                            "script.saved"
-                                        } else {
-                                            "script.applied"
+                                        match request {
+                                            AppCommand::SaveScriptDraft { .. } => "script.saved",
+                                            AppCommand::PublishScriptDraft { .. } => {
+                                                "script.published"
+                                            }
+                                            _ => "script.applied",
                                         },
                                     )),
                                     cx,
@@ -629,7 +651,15 @@ pub(super) fn render_inline_script(
     let enabled = state.enabled;
     let has_published = state.has_published;
     let has_draft = state.has_draft;
-    let dirty = loaded && state.source.read(cx).value().as_str() != state.baseline.as_str();
+    let current_source = state.source.read(cx).value().to_string();
+    let dirty = loaded && current_source.as_str() != state.baseline.as_str();
+    let show_unpublished_draft = draft_differs_from_published(
+        loaded,
+        has_draft,
+        dirty,
+        state.published.as_deref(),
+        &current_source,
+    );
     let discard_scope = scope.cloned();
     let selected_profile = state.profile.clone();
     let has_profile = selected_profile.is_some();
@@ -649,19 +679,72 @@ pub(super) fn render_inline_script(
     let control_h = px(crate::appearance::metrics::COMPACT_CONTROL);
     let show_notice = dirty || !has_profile || error.is_some();
     let is_zh = matches!(lang, crate::i18n::Lang::ZhCn);
+    let status_pill_extra = if is_zh { 58. } else { 76. };
+    let draft_pill_extra = if show_unpublished_draft {
+        if is_zh { 78. } else { 124. }
+    } else {
+        0.
+    };
     let dirty_extra = if dirty {
-        if is_zh { 82. } else { 132. }
+        if is_zh { 130. } else { 206. }
     } else {
         0.
     };
     let single_row_min_width = if is_global {
-        if is_zh { 540. } else { 696. }
+        if is_zh { 550. } else { 736. }
     } else if is_zh {
-        460.
+        420.
     } else {
-        620.
-    } + dirty_extra;
-    let two_row_head_min_width = if is_zh { 340. } else { 492. } + dirty_extra;
+        650.
+    } + status_pill_extra
+        + draft_pill_extra
+        + dirty_extra;
+    let two_row_head_min_width =
+        (if is_zh { 340. } else { 420. }) + status_pill_extra + draft_pill_extra + dirty_extra;
+
+    let status_color = if enabled {
+        cx.theme().success
+    } else {
+        cx.theme().muted_foreground
+    };
+    let status_label = tr(
+        lang,
+        if enabled {
+            "profiles.status.enabled"
+        } else {
+            "profiles.status.disabled"
+        },
+    );
+
+    let narrow_global_separate_pills =
+        is_global && detail_width < single_row_min_width && detail_width < two_row_head_min_width;
+    let status_pills = loaded.then(|| {
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .debug_selector(|| "script-status-pill".into())
+                    .child(status_pill(status_color, status_label, cx)),
+            )
+            .when(show_unpublished_draft, |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "script-draft-unpublished-pill".into())
+                        .child(status_pill(
+                            cx.theme().warning,
+                            tr(lang, "script.draft_unpublished"),
+                            cx,
+                        )),
+                )
+            })
+    });
+    let (mut inline_status_pills, separated_status_pills) = if narrow_global_separate_pills {
+        (None, status_pills)
+    } else {
+        (status_pills, None)
+    };
 
     let identity_group = h_flex()
         .min_w_0()
@@ -671,7 +754,15 @@ pub(super) fn render_inline_script(
             row.child(super::sheets::inline_back_button(lang, cx))
                 .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
         })
-        .child(div().text_sm().font_semibold().truncate().child(title))
+        .child(
+            div()
+                .min_w_0()
+                .text_sm()
+                .font_semibold()
+                .truncate()
+                .child(title),
+        )
+        .when_some(inline_status_pills.take(), |row, pills| row.child(pills))
         .child(
             div()
                 .id("script-help-tip")
@@ -712,6 +803,7 @@ pub(super) fn render_inline_script(
     let preview_target = is_global.then(|| {
         Button::new("script-preview-profile")
             .debug_selector(|| "script-preview-profile".into())
+            .flex_shrink_0()
             .small()
             .max_w(px(196.))
             .h(control_h)
@@ -758,10 +850,16 @@ pub(super) fn render_inline_script(
         .gap_1p5()
         .child(
             h_flex()
+                .id("script-enable-switch-wrap")
                 .debug_selector(|| "script-enable-switch".into())
                 .flex_shrink_0()
                 .h(control_h)
                 .items_center()
+                .when(loaded && !enabled && !has_published, |row| {
+                    row.tooltip(move |window, cx| {
+                        Tooltip::new(tr(lang, "script.enable_needs_publish")).build(window, cx)
+                    })
+                })
                 .child(
                     Switch::new("script-enabled-switch")
                         .small()
@@ -811,6 +909,21 @@ pub(super) fn render_inline_script(
                     this.submit_script("preview", cx);
                 })),
         )
+        .when(enabled && dirty, |group| {
+            group.child(
+                Button::new("save-script-draft-only")
+                    .debug_selector(|| "save-script-draft-only".into())
+                    .label(tr(lang, "script.save_draft"))
+                    .small()
+                    .h(control_h)
+                    .outline()
+                    .disabled(!loaded || busy)
+                    .when(loaded && !busy, |b| b.cursor_pointer())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_script("save_draft", cx);
+                    })),
+            )
+        })
         .when(
             !enabled && has_profile && (dirty || has_draft || !has_published),
             |group| {
@@ -919,6 +1032,7 @@ pub(super) fn render_inline_script(
                     .child(identity_group)
                     .when_some(preview_target, |row, target| row.child(target)),
             )
+            .when_some(separated_status_pills, |col, pills| col.child(pills))
             .child(
                 h_flex()
                     .w_full()
@@ -987,4 +1101,50 @@ pub(super) fn render_inline_script(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::draft_differs_from_published;
+
+    #[test]
+    fn unpublished_draft_pill_tracks_orthogonal_three_state_contract() {
+        assert!(!draft_differs_from_published(false, true, true, None, "a"));
+        assert!(!draft_differs_from_published(
+            true,
+            false,
+            false,
+            Some("v1"),
+            "v1"
+        ));
+        assert!(draft_differs_from_published(true, true, false, None, "v1"));
+        assert!(draft_differs_from_published(
+            true,
+            true,
+            false,
+            Some("v1"),
+            "v2"
+        ));
+        assert!(!draft_differs_from_published(
+            true,
+            true,
+            false,
+            Some("v1"),
+            "v1"
+        ));
+        assert!(draft_differs_from_published(
+            true,
+            false,
+            true,
+            Some("v1"),
+            "v2"
+        ));
+        assert!(!draft_differs_from_published(
+            true,
+            false,
+            true,
+            Some("v1"),
+            "v1"
+        ));
+    }
 }
