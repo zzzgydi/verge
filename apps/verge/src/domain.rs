@@ -435,6 +435,9 @@ pub struct ComposedFixedNode {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ComposedDynamicSource {
     pub profile_id: String,
+    /// Exact names selected in this source. An explicit empty selection never expands the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_names: Option<Vec<String>>,
     #[serde(default)]
     pub include_regex: Option<String>,
     #[serde(default)]

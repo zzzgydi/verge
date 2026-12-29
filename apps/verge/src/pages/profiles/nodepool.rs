@@ -1,12 +1,12 @@
 //! Full-width dense Node Pool table, Import Node dialog, Composed Profile dialog, and Node Detail dialog.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use crate::appearance::{self, metrics};
 use crate::domain::{
-    ComposedDynamicSource, ComposedFixedNode, ComposedGroupSpec, ComposedRecipe, ComposedRuleSuite,
+    ComposedDynamicSource, ComposedFixedNode, ComposedRecipe, ComposedRuleSuite,
     IpProviderKind, IpProviderSettings,
 };
 use crate::format;
@@ -151,10 +151,6 @@ pub struct NodePoolState {
     pub source_filter: NodeSourceFilter,
     /// Selected non-provider `node_ref` entries.
     pub selected_refs: HashSet<String>,
-    /// Manual `node_id`s selected as fixed nodes in the Composed Wizard.
-    pub compose_fixed_node_ids: Vec<String>,
-    /// Existing profile IDs selected as dynamic sources in the Composed Wizard.
-    pub compose_source_profile_ids: HashSet<String>,
     /// Protocol filters for dynamic sources (empty means all protocols).
     pub compose_protocols: HashSet<String>,
     pub compose_preset: ComposedRulePreset,
@@ -207,6 +203,7 @@ struct ComposeProfileDialogState {
     include_regex: Entity<InputState>,
     exclude_regex: Entity<InputState>,
     fixed_node_ids: Vec<String>,
+    selected_names: BTreeMap<String, Vec<String>>,
     source_profile_ids: HashSet<String>,
     protocols: HashSet<String>,
     preset: ComposedRulePreset,
@@ -445,15 +442,26 @@ fn submit_compose_dialog(
     let mut source_ids: Vec<String> = source_profile_ids.iter().cloned().collect();
     source_ids.sort();
 
-    let dynamic_sources: Vec<ComposedDynamicSource> = source_ids
+    let mut dynamic_sources: Vec<ComposedDynamicSource> = source_ids
         .into_iter()
         .map(|profile_id| ComposedDynamicSource {
             profile_id,
+            selected_names: None,
             include_regex: include_regex.clone(),
             exclude_regex: exclude_regex.clone(),
             protocols: protocols.clone(),
         })
         .collect();
+
+    for (profile_id, names) in &state_entity.read(cx).selected_names {
+        if !source_profile_ids.contains(profile_id) {
+            dynamic_sources.push(ComposedDynamicSource {
+                profile_id: profile_id.clone(),
+                selected_names: Some(names.clone()),
+                ..Default::default()
+            });
+        }
+    }
 
     if fixed_nodes.is_empty() && dynamic_sources.is_empty() {
         state_entity.update(cx, |state, cx| {
@@ -463,34 +471,10 @@ fn submit_compose_dialog(
         return false;
     }
 
-    let mut include_buckets = Vec::new();
-    if !dynamic_sources.is_empty() {
-        include_buckets.push("dynamic".to_owned());
-    }
-    if !fixed_nodes.is_empty() {
-        include_buckets.push("fixed".to_owned());
-    }
-    let mut groups = vec![ComposedGroupSpec {
-        name: "Proxy".to_owned(),
-        group_type: "select".to_owned(),
-        include_buckets,
-        url: None,
-        interval: None,
-    }];
-    if !dynamic_sources.is_empty() {
-        groups.push(ComposedGroupSpec {
-            name: "Auto".to_owned(),
-            group_type: "url-test".to_owned(),
-            include_buckets: vec!["dynamic".to_owned()],
-            url: Some(DELAY_TEST_URL.to_owned()),
-            interval: Some(300),
-        });
-    }
-
     let recipe = ComposedRecipe {
         fixed_nodes,
         dynamic_sources,
-        groups,
+        groups: Vec::new(),
         rule_suite: ComposedRuleSuite {
             preset: preset.as_str().to_owned(),
             custom_rules: Vec::new(),
@@ -498,8 +482,6 @@ fn submit_compose_dialog(
     };
 
     view_entity.update(cx, |this, cx| {
-        this.profiles_page.node_pool.compose_fixed_node_ids = fixed_node_ids;
-        this.profiles_page.node_pool.compose_source_profile_ids = source_profile_ids;
         this.profiles_page.node_pool.compose_protocols = protocols_set;
         this.profiles_page.node_pool.compose_preset = preset;
         this.dispatch(UiAction::ComposeProfile { name, recipe }, cx);
@@ -515,7 +497,7 @@ pub(crate) fn open_compose_profile_dialog(
     let lang = view.lang();
     let selected_refs = view.profiles_page.node_pool.selected_refs.clone();
     let mut fixed_ids = Vec::new();
-    let mut source_profiles_selected = HashSet::new();
+    let mut selected_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for node in &view.state.nodes {
         if !selected_refs.contains(&node.node_ref) {
@@ -529,12 +511,9 @@ pub(crate) fn open_compose_profile_dialog(
         } else if node.origin == "subscription"
             && let Some(profile_id) = &node.profile_id
         {
-            source_profiles_selected.insert(profile_id.clone());
+            selected_names.entry(profile_id.clone()).or_default().push(node.name.clone());
         }
     }
-
-    view.profiles_page.node_pool.compose_fixed_node_ids = fixed_ids.clone();
-    view.profiles_page.node_pool.compose_source_profile_ids = source_profiles_selected.clone();
 
     let manual_nodes: Vec<(String, String)> = view
         .state
@@ -573,7 +552,8 @@ pub(crate) fn open_compose_profile_dialog(
                 .placeholder(tr(lang, "profiles.nodepool.compose.exclude_placeholder"))
         }),
         fixed_node_ids: fixed_ids,
-        source_profile_ids: source_profiles_selected,
+        source_profile_ids: HashSet::new(),
+        selected_names,
         protocols: initial_protocols,
         preset: initial_preset,
         manual_nodes,
@@ -616,6 +596,13 @@ pub(crate) fn open_compose_profile_dialog(
             name_input.focus_handle(cx).focus(window, cx);
         }
 
+        let exact_sources = dialog_state.read(cx).selected_names.iter()
+            .filter(|(id, _)| !source_profile_ids.contains(*id))
+            .map(|(id, names)| {
+                let label = source_profiles.iter().find(|(pid, _, _)| pid == id)
+                    .map(|(_, name, _)| name).unwrap_or(id);
+                format!("{label}  /  {}", names.join(", "))
+            }).collect::<Vec<_>>();
         let fixed_label = i18n::fmt(
             lang,
             "profiles.nodepool.compose.fixed_nodes",
@@ -778,6 +765,15 @@ pub(crate) fn open_compose_profile_dialog(
                                     .into_any_element()
                             }),
                     )
+                    .when(!exact_sources.is_empty(), |body| {
+                        body.child(
+                            v_flex().gap_1()
+                                .child(div().text_xs().font_medium().child(tr(lang, "profiles.compose.selection")))
+                                .children(exact_sources.into_iter().map(|line| {
+                                    div().text_xs().text_color(cx.theme().muted_foreground).child(line)
+                                })),
+                        )
+                    })
                     .child(
                         v_flex()
                             .w_full()

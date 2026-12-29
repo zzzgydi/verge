@@ -407,6 +407,9 @@ fn read_dynamic_proxies(
         .filter(|protocol| !protocol.is_empty())
         .collect();
 
+    let selected = source.selected_names.as_ref().map(|names|
+        names.iter().map(String::as_str).collect::<HashSet<_>>()
+    );
     let mut matched = Vec::new();
     let mut all_proxy_names = HashSet::new();
     for item in proxies {
@@ -420,6 +423,9 @@ fn read_dynamic_proxies(
             continue;
         };
         all_proxy_names.insert(name.to_owned());
+        if selected.as_ref().is_some_and(|names| !names.contains(name)) {
+            continue;
+        }
         if let Some(regex) = &include
             && !regex.is_match(name)
         {
@@ -707,6 +713,13 @@ pub fn compose_profile_yaml(
         let Some(read) = read_dynamic_proxies(store, source, &mut warnings)? else {
             continue;
         };
+        if let Some(names) = &source.selected_names {
+            for name in names {
+                if !read.all_proxy_names.contains(name) {
+                    push_warning(&mut warnings, format!("{} / {name}: selected node missing", read.profile_id));
+                }
+            }
+        }
         source_all_names
             .entry(read.profile_id.clone())
             .or_default()
@@ -1139,6 +1152,25 @@ mod tests {
     }
 
     #[test]
+    fn exact_selection_does_not_expand_or_interpret_pattern_characters() {
+        let (_dir, mut store) = store("selected-names");
+        import_source(&mut store, "sub", "proxies:\n  - {name: 'HK.*', type: http, server: a, port: 80}\n  - {name: HK2, type: http, server: b, port: 80}\n");
+        let mut recipe = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub".into(),
+                selected_names: Some(vec!["HK.*".into(), "Missing".into()]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = compose_profile_yaml(&recipe, store.nodes(), &store).unwrap();
+        assert_eq!(proxy_names(&parsed_composed(&out.yaml)), ["HK.*"]);
+        assert!(out.warnings.iter().any(|w| w.contains("Missing")));
+        recipe.dynamic_sources[0].selected_names = Some(vec![]);
+        assert!(compose_profile_yaml(&recipe, store.nodes(), &store).is_err());
+    }
+
+    #[test]
     fn deep_copies_fixed_and_dynamic_nodes_with_filters_and_presets() {
         let (_dir, mut store) = store("deep-copy");
         let manual = add_manual(&mut store, "HK Fixed", 1080);
@@ -1164,6 +1196,7 @@ rules:
                 profile_id: "sub".into(),
                 include_regex: Some("^(HK|US)".into()),
                 exclude_regex: Some("US".into()),
+                selected_names: None,
                 protocols: vec!["SOCKS5".into(), "ss".into()],
             }],
             groups: vec![

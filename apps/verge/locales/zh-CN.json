@@ -878,6 +878,7 @@
   "connections.pin_route.undo": "撤销",
   "profiles.compose.review": "确认使用剩余 {count} 个节点生成配置？",
   "profiles.compose.continue": "继续生成",
+  "profiles.compose.selection": "已选订阅节点",
   "profiles.compose.saved": "已保存组装配置",
   "toast.rule_saved_disabled": "规则已保存，开启配置处理链后生效。",
   "toast.rule_pinned": "已写入固定分流规则",

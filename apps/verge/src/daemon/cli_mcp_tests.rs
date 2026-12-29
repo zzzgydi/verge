@@ -7799,6 +7799,7 @@ rules:
             profile_id: "airport".into(),
             include_regex: Some("Japan|Skip".into()),
             exclude_regex: Some("Skip".into()),
+            selected_names: None,
             protocols: vec!["SS".into()],
         }],
         groups: Vec::new(),
