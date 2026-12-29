@@ -1115,7 +1115,8 @@ impl MainView {
                 }
                 crate::domain::RealtimeEvent::McpClientsUpdated(_) => true,
                 crate::domain::RealtimeEvent::TunFailureAlert(_) => true,
-                crate::domain::RealtimeEvent::NodeProbeCompleted { .. } => {
+                crate::domain::RealtimeEvent::NodeRoutesCompared(_)
+                | crate::domain::RealtimeEvent::NodeProbeCompleted { .. } => {
                     node_probe_completed = true;
                     true
                 }

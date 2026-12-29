@@ -1,23 +1,65 @@
+use std::rc::Rc;
+
 use crate::{
     appearance,
     domain::{AppCommand, AppCommandOutput, AppError, ErrorCode, ProfileId},
     format,
     i18n::{self, Lang, tr},
+    mcp::backend::McpNodePoolEntry,
     pages::components::{status_pill, tag_pill},
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::{MainView, RuntimeSheetMeta, SheetState},
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    alert::Alert,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
+    form::{field, v_form},
     h_flex,
-    input::{Editor, EditorState},
+    input::{Editor, EditorState, Input, InputState},
     notification::Notification,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+
+pub(super) struct NodeYamlDialogState {
+    load_request_id: Option<u64>,
+    loading: bool,
+    load_error: Option<String>,
+    save_request_id: Option<u64>,
+    saving: bool,
+    save_error: Option<String>,
+    is_manual: bool,
+    manual_node_id: Option<String>,
+    initial_name: String,
+    name_input: Entity<InputState>,
+    tags_input: Entity<InputState>,
+    editor: Entity<EditorState>,
+}
+
+pub(crate) fn resolve_edited_display_name(
+    name_input: &str,
+    initial_name: &str,
+    yaml: &str,
+) -> Option<String> {
+    let trimmed = name_input.trim();
+    if trimmed != initial_name.trim() {
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(yaml)
+        && let Some(yaml_name) = map
+            .get(serde_yaml::Value::String("name".to_owned()))
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && yaml_name != initial_name.trim()
+    {
+        return None;
+    }
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
 
 fn copy_editor_value(lang: Lang, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
     let yaml = editor.read(cx).value().to_string();
@@ -69,32 +111,325 @@ pub(super) fn inline_back_button(lang: Lang, cx: &mut Context<MainView>) -> Butt
 impl MainView {
     pub(super) fn request_node_yaml(
         &mut self,
-        node_ref: String,
-        name: String,
+        node: McpNodePoolEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(request_id) =
-            self.dispatch_sheet_request(UiAction::LoadNodeYaml { node_ref, name }, cx)
-        else {
+        if node.origin == "provider" {
+            return;
+        }
+        let Some(request_id) = self.dispatch_sheet_request(
+            UiAction::LoadNodeYaml {
+                node_ref: node.node_ref.clone(),
+                name: node.name.clone(),
+            },
+            cx,
+        ) else {
             return;
         };
         let lang = self.lang();
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("yaml")
-                .default_value(tr(lang, "sheet.yaml.loading"))
+        let view_entity = cx.entity();
+        let is_manual = node.origin == "manual";
+        let manual_node_id = is_manual.then(|| node.node_id.clone()).flatten();
+        let initial_name = super::nodepool::effective_node_name(&node).to_owned();
+        let initial_tags = node.tags.join(", ");
+        let dialog_state = cx.new(|cx| NodeYamlDialogState {
+            load_request_id: Some(request_id),
+            loading: true,
+            load_error: None,
+            save_request_id: None,
+            saving: false,
+            save_error: None,
+            is_manual,
+            manual_node_id,
+            initial_name: initial_name.clone(),
+            name_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(initial_name)
+                    .placeholder(tr(lang, "profiles.nodepool.import.name_placeholder"))
+            }),
+            tags_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(initial_tags)
+                    .placeholder(tr(lang, "profiles.nodepool.import.tags_placeholder"))
+            }),
+            editor: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("yaml")
+                    .default_value(tr(lang, "sheet.yaml.loading"))
+            }),
         });
+        let observation = Rc::new(cx.observe(&dialog_state, |_, _, cx| cx.notify()));
         // The dialog owns the plaintext. Closing it also drops any late reply.
-        self.profiles_page.node_yaml_request = Some((request_id, editor.downgrade()));
-        window.open_dialog(cx, move |dialog, window, _| {
+        self.profiles_page.node_yaml_dialog = Some(dialog_state.downgrade());
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let _observation = &observation;
+            let mono = cx.theme().mono_font_family.clone();
+            let border = cx.theme().border;
+            let (
+                loading,
+                load_error,
+                saving,
+                save_error,
+                is_manual,
+                name_input,
+                tags_input,
+                editor,
+            ) = {
+                let state = dialog_state.read(cx);
+                (
+                    state.loading,
+                    state.load_error.clone(),
+                    state.saving,
+                    state.save_error.clone(),
+                    state.is_manual,
+                    state.name_input.clone(),
+                    state.tags_input.clone(),
+                    state.editor.clone(),
+                )
+            };
+            let locked = loading || saving || load_error.is_some();
+            let error_message = load_error.or(save_error);
+            let editor_for_copy = editor.clone();
+            let submit_state = dialog_state.clone();
+            let submit_view = view_entity.clone();
+            let save_label = tr(
+                lang,
+                if is_manual {
+                    "profiles.nodepool.edit.save"
+                } else {
+                    "profiles.nodepool.edit.save_copy"
+                },
+            );
+
             dialog
                 .title(tr(lang, "profiles.nodepool.full_yaml"))
-                .width(rems(36.).to_pixels(window.rem_size()))
+                .width(rems(38.).to_pixels(window.rem_size()))
                 .child(
-                    div()
-                        .h(px(340.))
-                        .child(Editor::new(&editor).readonly(true).h_full()),
+                    v_flex()
+                        .debug_selector(|| "nodepool-yaml-dialog".into())
+                        .w_full()
+                        .gap_3()
+                        .child(if is_manual {
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "profiles.nodepool.edit.manual_hint"))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .debug_selector(|| "nodepool-yaml-cow-notice".into())
+                                .child(Alert::info(
+                                    "nodepool-yaml-cow-alert",
+                                    tr(lang, "profiles.nodepool.edit.cow_notice"),
+                                ))
+                                .into_any_element()
+                        })
+                        .child(
+                            v_form()
+                                .columns(2)
+                                .gap_x(px(12.))
+                                .child(
+                                    field()
+                                        .label(tr(lang, "profiles.nodepool.edit.name_label"))
+                                        .child(
+                                            div()
+                                                .debug_selector(|| "nodepool-yaml-name".into())
+                                                .child(
+                                                    Input::new(&name_input)
+                                                        .small()
+                                                        .readonly(locked),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    field()
+                                        .label(tr(lang, "profiles.nodepool.edit.tags_label"))
+                                        .child(
+                                            div()
+                                                .debug_selector(|| "nodepool-yaml-tags".into())
+                                                .child(
+                                                    Input::new(&tags_input)
+                                                        .small()
+                                                        .readonly(locked),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground)
+                                                .child(tr(
+                                                    lang,
+                                                    "profiles.nodepool.edit.yaml_label",
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("nodepool-yaml-copy")
+                                                .debug_selector(|| "nodepool-yaml-copy".into())
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .icon(IconName::Copy)
+                                                .label(tr(lang, "common.copy"))
+                                                .disabled(locked)
+                                                .when(!locked, |b| b.cursor_pointer())
+                                                .on_click(move |_, window, cx| {
+                                                    copy_editor_value(
+                                                        lang,
+                                                        &editor_for_copy,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "nodepool-yaml-editor".into())
+                                        .w_full()
+                                        .h(px(300.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(border)
+                                        .overflow_hidden()
+                                        .font_family(mono)
+                                        .text_xs()
+                                        .child(Editor::new(&editor).readonly(locked).h_full()),
+                                ),
+                        ),
+                )
+                .on_ok(|_, _, _| false)
+                .footer(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .when_some(error_message, |footer, message| {
+                            footer.child(
+                                div()
+                                    .debug_selector(|| "nodepool-yaml-error".into())
+                                    .child(Alert::error("nodepool-yaml-error-alert", message)),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("nodepool-yaml-cancel")
+                                        .debug_selector(|| "nodepool-yaml-cancel".into())
+                                        .outline()
+                                        .cursor_pointer()
+                                        .label(tr(lang, "common.cancel"))
+                                        .on_click(|_, window, cx| {
+                                            window.close_dialog(cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new("nodepool-yaml-save")
+                                        .debug_selector(|| "nodepool-yaml-save".into())
+                                        .primary()
+                                        .loading(saving)
+                                        .disabled(locked)
+                                        .when(!locked, |b| b.cursor_pointer())
+                                        .label(save_label)
+                                        .on_click(move |_, _, cx| {
+                                            let (
+                                                is_locked,
+                                                yaml_raw,
+                                                name_raw,
+                                                tags_raw,
+                                                is_manual,
+                                                manual_node_id,
+                                                initial_name,
+                                            ) = {
+                                                let state = submit_state.read(cx);
+                                                (
+                                                    state.loading
+                                                        || state.saving
+                                                        || state.load_error.is_some(),
+                                                    state.editor.read(cx).value().to_string(),
+                                                    state.name_input.read(cx).value().to_string(),
+                                                    state.tags_input.read(cx).value().to_string(),
+                                                    state.is_manual,
+                                                    state.manual_node_id.clone(),
+                                                    state.initial_name.clone(),
+                                                )
+                                            };
+                                            if is_locked {
+                                                return;
+                                            }
+                                            if yaml_raw.trim().is_empty() {
+                                                submit_state.update(cx, |state, cx| {
+                                                    state.save_error = Some(
+                                                        tr(
+                                                            lang,
+                                                            "profiles.nodepool.edit.error_empty_yaml",
+                                                        )
+                                                        .to_owned(),
+                                                    );
+                                                    cx.notify();
+                                                });
+                                                return;
+                                            }
+                                            let display_name = resolve_edited_display_name(
+                                                &name_raw,
+                                                &initial_name,
+                                                &yaml_raw,
+                                            );
+                                            let tags = super::nodepool::parse_tags_csv(&tags_raw);
+                                            let target_node_id =
+                                                if is_manual { manual_node_id } else { None };
+                                            submit_view.update(cx, |this, cx| {
+                                                let expected_revision = is_manual
+                                                    .then_some(this.state.nodes_revision);
+                                                let request_id = this.dispatch_sheet_request(
+                                                    UiAction::UpsertManualNode {
+                                                        node_id: target_node_id,
+                                                        display_name,
+                                                        tags: Some(tags),
+                                                        uri: None,
+                                                        yaml: Some(yaml_raw),
+                                                        proxy: None,
+                                                        expected_revision,
+                                                        include_hidden: this
+                                                            .state
+                                                            .nodes_include_hidden,
+                                                    },
+                                                    cx,
+                                                );
+                                                submit_state.update(cx, |state, cx| {
+                                                    state.save_request_id = request_id;
+                                                    state.saving = request_id.is_some();
+                                                    state.save_error = if request_id.is_some() {
+                                                        None
+                                                    } else {
+                                                        this.state
+                                                            .last_error
+                                                            .as_ref()
+                                                            .map(|e| e.message.clone())
+                                                    };
+                                                    cx.notify();
+                                                });
+                                            });
+                                        }),
+                                ),
+                        ),
                 )
         });
     }
@@ -309,6 +644,94 @@ impl MainView {
         }
     }
 
+    fn open_pending_rules(
+        &mut self,
+        request: &AppCommand,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, retry) = match request {
+            AppCommand::SelectProfile { id } => {
+                (Some(id.clone()), UiAction::SelectProfile(id.clone()))
+            }
+            AppCommand::RegenerateComposedProfile { id } => (
+                Some(id.clone()),
+                UiAction::RegenerateComposedProfile { id: id.clone() },
+            ),
+            AppCommand::ComposeProfile { id, name, recipe } => (
+                None,
+                UiAction::ComposeProfile {
+                    id: id.clone(),
+                    name: name.clone(),
+                    recipe: (**recipe).clone(),
+                },
+            ),
+            _ => return,
+        };
+        let lang = self.lang();
+        let view = cx.entity();
+        let message = message.to_owned();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let retry_view = view.clone();
+            let retry_action = retry.clone();
+            let continue_view = view.clone();
+            let continue_action = UiAction::ApplyWithPendingRules(Box::new(retry.clone()));
+            dialog
+                .title(tr(lang, "profiles.rules_unavailable"))
+                .width(rems(34.).to_pixels(window.rem_size()))
+                .child(div().text_sm().child(message.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .child(tr(lang, "profiles.rules_pending_note")),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .justify_end()
+                        .child(
+                            Button::new("pending-edit")
+                                .label(tr(lang, "profiles.rules_change_proxy"))
+                                .on_click({
+                                    let view = view.clone();
+                                    let profile_id = id.clone();
+                                    move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        if let Some(id) = profile_id.clone() {
+                                            view.update(cx, |view, cx| {
+                                                view.dispatch(UiAction::EditComposition(id), cx)
+                                            });
+                                        }
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("pending-continue")
+                                .label(tr(lang, "profiles.rules_continue"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    continue_view.update(cx, |view, cx| {
+                                        view.retry_composition(continue_action.clone(), true, cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("pending-retry")
+                                .label(tr(lang, "profiles.rules_retry"))
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    retry_view.update(cx, |view, cx| {
+                                        view.retry_composition(retry_action.clone(), false, cx)
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// 只消费当前编辑器请求的结果；无关响应和上次缓存都不能结束加载。
     pub(crate) fn profile_sheet_response(
         &mut self,
@@ -316,24 +739,101 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let UiResponse::Profile {
+            request,
+            result: Err(error),
+        } = &envelope.response
+            && error.code == ErrorCode::RuleSetsUnavailable
+        {
+            self.open_pending_rules(request, &error.message, window, cx);
+        }
         self.finish_node_dialog(envelope, window, cx);
         if let UiResponse::Profile {
             request: AppCommand::GetNodeYaml { .. },
             result,
         } = &envelope.response
         {
-            if let Some((request_id, editor)) = &self.profiles_page.node_yaml_request
-                && Some(*request_id) == envelope.request_id
+            if let Some(dialog_state) = self
+                .profiles_page
+                .node_yaml_dialog
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                && dialog_state.read(cx).load_request_id == envelope.request_id
+                && envelope.request_id.is_some()
             {
-                let text = match result {
-                    Ok(result) => match &result.output {
-                        AppCommandOutput::NodeYaml(yaml) => yaml.clone(),
-                        _ => return,
-                    },
-                    Err(error) => error.message.clone(),
-                };
-                let _ = editor.update(cx, |state, cx| state.set_value(text, window, cx));
-                self.profiles_page.node_yaml_request = None;
+                let editor = dialog_state.read(cx).editor.clone();
+                match result {
+                    Ok(res) => {
+                        let AppCommandOutput::NodeYaml(yaml) = &res.output else {
+                            return;
+                        };
+                        editor.update(cx, |state, cx| state.set_value(yaml.clone(), window, cx));
+                        dialog_state.update(cx, |state, cx| {
+                            state.load_request_id = None;
+                            state.loading = false;
+                            state.load_error = None;
+                            cx.notify();
+                        });
+                    }
+                    Err(error) => {
+                        editor.update(cx, |state, cx| {
+                            state.set_value(error.message.clone(), window, cx)
+                        });
+                        dialog_state.update(cx, |state, cx| {
+                            state.load_request_id = None;
+                            state.loading = false;
+                            state.load_error = Some(error.message.clone());
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        if let UiResponse::Profile {
+            request: AppCommand::UpsertManualNode { .. },
+            result,
+        } = &envelope.response
+            && let Some(dialog_state) = self
+                .profiles_page
+                .node_yaml_dialog
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+            && dialog_state.read(cx).save_request_id == envelope.request_id
+            && envelope.request_id.is_some()
+        {
+            match result {
+                Ok(res) => {
+                    let is_manual = dialog_state.read(cx).is_manual;
+                    let saved_id = match &res.output {
+                        AppCommandOutput::ManualNodeUpserted(out) => {
+                            (!out.node_id.is_empty()).then(|| out.node_id.clone())
+                        }
+                        _ => None,
+                    };
+                    self.profiles_page.node_yaml_dialog = None;
+                    window.close_dialog(cx);
+                    if window.has_active_dialog(cx) {
+                        window.close_dialog(cx);
+                    }
+                    let lang = self.lang();
+                    let notice = if is_manual {
+                        tr(lang, "profiles.nodepool.edit.saved").to_owned()
+                    } else if let Some(id) = saved_id.as_deref() {
+                        i18n::fmt(lang, "profiles.nodepool.edit.saved_copy", &[("id", id)])
+                    } else {
+                        tr(lang, "profiles.nodepool.edit.saved_copy_generic").to_owned()
+                    };
+                    window.push_notification(Notification::success(notice), cx);
+                }
+                Err(error) => {
+                    dialog_state.update(cx, |state, cx| {
+                        state.save_request_id = None;
+                        state.saving = false;
+                        state.save_error = Some(error.message.clone());
+                        cx.notify();
+                    });
+                }
             }
             return;
         }
@@ -342,6 +842,41 @@ impl MainView {
             result: Ok(res),
         } = &envelope.response
         {
+            match &res.output {
+                AppCommandOutput::Composition { id, name, recipe } => {
+                    super::composer::open(
+                        self,
+                        Some((id.clone(), name.clone(), (**recipe).clone())),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                AppCommandOutput::CompositionPreview { yaml, warnings } => {
+                    let editor = cx.new(|cx| {
+                        EditorState::new(window, cx)
+                            .language("yaml")
+                            .default_value(yaml.clone())
+                    });
+                    let detail = warnings.join("\n");
+                    let lang = self.lang();
+                    window.open_dialog(cx, move |dialog, window, _| {
+                        dialog
+                            .title(tr(lang, "profiles.action.preview_composition"))
+                            .width(rems(40.).to_pixels(window.rem_size()))
+                            .when(!detail.is_empty(), |d| {
+                                d.child(div().text_sm().child(detail.clone()))
+                            })
+                            .child(
+                                div()
+                                    .h(px(360.))
+                                    .child(Editor::new(&editor).readonly(true).h_full()),
+                            )
+                    });
+                    return;
+                }
+                _ => {}
+            }
             if let AppCommandOutput::CompositionReview {
                 node_count,
                 warnings,
@@ -351,7 +886,8 @@ impl MainView {
                     AppCommand::RegenerateComposedProfile { id } => {
                         UiAction::RegenerateComposedProfile { id: id.clone() }
                     }
-                    AppCommand::ComposeProfile { name, recipe, .. } => UiAction::ComposeProfile {
+                    AppCommand::ComposeProfile { id, name, recipe } => UiAction::ComposeProfile {
+                        id: id.clone(),
                         name: name.clone(),
                         recipe: (**recipe).clone(),
                     },
@@ -380,7 +916,7 @@ impl MainView {
                         )
                         .on_ok(move |_, _, cx| {
                             view.update(cx, |this, cx| {
-                                this.confirm_composition(action.clone(), cx)
+                                this.retry_composition(action.clone(), true, cx)
                             });
                             true
                         })
@@ -1452,6 +1988,16 @@ pub(super) fn render_inline_yaml(
     let discard_id = id.clone();
     let copy_editor = editor.clone();
 
+    let overwrite_hint = view
+        .state
+        .profiles
+        .iter()
+        .find(|profile| &profile.id == id)
+        .and_then(|profile| match profile.source {
+            crate::domain::ProfileSource::Composed => Some("profiles.yaml.regenerate_hint"),
+            crate::domain::ProfileSource::Remote { .. } => Some("profiles.yaml.refresh_hint"),
+            crate::domain::ProfileSource::Local => None,
+        });
     v_flex()
         .debug_selector(|| "profiles-inline-yaml".into())
         .flex_1()
@@ -1535,6 +2081,16 @@ pub(super) fn render_inline_yaml(
                         ),
                 ),
         )
+        .when_some(overwrite_hint, |el, key| {
+            el.child(
+                div()
+                    .px(px(appearance::metrics::PAGE_INSET))
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, key)),
+            )
+        })
         .child(
             div()
                 .flex_1()

@@ -671,10 +671,7 @@ fn render_topbar(
                     if this.rule_layout.active_tab != tab {
                         this.rule_layout.active_tab = tab;
                         this.rule_scroll.set_offset(point(px(0.), px(0.)));
-                        if tab == RulesTab::RuleSets
-                            && this.state.rule_sets.is_empty()
-                            && this.state.connection_notice.is_none()
-                        {
+                        if tab == RulesTab::RuleSets && this.state.connection_notice.is_none() {
                             this.dispatch(UiAction::ListRuleSets, cx);
                         }
                         cx.notify();
@@ -697,7 +694,12 @@ fn render_topbar(
             .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .ghost()
-            .on_click(cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshRules, cx))),
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.rule_layout.active_tab == RulesTab::RuleSets {
+                    this.dispatch(UiAction::ListRuleSets, cx);
+                }
+                this.dispatch(UiAction::RefreshRules, cx);
+            })),
         view.kubai_icons.clone(),
         crate::kubai_icons::KubaiIconSlot::Toolbar(
             crate::kubai_icons::ToolbarIconSlot::RulesRefresh,

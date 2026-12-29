@@ -1,14 +1,11 @@
 //! Full-width dense Node Pool table, Import Node dialog, Composed Profile dialog, and Node Detail dialog.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::appearance::{self, metrics};
-use crate::domain::{
-    ComposedDynamicSource, ComposedFixedNode, ComposedRecipe, ComposedRuleSuite, IpProviderKind,
-    IpProviderSettings,
-};
+use crate::domain::{IpProviderKind, IpProviderSettings};
 use crate::format;
 use crate::i18n::{self, Lang, tr};
 use crate::mcp::backend::{McpIpFamilyObservation, McpNodePoolEntry, McpNodeReference};
@@ -41,8 +38,6 @@ const BATCH_DELAY_MAX_TARGETS: usize = 24;
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TEST_TIMEOUT_MS: u32 = 5_000;
 const PROBE_DEFAULT_TIMEOUT_SECS: u64 = 15;
-const COMPOSE_PROTOCOL_CHOICES: [&str; 6] =
-    ["vless", "ss", "socks5", "trojan", "vmess", "hysteria2"];
 
 #[derive(Clone, Copy)]
 struct TableLayout {
@@ -110,51 +105,12 @@ impl NodeSourceFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ComposedRulePreset {
-    AiDev,
-    #[default]
-    CnDirectGlobal,
-    MinimalDirect,
-}
-
-impl ComposedRulePreset {
-    const ALL: [Self; 3] = [Self::AiDev, Self::CnDirectGlobal, Self::MinimalDirect];
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::AiDev => "ai_dev_proxy",
-            Self::CnDirectGlobal => "cn_direct_global_proxy",
-            Self::MinimalDirect => "minimal_direct_proxy",
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::AiDev => "nodepool-compose-preset-ai",
-            Self::CnDirectGlobal => "nodepool-compose-preset-cn",
-            Self::MinimalDirect => "nodepool-compose-preset-minimal",
-        }
-    }
-
-    fn label_key(self) -> &'static str {
-        match self {
-            Self::AiDev => "profiles.nodepool.compose.preset_ai_dev",
-            Self::CnDirectGlobal => "profiles.nodepool.compose.preset_cn_direct",
-            Self::MinimalDirect => "profiles.nodepool.compose.preset_minimal",
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct NodePoolState {
     pub source_filter: NodeSourceFilter,
     /// Selected non-provider `node_ref` entries.
     pub selected_refs: HashSet<String>,
     pending_dialog: Option<(u64, WeakEntity<DialogSubmission>)>,
-    /// Protocol filters for dynamic sources (empty means all protocols).
-    pub compose_protocols: HashSet<String>,
-    pub compose_preset: ComposedRulePreset,
 }
 
 struct NodePoolInputs {
@@ -193,13 +149,13 @@ impl NodePoolInputs {
 }
 
 #[derive(Default)]
-struct DialogSubmission {
-    pending: bool,
-    error: Option<String>,
+pub(super) struct DialogSubmission {
+    pub(super) pending: bool,
+    pub(super) error: Option<String>,
 }
 
 impl MainView {
-    fn submit_node_dialog(
+    pub(super) fn submit_node_dialog(
         &mut self,
         action: UiAction,
         state: &Entity<DialogSubmission>,
@@ -219,19 +175,37 @@ impl MainView {
         });
     }
 
-    pub(super) fn confirm_composition(&mut self, action: UiAction, cx: &mut Context<Self>) {
-        if matches!(action, UiAction::RegenerateComposedProfile { .. }) {
-            self.dispatch_confirmed(action, cx);
+    pub(super) fn retry_composition(
+        &mut self,
+        action: UiAction,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let inner = match &action {
+            UiAction::ApplyWithPendingRules(inner) => inner.as_ref(),
+            action => action,
+        };
+        if !matches!(inner, UiAction::ComposeProfile { .. }) {
+            if confirmed {
+                self.dispatch_confirmed(action, cx);
+            } else {
+                self.dispatch(action, cx);
+            }
             return;
         }
         let Some((_, owner)) = self.profiles_page.node_pool.pending_dialog.take() else {
             return;
         };
         if let Some(submit) = owner.upgrade()
-            && let Some(id) = self.dispatch_confirmed_request(action, cx)
+            && let Some(id) = if confirmed {
+                self.dispatch_confirmed_request(action, cx)
+            } else {
+                self.dispatch_sheet_request(action, cx)
+            }
         {
             submit.update(cx, |state, cx| {
                 state.pending = true;
+                state.error = None;
                 cx.notify();
             });
             self.profiles_page.node_pool.pending_dialog = Some((id, owner));
@@ -259,7 +233,10 @@ impl MainView {
                 });
                 return;
             }
-            *pending = None;
+            if !matches!(result, Err(error) if error.code == crate::domain::ErrorCode::RuleSetsUnavailable)
+            {
+                *pending = None;
+            }
             match result {
                 Ok(_) => window.close_dialog(cx),
                 Err(error) => submit.update(cx, |state, cx| {
@@ -276,20 +253,6 @@ struct ImportNodeDialogState {
     content: Entity<TextareaState>,
     name: Entity<InputState>,
     tags: Entity<InputState>,
-    submission: Entity<DialogSubmission>,
-}
-
-struct ComposeProfileDialogState {
-    name: Entity<InputState>,
-    include_regex: Entity<InputState>,
-    exclude_regex: Entity<InputState>,
-    fixed_node_ids: Vec<String>,
-    selected_names: BTreeMap<String, Vec<String>>,
-    source_profile_ids: HashSet<String>,
-    protocols: HashSet<String>,
-    preset: ComposedRulePreset,
-    manual_nodes: Vec<(String, String)>,
-    source_profiles: Vec<(String, String, bool)>,
     submission: Entity<DialogSubmission>,
 }
 
@@ -486,695 +449,12 @@ pub(crate) fn open_import_node_dialog(
     });
 }
 
-fn submit_compose_dialog(
-    state_entity: &Entity<ComposeProfileDialogState>,
-    view_entity: &Entity<MainView>,
-    lang: Lang,
-    cx: &mut App,
-) -> bool {
-    let (name, include_raw, exclude_raw, fixed_node_ids, source_profile_ids, protocols_set, preset) = {
-        let state = state_entity.read(cx);
-        (
-            state.name.read(cx).value().trim().to_owned(),
-            state.include_regex.read(cx).value().trim().to_owned(),
-            state.exclude_regex.read(cx).value().trim().to_owned(),
-            state.fixed_node_ids.clone(),
-            state.source_profile_ids.clone(),
-            state.protocols.clone(),
-            state.preset,
-        )
-    };
-
-    if name.is_empty() {
-        state_entity
-            .read(cx)
-            .submission
-            .clone()
-            .update(cx, |state, cx| {
-                state.error =
-                    Some(tr(lang, "profiles.nodepool.compose.error_empty_name").to_owned());
-                cx.notify();
-            });
-        return false;
-    }
-
-    let fixed_nodes: Vec<ComposedFixedNode> = fixed_node_ids
-        .iter()
-        .map(|node_id| ComposedFixedNode {
-            node_id: node_id.clone(),
-            alias: None,
-        })
-        .collect();
-
-    let include_regex = (!include_raw.is_empty()).then_some(include_raw);
-    let exclude_regex = (!exclude_raw.is_empty()).then_some(exclude_raw);
-    let mut protocols: Vec<String> = protocols_set.iter().cloned().collect();
-    protocols.sort();
-
-    let mut source_ids: Vec<String> = source_profile_ids.iter().cloned().collect();
-    source_ids.sort();
-
-    let mut dynamic_sources: Vec<ComposedDynamicSource> = source_ids
-        .into_iter()
-        .map(|profile_id| ComposedDynamicSource {
-            profile_id,
-            selected_names: None,
-            include_regex: include_regex.clone(),
-            exclude_regex: exclude_regex.clone(),
-            protocols: protocols.clone(),
-        })
-        .collect();
-
-    for (profile_id, names) in &state_entity.read(cx).selected_names {
-        if !source_profile_ids.contains(profile_id) {
-            dynamic_sources.push(ComposedDynamicSource {
-                profile_id: profile_id.clone(),
-                selected_names: Some(names.clone()),
-                ..Default::default()
-            });
-        }
-    }
-
-    if fixed_nodes.is_empty() && dynamic_sources.is_empty() {
-        state_entity
-            .read(cx)
-            .submission
-            .clone()
-            .update(cx, |state, cx| {
-                state.error =
-                    Some(tr(lang, "profiles.nodepool.compose.error_no_sources").to_owned());
-                cx.notify();
-            });
-        return false;
-    }
-
-    let recipe = ComposedRecipe {
-        fixed_nodes,
-        dynamic_sources,
-        groups: Vec::new(),
-        rule_suite: ComposedRuleSuite {
-            preset: preset.as_str().to_owned(),
-            custom_rules: Vec::new(),
-        },
-    };
-
-    view_entity.update(cx, |this, cx| {
-        this.profiles_page.node_pool.compose_protocols = protocols_set;
-        this.profiles_page.node_pool.compose_preset = preset;
-        let submission = state_entity.read(cx).submission.clone();
-        this.submit_node_dialog(UiAction::ComposeProfile { name, recipe }, &submission, cx);
-    });
-    false
-}
-
 pub(crate) fn open_compose_profile_dialog(
     view: &mut MainView,
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) {
-    let lang = view.lang();
-    let selected_refs = view.profiles_page.node_pool.selected_refs.clone();
-    let mut fixed_ids = Vec::new();
-    let mut selected_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    for node in &view.state.nodes {
-        if !selected_refs.contains(&node.node_ref) {
-            continue;
-        }
-        if node.origin == "manual"
-            && let Some(id) = &node.node_id
-            && !fixed_ids.contains(id)
-        {
-            fixed_ids.push(id.clone());
-        } else if node.origin == "subscription"
-            && let Some(profile_id) = &node.profile_id
-        {
-            selected_names
-                .entry(profile_id.clone())
-                .or_default()
-                .push(node.name.clone());
-        }
-    }
-
-    let manual_nodes: Vec<(String, String)> = view
-        .state
-        .nodes
-        .iter()
-        .filter(|n| n.origin == "manual")
-        .filter_map(|n| n.node_id.clone().map(|id| (id, n.name.clone())))
-        .collect();
-
-    let source_profiles: Vec<(String, String, bool)> = view
-        .state
-        .profiles
-        .iter()
-        .filter(|p| !p.is_composed())
-        .map(|p| {
-            let remote = matches!(p.source, crate::domain::ProfileSource::Remote { .. });
-            (p.id.as_str().to_owned(), p.name.clone(), remote)
-        })
-        .collect();
-
-    let initial_protocols = view.profiles_page.node_pool.compose_protocols.clone();
-    let initial_preset = view.profiles_page.node_pool.compose_preset;
-    let view_entity = cx.entity();
-
-    let dialog_state = cx.new(|cx| ComposeProfileDialogState {
-        name: cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(tr(lang, "profiles.nodepool.compose.name_placeholder"))
-        }),
-        include_regex: cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(tr(lang, "profiles.nodepool.compose.include_placeholder"))
-        }),
-        exclude_regex: cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(tr(lang, "profiles.nodepool.compose.exclude_placeholder"))
-        }),
-        fixed_node_ids: fixed_ids,
-        source_profile_ids: HashSet::new(),
-        selected_names,
-        protocols: initial_protocols,
-        preset: initial_preset,
-        manual_nodes,
-        source_profiles,
-        submission: cx.new(|_| DialogSubmission::default()),
-    });
-    let submission = dialog_state.read(cx).submission.clone();
-    let observation = Rc::new((
-        cx.observe(&dialog_state, |_, _, cx| cx.notify()),
-        cx.observe(&submission, |_, _, cx| cx.notify()),
-    ));
-    let initial_focus = Cell::new(true);
-
-    window.open_dialog(cx, move |dialog, window, cx| {
-        let _observation = &observation;
-        let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
-        let (
-            name_input,
-            include_input,
-            exclude_input,
-            fixed_node_ids,
-            source_profile_ids,
-            protocols,
-            active_preset,
-            manual_nodes,
-            source_profiles,
-            error,
-        ) = {
-            let state = dialog_state.read(cx);
-            (
-                state.name.clone(),
-                state.include_regex.clone(),
-                state.exclude_regex.clone(),
-                state.fixed_node_ids.clone(),
-                state.source_profile_ids.clone(),
-                state.protocols.clone(),
-                state.preset,
-                state.manual_nodes.clone(),
-                state.source_profiles.clone(),
-                state.submission.read(cx).error.clone(),
-            )
-        };
-        if initial_focus.replace(false) {
-            name_input.focus_handle(cx).focus(window, cx);
-        }
-
-        let exact_sources = dialog_state
-            .read(cx)
-            .selected_names
-            .iter()
-            .filter(|(id, _)| !source_profile_ids.contains(*id))
-            .map(|(id, names)| {
-                let label = source_profiles
-                    .iter()
-                    .find(|(pid, _, _)| pid == id)
-                    .map(|(_, name, _)| name)
-                    .unwrap_or(id);
-                format!("{label}  /  {}", names.join(", "))
-            })
-            .collect::<Vec<_>>();
-        let fixed_label = i18n::fmt(
-            lang,
-            "profiles.nodepool.compose.fixed_nodes",
-            &[("count", &fixed_node_ids.len().to_string())],
-        );
-
-        let state_ok = dialog_state.clone();
-        let view_ok = view_entity.clone();
-        let state_submit = dialog_state.clone();
-        let view_submit = view_entity.clone();
-
-        dialog
-            .title(tr(lang, "profiles.nodepool.compose.title"))
-            .width(rems(38.).to_pixels(window.rem_size()))
-            .child(
-                v_flex()
-                    .debug_selector(|| "nodepool-compose-dialog".into())
-                    .w_full()
-                    .gap_3()
-                    .child(
-                        v_form()
-                            .columns(1)
-                            .child(
-                                field()
-                                    .label(tr(lang, "profiles.nodepool.compose.name_label"))
-                                    .required(true)
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "nodepool-compose-name".into())
-                                            .child(Input::new(&name_input).small()),
-                                    ),
-                            )
-                            .child(
-                                field()
-                                    .label(tr(lang, "profiles.nodepool.compose.rule_suite"))
-                                    .child(h_flex().gap_1p5().flex_wrap().children(
-                                        ComposedRulePreset::ALL.map(|preset| {
-                                            let selected = active_preset == preset;
-                                            let id = preset.id();
-                                            let state_preset = dialog_state.clone();
-                                            Button::new(id)
-                                                .debug_selector(move || id.into())
-                                                .xsmall()
-                                                .h(control_height)
-                                                .px(px(9.))
-                                                .text_size(px(11.5))
-                                                .outline()
-                                                .cursor_pointer()
-                                                .label(tr(lang, preset.label_key()))
-                                                .when(selected, |b| {
-                                                    b.bg(cx.theme().accent)
-                                                        .border_color(cx.theme().list_active_border)
-                                                        .text_color(cx.theme().accent_foreground)
-                                                        .font_medium()
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    state_preset.update(cx, |state, cx| {
-                                                        state.preset = preset;
-                                                        cx.notify();
-                                                    });
-                                                })
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .font_features(appearance::tabular_nums())
-                                            .text_color(cx.theme().foreground)
-                                            .child(fixed_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "profiles.nodepool.compose.add_nodes_hint",
-                                            )),
-                                    ),
-                            )
-                            .child(if manual_nodes.is_empty() {
-                                div()
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(appearance::well_background(cx))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "profiles.nodepool.compose.empty_manual"))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .w_full()
-                                    .rounded(px(8.))
-                                    .bg(appearance::well_background(cx))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .id("nodepool-compose-fixed-well")
-                                            .w_full()
-                                            .max_h(px(120.))
-                                            .p_2()
-                                            .overflow_y_scrollbar()
-                                            .child(
-                                                h_flex().w_full().gap_1p5().flex_wrap().children(
-                                                    manual_nodes.into_iter().map(
-                                                        |(node_id, node_name)| {
-                                                            let selected =
-                                                                fixed_node_ids.contains(&node_id);
-                                                            let toggle_id = node_id.clone();
-                                                            let state_fixed = dialog_state.clone();
-                                                            let btn_id = format!(
-                                                                "nodepool-compose-fixed-{node_id}"
-                                                            );
-                                                            Button::new(SharedString::from(btn_id))
-                                                                .xsmall()
-                                                                .h(px(24.))
-                                                                .px(px(8.))
-                                                                .outline()
-                                                                .cursor_pointer()
-                                                                .label(node_name)
-                                                                .when(selected, |b| {
-                                                                    b.bg(cx.theme().accent)
-                                                                        .border_color(
-                                                                            cx.theme()
-                                                                                .list_active_border,
-                                                                        )
-                                                                        .text_color(
-                                                                            cx.theme()
-                                                                                .accent_foreground,
-                                                                        )
-                                                                        .font_medium()
-                                                                })
-                                                                .on_click(move |_, _, cx| {
-                                                                    state_fixed.update(
-                                                                        cx,
-                                                                        |state, cx| {
-                                                                            if let Some(pos) = state
-                                                                                .fixed_node_ids
-                                                                                .iter()
-                                                                                .position(|id| {
-                                                                                    id == &toggle_id
-                                                                                })
-                                                                            {
-                                                                                state
-                                                                                    .fixed_node_ids
-                                                                                    .remove(pos);
-                                                                            } else {
-                                                                                state
-                                                                                    .fixed_node_ids
-                                                                                    .push(
-                                                                                        toggle_id
-                                                                                            .clone(
-                                                                                            ),
-                                                                                    );
-                                                                            }
-                                                                            state
-                                                                                .submission
-                                                                                .update(
-                                                                                    cx,
-                                                                                    |state, _| {
-                                                                                        state
-                                                                                            .error =
-                                                                                            None
-                                                                                    },
-                                                                                );
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
-                                                                })
-                                                        },
-                                                    ),
-                                                ),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            }),
-                    )
-                    .when(!exact_sources.is_empty(), |body| {
-                        body.child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .child(tr(lang, "profiles.compose.selection")),
-                                )
-                                .children(exact_sources.into_iter().map(|line| {
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(line)
-                                })),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().foreground)
-                                    .child(tr(lang, "profiles.nodepool.compose.dynamic_sources")),
-                            )
-                            .child(if source_profiles.is_empty() {
-                                div()
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(appearance::well_background(cx))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "profiles.nodepool.compose.empty_profiles"))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .w_full()
-                                    .rounded(px(8.))
-                                    .bg(appearance::well_background(cx))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .id("nodepool-compose-sources-well")
-                                            .w_full()
-                                            .max_h(px(120.))
-                                            .p_2()
-                                            .overflow_y_scrollbar()
-                                            .child(
-                                                h_flex().w_full().gap_1p5().flex_wrap().children(
-                                                    source_profiles.into_iter().map(
-                                                        |(pid, pname, remote)| {
-                                                            let selected =
-                                                                source_profile_ids.contains(&pid);
-                                                            let toggle_pid = pid.clone();
-                                                            let state_src = dialog_state.clone();
-                                                            let kind_tag = tr(
-                                                                lang,
-                                                                if remote {
-                                                                    "profiles.source.remote"
-                                                                } else {
-                                                                    "profiles.source.local"
-                                                                },
-                                                            );
-                                                            Button::new(SharedString::from(
-                                                                format!(
-                                                                    "nodepool-compose-src-{pid}"
-                                                                ),
-                                                            ))
-                                                            .xsmall()
-                                                            .h(px(24.))
-                                                            .px(px(8.))
-                                                            .outline()
-                                                            .cursor_pointer()
-                                                            .label(format!("{pname} · {kind_tag}"))
-                                                            .when(selected, |b| {
-                                                                b.bg(cx.theme().accent)
-                                                                    .border_color(
-                                                                        cx.theme()
-                                                                            .list_active_border,
-                                                                    )
-                                                                    .text_color(
-                                                                        cx.theme()
-                                                                            .accent_foreground,
-                                                                    )
-                                                                    .font_medium()
-                                                            })
-                                                            .on_click(move |_, _, cx| {
-                                                                state_src.update(
-                                                                    cx,
-                                                                    |state, cx| {
-                                                                        if !state
-                                                                            .source_profile_ids
-                                                                            .remove(&toggle_pid)
-                                                                        {
-                                                                            state
-                                                                                .source_profile_ids
-                                                                                .insert(
-                                                                                    toggle_pid
-                                                                                        .clone(),
-                                                                                );
-                                                                        }
-                                                                        state.submission.update(
-                                                                            cx,
-                                                                            |state, _| {
-                                                                                state.error = None
-                                                                            },
-                                                                        );
-                                                                        cx.notify();
-                                                                    },
-                                                                );
-                                                            })
-                                                        },
-                                                    ),
-                                                ),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            })
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "nodepool-compose-include".into())
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(gpui_kit::Styled::h(
-                                                Input::new(&include_input).small(),
-                                                control_height,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "nodepool-compose-exclude".into())
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(gpui_kit::Styled::h(
-                                                Input::new(&exclude_input).small(),
-                                                control_height,
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tr(lang, "profiles.nodepool.compose.protocols")),
-                                    )
-                                    .children(COMPOSE_PROTOCOL_CHOICES.map(|proto| {
-                                        let selected = protocols.contains(proto);
-                                        let state_proto = dialog_state.clone();
-                                        Button::new(SharedString::from(format!(
-                                            "nodepool-compose-proto-{proto}"
-                                        )))
-                                        .xsmall()
-                                        .h(px(22.))
-                                        .px(px(6.))
-                                        .outline()
-                                        .cursor_pointer()
-                                        .label(proto.to_ascii_uppercase())
-                                        .when(selected, |b| {
-                                            b.bg(cx.theme().accent)
-                                                .border_color(cx.theme().list_active_border)
-                                                .text_color(cx.theme().accent_foreground)
-                                                .font_medium()
-                                        })
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                state_proto.update(cx, |state, cx| {
-                                                    if !state.protocols.remove(proto) {
-                                                        state.protocols.insert(proto.to_owned());
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            },
-                                        )
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(3.))
-                            .pl(px(8.))
-                            .border_l_2()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().foreground)
-                                    .child(tr(lang, "profiles.nodepool.compose.dns_note")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "profiles.nodepool.compose.quote")),
-                            ),
-                    ),
-            )
-            .on_ok(move |_, _, cx| submit_compose_dialog(&state_ok, &view_ok, lang, cx))
-            .footer(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .when_some(error, |footer, message| {
-                        footer.child(
-                            div()
-                                .debug_selector(|| "nodepool-dialog-error".into())
-                                .child(Alert::error("nodepool-compose-error", message)),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("nodepool-compose-cancel")
-                                    .debug_selector(|| "nodepool-compose-cancel".into())
-                                    .outline()
-                                    .cursor_pointer()
-                                    .label(tr(lang, "common.cancel"))
-                                    .on_click(|_, window, cx| {
-                                        window.close_dialog(cx);
-                                    }),
-                            )
-                            .child(
-                                Button::new("nodepool-compose-submit")
-                                    .debug_selector(|| "nodepool-compose-submit".into())
-                                    .loading(submission.read(cx).pending)
-                                    .disabled(submission.read(cx).pending)
-                                    .primary()
-                                    .cursor_pointer()
-                                    .label(tr(lang, "profiles.nodepool.compose.submit"))
-                                    .on_click(move |_, _, cx| {
-                                        submit_compose_dialog(
-                                            &state_submit,
-                                            &view_submit,
-                                            lang,
-                                            cx,
-                                        );
-                                    }),
-                            ),
-                    ),
-            )
-    });
+    super::composer::open(view, None, window, cx);
 }
 
 pub(crate) fn open_node_detail_dialog(
@@ -1195,6 +475,12 @@ pub(crate) fn open_node_detail_dialog(
             .get(&delay_ref)
             .copied()
             .or(node.delay_ms)
+            .or_else(|| {
+                node.metrics
+                    .as_ref()
+                    .filter(|m| !m.revision_stale)
+                    .and_then(|m| m.delay_ms)
+            })
     };
     let redacted_yaml = (!readonly)
         .then(|| format_node_redacted_yaml(&node))
@@ -1242,8 +528,7 @@ pub(crate) fn open_node_detail_dialog(
             .clone()
             .unwrap_or_else(|| node.node_ref.clone());
         let copy_ref_value = node.node_ref.clone();
-        let secrets_ref = node.node_ref.clone();
-        let secrets_name = node.name.clone();
+        let edit_node = node.clone();
         let view_secrets = view_entity.clone();
         let yaml_for_copy = redacted_yaml.clone();
 
@@ -1397,7 +682,7 @@ pub(crate) fn open_node_detail_dialog(
             }
         }
 
-        let telemetry_section = if readonly {
+        let metrics_section = if readonly {
             div()
                 .w_full()
                 .px_3()
@@ -1410,10 +695,10 @@ pub(crate) fn open_node_detail_dialog(
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(
                     lang,
-                    "profiles.nodepool.detail.telemetry_provider_readonly",
+                    "profiles.nodepool.detail.metrics_provider_readonly",
                 ))
                 .into_any_element()
-        } else if let Some(tel) = &node.telemetry {
+        } else if let Some(metrics) = &node.metrics {
             let mut box_el = v_flex()
                 .w_full()
                 .px_3()
@@ -1423,14 +708,70 @@ pub(crate) fn open_node_detail_dialog(
                 .border_1()
                 .border_color(border)
                 .gap_1p5();
-            if let Some(v4) = &tel.ipv4 {
+            if let Some(v4) = &metrics.ipv4 {
                 box_el = box_el.child(render_detail_observation("IPv4", v4, lang, &mono, cx));
             }
-            if let Some(v6) = &tel.ipv6 {
+            if let Some(v6) = &metrics.ipv6 {
                 box_el = box_el.child(render_detail_observation("IPv6", v6, lang, &mono, cx));
             }
-            let probed_str = format::updated_at(lang, tel.probed_at);
-            if !probed_str.is_empty() || tel.revision_stale {
+            if let Some(delay_ms) = metrics.delay_ms.filter(|&ms| ms > 0) {
+                box_el = box_el.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Delay"),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .font_features(appearance::tabular_nums())
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(appearance::delay_color(delay_ms, cx))
+                                .child(format!("{delay_ms} ms")),
+                        ),
+                );
+            }
+            if !metrics.dialers.is_empty() {
+                let chain_label: String = metrics
+                    .dialers
+                    .iter()
+                    .map(|id| {
+                        id.chars()
+                            .take(crate::config::nodes::NODE_ID_LEN)
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                box_el = box_el.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Dialers"),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(11.))
+                                .text_color(cx.theme().foreground)
+                                .child(chain_label),
+                        ),
+                );
+            }
+            let probed_str = format::updated_at(lang, metrics.probed_at);
+            if !probed_str.is_empty() || metrics.revision_stale {
                 box_el = box_el.child(
                     h_flex()
                         .w_full()
@@ -1444,9 +785,9 @@ pub(crate) fn open_node_detail_dialog(
                                 .text_color(cx.theme().muted_foreground)
                                 .child(probed_str),
                         )
-                        .when(tel.revision_stale, |row| {
+                        .when(metrics.revision_stale, |row| {
                             row.child(semantic_badge(
-                                tr(lang, "profiles.nodepool.telemetry_stale"),
+                                tr(lang, "profiles.nodepool.metrics_stale"),
                                 cx.theme().warning,
                                 cx,
                             ))
@@ -1465,7 +806,7 @@ pub(crate) fn open_node_detail_dialog(
                 .border_color(border)
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "profiles.nodepool.detail.telemetry_none"))
+                .child(tr(lang, "profiles.nodepool.detail.metrics_none"))
                 .into_any_element()
         };
 
@@ -1608,8 +949,7 @@ pub(crate) fn open_node_detail_dialog(
                                         .on_click(move |_, window, cx| {
                                             view_secrets.update(cx, |this, cx| {
                                                 this.request_node_yaml(
-                                                    secrets_ref.clone(),
-                                                    secrets_name.clone(),
+                                                    edit_node.clone(),
                                                     window,
                                                     cx,
                                                 );
@@ -1710,10 +1050,10 @@ pub(crate) fn open_node_detail_dialog(
                             .w_full()
                             .gap_1p5()
                             .child(detail_section_label(
-                                tr(lang, "profiles.nodepool.detail.section_telemetry"),
+                                tr(lang, "profiles.nodepool.detail.section_metrics"),
                                 cx,
                             ))
-                            .child(telemetry_section),
+                            .child(metrics_section),
                     )
                     .child(
                         v_flex()
@@ -1854,20 +1194,9 @@ fn render_detail_observation(
 }
 
 /// Encapsulated node-pool delay cache & addressing key.
-/// Static subscriptions temporarily use `sub:<profile_id>:<name>` for precise
-/// addressing; manual (`manual:<node_id>`) and provider
-/// (`provider:<profile_id>:<provider>:<name>`) use `node.node_ref`.
+/// Canonical node reference used for delay testing (`manual:<id>`,
+/// `sub:<profile_id>:<id>`, or `provider:<profile_id>:<provider>:<name>`).
 pub(crate) fn node_delay_ref(node: &McpNodePoolEntry) -> String {
-    if node.origin == "subscription"
-        && let Some(profile_id) = node
-            .profile_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && !node.name.trim().is_empty()
-    {
-        return crate::domain::format_subscription_delay_ref(profile_id, node.name.trim());
-    }
     node.node_ref.clone()
 }
 
@@ -1956,26 +1285,32 @@ pub(crate) fn matches_source_filter(origin: &str, filter: NodeSourceFilter) -> b
 }
 
 pub(crate) fn format_node_short_id(node: &McpNodePoolEntry) -> String {
-    if node.origin == "manual" {
-        if let Some(id) = node
-            .node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return id.to_owned();
+    if let Some(id) = node
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return id.chars().take(crate::config::nodes::NODE_ID_LEN).collect();
+    }
+    if let Some(id) = node.node_ref.strip_prefix("manual:") {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .chars()
+                .take(crate::config::nodes::NODE_ID_LEN)
+                .collect();
         }
-    } else if node.origin == "subscription" {
-        let raw_hash = node
-            .content_fp
-            .as_deref()
-            .and_then(|fp| fp.rsplit(':').next())
-            .or_else(|| node.node_ref.rsplit(':').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(hash) = raw_hash {
-            let short: String = hash.chars().take(8).collect();
-            return format!("#{short}");
+    }
+    if let Some(rest) = node.node_ref.strip_prefix("sub:")
+        && let Some((_, id)) = rest.split_once(':')
+    {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .chars()
+                .take(crate::config::nodes::NODE_ID_LEN)
+                .collect();
         }
     }
     node.node_ref.clone()
@@ -2089,8 +1424,11 @@ pub(crate) fn matches_search(node: &McpNodePoolEntry, query: &str) -> bool {
     {
         return true;
     }
-    if let Some(tel) = &node.telemetry {
-        for obs in [tel.ipv4.as_ref(), tel.ipv6.as_ref()].into_iter().flatten() {
+    if let Some(metrics) = &node.metrics {
+        for obs in [metrics.ipv4.as_ref(), metrics.ipv6.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if observation_matches_query(obs, &q) {
                 return true;
             }
@@ -2346,6 +1684,9 @@ pub fn render_node_pool(
         .when_some(probe_failed_banner, |root, banner| root.child(banner))
         .child(filter_toolbar)
         .when_some(selection_bar, |root, bar| root.child(bar))
+        .when(!view.state.route_comparison.is_empty(), |panel| {
+            panel.child(render_route_comparison(view, cx))
+        })
         .child(table_header)
         .child(table_body)
         .into_any_element()
@@ -2533,6 +1874,148 @@ fn render_filter_toolbar(
         .into_any_element()
 }
 
+fn open_route_comparison(view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let lang = view.lang();
+    let owner = cx.entity();
+    let choices: Vec<_> = view
+        .state
+        .nodes
+        .iter()
+        .filter(|node| {
+            view.profiles_page
+                .node_pool
+                .selected_refs
+                .contains(&node.node_ref)
+        })
+        .filter_map(|node| Some((node.node_id.clone()?, effective_node_name(node).to_owned())))
+        .collect();
+    if choices.len() > BATCH_DELAY_MAX_TARGETS {
+        window.push_notification(Notification::warning(tr(lang, "profiles.routes.limit")), cx);
+        return;
+    }
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(tr(lang, "profiles.routes.pick_exit"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "profiles.routes.hint")),
+            )
+            .child(
+                v_flex()
+                    .max_h(px(318.))
+                    .overflow_y_scrollbar()
+                    .gap_1()
+                    .children(choices.iter().enumerate().map(|(index, (id, name))| {
+                        let owner = owner.clone();
+                        let exit = id.clone();
+                        let relays: Vec<_> = choices
+                            .iter()
+                            .filter(|(other, _)| other != id)
+                            .map(|(other, _)| other.clone())
+                            .collect();
+                        Button::new(("compare-exit", index))
+                            .debug_selector(move || format!("compare-exit-{index}"))
+                            .w_full()
+                            .outline()
+                            .label(format!("{name} · {id}"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                owner.update(cx, |view, cx| {
+                                    view.state.route_comparison.clear();
+                                    view.dispatch(
+                                        UiAction::CompareNodeRoutes {
+                                            node_id: exit.clone(),
+                                            relays: relays.clone(),
+                                        },
+                                        cx,
+                                    );
+                                });
+                            })
+                    })),
+            )
+    });
+}
+
+fn render_route_comparison(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    let lang = view.lang();
+    let rows = &view.state.route_comparison;
+    let name = |id: &str| {
+        view.state
+            .nodes
+            .iter()
+            .find(|node| node.node_id.as_deref() == Some(id))
+            .map(|node| format!("{} · {id}", effective_node_name(node)))
+            .unwrap_or_else(|| id.to_owned())
+    };
+    let exit = name(&rows[0].node_id);
+    let unavailable = tr(lang, "profiles.routes.failed");
+    v_flex()
+        .w_full()
+        .px_4()
+        .py_2()
+        .gap_1()
+        .bg(cx.theme().group_box)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_sm()
+                        .child(format!("{} · {exit}", tr(lang, "profiles.routes.compare"))),
+                )
+                .child(
+                    Button::new("dismiss-comparison")
+                        .xsmall()
+                        .ghost()
+                        .label(tr(lang, "common.close"))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.state.route_comparison.clear();
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            v_flex()
+                .max_h(px(145.))
+                .overflow_y_scrollbar()
+                .gap_1()
+                .children(rows.iter().map(|row| {
+                    let relay = row
+                        .dialers
+                        .first()
+                        .map(|id| name(id))
+                        .unwrap_or_else(|| tr(lang, "profiles.routes.no_relay").to_owned());
+                    let delay = row
+                        .delay_ms
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_else(|| unavailable.to_owned());
+                    let ips = [row.ipv4.as_ref(), row.ipv6.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .map(|ip| format!("{} {}", ip.ip, ip.asn.as_deref().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    h_flex()
+                        .w_full()
+                        .text_xs()
+                        .gap_3()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().truncate().child(relay))
+                        .child(div().font_features(appearance::tabular_nums()).child(delay))
+                        .child(div().flex_1().min_w_0().child(if ips.is_empty() {
+                            unavailable.to_owned()
+                        } else {
+                            ips
+                        }))
+                })),
+        )
+        .into_any_element()
+}
+
 fn render_selection_bar(
     view: &MainView,
     selected_count: usize,
@@ -2601,6 +2084,19 @@ fn render_selection_bar(
             h_flex()
                 .items_center()
                 .gap_2()
+                .when(selected_count >= 2, |bar| {
+                    bar.child(
+                        Button::new("compare-node-routes")
+                            .small()
+                            .outline()
+                            .debug_selector(|| "compare-node-routes".into())
+                            .label(tr(lang, "profiles.routes.compare"))
+                            .disabled(probing)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                open_route_comparison(view, window, cx)
+                            })),
+                    )
+                })
                 .child(
                     Button::new("nodepool-probe-selected")
                         .debug_selector(|| "nodepool-probe-selected".into())
@@ -2615,7 +2111,6 @@ fn render_selection_bar(
                         .icon(IconName::Globe)
                         .label(tr(lang, "profiles.nodepool.probe_selected"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let mut node_ids = Vec::new();
                             let mut node_refs = Vec::new();
                             for node in &this.state.nodes {
                                 if is_provider_readonly(node)
@@ -2627,16 +2122,12 @@ fn render_selection_bar(
                                 {
                                     continue;
                                 }
-                                if let Some(id) = &node.node_id {
-                                    node_ids.push(id.clone());
-                                } else {
-                                    node_refs.push(node.node_ref.clone());
-                                }
+                                node_refs.push(node.node_ref.clone());
                             }
-                            if !node_ids.is_empty() || !node_refs.is_empty() {
+                            if !node_refs.is_empty() {
                                 this.dispatch(
                                     UiAction::ProbeNodeIp {
-                                        node_ids,
+                                        node_ids: Vec::new(),
                                         node_refs,
                                         timeout_secs: Some(PROBE_DEFAULT_TIMEOUT_SECS),
                                     },
@@ -3086,8 +2577,8 @@ fn render_exit_column(
             .into_any_element();
     }
 
-    if let Some(tel) = &node.telemetry
-        && let Some(primary) = tel.ipv4.as_ref().or(tel.ipv6.as_ref())
+    if let Some(metrics) = &node.metrics
+        && let Some(primary) = metrics.ipv4.as_ref().or(metrics.ipv6.as_ref())
     {
         let country_tag = primary
             .country_code
@@ -3098,8 +2589,8 @@ fn render_exit_column(
             .ip_type
             .as_deref()
             .map(|kind| render_ip_type_pill(kind, lang, cx));
-        let secondary_v6 = (tel.ipv4.is_some() && tel.ipv6.is_some())
-            .then(|| tel.ipv6.as_ref().map(|obs| obs.ip.clone()))
+        let secondary_v6 = (metrics.ipv4.is_some() && metrics.ipv6.is_some())
+            .then(|| metrics.ipv6.as_ref().map(|obs| obs.ip.clone()))
             .flatten();
 
         let mut meta_parts = Vec::new();
@@ -3113,7 +2604,7 @@ fn render_exit_column(
         {
             meta_parts.push(org.clone());
         }
-        let cached_at = format::updated_at(lang, tel.probed_at);
+        let cached_at = format::updated_at(lang, metrics.probed_at);
         if !cached_at.is_empty() {
             meta_parts.push(cached_at);
         }
@@ -3172,10 +2663,10 @@ fn render_exit_column(
                             .text_color(cx.theme().muted_foreground)
                             .child(meta_line),
                     )
-                    .when(tel.revision_stale, |row| {
+                    .when(metrics.revision_stale, |row| {
                         row.child(
                             semantic_badge(
-                                tr(lang, "profiles.nodepool.telemetry_stale"),
+                                tr(lang, "profiles.nodepool.metrics_stale"),
                                 cx.theme().warning,
                                 cx,
                             )
@@ -3187,7 +2678,6 @@ fn render_exit_column(
     }
 
     let probing = view.state.node_probe_pending;
-    let node_id = node.node_id.clone();
     let node_ref = node.node_ref.clone();
 
     h_flex()
@@ -3217,15 +2707,10 @@ fn render_exit_column(
                         .when(!probing, |b| b.cursor_pointer())
                         .label(tr(lang, "profiles.nodepool.probe_row"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let (node_ids, node_refs) = if let Some(id) = &node_id {
-                                (vec![id.clone()], Vec::new())
-                            } else {
-                                (Vec::new(), vec![node_ref.clone()])
-                            };
                             this.dispatch(
                                 UiAction::ProbeNodeIp {
-                                    node_ids,
-                                    node_refs,
+                                    node_ids: Vec::new(),
+                                    node_refs: vec![node_ref.clone()],
                                     timeout_secs: Some(PROBE_DEFAULT_TIMEOUT_SECS),
                                 },
                                 cx,
@@ -3339,6 +2824,12 @@ fn render_delay_column(
             .get(&delay_ref)
             .copied()
             .or(node.delay_ms)
+            .or_else(|| {
+                node.metrics
+                    .as_ref()
+                    .filter(|m| !m.revision_stale)
+                    .and_then(|m| m.delay_ms)
+            })
     };
     let is_provider = is_provider_readonly(node);
     let can_test = !pending && (!is_provider || view.state.core_status != CoreStatus::Offline);
@@ -3416,9 +2907,14 @@ fn render_actions_column(
     let lang = view.lang();
     let expected_revision = Some(view.state.nodes_revision);
     let next_hidden = !node.hidden;
-    let hide_node_id = node.node_id.clone();
+    let is_manual = node.origin == "manual" && node.node_id.is_some();
+    let hide_node_id = if is_manual {
+        node.node_id.clone()
+    } else {
+        None
+    };
     let hide_clear_ref = node.node_ref.clone();
-    let hide_node_ref = if node.node_id.is_some() {
+    let hide_node_ref = if is_manual {
         None
     } else {
         Some(node.node_ref.clone())
@@ -3437,7 +2933,6 @@ fn render_actions_column(
         IconName::EyeOff
     };
 
-    let is_manual = node.origin == "manual" && node.node_id.is_some();
     let has_references = !node.references.is_empty();
     let delete_id = node.node_id.clone();
     let delete_tip = if has_references {

@@ -517,6 +517,10 @@ pub enum UiAction {
         expected_revision: Option<u64>,
         include_hidden: bool,
     },
+    CompareNodeRoutes {
+        node_id: String,
+        relays: Vec<String>,
+    },
     ProbeNodeIp {
         node_ids: Vec<String>,
         node_refs: Vec<String>,
@@ -527,7 +531,16 @@ pub enum UiAction {
         url: String,
         timeout_ms: u32,
     },
+    ApplyWithPendingRules(Box<UiAction>),
+    ListRuleSets,
+    SaveRuleSet(Box<crate::domain::RuleSet>),
+    DeleteRuleSet(String),
+    EditComposition(ProfileId),
+    PreviewComposition {
+        recipe: crate::domain::ComposedRecipe,
+    },
     ComposeProfile {
+        id: Option<ProfileId>,
         name: String,
         recipe: crate::domain::ComposedRecipe,
     },
@@ -1004,6 +1017,12 @@ impl UiAction {
                     profile_id: None,
                 }),
             ],
+            Self::CompareNodeRoutes { node_id, relays } => {
+                vec![UiRequest::Profile(AppCommand::CompareNodeRoutes {
+                    node_id,
+                    relays,
+                })]
+            }
             Self::ProbeNodeIp {
                 node_ids,
                 node_refs,
@@ -1022,9 +1041,35 @@ impl UiAction {
                 url,
                 timeout_ms,
             })],
-            Self::ComposeProfile { name, recipe } => vec![
+            Self::ApplyWithPendingRules(action) => {
+                let mut requests = action.requests();
+                if let Some(UiRequest::Profile(request)) = requests.first_mut() {
+                    *request = AppCommand::ApplyWithPendingRules {
+                        request: Box::new(request.clone()),
+                    };
+                }
+                requests
+            }
+            Self::ListRuleSets => vec![UiRequest::Profile(AppCommand::ListRuleSets)],
+            Self::SaveRuleSet(rule) => vec![UiRequest::Profile(AppCommand::SaveRuleSet { rule })],
+            Self::DeleteRuleSet(id) => vec![UiRequest::Profile(AppCommand::DeleteRuleSet { id })],
+            Self::EditComposition(id) => vec![
+                UiRequest::Profile(AppCommand::ListNodes {
+                    source: "all".into(),
+                    include_hidden: true,
+                    profile_id: None,
+                }),
+                UiRequest::Profile(AppCommand::ListRuleSets),
+                UiRequest::Profile(AppCommand::GetComposition { id }),
+            ],
+            Self::PreviewComposition { recipe } => {
+                vec![UiRequest::Profile(AppCommand::PreviewComposition {
+                    recipe: Box::new(recipe),
+                })]
+            }
+            Self::ComposeProfile { id, name, recipe } => vec![
                 UiRequest::Profile(AppCommand::ComposeProfile {
-                    id: None,
+                    id,
                     name,
                     recipe: Box::new(recipe),
                 }),
@@ -1121,6 +1166,8 @@ pub struct UiState {
     pub rules_revision: u64,
     pub proxy_revision: u64,
     pub rules: Vec<RuleEntry>,
+    pub rule_sets: Vec<crate::domain::RuleSet>,
+    pub rule_set_references: std::collections::BTreeMap<String, Vec<String>>,
     pub providers: Vec<ProviderSummary>,
     pub profiles: Vec<Profile>,
     pub selected_profile: Option<ProfileId>,
@@ -1175,6 +1222,7 @@ pub struct UiState {
     pub nodes_hidden_filtered_count: usize,
     pub nodes_loading: bool,
     pub node_probe_pending: bool,
+    pub route_comparison: Vec<crate::config::NodeMetricsEntry>,
     pub node_probe_failed_batch_count: Option<usize>,
     /// 节点池按 `node_ref` 独立缓存的延迟结果（严禁按显示名混用，与代理页 `delays` 隔离）。
     pub node_delays: HashMap<String, u32>,
@@ -1856,6 +1904,11 @@ impl UiState {
                 self.network_test_cache_revision = self.network_test_cache_revision.wrapping_add(1);
             }
             AppCommandOutput::NodesList(out) => {
+                for node in &out.nodes {
+                    if node.metrics.as_ref().is_some_and(|m| m.revision_stale) {
+                        self.node_delays.remove(&node.node_ref);
+                    }
+                }
                 self.nodes = out.nodes;
                 self.nodes_revision = out.revision;
                 self.nodes_hidden_filtered_count = out.hidden_filtered_count;
@@ -1887,7 +1940,15 @@ impl UiState {
                 self.node_probe_failed_batch_count = None;
             }
             AppCommandOutput::NodeDelayStarted { .. } => {}
-            AppCommandOutput::CompositionReview { .. } => {}
+            AppCommandOutput::RuleSets {
+                rules, references, ..
+            } => {
+                self.rule_sets = rules;
+                self.rule_set_references = references;
+            }
+            AppCommandOutput::Composition { .. }
+            | AppCommandOutput::CompositionPreview { .. }
+            | AppCommandOutput::CompositionReview { .. } => {}
             AppCommandOutput::ComposedProfile(result) => {
                 self.nodes_revision = self.nodes_revision.max(result.revision);
             }
@@ -2142,6 +2203,24 @@ impl UiState {
             }
             RealtimeEvent::TunFailureAlert(alert) => {
                 self.tun_failure_alert = alert;
+            }
+            RealtimeEvent::NodeRoutesCompared(result) => {
+                self.node_probe_pending = false;
+                match result {
+                    Ok(rows) => {
+                        if let Some(direct) = rows.first()
+                            && let Some(exit) = self
+                                .nodes
+                                .iter()
+                                .find(|node| node.node_id.as_deref() == Some(&direct.node_id))
+                        {
+                            self.node_delays.remove(&exit.node_ref);
+                            self.node_delay_errors.remove(&exit.node_ref);
+                        }
+                        self.route_comparison = rows;
+                    }
+                    Err(error) => self.set_error(error),
+                }
             }
             RealtimeEvent::NodeProbeCompleted { revision, items } => {
                 self.nodes_revision = self.nodes_revision.max(revision);
@@ -2482,12 +2561,19 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::AuditRuntimeConfig) => "runtime_config_audit",
         UiRequest::Profile(AppCommand::GetRecentLogs { .. }) => "recent_logs",
         UiRequest::Profile(AppCommand::GetNodeYaml { .. }) => "node_yaml",
+        UiRequest::Profile(AppCommand::ListRuleSets) => "rule_sets",
+        UiRequest::Profile(AppCommand::SaveRuleSet { .. } | AppCommand::DeleteRuleSet { .. }) => {
+            "rule_set_write"
+        }
+        UiRequest::Profile(AppCommand::GetComposition { .. }) => "composition",
+        UiRequest::Profile(AppCommand::PreviewComposition { .. }) => "composition_preview",
         UiRequest::Profile(AppCommand::ListNodes { .. }) => "nodes",
         UiRequest::Profile(AppCommand::TestNodeDelay { .. }) => "node_delay",
         UiRequest::Profile(
             AppCommand::UpsertManualNode { .. }
             | AppCommand::SetNodeHidden { .. }
             | AppCommand::DeleteManualNode { .. }
+            | AppCommand::CompareNodeRoutes { .. }
             | AppCommand::ProbeNodeIp { .. },
         ) => "node_pool_write",
         UiRequest::Profile(AppCommand::GetPipelineConfig { .. }) => "pipeline_config",
@@ -2507,6 +2593,7 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::UpdateRemoteProfile { .. }
             | AppCommand::SetProfileUpdatePolicy { .. }
             | AppCommand::DeleteProfile { .. }
+            | AppCommand::ApplyWithPendingRules { .. }
             | AppCommand::ComposeProfile { .. }
             | AppCommand::RegenerateComposedProfile { .. },
         ) => "profile_write",

@@ -1,4 +1,5 @@
 mod actions;
+pub(crate) mod composer;
 mod details;
 pub(crate) mod nodepool;
 pub(crate) mod pipeline_editor;
@@ -162,7 +163,7 @@ fn editor_differs_from_baseline(editor: &EditorState, baseline: &str) -> bool {
 pub struct ProfilesPageState {
     pub sub_tab: ProfilesSubTab,
     pub node_pool: nodepool::NodePoolState,
-    node_yaml_request: Option<(u64, WeakEntity<EditorState>)>,
+    node_yaml_dialog: Option<WeakEntity<sheets::NodeYamlDialogState>>,
     pub target: Option<ProfileInspectTarget>,
     pub subview: ProfileDetailSubview,
     pub script_enabled: HashMap<Option<ProfileId>, bool>,
@@ -489,6 +490,7 @@ impl MainView {
         }
         self.profiles_page.sub_tab = tab;
         if tab == ProfilesSubTab::NodePool {
+            self.dispatch(UiAction::ListRuleSets, cx);
             let include_hidden = self.state.nodes_include_hidden;
             self.dispatch(
                 UiAction::ListNodes {
@@ -1492,6 +1494,24 @@ fn render_profile_overview(
                         .gap_2()
                         .items_center()
                         .flex_wrap()
+                        .when(is_active, |row| {
+                            let apply_id = id.clone();
+                            row.child(
+                                Button::new("apply-profile-changes")
+                                    .debug_selector(|| "apply-profile-changes".into())
+                                    .label(tr(lang, "profiles.action.apply_changes"))
+                                    .small()
+                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                    .outline()
+                                    .loading(write_pending)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(
+                                            UiAction::SelectProfile(apply_id.clone()),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
                         .when(!is_active, |row| {
                             let select_id = id.clone();
                             row.child(
@@ -1532,7 +1552,22 @@ fn render_profile_overview(
                         })
                         .when(is_composed, |row| {
                             let regen_id = id.clone();
+                            let edit_id = id.clone();
                             row.child(
+                                Button::new("edit-composition")
+                                    .debug_selector(|| "edit-composition".into())
+                                    .label(tr(lang, "profiles.action.edit_composition"))
+                                    .small()
+                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                    .outline()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(
+                                            UiAction::EditComposition(edit_id.clone()),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
                                 Button::new(format!("regenerate-profile-{}", id.as_str()))
                                     .debug_selector(|| "regenerate-profile-now".into())
                                     .label(tr(lang, "profiles.action.regenerate"))
@@ -1826,7 +1861,7 @@ fn render_profile_overview(
                 .into_any_element();
             (value, Some(copy_button))
         }
-        ProfileSource::Local | ProfileSource::Composed { .. } => (
+        ProfileSource::Local | ProfileSource::Composed => (
             div()
                 .debug_selector(|| "profile-source-value".into())
                 .min_w_0()
