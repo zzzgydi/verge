@@ -9462,6 +9462,15 @@ rules:
             );
         }
 
+        let exception = handle_pipeline_upsert_step(
+            &mut backend, &auth, "profile", Some(id.as_str()),
+            serde_json::json!({
+                "id": "exception", "name": "Exception", "enabled": true,
+                "op": "js", "with": { "code": "function main(c) { throw new Error('private runtime value'); }" }
+            }), None, None,
+        ).unwrap_err();
+        assert!(!exception.message.contains("private runtime value"));
+
         // 8b. Path traversal, missing file, and out-of-scope global file rejected (zero files created).
         let global_js = backend.profiles.paths().profiles_dir().join("global-only.js");
         fs::write(&global_js, "function main(c) { return c; }\n").unwrap();

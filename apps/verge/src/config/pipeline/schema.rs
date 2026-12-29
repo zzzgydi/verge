@@ -588,11 +588,11 @@ fn step_variant_schema(op_name: &str, with_ref: &str) -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "name", "enabled", "op", "with"],
+        "required": ["id", "name", "op", "with"],
         "properties": {
             "id": { "$ref": "#/$defs/stepId" },
             "name": { "$ref": "#/$defs/stepName" },
-            "enabled": { "type": "boolean" },
+            "enabled": { "type": "boolean", "default": true },
             "on-missing": { "$ref": "#/$defs/onMissing" },
             "op": { "const": op_name },
             "with": { "$ref": with_ref }

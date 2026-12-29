@@ -1740,13 +1740,21 @@ impl FileProfileStore {
                 proxy: imported.proxy,
             })
         };
-        let mut js_runner = |code: &str, value: serde_yaml::Value, _step_id: &str| {
+        let mut js_runner = |code: &str, value: serde_yaml::Value, step_id: &str| {
             let input = if redact_js_input {
                 redact_yaml_value(&value)
             } else {
                 value
             };
-            let step = crate::script::transform(id, profile_name, &input, vec![code.to_owned()])?;
+            let step = crate::script::transform(id, profile_name, &input, vec![code.to_owned()])
+                .map_err(|error| {
+                    // A JavaScript exception may contain credentials read from its input.
+                    if redact_js_input {
+                        error
+                    } else {
+                        AppError::new(error.code, format!("JavaScript failed in pipeline step '{step_id}'"))
+                    }
+                })?;
             logs.extend(step.logs);
             serde_yaml::from_str::<serde_yaml::Value>(&step.yaml).map_err(storage_error)
         };
@@ -2259,12 +2267,12 @@ impl FileProfileStore {
             let current_value = self.effective_value_ephemeral(&profile.id)?;
             let profile_merge = self.profile_merge(&profile.id);
             let next_value = self.apply_network(
-                self.compile_ephemeral(
+                self.compile(
                     &profile.id,
                     &self.yaml(&profile.id)?,
                     next_pipeline,
                     &profile_merge,
-                    None,
+                    CompileMode::MergePreview,
                 )?
                 .0,
             )?;
@@ -2286,7 +2294,7 @@ impl FileProfileStore {
 
     /// Enforce agent-connection restrictions on per-profile `Profile Pipeline` mutations
     /// (including Agent `PinConnectionRule`, `PreviewPinConnectionRule`, MCP pipeline tools,
-    /// and undo): blocks `op: js` mutations, enforces 12-key allowlist, and verifies that
+    /// and undo): enforces the 12-key raw YAML allowlist, and verifies that
     /// effective protected network/listener/DNS/TUN/inbound fields do not change even when
     /// JS scripts are enabled.
     pub fn validate_agent_profile_merge_update(
@@ -2314,7 +2322,7 @@ impl FileProfileStore {
         pipeline::validate_agent_pipeline_update(&current_pipeline, next_pipeline)?;
         let current_value = self.effective_value_ephemeral(id)?;
         let next_value = self.apply_network(
-            self.compile_ephemeral(id, &self.yaml(id)?, &self.merge, next_pipeline, None)?
+            self.compile(id, &self.yaml(id)?, &self.merge, next_pipeline, CompileMode::MergePreview)?
                 .0,
         )?;
         pipeline::ensure_no_dangerous_inbound_keys_mutated(

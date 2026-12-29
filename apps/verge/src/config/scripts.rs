@@ -85,6 +85,11 @@ fn resolve_script_files<'a>(
     Ok(resolved)
 }
 
+fn has_pipeline_js(global: &PipelineConfig, local: &PipelineConfig) -> bool {
+    global.steps.iter().chain(&local.steps)
+        .any(|step| step.enabled && matches!(step.op, PipelineOp::Js(_)))
+}
+
 fn compute_script_revision(published: Option<&str>, draft: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"verge-script-state:v1\0");
@@ -616,7 +621,7 @@ impl FileProfileStore {
         let paths = self.paths();
         let global_merge = resolve_script_files(global_merge, &paths.profiles_dir())?;
         let profile_merge = resolve_script_files(profile_merge, &paths.profile_dir(id.as_str()))?;
-        if !scripts.is_empty() && !redact_js_input {
+        if !redact_js_input && (!scripts.is_empty() || has_pipeline_js(&global_merge, &profile_merge)) {
             let hash = self.script_compilation_cache_hash(
                 &profile.name,
                 source,
@@ -747,7 +752,7 @@ impl FileProfileStore {
                 scripts.push(source);
             }
         }
-        if scripts.is_empty() {
+        if scripts.is_empty() && !has_pipeline_js(global_merge, profile_merge) {
             let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
             let (value, pipeline_logs, _) = self.apply_global_and_profile_pipelines(
                 id,
@@ -806,9 +811,11 @@ impl FileProfileStore {
                     &profile_merge,
                     false,
                 )?;
-                let script_result =
-                    crate::script::transform(id, &profile.name, &value, scripts).map_err(
-                        |error| {
+                let (yaml, logs) = if scripts.is_empty() {
+                    (serde_yaml::to_string(&value).map_err(storage_error)?, Vec::new())
+                } else {
+                    let result = crate::script::transform(id, &profile.name, &value, scripts)
+                        .map_err(|error| {
                             if matches!(mode, CompileMode::ScriptPreview(..)) {
                                 error
                             } else {
@@ -817,14 +824,10 @@ impl FileProfileStore {
                                     "Profile script failed. Open the script editor and preview it for details.",
                                 )
                             }
-                        },
-                    )?;
-                let compiled = CachedScriptCompilation {
-                    yaml: script_result.yaml,
-                    logs: script_result.logs,
-                    pipeline_logs,
-                    warnings,
+                        })?;
+                    (result.yaml, result.logs)
                 };
+                let compiled = CachedScriptCompilation { yaml, logs, pipeline_logs, warnings };
                 (compiled, None)
             }
         };
@@ -869,11 +872,11 @@ impl FileProfileStore {
         .into_iter()
         .flatten()
         .collect();
-        if scripts.is_empty() {
+        let profile_merge = self.profile_merge(id);
+        if scripts.is_empty() && !has_pipeline_js(&self.merge, &profile_merge) {
             return Ok(());
         }
         let source = self.yaml(id)?;
-        let profile_merge = self.profile_merge(id);
         // A missing hook must not prevent saving a corrected pipeline.
         let paths = self.paths();
         let (Ok(global), Ok(local)) = (
