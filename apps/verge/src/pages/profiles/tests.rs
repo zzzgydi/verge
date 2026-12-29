@@ -4405,6 +4405,53 @@ steps:
 }
 
 #[gpui_kit::test]
+fn pipeline_add_step_uses_root_dialog_and_returns_to_editor(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.open_inline_merge(window, cx);
+            let req = rx.try_recv().unwrap();
+            deliver(
+                v,
+                response(
+                    &req,
+                    Ok(AppCommandOutput::PipelineConfig {
+                        id: None,
+                        yaml: crate::config::EMPTY_PIPELINE_YAML.into(),
+                        enabled: Some(true),
+                        revision: "rev-1".into(),
+                        steps: vec![],
+                        warnings: vec![],
+                    }),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let add = cx.debug_bounds("pipeline-add-step-btn").unwrap();
+    cx.simulate_click(add.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    let choice = cx.debug_bounds("pipeline-pick-op-proxy-node").unwrap();
+    cx.simulate_click(choice.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    cx.update(|_, cx| {
+        assert!(
+            view.read(cx)
+                .merge_editor
+                .read(cx)
+                .value()
+                .contains("proxy-node")
+        )
+    });
+}
+
+#[gpui_kit::test]
 fn pipeline_editor_rebuilds_expanded_step_form_after_raw_yaml_edit(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (view, rx, cx) = setup(cx);

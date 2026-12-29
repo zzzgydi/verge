@@ -24,7 +24,7 @@ use crate::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Side, Sizable as _,
-    StyledExt as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
@@ -974,7 +974,6 @@ impl StepFormState {
 struct PipelineUiState {
     mode: PipelineViewMode,
     expanded_step_id: Option<String>,
-    add_picker_open: bool,
     step_error: Option<String>,
     active_form: Option<StepFormState>,
 }
@@ -1288,7 +1287,6 @@ impl RenderOnce for PipelineEditorElement {
                                 if tab_mode == PipelineViewMode::RawYaml {
                                     state.active_form = None;
                                 }
-                                state.add_picker_open = false;
                                 state.step_error = None;
                                 cx.notify();
                             });
@@ -1416,7 +1414,6 @@ impl RenderOnce for PipelineEditorElement {
                                         state.expanded_step_id = None;
                                         state.active_form = None;
                                         state.step_error = None;
-                                        state.add_picker_open = false;
                                         cx.notify();
                                     });
                                     view.update(cx, |this, cx| {
@@ -1695,7 +1692,6 @@ fn render_steps_view(
 
     let state = ui_state.read(cx);
     let expanded_id = state.expanded_step_id.clone();
-    let add_picker_open = state.add_picker_open;
     let step_error = state.step_error.clone();
     let total_steps = config.steps.len();
 
@@ -1742,55 +1738,85 @@ fn render_steps_view(
         }
     }
 
-    // Bottom add-step bar + inline 9-op picker
-    let add_bar = v_flex()
-        .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .px(px(metrics::PAGE_INSET))
-                .py(px(10.))
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    Button::new("pipeline-add-step-btn")
-                        .debug_selector(|| "pipeline-add-step-btn".into())
-                        .icon(IconName::Plus)
-                        .label(tr(lang, "pipeline.add_step"))
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
-                        .disabled(busy)
-                        .when(!busy, |b| b.cursor_pointer())
-                        .on_click({
-                            let ui_state = ui_state.clone();
-                            let view = el.view.clone();
-                            move |_, _, cx| {
+    // A Root dialog keeps all operations reachable even in a narrow detail pane.
+    let add_bar = v_flex().w_full().child(
+        h_flex()
+            .w_full()
+            .px(px(metrics::PAGE_INSET))
+            .py(px(10.))
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(hairline)
+            .child(
+                Button::new("pipeline-add-step-btn")
+                    .debug_selector(|| "pipeline-add-step-btn".into())
+                    .icon(IconName::Plus)
+                    .label(tr(lang, "pipeline.add_step"))
+                    .small()
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .outline()
+                    .disabled(busy)
+                    .when(!busy, |b| b.cursor_pointer())
+                    .on_click({
+                        let ui_state = ui_state.clone();
+                        let view = el.view.clone();
+                        let merge_editor = el.merge_editor.clone();
+                        let mono = mono.clone();
+                        move |_, window, cx| {
+                            if let Err(err) = flush_active_form_if_modified(
+                                &ui_state,
+                                &merge_editor,
+                                &view,
+                                lang,
+                                window,
+                                cx,
+                            ) {
                                 ui_state.update(cx, |state, cx| {
-                                    state.add_picker_open = !state.add_picker_open;
+                                    state.step_error = Some(err);
                                     cx.notify();
                                 });
                                 view.update(cx, |_, cx| cx.notify());
+                                return;
                             }
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .font_features(appearance::tabular_nums())
-                        .child(i18n::fmt(
-                            lang,
-                            "pipeline.step_count",
-                            &[("count", &total_steps.to_string())],
-                        )),
-                ),
-        )
-        .when(add_picker_open, |col| {
-            col.child(render_op_picker(el, ui_state, hairline, mono, cx))
-        });
+                            let view = view.clone();
+                            let ui_state = ui_state.clone();
+                            let merge_editor = merge_editor.clone();
+                            let mono = mono.clone();
+                            window.open_dialog(cx, move |dialog, window, cx| {
+                                dialog
+                                    .title(tr(lang, "pipeline.picker_title"))
+                                    .width(rems(36.).to_pixels(window.rem_size()))
+                                    .child(
+                                        div()
+                                            .id("pipeline-op-picker-scroll")
+                                            .max_h(px(360.))
+                                            .overflow_y_scrollbar()
+                                            .child(render_op_picker(
+                                                &view,
+                                                &merge_editor,
+                                                &ui_state,
+                                                lang,
+                                                &mono,
+                                                cx,
+                                            )),
+                                    )
+                            });
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .font_features(appearance::tabular_nums())
+                    .child(i18n::fmt(
+                        lang,
+                        "pipeline.step_count",
+                        &[("count", &total_steps.to_string())],
+                    )),
+            ),
+    );
 
     div()
         .id("pipeline-steps-scroll")
@@ -3038,37 +3064,24 @@ fn render_step_form(
 }
 
 fn render_op_picker(
-    el: &PipelineEditorElement,
+    view: &Entity<MainView>,
+    merge_editor: &Entity<EditorState>,
     ui_state: &Entity<PipelineUiState>,
-    hairline: Hsla,
+    lang: Lang,
     mono: &SharedString,
     cx: &App,
 ) -> AnyElement {
-    let lang = el.lang;
     let dark = cx.theme().is_dark();
-
+    let hairline = cx.theme().border;
     let mut rows = v_flex()
         .debug_selector(|| "pipeline-op-picker".into())
-        .w_full()
-        .bg(appearance::well_background(cx))
-        .child(
-            div()
-                .w_full()
-                .px(px(metrics::PAGE_INSET))
-                .py(px(8.))
-                .border_b_1()
-                .border_color(hairline)
-                .text_xs()
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "pipeline.picker_title")),
-        );
+        .w_full();
 
     for op_kind in PipelineOpKind::ALL {
         let color = op_kind.pill_color(cx);
         let ui_state = ui_state.clone();
-        let merge_editor = el.merge_editor.clone();
-        let view = el.view.clone();
+        let merge_editor = merge_editor.clone();
+        let view = view.clone();
         rows = rows.child(
             h_flex()
                 .id(SharedString::from(format!(
@@ -3086,21 +3099,6 @@ fn render_op_picker(
                 .cursor_pointer()
                 .hover(|style| style.bg(cx.theme().list_hover))
                 .on_click(move |_, window, cx| {
-                    if let Err(err) = flush_active_form_if_modified(
-                        &ui_state,
-                        &merge_editor,
-                        &view,
-                        lang,
-                        window,
-                        cx,
-                    ) {
-                        ui_state.update(cx, |s, cx| {
-                            s.step_error = Some(err);
-                            cx.notify();
-                        });
-                        view.update(cx, |_, cx| cx.notify());
-                        return;
-                    }
                     let mut inserted_id = None;
                     let result = mutate_pipeline_yaml(&merge_editor, &view, window, cx, |cfg| {
                         let new_step = default_step_for_op(&cfg.steps, op_kind, lang);
@@ -3108,10 +3106,10 @@ fn render_op_picker(
                         cfg.steps.push(new_step);
                         Ok(())
                     });
+                    window.close_dialog(cx);
                     match result {
                         Ok(()) => {
                             ui_state.update(cx, |state, cx| {
-                                state.add_picker_open = false;
                                 state.expanded_step_id = inserted_id;
                                 state.active_form = None;
                                 state.step_error = None;
