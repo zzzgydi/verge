@@ -300,7 +300,7 @@ steps:
     op: proxy-node
     with:
       target:
-        node-id: {node_id}
+        node-id: '{node_id}'
       dialer: Entry-JP
       groups:
         - Proxy

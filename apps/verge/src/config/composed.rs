@@ -536,6 +536,36 @@ pub fn compose_profile_yaml(
         });
     }
 
+    // A chain with a missing relay is unavailable as a whole. Keep the recipe intact.
+    if !missing_node_aliases.is_empty() {
+        let mut children = HashMap::<&str, Vec<&str>>::new();
+        for proxy in &collected {
+            if missing_node_aliases.contains(&proxy.name) {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    format!("duplicate proxy alias '{}'", proxy.name),
+                ));
+            }
+            if let Some(dialer) = proxy.dialer.as_deref() {
+                children.entry(dialer).or_default().push(&proxy.name);
+            }
+        }
+        let mut pending: Vec<_> = missing_node_aliases.iter().cloned().collect();
+        while let Some(alias) = pending.pop() {
+            if let Some(dependents) = children.remove(alias.as_str()) {
+                for dependent in dependents {
+                    warnings.push(format!(
+                        "Skipped '{dependent}' because its relay '{alias}' is unavailable"
+                    ));
+                    missing_node_aliases.insert(dependent.to_owned());
+                    pending.push(dependent.to_owned());
+                    seen_proxies.remove(dependent);
+                }
+            }
+        }
+        collected.retain(|proxy| !missing_node_aliases.contains(&proxy.name));
+    }
+
     if collected.is_empty() {
         let detail = if !missing_node_ids.is_empty() {
             format!(
@@ -1083,6 +1113,24 @@ mod tests {
     }
 
     #[test]
+    fn numeric_looking_ids_round_trip_as_yaml_strings() {
+        for id in ["33448e13", "12345678", "00123456"] {
+            let original = recipe(vec![node(id, Some("Exit"), None)], Vec::new(), "Proxy");
+            let raw = serialize_composed_recipe(&original).unwrap();
+            assert_eq!(
+                serde_yaml::from_str::<ComposedRecipe>(&raw).unwrap(),
+                original
+            );
+            let target = crate::config::pipeline::ProxyNodeTarget::NodeId(id.to_owned());
+            let raw = serde_yaml::to_string(&target).unwrap();
+            assert_eq!(
+                serde_yaml::from_str::<crate::config::pipeline::ProxyNodeTarget>(&raw).unwrap(),
+                target
+            );
+        }
+    }
+
+    #[test]
     fn composes_manual_and_subscription_nodes_with_multi_instance_aliases_and_dialer_chain() {
         let (_dir, mut store) = store("multi-instance-chain");
         add_manual(&mut store, "Home-Exit", 1080);
@@ -1511,6 +1559,20 @@ rules:
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidInput
+        );
+
+        let mut partial = broken_dialer;
+        partial
+            .nodes
+            .push(node(&surviving_id, Some("Independent"), None));
+        let out = compose_profile_yaml(&partial, store.nodes(), &store).unwrap();
+        assert_eq!(out.node_count, 1);
+        assert!(out.yaml.contains("Independent"));
+        assert!(!out.yaml.contains("Surviving"));
+        assert!(
+            out.warnings
+                .iter()
+                .any(|message| message.contains("Surviving"))
         );
 
         // Total missing nodes blocked.

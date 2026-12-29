@@ -1398,7 +1398,7 @@ mod tests {
             .set_profile_merge_yaml(
                 &main_id,
                 &format!(
-                    "version: 1\nsteps:\n  - id: inject-jp\n    name: Inject JP\n    op: proxy-node\n    with:\n      target:\n        node-id: {jp_node_id}\n      groups: [PROXY]\n"
+                    "version: 1\nsteps:\n  - id: inject-jp\n    name: Inject JP\n    op: proxy-node\n    with:\n      target:\n        node-id: '{jp_node_id}'\n      groups: [PROXY]\n"
                 ),
             )
             .unwrap();
