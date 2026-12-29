@@ -8,7 +8,9 @@
     "format": "yaml",
     "builtin": true,
     "payload": [
+      "DOMAIN,localhost",
       "DOMAIN-SUFFIX,local",
+      "DOMAIN-SUFFIX,localhost",
       "DOMAIN-SUFFIX,lan",
       "IP-CIDR,127.0.0.0/8,no-resolve",
       "IP-CIDR,10.0.0.0/8,no-resolve",
@@ -17,7 +19,8 @@
       "IP-CIDR,169.254.0.0/16,no-resolve",
       "IP-CIDR6,::1/128,no-resolve",
       "IP-CIDR6,fc00::/7,no-resolve",
-      "IP-CIDR6,fe80::/10,no-resolve"
+      "IP-CIDR6,fe80::/10,no-resolve",
+      "IP-CIDR,100.64.0.0/10,no-resolve"
     ]
   },
   {

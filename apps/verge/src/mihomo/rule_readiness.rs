@@ -1,23 +1,32 @@
-//! Isolated Mihomo-native HTTP `rule-provider` first-run readiness checker.
+//! Isolated Mihomo-native `rule-provider` readiness verifier.
 //!
-//! Ensures every HTTP `rule-provider` actually referenced by a candidate
-//! runtime YAML has a valid local cache file under the production Mihomo
-//! working directory (`runtime/mihomo`) before activating the profile.
+//! Ensures every `rule-provider` (`type: http`, `type: file`, or `type: inline`)
+//! actually referenced by a candidate runtime YAML loads a non-empty rule set
+//! (`ruleCount > 0`) inside an isolated temporary `verge-mihomo` process before
+//! activating the profile.
 //!
 //! Key invariants:
-//! - Only `type: http` providers actually referenced by `rules` (including
-//!   logical rules and reachable `sub-rules`) are checked.
-//! - Valid existing local cache files are reused directly without spawning a
-//!   core process.
-//! - Missing or invalid cache files are downloaded natively by an isolated
-//!   temporary `verge-mihomo` process (never a custom HTTP downloader) using a
-//!   private `0700` temporary working directory, `0600` config, scrubbed
-//!   environment, random loopback `external-controller`, and random `secret`.
-//! - Never enables system proxy, TUN, DNS listener, production proxy ports, or
-//!   reads/writes production `cache.db`.
-//! - Verifies every missing provider via `GET /providers/rules` (`ruleCount > 0`)
-//!   and validates the written cache file before atomically promoting all
-//!   missing cache files into production `working_dir`.
+//! - Only `rule-providers` actually referenced by `rules` (including logical
+//!   rules and reachable `sub-rules`) are checked; when none are referenced,
+//!   returns `Ok(())` without spawning Mihomo.
+//! - Readiness always depends on Mihomo's native rule parsing and reported
+//!   `GET /providers/rules` (`ruleCount > 0`) rather than custom Rust rule/MRS
+//!   parsers. This prevents truncated MRS files with valid Zstd headers, empty
+//!   `file` providers, invalid classical `inline` entries (e.g. `BOGUS,x`), or
+//!   native YAML `rules:` payloads from being misclassified.
+//! - Existing production HTTP cache files and `file` provider sources are copied
+//!   into the isolated temporary working directory before spawning Mihomo:
+//!   - Valid existing HTTP caches are loaded directly by Mihomo without
+//!     re-downloading and are NOT re-promoted into production if unchanged.
+//!   - Missing or corrupt HTTP caches fall back to Mihomo's native remote HTTP
+//!     fetch (never a custom downloader) and are atomically promoted into
+//!     production `working_dir` once after the isolated core exits.
+//!   - `file` providers are validated read-only from their staged copy and are
+//!     never modified or promoted back into production.
+//! - Polling only queries the native loopback controller (`GET /providers/rules`)
+//!   with bounded timeouts and never re-parses cache files in a loop.
+//! - Isolated config never enables system proxy, TUN, DNS listener, production
+//!   proxy ports, or reads/writes production `cache.db`.
 //! - RAII guards guarantee process-group/job termination, pipe draining, and
 //!   temporary directory cleanup on success, error, timeout, or panic.
 
@@ -33,6 +42,7 @@ use std::{
 };
 
 use serde_yaml::{Mapping, Value};
+use sha2::{Digest, Sha256};
 
 use super::{ControllerRequest, ControllerTransport, TcpControllerTransport};
 use crate::domain::{AppError, ErrorCode};
@@ -42,11 +52,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONTROLLER_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_ERROR_DETAIL_CHARS: usize = 1024;
-const MAX_TEXT_CACHE_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RULE_EXPR_DEPTH: usize = 32;
-const MIN_MRS_CACHE_BYTES: u64 = 8;
-const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const TEMP_DIR_PREFIX: &str = "verge-rule-ready-";
+const HASHED_RULES_DIR: &str = "rules";
 
 const RESERVED_BUILTIN_NAMES: [&str; 6] = [
     "DIRECT",
@@ -57,13 +65,14 @@ const RESERVED_BUILTIN_NAMES: [&str; 6] = [
     "GLOBAL",
 ];
 
-/// Ensures all HTTP `rule-providers` actually referenced by `yaml` have valid
-/// local cache files under production `working_dir` (`runtime/mihomo`).
+/// Ensures every `rule-provider` (`http`, `file`, `inline`) actually referenced
+/// by `yaml` is natively loadable by Mihomo with `ruleCount > 0` under an
+/// isolated temporary working directory.
 ///
-/// Providers that already hit a valid local cache are left untouched. Missing
-/// or invalid caches are fetched by an isolated temporary Mihomo process using
-/// `binary`, verified via `GET /providers/rules` (`ruleCount > 0`), and
-/// atomically promoted into `working_dir`.
+/// For `http` providers, any existing local cache under `working_dir` is staged
+/// into the isolated working directory so Mihomo verifies it natively without
+/// unnecessary re-downloads; only newly downloaded or repaired HTTP cache files
+/// are atomically promoted back into `working_dir` once after verification.
 pub(crate) fn ensure_ready(binary: &Path, working_dir: &Path, yaml: &str) -> Result<(), AppError> {
     ensure_ready_with_timeout(binary, working_dir, yaml, DEFAULT_READINESS_TIMEOUT)
 }
@@ -95,18 +104,8 @@ fn ensure_ready_with_timeout(
         )
     })?;
 
-    let referenced = extract_referenced_http_providers(root_map, working_dir)?;
+    let referenced = extract_referenced_rule_providers(root_map, working_dir)?;
     if referenced.is_empty() {
-        return Ok(());
-    }
-
-    let mut missing = Vec::new();
-    for spec in referenced {
-        if !is_valid_production_cache(working_dir, &spec.rel_path, spec.format)? {
-            missing.push(spec);
-        }
-    }
-    if missing.is_empty() {
         return Ok(());
     }
 
@@ -119,12 +118,12 @@ fn ensure_ready_with_timeout(
 
     let (reserved_listener, controller_addr) = reserve_loopback_controller_addr()?;
     let secret = generate_controller_secret()?;
-    let isolated = build_isolated_readiness_config(root_map, &missing, controller_addr, &secret)?;
+    let isolated =
+        build_isolated_readiness_config(root_map, &referenced, controller_addr, &secret)?;
 
     let temp_dir = PrivateTempDir::create()?;
-    for spec in &missing {
-        prepare_temp_provider_parent(temp_dir.path(), &spec.rel_path)?;
-    }
+    let seeded_http_digests =
+        stage_existing_provider_files(working_dir, temp_dir.path(), &referenced)?;
 
     let config_path = temp_dir.path().join("config.yaml");
     atomic_write_private(&config_path, isolated.yaml.as_bytes()).map_err(storage_io_error)?;
@@ -136,75 +135,74 @@ fn ensure_ready_with_timeout(
         &mut process,
         controller_addr,
         &secret,
-        &missing,
-        temp_dir.path(),
+        &referenced,
+        &seeded_http_digests,
         timeout,
         &isolated.sensitive_values,
     );
 
-    // Stop and reap the isolated core before reading or promoting temp cache
+    // Stop and reap the isolated core before inspecting or promoting temp cache
     // files so every file handle is flushed and closed on all platforms.
     process.shutdown();
     ready_result?;
 
-    promote_cache_files(temp_dir.path(), working_dir, &missing)?;
+    promote_updated_http_cache_files(
+        temp_dir.path(),
+        working_dir,
+        &referenced,
+        &seeded_http_digests,
+    )?;
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
-// Rule & provider parsing
+// Rule & provider extraction
 // -----------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RuleProviderFormat {
-    Yaml,
-    Text,
-    Mrs,
-}
-
-impl RuleProviderFormat {
-    fn parse(value: Option<&Value>, provider_name: &str) -> Result<Self, AppError> {
-        match value {
-            None | Some(Value::Null) => Ok(Self::Yaml),
-            Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "yaml" => Ok(Self::Yaml),
-                "text" => Ok(Self::Text),
-                "mrs" => Ok(Self::Mrs),
-                other => Err(AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!(
-                        "HTTP rule-provider '{provider_name}' has unsupported format '{other}'"
-                    ),
-                )),
-            },
-            Some(_) => Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                format!("HTTP rule-provider '{provider_name}' has non-string 'format'"),
-            )),
-        }
-    }
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RuleProviderKind {
+    Http {
+        rel_path: Option<PathBuf>,
+        proxy: Option<String>,
+    },
+    File {
+        rel_path: PathBuf,
+    },
+    Inline,
 }
 
 #[derive(Clone, Debug)]
-struct HttpRuleProviderSpec {
+struct RuleProviderSpec {
     name: String,
-    rel_path: PathBuf,
-    format: RuleProviderFormat,
-    proxy: Option<String>,
+    kind: RuleProviderKind,
     isolated_mapping: Mapping,
 }
 
-fn extract_referenced_http_providers(
+impl RuleProviderSpec {
+    fn http_proxy(&self) -> Option<&str> {
+        match &self.kind {
+            RuleProviderKind::Http { proxy, .. } => proxy.as_deref(),
+            RuleProviderKind::File { .. } | RuleProviderKind::Inline => None,
+        }
+    }
+
+    fn is_http(&self) -> bool {
+        matches!(self.kind, RuleProviderKind::Http { .. })
+    }
+}
+
+fn extract_referenced_rule_providers(
     root: &Mapping,
     working_dir: &Path,
-) -> Result<Vec<HttpRuleProviderSpec>, AppError> {
+) -> Result<Vec<RuleProviderSpec>, AppError> {
     let referenced_names = collect_referenced_rule_provider_names(root);
     if referenced_names.is_empty() {
         return Ok(Vec::new());
     }
 
     let providers_map = root.get("rule-providers").and_then(Value::as_mapping);
-    let mut seen_paths: HashMap<PathBuf, String> = HashMap::new();
+    let mut seen_http_paths: HashMap<PathBuf, String> = HashMap::new();
+    let mut seen_file_paths: HashMap<PathBuf, String> = HashMap::new();
     let mut specs = Vec::new();
 
     for name in referenced_names {
@@ -230,94 +228,174 @@ fn extract_referenced_http_providers(
                 )
             })?;
 
-        if !provider_type.eq_ignore_ascii_case("http") {
-            continue;
-        }
-
-        let url = provider_map
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!("HTTP rule-provider '{name}' is missing string 'url'"),
-                )
-            })?;
-        if !(url.starts_with("http://") || url.starts_with("https://"))
-            || url.chars().any(char::is_control)
-        {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                format!("HTTP rule-provider '{name}' must use a valid HTTP or HTTPS URL"),
-            ));
-        }
-
-        let format = RuleProviderFormat::parse(provider_map.get("format"), &name)?;
-
-        let raw_path = provider_map
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!(
-                        "HTTP rule-provider '{name}' must specify a cache 'path' under the Mihomo working directory"
-                    ),
-                )
-            })?;
-        let rel_path = normalize_provider_rel_path(working_dir, raw_path, &name)?;
-        if let Some(existing_owner) = seen_paths.insert(rel_path.clone(), name.clone()) {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                format!(
-                    "HTTP rule-providers '{existing_owner}' and '{name}' target the same cache path '{}'",
-                    slash_path(&rel_path)
-                ),
-            ));
-        }
-
-        let proxy = match provider_map.get("proxy") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(raw)) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if trimmed.chars().any(char::is_control) {
+        match provider_type.to_ascii_lowercase().as_str() {
+            "http" => {
+                let url = provider_map
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("HTTP rule-provider '{name}' is missing string 'url'"),
+                        )
+                    })?;
+                if !(url.starts_with("http://") || url.starts_with("https://"))
+                    || url.chars().any(char::is_control)
+                {
                     return Err(AppError::new(
                         ErrorCode::ValidationFailed,
-                        format!("HTTP rule-provider '{name}' has control characters in 'proxy'"),
+                        format!("HTTP rule-provider '{name}' must use a valid HTTP or HTTPS URL"),
                     ));
-                } else {
-                    Some(trimmed.to_owned())
                 }
+
+                let rel_path = match provider_map.get("path") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw_path)) if raw_path.trim().is_empty() => None,
+                    Some(Value::String(raw_path)) => {
+                        let normalized =
+                            normalize_provider_rel_path(working_dir, raw_path, &name, "HTTP")?;
+                        if let Some(existing_owner) =
+                            seen_http_paths.insert(normalized.clone(), name.clone())
+                        {
+                            return Err(AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "HTTP rule-providers '{existing_owner}' and '{name}' target the same cache path '{}'",
+                                    slash_path(&normalized)
+                                ),
+                            ));
+                        }
+                        if let Some(file_owner) = seen_file_paths.get(&normalized) {
+                            return Err(AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "HTTP rule-provider '{name}' cache path '{}' conflicts with file rule-provider '{file_owner}'",
+                                    slash_path(&normalized)
+                                ),
+                            ));
+                        }
+                        Some(normalized)
+                    }
+                    Some(_) => {
+                        return Err(AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("HTTP rule-provider '{name}' has non-string 'path'"),
+                        ));
+                    }
+                };
+
+                let proxy = match provider_map.get("proxy") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else if trimmed.chars().any(char::is_control) {
+                            return Err(AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "HTTP rule-provider '{name}' has control characters in 'proxy'"
+                                ),
+                            ));
+                        } else {
+                            Some(trimmed.to_owned())
+                        }
+                    }
+                    Some(_) => {
+                        return Err(AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("HTTP rule-provider '{name}' has non-string 'proxy'"),
+                        ));
+                    }
+                };
+
+                let mut isolated_mapping = provider_map.clone();
+                if let Some(rel) = &rel_path {
+                    isolated_mapping.insert(
+                        yaml_key("path"),
+                        Value::String(format!("./{}", slash_path(rel))),
+                    );
+                } else {
+                    isolated_mapping.remove("path");
+                }
+                if let Some(proxy_name) = &proxy {
+                    isolated_mapping.insert(yaml_key("proxy"), Value::String(proxy_name.clone()));
+                } else {
+                    isolated_mapping.remove("proxy");
+                }
+                // Strip inline fallback payload so readiness reflects the actual
+                // HTTP cache/remote fetch rather than masking a failed fetch.
+                isolated_mapping.remove("payload");
+                // Disable periodic background refresh during the short-lived
+                // readiness check so a valid local cache is not immediately
+                // forced to hit the network just because its mtime is older
+                // than `interval`.
+                isolated_mapping.remove("interval");
+
+                specs.push(RuleProviderSpec {
+                    name,
+                    kind: RuleProviderKind::Http { rel_path, proxy },
+                    isolated_mapping,
+                });
             }
-            Some(_) => {
+            "file" => {
+                let raw_path = provider_map
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "file rule-provider '{name}' must specify a 'path' under the Mihomo working directory"
+                            ),
+                        )
+                    })?;
+                let rel_path = normalize_provider_rel_path(working_dir, raw_path, &name, "file")?;
+                if let Some(http_owner) = seen_http_paths.get(&rel_path) {
+                    return Err(AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "file rule-provider '{name}' path '{}' conflicts with HTTP rule-provider '{http_owner}'",
+                            slash_path(&rel_path)
+                        ),
+                    ));
+                }
+                seen_file_paths
+                    .entry(rel_path.clone())
+                    .or_insert_with(|| name.clone());
+
+                let mut isolated_mapping = provider_map.clone();
+                isolated_mapping.insert(
+                    yaml_key("path"),
+                    Value::String(format!("./{}", slash_path(&rel_path))),
+                );
+                // Strip inline fallback payload so an empty or corrupt file is
+                // reported honestly instead of silently falling back.
+                isolated_mapping.remove("payload");
+                isolated_mapping.remove("interval");
+
+                specs.push(RuleProviderSpec {
+                    name,
+                    kind: RuleProviderKind::File { rel_path },
+                    isolated_mapping,
+                });
+            }
+            "inline" => {
+                let isolated_mapping = provider_map.clone();
+                specs.push(RuleProviderSpec {
+                    name,
+                    kind: RuleProviderKind::Inline,
+                    isolated_mapping,
+                });
+            }
+            other => {
                 return Err(AppError::new(
                     ErrorCode::ValidationFailed,
-                    format!("HTTP rule-provider '{name}' has non-string 'proxy'"),
+                    format!("rule-provider '{name}' has unsupported type '{other}'"),
                 ));
             }
-        };
-
-        let mut isolated_mapping = provider_map.clone();
-        isolated_mapping.insert(
-            yaml_key("path"),
-            Value::String(format!("./{}", slash_path(&rel_path))),
-        );
-        if let Some(proxy_name) = &proxy {
-            isolated_mapping.insert(yaml_key("proxy"), Value::String(proxy_name.clone()));
-        } else {
-            isolated_mapping.remove("proxy");
         }
-
-        specs.push(HttpRuleProviderSpec {
-            name,
-            rel_path,
-            format,
-            proxy,
-            isolated_mapping,
-        });
     }
 
     Ok(specs)
@@ -488,19 +566,22 @@ fn split_last_depth0_comma(s: &str) -> Option<(&str, &str)> {
 }
 
 // -----------------------------------------------------------------------------
-// Cache path normalization & local cache validation
+// Path normalization & staging into isolated temp working_dir
 // -----------------------------------------------------------------------------
 
 fn normalize_provider_rel_path(
     working_dir: &Path,
     raw_path: &str,
     provider_name: &str,
+    provider_label: &str,
 ) -> Result<PathBuf, AppError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
-            format!("HTTP rule-provider '{provider_name}' has an empty or invalid 'path'"),
+            format!(
+                "{provider_label} rule-provider '{provider_name}' has an empty or invalid 'path'"
+            ),
         ));
     }
 
@@ -515,7 +596,7 @@ fn normalize_provider_rel_path(
                 AppError::new(
                     ErrorCode::ValidationFailed,
                     format!(
-                        "HTTP rule-provider '{provider_name}' cache path must stay inside the Mihomo working directory"
+                        "{provider_label} rule-provider '{provider_name}' path must stay inside the Mihomo working directory"
                     ),
                 )
             })?;
@@ -534,7 +615,9 @@ fn normalize_provider_rel_path(
                 if seg_str.is_empty() || seg_str.contains('\\') || seg_str.contains('/') {
                     return Err(AppError::new(
                         ErrorCode::ValidationFailed,
-                        format!("HTTP rule-provider '{provider_name}' has an invalid path segment"),
+                        format!(
+                            "{provider_label} rule-provider '{provider_name}' has an invalid path segment"
+                        ),
                     ));
                 }
                 normalized.push(segment);
@@ -543,7 +626,7 @@ fn normalize_provider_rel_path(
                 return Err(AppError::new(
                     ErrorCode::ValidationFailed,
                     format!(
-                        "HTTP rule-provider '{provider_name}' cache path must not escape the Mihomo working directory"
+                        "{provider_label} rule-provider '{provider_name}' path must not escape the Mihomo working directory"
                     ),
                 ));
             }
@@ -554,7 +637,7 @@ fn normalize_provider_rel_path(
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
             format!(
-                "HTTP rule-provider '{provider_name}' cache path cannot point to the working directory root"
+                "{provider_label} rule-provider '{provider_name}' path cannot point to the working directory root"
             ),
         ));
     }
@@ -570,7 +653,7 @@ fn normalize_provider_rel_path(
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
             format!(
-                "HTTP rule-provider '{provider_name}' cache path cannot target protected Mihomo runtime files"
+                "{provider_label} rule-provider '{provider_name}' path cannot target protected Mihomo runtime files"
             ),
         ));
     }
@@ -589,11 +672,100 @@ fn slash_path(rel_path: &Path) -> String {
         .join("/")
 }
 
-fn is_valid_production_cache(
+/// Stages existing production files for referenced `http` (optional cache) and
+/// `file` (required source) providers into `temp_dir`, returning SHA-256 digests
+/// of seeded HTTP caches so unchanged valid caches are never unnecessarily
+/// re-promoted into production.
+fn stage_existing_provider_files(
+    working_dir: &Path,
+    temp_dir: &Path,
+    specs: &[RuleProviderSpec],
+) -> Result<HashMap<PathBuf, [u8; 32]>, AppError> {
+    let mut seeded_http_digests = HashMap::new();
+    let mut staged_paths: HashMap<PathBuf, [u8; 32]> = HashMap::new();
+
+    for spec in specs {
+        match &spec.kind {
+            RuleProviderKind::Http {
+                rel_path: Some(rel_path),
+                ..
+            } => {
+                prepare_temp_provider_parent(temp_dir, rel_path)?;
+                if let Some(src) = existing_safe_production_file(working_dir, rel_path)? {
+                    let digest = copy_private_with_sha256(&src, &temp_dir.join(rel_path))
+                        .map_err(storage_io_error)?;
+                    seeded_http_digests.insert(rel_path.clone(), digest);
+                    staged_paths.insert(rel_path.clone(), digest);
+                }
+            }
+            RuleProviderKind::Http { rel_path: None, .. } => {}
+            RuleProviderKind::File { rel_path } => {
+                prepare_temp_provider_parent(temp_dir, rel_path)?;
+                let Some(src) = existing_safe_production_file(working_dir, rel_path)? else {
+                    return Err(AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "file rule-provider '{}' source file '{}' does not exist",
+                            spec.name,
+                            slash_path(rel_path)
+                        ),
+                    ));
+                };
+                if !staged_paths.contains_key(rel_path) {
+                    let digest = copy_private_with_sha256(&src, &temp_dir.join(rel_path))
+                        .map_err(storage_io_error)?;
+                    staged_paths.insert(rel_path.clone(), digest);
+                }
+            }
+            RuleProviderKind::Inline => {}
+        }
+    }
+
+    // Check if any referenced HTTP provider uses Mihomo's default hashed path
+    // (`rules/<md5(url)>` when `path` is omitted). If so, seed existing files
+    // under `working_dir/rules/` and promote any new/changed files after Mihomo
+    // verifies them.
+    let has_unpathed_http = specs
+        .iter()
+        .any(|spec| matches!(spec.kind, RuleProviderKind::Http { rel_path: None, .. }));
+    if has_unpathed_http {
+        let prod_rules_dir = working_dir.join(HASHED_RULES_DIR);
+        if let Ok(meta) = fs::symlink_metadata(&prod_rules_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "rule-provider default cache directory 'rules' must be a real directory",
+                ));
+            }
+            let temp_rules_dir = temp_dir.join(HASHED_RULES_DIR);
+            if !temp_rules_dir.exists() {
+                create_private_dir_exact(&temp_rules_dir).map_err(storage_io_error)?;
+            }
+            for entry in fs::read_dir(&prod_rules_dir).map_err(storage_io_error)? {
+                let entry = entry.map_err(storage_io_error)?;
+                let file_type = entry.file_type().map_err(storage_io_error)?;
+                if file_type.is_symlink() || !file_type.is_file() {
+                    continue;
+                }
+                let rel_path = PathBuf::from(HASHED_RULES_DIR).join(entry.file_name());
+                if staged_paths.contains_key(&rel_path) {
+                    continue;
+                }
+                let digest = copy_private_with_sha256(&entry.path(), &temp_dir.join(&rel_path))
+                    .map_err(storage_io_error)?;
+                seeded_http_digests.insert(rel_path.clone(), digest);
+                staged_paths.insert(rel_path, digest);
+            }
+        }
+    }
+
+    Ok(seeded_http_digests)
+}
+
+fn existing_safe_production_file(
     working_dir: &Path,
     rel_path: &Path,
-    format: RuleProviderFormat,
-) -> Result<bool, AppError> {
+) -> Result<Option<PathBuf>, AppError> {
     match fs::symlink_metadata(working_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -603,7 +775,7 @@ fn is_valid_production_cache(
                 ));
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(storage_io_error(error)),
     }
 
@@ -620,13 +792,13 @@ fn is_valid_production_cache(
                         return Err(AppError::new(
                             ErrorCode::ValidationFailed,
                             format!(
-                                "rule-provider cache parent '{}' must be a real directory",
+                                "rule-provider parent '{}' must be a real directory",
                                 slash_path(parent)
                             ),
                         ));
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(storage_io_error(error)),
             }
         }
@@ -639,84 +811,53 @@ fn is_valid_production_cache(
                 return Err(AppError::new(
                     ErrorCode::ValidationFailed,
                     format!(
-                        "rule-provider cache path '{}' must be a regular file, not a symlink or directory",
+                        "rule-provider path '{}' must be a regular file, not a symlink or directory",
                         slash_path(rel_path)
                     ),
                 ));
             }
-            Ok(is_valid_cached_file(&dest, format))
+            Ok(Some(dest))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(storage_io_error(error)),
     }
 }
 
-fn is_valid_cached_file(path: &Path, format: RuleProviderFormat) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
-        return false;
+fn copy_private_with_sha256(src: &Path, dst: &Path) -> io::Result<[u8; 32]> {
+    let mut reader = fs::File::open(src)?;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut writer = options.open(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
 
-    match format {
-        RuleProviderFormat::Mrs => {
-            if meta.len() < MIN_MRS_CACHE_BYTES {
-                return false;
-            }
-            let Ok(mut file) = fs::File::open(path) else {
-                return false;
-            };
-            let mut magic = [0u8; 4];
-            file.read_exact(&mut magic).is_ok() && magic == ZSTD_FRAME_MAGIC
+fn file_sha256(path: &Path) -> io::Result<[u8; 32]> {
+    let mut reader = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        RuleProviderFormat::Yaml => {
-            if meta.len() > MAX_TEXT_CACHE_INSPECT_BYTES {
-                return false;
-            }
-            let Ok(content) = fs::read_to_string(path) else {
-                return false;
-            };
-            let cleaned = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
-            let Ok(parsed) = serde_yaml::from_str::<Value>(cleaned) else {
-                return false;
-            };
-            parsed
-                .as_mapping()
-                .and_then(|map| map.get("payload"))
-                .and_then(Value::as_sequence)
-                .is_some_and(|seq| {
-                    seq.iter()
-                        .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
-                })
-        }
-        RuleProviderFormat::Text => {
-            if meta.len() > MAX_TEXT_CACHE_INSPECT_BYTES {
-                return false;
-            }
-            let Ok(content) = fs::read_to_string(path) else {
-                return false;
-            };
-            let cleaned = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
-            let first_non_empty = cleaned.lines().map(str::trim).find(|line| !line.is_empty());
-            let Some(first_line) = first_non_empty else {
-                return false;
-            };
-            let lower = first_line.to_ascii_lowercase();
-            if lower.starts_with("<!doctype")
-                || lower.starts_with("<html")
-                || lower.starts_with("<?xml")
-            {
-                return false;
-            }
-            cleaned.lines().map(str::trim).any(|line| {
-                !line.is_empty()
-                    && !line.starts_with('#')
-                    && !line.starts_with("//")
-                    && !line.starts_with(';')
-            })
-        }
+        hasher.update(&buf[..n]);
     }
+    Ok(hasher.finalize().into())
 }
 
 // -----------------------------------------------------------------------------
@@ -730,11 +871,11 @@ struct IsolatedReadinessConfig {
 
 fn build_isolated_readiness_config(
     root: &Mapping,
-    missing: &[HttpRuleProviderSpec],
+    specs: &[RuleProviderSpec],
     controller_addr: SocketAddr,
     secret: &str,
 ) -> Result<IsolatedReadinessConfig, AppError> {
-    let (copied_proxies, copied_groups) = collect_required_static_outlets(root, missing)?;
+    let (copied_proxies, copied_groups) = collect_required_static_outlets(root, specs)?;
 
     let mut sensitive_values = Vec::new();
     for proxy in &copied_proxies {
@@ -742,9 +883,11 @@ fn build_isolated_readiness_config(
     }
 
     let mut providers_map = Mapping::new();
-    let mut rules = Vec::with_capacity(missing.len() + 1);
-    for spec in missing {
-        collect_sensitive_provider_headers(&spec.isolated_mapping, &mut sensitive_values);
+    let mut rules = Vec::with_capacity(specs.len() + 1);
+    for spec in specs {
+        if spec.is_http() {
+            collect_sensitive_provider_headers(&spec.isolated_mapping, &mut sensitive_values);
+        }
         providers_map.insert(
             yaml_key(&spec.name),
             Value::Mapping(spec.isolated_mapping.clone()),
@@ -808,7 +951,7 @@ fn build_isolated_readiness_config(
 
 fn collect_required_static_outlets(
     root: &Mapping,
-    missing: &[HttpRuleProviderSpec],
+    specs: &[RuleProviderSpec],
 ) -> Result<(Vec<Value>, Vec<Value>), AppError> {
     let mut source_proxies_ordered: Vec<(String, Mapping)> = Vec::new();
     let mut proxy_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -860,8 +1003,8 @@ fn collect_required_static_outlets(
     let mut included_groups = HashSet::new();
     let mut include_all_static_proxies = false;
 
-    for spec in missing {
-        let Some(proxy_name) = spec.proxy.as_deref() else {
+    for spec in specs {
+        let Some(proxy_name) = spec.http_proxy() else {
             continue;
         };
         if is_reserved_builtin_name(proxy_name) {
@@ -1010,7 +1153,7 @@ fn group_has_static_members(group: &Mapping, has_any_static_proxies: bool) -> bo
 }
 
 // -----------------------------------------------------------------------------
-// Isolated core process & controller verification
+// Isolated core process & native controller verification
 // -----------------------------------------------------------------------------
 
 struct PrivateTempDir(PathBuf);
@@ -1208,8 +1351,8 @@ fn poll_providers_until_ready(
     process: &mut IsolatedCoreProcess,
     controller_addr: SocketAddr,
     secret: &str,
-    missing: &[HttpRuleProviderSpec],
-    temp_working_dir: &Path,
+    specs: &[RuleProviderSpec],
+    seeded_http_digests: &HashMap<PathBuf, [u8; 32]>,
     timeout: Duration,
     sensitive_values: &[String],
 ) -> Result<(), AppError> {
@@ -1236,12 +1379,12 @@ fn poll_providers_until_ready(
             });
             let message = if detail.is_empty() {
                 format!(
-                    "HTTP rule-provider readiness timed out after {}ms ({summary})",
+                    "rule-provider readiness timed out after {}ms ({summary})",
                     timeout.as_millis()
                 )
             } else {
                 format!(
-                    "HTTP rule-provider readiness timed out after {}ms ({summary}): {detail}",
+                    "rule-provider readiness timed out after {}ms ({summary}): {detail}",
                     timeout.as_millis()
                 )
             };
@@ -1263,15 +1406,15 @@ fn poll_providers_until_ready(
                 )));
             }
             Ok(response) if response.status == 200 => {
-                match evaluate_providers_response(&response.body, missing, temp_working_dir) {
+                match evaluate_providers_response(&response.body, specs, seeded_http_digests) {
                     ProvidersCheckState::AllReady => return Ok(()),
                     ProvidersCheckState::PermanentFailure(reason) => {
                         process.shutdown();
                         let detail = process.collect_redacted_output(secret, sensitive_values);
                         let message = if detail.is_empty() {
-                            format!("HTTP rule-provider readiness failed: {reason}")
+                            format!("rule-provider readiness failed: {reason}")
                         } else {
-                            format!("HTTP rule-provider readiness failed: {reason} ({detail})")
+                            format!("rule-provider readiness failed: {reason} ({detail})")
                         };
                         return Err(AppError::new(ErrorCode::ValidationFailed, message));
                     }
@@ -1302,10 +1445,12 @@ fn poll_providers_until_ready(
     }
 }
 
+/// Evaluates `GET /providers/rules` purely from Mihomo's native controller
+/// payload without touching disk files during polling.
 fn evaluate_providers_response(
     body: &str,
-    missing: &[HttpRuleProviderSpec],
-    temp_working_dir: &Path,
+    specs: &[RuleProviderSpec],
+    seeded_http_digests: &HashMap<PathBuf, [u8; 32]>,
 ) -> ProvidersCheckState {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
         return ProvidersCheckState::PermanentFailure(
@@ -1321,7 +1466,7 @@ fn evaluate_providers_response(
     let mut pending_reasons = Vec::new();
     let mut permanent_empty = Vec::new();
 
-    for spec in missing {
+    for spec in specs {
         let Some(entry) = providers.get(&spec.name) else {
             pending_reasons.push(format!("'{}' missing from /providers/rules", spec.name));
             continue;
@@ -1331,28 +1476,55 @@ fn evaluate_providers_response(
             .get("ruleCount")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
+        if rule_count > 0 {
+            continue;
+        }
+
         let updated_at = entry
             .get("updatedAt")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .unwrap_or("");
 
-        if rule_count == 0 {
-            if has_nonzero_updated_at(updated_at) {
-                permanent_empty.push(format!("'{}' loaded 0 rules", spec.name));
-            } else {
-                pending_reasons.push(format!("'{}' has ruleCount=0", spec.name));
+        match &spec.kind {
+            // Inline providers are parsed synchronously during config parse;
+            // `ruleCount == 0` is always a permanent failure (e.g. invalid
+            // classical rule such as `BOGUS,x` or empty payload).
+            RuleProviderKind::Inline => {
+                permanent_empty.push(format!("inline provider '{}' loaded 0 rules", spec.name));
             }
-            continue;
-        }
-
-        let temp_file = temp_working_dir.join(&spec.rel_path);
-        if !is_valid_cached_file(&temp_file, spec.format) {
-            pending_reasons.push(format!(
-                "'{}' cache file '{}' is missing or invalid",
-                spec.name,
-                slash_path(&spec.rel_path)
-            ));
+            // File providers have no remote fallback: a non-zero `updatedAt`
+            // with `ruleCount == 0` means Mihomo read the file and loaded zero
+            // valid rules (e.g. empty file, invalid rules, or broken MRS).
+            RuleProviderKind::File { .. } => {
+                if has_nonzero_updated_at(updated_at) {
+                    permanent_empty.push(format!("file provider '{}' loaded 0 rules", spec.name));
+                } else {
+                    pending_reasons.push(format!("'{}' has ruleCount=0", spec.name));
+                }
+            }
+            // For HTTP providers:
+            // - If a pre-existing local cache was staged into temp_dir, Mihomo
+            //   sets `updatedAt = stat.ModTime()` BEFORE falling back to remote
+            //   HTTP fetch when local parsing fails (see mihomo `Fetcher.Initial()`).
+            //   Keep polling until remote fallback populates `ruleCount > 0` or
+            //   the bounded timeout expires.
+            // - If no local cache was staged, a non-zero `updatedAt` with
+            //   `ruleCount == 0` means the remote download succeeded and parsed
+            //   with zero valid rules -> fail fast without waiting for timeout.
+            RuleProviderKind::Http { rel_path, .. } => {
+                let was_seeded = match rel_path {
+                    Some(p) => seeded_http_digests.contains_key(p),
+                    None => seeded_http_digests
+                        .keys()
+                        .any(|p| p.starts_with(HASHED_RULES_DIR)),
+                };
+                if !was_seeded && has_nonzero_updated_at(updated_at) {
+                    permanent_empty.push(format!("HTTP provider '{}' loaded 0 rules", spec.name));
+                } else {
+                    pending_reasons.push(format!("'{}' has ruleCount=0", spec.name));
+                }
+            }
         }
     }
 
@@ -1371,7 +1543,7 @@ fn has_nonzero_updated_at(updated_at: &str) -> bool {
 }
 
 // -----------------------------------------------------------------------------
-// Atomic cache promotion into production working_dir
+// One-shot post-verification validation & atomic HTTP cache promotion
 // -----------------------------------------------------------------------------
 
 struct StagedPromotions {
@@ -1408,29 +1580,114 @@ impl Drop for StagedPromotions {
     }
 }
 
-fn promote_cache_files(
+/// Validates every HTTP provider's cached artifact once after Mihomo exits and
+/// atomically promotes only missing or updated HTTP cache files into production
+/// `working_dir`. Already-ready HTTP caches (unchanged SHA-256) and `file` /
+/// `inline` providers are left untouched.
+fn promote_updated_http_cache_files(
     temp_working_dir: &Path,
     working_dir: &Path,
-    missing: &[HttpRuleProviderSpec],
+    specs: &[RuleProviderSpec],
+    seeded_http_digests: &HashMap<PathBuf, [u8; 32]>,
 ) -> Result<(), AppError> {
-    ensure_safe_working_dir(working_dir)?;
+    let mut to_promote: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut handled_paths: HashSet<PathBuf> = HashSet::new();
 
-    let mut staged = StagedPromotions::new(missing.len());
-    for spec in missing {
-        let src = temp_working_dir.join(&spec.rel_path);
-        if !is_valid_cached_file(&src, spec.format) {
+    for spec in specs {
+        let RuleProviderKind::Http {
+            rel_path: Some(rel_path),
+            ..
+        } = &spec.kind
+        else {
+            continue;
+        };
+
+        let src = temp_working_dir.join(rel_path);
+        let meta = fs::symlink_metadata(&src).map_err(|_| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "HTTP rule-provider '{}' did not produce a cache file at '{}'",
+                    spec.name,
+                    slash_path(rel_path)
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
             return Err(AppError::new(
                 ErrorCode::ValidationFailed,
                 format!(
-                    "HTTP rule-provider '{}' did not produce a valid cache file at '{}'",
+                    "HTTP rule-provider '{}' produced an empty or non-regular cache file at '{}'",
                     spec.name,
-                    slash_path(&spec.rel_path)
+                    slash_path(rel_path)
                 ),
             ));
         }
 
-        ensure_safe_production_dest(working_dir, &spec.rel_path)?;
-        let dest = working_dir.join(&spec.rel_path);
+        handled_paths.insert(rel_path.clone());
+        if let Some(seeded_digest) = seeded_http_digests.get(rel_path) {
+            let current_digest = file_sha256(&src).map_err(storage_io_error)?;
+            if &current_digest == seeded_digest {
+                // Production cache was already valid and accepted as-is by
+                // Mihomo; skip redundant copy/rename.
+                continue;
+            }
+        }
+
+        to_promote.push((rel_path.clone(), src));
+    }
+
+    // Exclude file provider paths from automatic promotion even if they happen
+    // to live under `rules/` alongside an unpathed HTTP provider.
+    for spec in specs {
+        if let RuleProviderKind::File { rel_path } = &spec.kind {
+            handled_paths.insert(rel_path.clone());
+        }
+    }
+
+    let has_unpathed_http = specs
+        .iter()
+        .any(|spec| matches!(spec.kind, RuleProviderKind::Http { rel_path: None, .. }));
+    if has_unpathed_http {
+        let temp_rules_dir = temp_working_dir.join(HASHED_RULES_DIR);
+        if let Ok(meta) = fs::symlink_metadata(&temp_rules_dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            for entry in fs::read_dir(&temp_rules_dir).map_err(storage_io_error)? {
+                let entry = entry.map_err(storage_io_error)?;
+                let file_type = entry.file_type().map_err(storage_io_error)?;
+                if file_type.is_symlink() || !file_type.is_file() {
+                    continue;
+                }
+                let src = entry.path();
+                if fs::symlink_metadata(&src).map_err(storage_io_error)?.len() == 0 {
+                    continue;
+                }
+                let rel_path = PathBuf::from(HASHED_RULES_DIR).join(entry.file_name());
+                if handled_paths.contains(&rel_path) {
+                    continue;
+                }
+                if let Some(seeded_digest) = seeded_http_digests.get(&rel_path) {
+                    let current_digest = file_sha256(&src).map_err(storage_io_error)?;
+                    if &current_digest == seeded_digest {
+                        continue;
+                    }
+                }
+                to_promote.push((rel_path, src));
+            }
+        }
+    }
+
+    if to_promote.is_empty() {
+        return Ok(());
+    }
+
+    ensure_safe_working_dir(working_dir)?;
+    let mut staged = StagedPromotions::new(to_promote.len());
+    for (rel_path, src) in to_promote {
+        ensure_safe_production_dest(working_dir, &rel_path)?;
+        let dest = working_dir.join(&rel_path);
         let staged_path = stage_copy_private(&src, &dest).map_err(storage_io_error)?;
         staged.push(staged_path, dest);
     }
@@ -1782,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_unreferenced_and_non_http_rule_providers() {
+    fn skips_when_no_rule_providers_are_referenced() {
         let dir = TestDir::new("skip-unreferenced");
         let missing_binary = dir.0.join("does-not-exist-mihomo");
         let yaml = r#"
@@ -1794,33 +2051,25 @@ rule-providers:
     format: mrs
     url: https://example.com/unused.mrs
     path: ./rulesets/unused.mrs
-  local_file:
+  unused_file:
     type: file
     behavior: domain
-    path: ./rulesets/local.yaml
-  inline_set:
+    path: ./rulesets/missing.yaml
+  unused_inline:
     type: inline
-    behavior: domain
+    behavior: classical
     payload:
-      - "+.example.com"
+      - "BOGUS,x"
 rules:
-  - RULE-SET,local_file,DIRECT
-  - RULE-SET,inline_set,DIRECT
+  - DOMAIN-SUFFIX,example.com,DIRECT
   - MATCH,DIRECT
 "#;
         ensure_ready(&missing_binary, &dir.0, yaml).unwrap();
     }
 
     #[test]
-    fn uses_valid_local_cache_across_formats_and_logical_sub_rules() {
-        let dir = TestDir::new("cache-hit");
-        let missing_binary = dir.0.join("does-not-exist-mihomo");
-        let rulesets = dir.0.join("rulesets");
-        fs::create_dir_all(&rulesets).unwrap();
-        fs::write(rulesets.join("cn.mrs"), valid_mrs_bytes()).unwrap();
-        fs::write(rulesets.join("ai.yaml"), "payload:\n  - '+.openai.com'\n").unwrap();
-        fs::write(rulesets.join("ads.txt"), "# comment\n+.ads.example.com\n").unwrap();
-
+    fn extracts_referenced_http_file_and_inline_providers_across_logical_and_sub_rules() {
+        let dir = TestDir::new("extract-all-kinds");
         let yaml = r#"
 mode: rule
 rule-providers:
@@ -1830,54 +2079,145 @@ rule-providers:
     format: mrs
     url: https://example.com/cn.mrs
     path: ./rulesets/cn.mrs
-  ai_domain:
+    interval: 86400
+    payload:
+      - "+.fallback.example"
+  ai_yaml:
     type: http
     behavior: domain
     format: yaml
     url: https://example.com/ai.yaml
-    path: ./rulesets/ai.yaml
-  ads_text:
+  local_file:
+    type: file
+    behavior: domain
+    format: yaml
+    path: ./rulesets/local.yaml
+    payload:
+      - "+.fallback-file.example"
+  inline_classical:
+    type: inline
+    behavior: classical
+    payload:
+      - "BOGUS,x"
+  unused_http:
     type: http
     behavior: domain
-    format: text
-    url: https://example.com/ads.txt
-    path: rulesets/ads.txt
+    url: https://example.com/unused.yaml
+    path: ./rulesets/unused.yaml
 sub-rules:
   nested_sub:
-    - RULE-SET,ads_text,REJECT
+    - RULE-SET,local_file,REJECT
+    - RULE-SET,inline_classical,DIRECT
 rules:
-  - AND,((RULE-SET,cn_domain),(NOT,((RULE-SET,ai_domain)))),DIRECT
+  - AND,((RULE-SET,cn_domain),(NOT,((RULE-SET,ai_yaml)))),DIRECT
   - SUB-RULE,(NETWORK,tcp),nested_sub
   - MATCH,DIRECT
 "#;
-        ensure_ready(&missing_binary, &dir.0, yaml).unwrap();
+        let root: Value = serde_yaml::from_str(yaml).unwrap();
+        let specs = extract_referenced_rule_providers(root.as_mapping().unwrap(), &dir.0).unwrap();
+        let by_name: HashMap<&str, &RuleProviderSpec> =
+            specs.iter().map(|s| (s.name.as_str(), s)).collect();
+
+        assert_eq!(by_name.len(), 4);
+        assert!(!by_name.contains_key("unused_http"));
+
+        let cn = by_name["cn_domain"];
+        assert_eq!(
+            cn.kind,
+            RuleProviderKind::Http {
+                rel_path: Some(PathBuf::from("rulesets/cn.mrs")),
+                proxy: None,
+            }
+        );
+        assert!(cn.isolated_mapping.get("payload").is_none());
+        assert!(cn.isolated_mapping.get("interval").is_none());
+
+        let ai = by_name["ai_yaml"];
+        assert_eq!(
+            ai.kind,
+            RuleProviderKind::Http {
+                rel_path: None,
+                proxy: None,
+            }
+        );
+        assert!(ai.isolated_mapping.get("path").is_none());
+
+        let local = by_name["local_file"];
+        assert_eq!(
+            local.kind,
+            RuleProviderKind::File {
+                rel_path: PathBuf::from("rulesets/local.yaml"),
+            }
+        );
+        assert!(local.isolated_mapping.get("payload").is_none());
+        assert!(local.isolated_mapping.get("interval").is_none());
+
+        let inline = by_name["inline_classical"];
+        assert_eq!(inline.kind, RuleProviderKind::Inline);
+        assert_eq!(
+            inline.isolated_mapping["payload"][0].as_str(),
+            Some("BOGUS,x")
+        );
     }
 
     #[test]
-    fn rejects_invalid_or_corrupt_local_cache_files() {
-        let dir = TestDir::new("invalid-cache");
-        let empty_mrs = dir.0.join("empty.mrs");
-        fs::write(&empty_mrs, b"").unwrap();
-        assert!(!is_valid_cached_file(&empty_mrs, RuleProviderFormat::Mrs));
+    fn stages_existing_http_and_file_sources_and_fails_on_missing_file_provider() {
+        let prod_dir = TestDir::new("stage-prod");
+        let temp_dir = TestDir::new("stage-temp");
+        fs::create_dir_all(prod_dir.0.join("rulesets")).unwrap();
+        // Truncated MRS with valid Zstd magic must still be staged so Mihomo
+        // itself parses/rejects/re-fetches it rather than trusting magic bytes.
+        let truncated_mrs = valid_mrs_bytes();
+        fs::write(prod_dir.0.join("rulesets/cn.mrs"), &truncated_mrs).unwrap();
+        // Native Mihomo YAML `rules:` key (not only `payload:`) must be staged
+        // without custom YAML key assumptions.
+        let yaml_rules = b"rules:\n  - '+.example.com'\n";
+        fs::write(prod_dir.0.join("rulesets/local.yaml"), yaml_rules).unwrap();
 
-        let html_mrs = dir.0.join("html.mrs");
-        fs::write(&html_mrs, b"<!DOCTYPE html><html>404</html>").unwrap();
-        assert!(!is_valid_cached_file(&html_mrs, RuleProviderFormat::Mrs));
+        let specs = vec![
+            RuleProviderSpec {
+                name: "cn_domain".to_owned(),
+                kind: RuleProviderKind::Http {
+                    rel_path: Some(PathBuf::from("rulesets/cn.mrs")),
+                    proxy: None,
+                },
+                isolated_mapping: Mapping::new(),
+            },
+            RuleProviderSpec {
+                name: "local_rules".to_owned(),
+                kind: RuleProviderKind::File {
+                    rel_path: PathBuf::from("rulesets/local.yaml"),
+                },
+                isolated_mapping: Mapping::new(),
+            },
+            RuleProviderSpec {
+                name: "inline_set".to_owned(),
+                kind: RuleProviderKind::Inline,
+                isolated_mapping: Mapping::new(),
+            },
+        ];
 
-        let empty_yaml = dir.0.join("empty.yaml");
-        fs::write(&empty_yaml, "payload: []\n").unwrap();
-        assert!(!is_valid_cached_file(&empty_yaml, RuleProviderFormat::Yaml));
+        let seeded = stage_existing_provider_files(&prod_dir.0, &temp_dir.0, &specs).unwrap();
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(
+            fs::read(temp_dir.0.join("rulesets/cn.mrs")).unwrap(),
+            truncated_mrs
+        );
+        assert_eq!(
+            fs::read(temp_dir.0.join("rulesets/local.yaml")).unwrap(),
+            yaml_rules
+        );
 
-        let html_text = dir.0.join("html.txt");
-        fs::write(&html_text, "<!DOCTYPE html><html><body>502</body></html>").unwrap();
-        assert!(!is_valid_cached_file(&html_text, RuleProviderFormat::Text));
-
-        let comments_only = dir.0.join("comments.txt");
-        fs::write(&comments_only, "# header\n// still comment\n   \n").unwrap();
-        assert!(!is_valid_cached_file(
-            &comments_only,
-            RuleProviderFormat::Text
-        ));
+        let missing_file_spec = vec![RuleProviderSpec {
+            name: "missing_local".to_owned(),
+            kind: RuleProviderKind::File {
+                rel_path: PathBuf::from("rulesets/does-not-exist.yaml"),
+            },
+            isolated_mapping: Mapping::new(),
+        }];
+        let err = stage_existing_provider_files(&prod_dir.0, &temp_dir.0, &missing_file_spec)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
     }
 
     #[test]
@@ -1943,6 +2283,16 @@ rule-providers:
         - Bearer provider-header-secret
       User-Agent:
         - clash-verge
+  local_file:
+    type: file
+    behavior: domain
+    format: yaml
+    path: ./rulesets/local.yaml
+  inline_bad:
+    type: inline
+    behavior: classical
+    payload:
+      - "BOGUS,x"
   unused_http:
     type: http
     behavior: domain
@@ -1951,15 +2301,14 @@ rule-providers:
     path: ./rulesets/unused.mrs
 rules:
   - RULE-SET,cn_domain,DIRECT
+  - RULE-SET,local_file,DIRECT
+  - RULE-SET,inline_bad,DIRECT
   - MATCH,Proxy
 "#;
         let root: Value = serde_yaml::from_str(yaml).unwrap();
         let root_map = root.as_mapping().unwrap();
-        let specs = extract_referenced_http_providers(root_map, &dir.0).unwrap();
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name, "cn_domain");
-        assert_eq!(specs[0].rel_path, PathBuf::from("rulesets/cn.mrs"));
-        assert_eq!(specs[0].proxy.as_deref(), Some("Proxy"));
+        let specs = extract_referenced_rule_providers(root_map, &dir.0).unwrap();
+        assert_eq!(specs.len(), 3);
 
         let addr: SocketAddr = "127.0.0.1:45123".parse().unwrap();
         let isolated =
@@ -2012,11 +2361,19 @@ rules:
         assert_eq!(group_names, vec!["Proxy", "Auto"]);
         assert!(parsed["proxy-groups"][0].get("use").is_none());
 
-        // Provider proxy outlet & relative path preserved
+        // Referenced HTTP, file, and inline providers are all present
         assert_eq!(parsed["rule-providers"]["cn_domain"]["proxy"], "Proxy");
         assert_eq!(
             parsed["rule-providers"]["cn_domain"]["path"],
             "./rulesets/cn.mrs"
+        );
+        assert_eq!(
+            parsed["rule-providers"]["local_file"]["path"],
+            "./rulesets/local.yaml"
+        );
+        assert_eq!(
+            parsed["rule-providers"]["inline_bad"]["payload"][0],
+            "BOGUS,x"
         );
         assert!(parsed["rule-providers"].get("unused_http").is_none());
 
@@ -2042,7 +2399,7 @@ rules:
     }
 
     #[test]
-    fn rejects_path_traversal_protected_files_and_duplicate_paths() {
+    fn rejects_path_traversal_protected_files_and_duplicate_http_paths() {
         let dir = TestDir::new("bad-paths");
         for bad_path in [
             "../escape.mrs",
@@ -2051,7 +2408,7 @@ rules:
             "config.yaml",
             ".",
         ] {
-            let err = normalize_provider_rel_path(&dir.0, bad_path, "p").unwrap_err();
+            let err = normalize_provider_rel_path(&dir.0, bad_path, "p", "HTTP").unwrap_err();
             assert_eq!(err.code, ErrorCode::ValidationFailed, "path: {bad_path}");
         }
 
@@ -2075,101 +2432,244 @@ rules:
 "#;
         let root: Value = serde_yaml::from_str(yaml).unwrap();
         let err =
-            extract_referenced_http_providers(root.as_mapping().unwrap(), &dir.0).unwrap_err();
+            extract_referenced_rule_providers(root.as_mapping().unwrap(), &dir.0).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+        let conflict_yaml = r#"
+rule-providers:
+  http_a:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://example.com/a.yaml
+    path: ./rulesets/shared.yaml
+  file_b:
+    type: file
+    behavior: domain
+    format: yaml
+    path: rulesets/shared.yaml
+rules:
+  - RULE-SET,http_a,DIRECT
+  - RULE-SET,file_b,DIRECT
+"#;
+        let conflict_root: Value = serde_yaml::from_str(conflict_yaml).unwrap();
+        let conflict_err =
+            extract_referenced_rule_providers(conflict_root.as_mapping().unwrap(), &dir.0)
+                .unwrap_err();
+        assert_eq!(conflict_err.code, ErrorCode::ValidationFailed);
     }
 
     #[test]
-    fn evaluates_rule_count_and_promotes_cache_atomically_without_touching_cache_db() {
-        let prod_dir = TestDir::new("promote-prod");
-        let temp_dir = TestDir::new("promote-temp");
-        let prod_cache_db = prod_dir.0.join("cache.db");
-        fs::write(&prod_cache_db, b"prod-cache-db-sentinel").unwrap();
-
-        let spec = HttpRuleProviderSpec {
+    fn evaluates_controller_rule_count_for_http_file_and_inline_providers() {
+        let http_spec = RuleProviderSpec {
             name: "cn_domain".to_owned(),
-            rel_path: PathBuf::from("rulesets/cn.mrs"),
-            format: RuleProviderFormat::Mrs,
-            proxy: None,
+            kind: RuleProviderKind::Http {
+                rel_path: Some(PathBuf::from("rulesets/cn.mrs")),
+                proxy: None,
+            },
             isolated_mapping: Mapping::new(),
         };
-        let specs = vec![spec];
+        let file_spec = RuleProviderSpec {
+            name: "local_file".to_owned(),
+            kind: RuleProviderKind::File {
+                rel_path: PathBuf::from("rulesets/local.yaml"),
+            },
+            isolated_mapping: Mapping::new(),
+        };
+        let inline_spec = RuleProviderSpec {
+            name: "inline_classical".to_owned(),
+            kind: RuleProviderKind::Inline,
+            isolated_mapping: Mapping::new(),
+        };
+
+        let empty_seeded: HashMap<PathBuf, [u8; 32]> = HashMap::new();
+        let mut seeded_http = HashMap::new();
+        seeded_http.insert(PathBuf::from("rulesets/cn.mrs"), [0u8; 32]);
 
         // Missing from /providers/rules -> Pending
         assert!(matches!(
-            evaluate_providers_response(r#"{"providers":{}}"#, &specs, &temp_dir.0),
-            ProvidersCheckState::Pending(_)
-        ));
-
-        // ruleCount=0 with zero updatedAt -> Pending
-        assert!(matches!(
             evaluate_providers_response(
-                r#"{"providers":{"cn_domain":{"ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"}}}"#,
-                &specs,
-                &temp_dir.0
+                r#"{"providers":{}}"#,
+                std::slice::from_ref(&http_spec),
+                &empty_seeded
             ),
             ProvidersCheckState::Pending(_)
         ));
 
-        // ruleCount=0 with non-zero updatedAt -> PermanentFailure
+        // HTTP ruleCount=0 with zero updatedAt -> Pending
+        assert!(matches!(
+            evaluate_providers_response(
+                r#"{"providers":{"cn_domain":{"ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"}}}"#,
+                std::slice::from_ref(&http_spec),
+                &empty_seeded
+            ),
+            ProvidersCheckState::Pending(_)
+        ));
+
+        // Unseeded HTTP ruleCount=0 with non-zero updatedAt (remote returned empty/invalid rules) -> PermanentFailure
         assert!(matches!(
             evaluate_providers_response(
                 r#"{"providers":{"cn_domain":{"ruleCount":0,"updatedAt":"2026-12-29T15:00:00Z"}}}"#,
-                &specs,
-                &temp_dir.0
+                std::slice::from_ref(&http_spec),
+                &empty_seeded
             ),
             ProvidersCheckState::PermanentFailure(_)
         ));
 
-        // ruleCount > 0 but missing temp cache file -> Pending
+        // Seeded HTTP ruleCount=0 with non-zero updatedAt (corrupt/truncated local cache mtime set
+        // before Mihomo finishes remote fallback) -> stays Pending so remote download can recover
         assert!(matches!(
             evaluate_providers_response(
-                r#"{"providers":{"cn_domain":{"ruleCount":12,"updatedAt":"2026-12-29T15:00:00Z"}}}"#,
-                &specs,
-                &temp_dir.0
+                r#"{"providers":{"cn_domain":{"ruleCount":0,"updatedAt":"2026-12-29T15:00:00Z"}}}"#,
+                std::slice::from_ref(&http_spec),
+                &seeded_http
             ),
             ProvidersCheckState::Pending(_)
         ));
 
-        // Write valid temp cache file -> AllReady
-        fs::create_dir_all(temp_dir.0.join("rulesets")).unwrap();
-        fs::write(temp_dir.0.join("rulesets/cn.mrs"), valid_mrs_bytes()).unwrap();
+        // Empty file provider (ruleCount=0 with non-zero updatedAt) -> PermanentFailure
+        assert!(matches!(
+            evaluate_providers_response(
+                r#"{"providers":{"local_file":{"ruleCount":0,"updatedAt":"2026-12-29T15:00:00Z"}}}"#,
+                std::slice::from_ref(&file_spec),
+                &empty_seeded
+            ),
+            ProvidersCheckState::PermanentFailure(_)
+        ));
+
+        // Invalid classical inline provider (e.g. BOGUS,x -> ruleCount=0) -> PermanentFailure
+        assert!(matches!(
+            evaluate_providers_response(
+                r#"{"providers":{"inline_classical":{"ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"}}}"#,
+                std::slice::from_ref(&inline_spec),
+                &empty_seeded
+            ),
+            ProvidersCheckState::PermanentFailure(_)
+        ));
+
+        // All three report ruleCount > 0 (polling relies only on controller response) -> AllReady
         assert_eq!(
             evaluate_providers_response(
-                r#"{"providers":{"cn_domain":{"ruleCount":12,"updatedAt":"2026-12-29T15:00:00Z"}}}"#,
-                &specs,
-                &temp_dir.0
+                r#"{"providers":{"cn_domain":{"ruleCount":12,"updatedAt":"2026-12-29T15:00:00Z"},"local_file":{"ruleCount":3,"updatedAt":"2026-12-29T15:00:00Z"},"inline_classical":{"ruleCount":1,"updatedAt":"2026-12-29T15:00:00Z"}}}"#,
+                &[http_spec, file_spec, inline_spec],
+                &seeded_http
             ),
             ProvidersCheckState::AllReady
         );
+    }
 
-        // Atomic promotion into production rulesets/
-        promote_cache_files(&temp_dir.0, &prod_dir.0, &specs).unwrap();
-        let promoted = prod_dir.0.join("rulesets/cn.mrs");
-        assert_eq!(fs::read(&promoted).unwrap(), valid_mrs_bytes());
+    #[test]
+    fn promotes_only_new_or_repaired_http_caches_without_touching_ready_caches_or_cache_db() {
+        let prod_dir = TestDir::new("promote-prod");
+        let temp_dir = TestDir::new("promote-temp");
+        let prod_cache_db = prod_dir.0.join("cache.db");
+        fs::write(&prod_cache_db, b"prod-cache-db-sentinel").unwrap();
+        fs::create_dir_all(prod_dir.0.join("rulesets")).unwrap();
+        fs::create_dir_all(temp_dir.0.join("rulesets")).unwrap();
+
+        // Already-valid production cache: same bytes in temp_dir -> must not be rewritten.
+        let ready_bytes = b"rules:\n  - '+.already-ready.example'\n";
+        let ready_prod_path = prod_dir.0.join("rulesets/ready.yaml");
+        fs::write(&ready_prod_path, ready_bytes).unwrap();
+
+        // Truncated/corrupt production cache: Mihomo replaced it in temp_dir -> must be promoted.
+        let corrupt_prod_path = prod_dir.0.join("rulesets/repaired.mrs");
+        fs::write(&corrupt_prod_path, b"truncated").unwrap();
+
+        // Local file provider: must never be promoted or modified.
+        let file_prod_path = prod_dir.0.join("rulesets/local.yaml");
+        fs::write(&file_prod_path, b"rules:\n  - '+.local.example'\n").unwrap();
+
+        let specs = vec![
+            RuleProviderSpec {
+                name: "ready_http".to_owned(),
+                kind: RuleProviderKind::Http {
+                    rel_path: Some(PathBuf::from("rulesets/ready.yaml")),
+                    proxy: None,
+                },
+                isolated_mapping: Mapping::new(),
+            },
+            RuleProviderSpec {
+                name: "repaired_http".to_owned(),
+                kind: RuleProviderKind::Http {
+                    rel_path: Some(PathBuf::from("rulesets/repaired.mrs")),
+                    proxy: None,
+                },
+                isolated_mapping: Mapping::new(),
+            },
+            RuleProviderSpec {
+                name: "fresh_http".to_owned(),
+                kind: RuleProviderKind::Http {
+                    rel_path: Some(PathBuf::from("rulesets/fresh.mrs")),
+                    proxy: None,
+                },
+                isolated_mapping: Mapping::new(),
+            },
+            RuleProviderSpec {
+                name: "local_file".to_owned(),
+                kind: RuleProviderKind::File {
+                    rel_path: PathBuf::from("rulesets/local.yaml"),
+                },
+                isolated_mapping: Mapping::new(),
+            },
+        ];
+
+        let seeded = stage_existing_provider_files(&prod_dir.0, &temp_dir.0, &specs).unwrap();
+        assert_eq!(seeded.len(), 2);
+
+        // Simulate Mihomo repairing `repaired.mrs` and downloading `fresh.mrs`,
+        // while keeping `ready.yaml` untouched.
+        let repaired_bytes = b"repaired-valid-mrs-payload";
+        let fresh_bytes = valid_mrs_bytes();
+        fs::write(temp_dir.0.join("rulesets/repaired.mrs"), repaired_bytes).unwrap();
+        fs::write(temp_dir.0.join("rulesets/fresh.mrs"), &fresh_bytes).unwrap();
+
+        #[cfg(unix)]
+        let ready_ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&ready_prod_path).unwrap().ino()
+        };
+
+        promote_updated_http_cache_files(&temp_dir.0, &prod_dir.0, &specs, &seeded).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // Unchanged valid cache kept its original inode (not replaced).
+            assert_eq!(
+                fs::metadata(&ready_prod_path).unwrap().ino(),
+                ready_ino_before
+            );
+            let mode = fs::metadata(prod_dir.0.join("rulesets/fresh.mrs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert_eq!(fs::read(&ready_prod_path).unwrap(), ready_bytes);
+        assert_eq!(fs::read(&corrupt_prod_path).unwrap(), repaired_bytes);
+        assert_eq!(
+            fs::read(prod_dir.0.join("rulesets/fresh.mrs")).unwrap(),
+            fresh_bytes
+        );
+        assert_eq!(
+            fs::read(&file_prod_path).unwrap(),
+            b"rules:\n  - '+.local.example'\n"
+        );
         assert_eq!(fs::read(&prod_cache_db).unwrap(), b"prod-cache-db-sentinel");
 
         // No leftover .tmp files in production rulesets/
         let entries: Vec<_> = fs::read_dir(prod_dir.0.join("rulesets"))
             .unwrap()
-            .map(|e| e.unwrap().file_name())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 1);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&promoted).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
+        assert!(!entries.iter().any(|name| name.ends_with(".tmp")));
     }
 
     #[test]
-    fn poll_verifies_bearer_secret_over_loopback_controller() {
-        let temp_dir = TestDir::new("poll-loopback");
-        fs::create_dir_all(temp_dir.0.join("rulesets")).unwrap();
-        fs::write(temp_dir.0.join("rulesets/cn.mrs"), valid_mrs_bytes()).unwrap();
-
+    fn poll_verifies_bearer_secret_over_loopback_controller_without_disk_parsing() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let expected_secret = "test-random-controller-secret";
@@ -2197,11 +2697,12 @@ rules:
             .unwrap();
         });
 
-        let specs = vec![HttpRuleProviderSpec {
+        let specs = vec![RuleProviderSpec {
             name: "cn_domain".to_owned(),
-            rel_path: PathBuf::from("rulesets/cn.mrs"),
-            format: RuleProviderFormat::Mrs,
-            proxy: None,
+            kind: RuleProviderKind::Http {
+                rel_path: Some(PathBuf::from("rulesets/cn.mrs")),
+                proxy: None,
+            },
             isolated_mapping: Mapping::new(),
         }];
         let mut dummy_process = IsolatedCoreProcess {
@@ -2216,7 +2717,7 @@ rules:
             addr,
             expected_secret,
             &specs,
-            &temp_dir.0,
+            &HashMap::new(),
             Duration::from_secs(2),
             &[],
         )
@@ -2344,14 +2845,17 @@ rules:
         fs::create_dir_all(temp_dir.0.join("rulesets")).unwrap();
         fs::write(temp_dir.0.join("rulesets/cn.mrs"), valid_mrs_bytes()).unwrap();
 
-        let specs = vec![HttpRuleProviderSpec {
+        let specs = vec![RuleProviderSpec {
             name: "cn_domain".to_owned(),
-            rel_path: PathBuf::from("rulesets/cn.mrs"),
-            format: RuleProviderFormat::Mrs,
-            proxy: None,
+            kind: RuleProviderKind::Http {
+                rel_path: Some(PathBuf::from("rulesets/cn.mrs")),
+                proxy: None,
+            },
             isolated_mapping: Mapping::new(),
         }];
-        let err = promote_cache_files(&temp_dir.0, &prod_dir.0, &specs).unwrap_err();
+        let err =
+            promote_updated_http_cache_files(&temp_dir.0, &prod_dir.0, &specs, &HashMap::new())
+                .unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
         assert_eq!(fs::read(&victim).unwrap(), b"original-victim");
     }

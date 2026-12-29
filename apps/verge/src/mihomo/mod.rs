@@ -1101,6 +1101,83 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MIHOMO_BIN"]
+    fn pinned_rule_sets_verify_native_download_and_offline_reuse() {
+        let binary = PathBuf::from(std::env::var_os("MIHOMO_BIN").expect("MIHOMO_BIN"));
+        let dir = TestDir::new("native-rule-sets");
+        let path = dir.0.join("rulesets");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("local.yaml"), "rules:\n  - '+.local.test'\n").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let yaml = format!(
+            r#"mode: rule
+rule-providers:
+  local:
+    type: file
+    behavior: domain
+    path: rulesets/local.yaml
+  embedded:
+    type: inline
+    behavior: classical
+    payload: ['DOMAIN-SUFFIX,internal.test']
+  sample:
+    type: http
+    behavior: domain
+    format: yaml
+    url: http://{addr}/rules.yaml
+    proxy: DIRECT
+    path: rulesets/sample.yaml
+    interval: 86400
+rules:
+  - RULE-SET,local,DIRECT
+  - RULE-SET,embedded,DIRECT
+  - RULE-SET,sample,REJECT
+  - MATCH,DIRECT
+"#
+        );
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            assert!(request[..n].starts_with(b"GET /rules.yaml "));
+            let body = "payload:\n  - '+.sample.test'\n";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        rule_readiness::ensure_ready(&binary, &dir.0, &yaml).unwrap();
+        worker.join().unwrap();
+        assert!(
+            fs::read_to_string(path.join("sample.yaml"))
+                .unwrap()
+                .contains("sample.test")
+        );
+        rule_readiness::ensure_ready(&binary, &dir.0, &yaml).unwrap();
+        assert!(!dir.0.join("cache.db").exists());
+        let broken = yaml.replace("DOMAIN-SUFFIX,internal.test", "BOGUS,internal.test");
+        let candidate = dir.0.join("candidate.yaml");
+        fs::write(&candidate, broken).unwrap();
+        assert_eq!(
+            ensure_rule_sets(&binary, &dir.0, &candidate)
+                .unwrap_err()
+                .code,
+            ErrorCode::RuleSetsUnavailable
+        );
+        assert!(
+            fs::read_to_string(path.join("sample.yaml"))
+                .unwrap()
+                .contains("sample.test")
+        );
+    }
+
+    #[test]
     #[cfg(unix)]
     fn validation_uses_arguments_without_a_shell() {
         let directory = TestDir::new("validation");

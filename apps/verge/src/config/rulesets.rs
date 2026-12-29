@@ -34,43 +34,11 @@ const DEFAULT_PRIMARY_GROUP: &str = "Proxy";
 
 const BUILTIN_CATALOG_JSON: &str = include_str!("../../../../assets/rulesets/catalog.json");
 
-#[derive(Debug, Deserialize)]
-struct CatalogRuleSetEntry {
-    id: String,
-    name: String,
-    #[serde(default)]
-    category: String,
-    source: String,
-    behavior: String,
-    #[serde(default)]
-    format: String,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    payload: Vec<String>,
-    #[serde(default)]
-    interval: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredRuleSets {
-    #[serde(default = "default_store_version")]
     version: u32,
-    #[serde(default)]
     rulesets: Vec<RuleSet>,
-}
-
-const fn default_store_version() -> u32 {
-    RULESETS_STORE_VERSION
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum StoredRuleSetsFile {
-    Wrapped(StoredRuleSets),
-    List(Vec<RuleSet>),
 }
 
 fn rulesets_file(paths: &DataPaths) -> PathBuf {
@@ -93,40 +61,6 @@ fn trim_optional(value: Option<String>) -> Option<String> {
     value
         .map(|raw| raw.trim().to_owned())
         .filter(|trimmed| !trimmed.is_empty())
-}
-
-fn default_private_payload() -> Vec<String> {
-    vec![
-        "DOMAIN,localhost".to_owned(),
-        "DOMAIN-SUFFIX,local".to_owned(),
-        "DOMAIN-SUFFIX,localhost".to_owned(),
-        "DOMAIN-SUFFIX,lan".to_owned(),
-        "IP-CIDR,127.0.0.0/8,no-resolve".to_owned(),
-        "IP-CIDR,10.0.0.0/8,no-resolve".to_owned(),
-        "IP-CIDR,172.16.0.0/12,no-resolve".to_owned(),
-        "IP-CIDR,192.168.0.0/16,no-resolve".to_owned(),
-        "IP-CIDR,169.254.0.0/16,no-resolve".to_owned(),
-        "IP-CIDR,100.64.0.0/10,no-resolve".to_owned(),
-        "IP-CIDR6,::1/128,no-resolve".to_owned(),
-        "IP-CIDR6,fc00::/7,no-resolve".to_owned(),
-        "IP-CIDR6,fe80::/10,no-resolve".to_owned(),
-    ]
-}
-
-fn default_private_ruleset() -> RuleSet {
-    RuleSet {
-        id: PRIVATE_RULESET_ID.to_owned(),
-        name: "Private / LAN".to_owned(),
-        category: "builtin".to_owned(),
-        source: "inline".to_owned(),
-        behavior: "classical".to_owned(),
-        format: "yaml".to_owned(),
-        url: None,
-        path: None,
-        payload: default_private_payload(),
-        interval: None,
-        builtin: true,
-    }
 }
 
 fn validate_ruleset_id(raw: &str) -> Result<String, AppError> {
@@ -550,41 +484,17 @@ fn normalize_and_validate_ruleset(
 }
 
 fn load_builtin_rulesets() -> Result<Vec<RuleSet>, AppError> {
-    let entries: Vec<CatalogRuleSetEntry> =
-        serde_json::from_str(BUILTIN_CATALOG_JSON).map_err(|error| {
-            AppError::new(
-                ErrorCode::StorageFailed,
-                format!("invalid built-in ruleset catalog: {error}"),
-            )
-        })?;
+    let entries: Vec<RuleSet> = serde_json::from_str(BUILTIN_CATALOG_JSON).map_err(|error| {
+        AppError::new(
+            ErrorCode::StorageFailed,
+            format!("invalid built-in ruleset catalog: {error}"),
+        )
+    })?;
 
-    let mut builtins = Vec::with_capacity(entries.len() + 1);
+    let mut builtins = Vec::with_capacity(entries.len());
     let mut seen_ids = HashSet::new();
     for entry in entries {
-        let mut payload = entry.payload;
-        if entry.id.trim() == PRIVATE_RULESET_ID
-            && entry.source.trim().eq_ignore_ascii_case("inline")
-            && payload.is_empty()
-        {
-            payload = default_private_payload();
-        }
-        let ruleset = normalize_and_validate_ruleset(
-            RuleSet {
-                id: entry.id,
-                name: entry.name,
-                category: entry.category,
-                source: entry.source,
-                behavior: entry.behavior,
-                format: entry.format,
-                url: entry.url,
-                path: entry.path,
-                payload,
-                interval: entry.interval,
-                builtin: true,
-            },
-            true,
-            false,
-        )?;
+        let ruleset = normalize_and_validate_ruleset(entry, true, false)?;
         if !seen_ids.insert(ruleset.id.clone()) {
             return Err(AppError::new(
                 ErrorCode::StorageFailed,
@@ -595,7 +505,10 @@ fn load_builtin_rulesets() -> Result<Vec<RuleSet>, AppError> {
     }
 
     if !seen_ids.contains(PRIVATE_RULESET_ID) {
-        builtins.insert(0, default_private_ruleset());
+        return Err(AppError::new(
+            ErrorCode::StorageFailed,
+            "Built-in catalog is missing the private rule set",
+        ));
     }
 
     Ok(builtins)
@@ -611,17 +524,19 @@ fn load_custom_rulesets(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(storage_error(error)),
     };
-    let parsed: StoredRuleSetsFile = serde_json::from_slice(&bytes).map_err(|error| {
+    let parsed: StoredRuleSets = serde_json::from_slice(&bytes).map_err(|error| {
         AppError::new(
             ErrorCode::StorageFailed,
             format!("failed to parse {}: {error}", RULESETS_FILENAME),
         )
     })?;
-    let raw_list = match parsed {
-        StoredRuleSetsFile::Wrapped(stored) => stored.rulesets,
-        StoredRuleSetsFile::List(list) => list,
-    };
-
+    if parsed.version != RULESETS_STORE_VERSION {
+        return Err(AppError::new(
+            ErrorCode::StorageFailed,
+            format!("Unsupported rule set catalog version {}", parsed.version),
+        ));
+    }
+    let raw_list = parsed.rulesets;
     let mut custom = Vec::with_capacity(raw_list.len());
     let mut seen_ids = HashSet::new();
     for rule in raw_list {
@@ -651,7 +566,7 @@ fn save_custom_rulesets(paths: &DataPaths, rulesets: &[RuleSet]) -> Result<(), A
         version: RULESETS_STORE_VERSION,
         rulesets: rulesets.to_vec(),
     };
-    let bytes = serde_json::to_vec_pretty(&payload).map_err(storage_error)?;
+    let bytes = serde_json::to_vec(&payload).map_err(storage_error)?;
     if bytes.len() > RULESETS_FILE_LIMIT {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
@@ -1116,12 +1031,13 @@ pub fn apply_routing(
     if routing.rules.is_empty() && routing.fallback.trim().is_empty() {
         let private = rulesets_by_id
             .get(PRIVATE_RULESET_ID)
-            .cloned()
-            .unwrap_or_else(default_private_ruleset);
-        let provider = build_provider_mapping(&private, None, paths)?;
+            .expect("built-in catalog validated");
+        let provider = build_provider_mapping(private, None, paths)?;
         providers.insert(yaml_key(&private.id), Value::Mapping(provider));
         rules.push(format!("RULE-SET,{},DIRECT", private.id));
-        let fallback_target = primary_group.unwrap_or_else(|| "DIRECT".to_owned());
+        let fallback_target = primary_group.ok_or_else(|| {
+            AppError::new(ErrorCode::InvalidInput, "A fallback group is required")
+        })?;
         rules.push(format!("MATCH,{fallback_target}"));
     } else {
         let fallback_target = resolve_rule_target(
