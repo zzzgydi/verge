@@ -57,9 +57,11 @@ pub fn window_drag_region(
                 state.should_move = false;
             }),
         )
-        .on_mouse_move(window.listener_for(&state, |state, _, window, _| {
+        .on_mouse_move(window.listener_for(&state, |state, _, window, _cx| {
             if state.should_move {
                 state.should_move = false;
+                #[cfg(target_os = "macos")]
+                crate::gui::track_window_drop(_cx);
                 window.start_window_move();
             }
         }))

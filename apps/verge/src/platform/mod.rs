@@ -89,6 +89,8 @@ pub use hotkey::{GlobalHotKeyBackend, HotkeyBackend, HotkeyRegistration, spawn_h
 
 mod daemon;
 #[cfg(target_os = "macos")]
+pub(crate) mod window_drag;
+#[cfg(target_os = "macos")]
 pub use daemon::finish_gui_window_activation;
 pub use daemon::{
     StderrLog, daemon_socket_path, redirect_stderr, redirect_stderr_to_log, restore_gui_windows,

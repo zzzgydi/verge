@@ -44,6 +44,8 @@ impl Global for CurrentAppLang {}
 struct MainWindowRef {
     window: AnyWindowHandle,
     view: WeakEntity<MainView>,
+    #[cfg(target_os = "macos")]
+    full_screen_host: Option<crate::platform::window_drag::FullScreenHost>,
 }
 
 impl Global for MainWindowRef {}
@@ -570,6 +572,8 @@ pub fn run() {
                     cx.set_global(MainWindowRef {
                         window: window.window_handle(),
                         view: view_ref,
+                        #[cfg(target_os = "macos")]
+                        full_screen_host: None,
                     });
                     foreground_window(window, cx);
                 });
@@ -951,6 +955,10 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
     cx.on_action(|_: &ToggleFullScreen, cx| {
         if let Some(handle) = cx.active_window() {
             cx.defer(move |cx| {
+                #[cfg(target_os = "macos")]
+                if cx.has_global::<MainWindowRef>() {
+                    cx.global_mut::<MainWindowRef>().full_screen_host.take();
+                }
                 let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
             });
         }
@@ -965,6 +973,30 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
             }
         });
     });
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn track_window_drop(cx: &App) {
+    use crate::platform::window_drag::WindowDrag;
+    let Some(drag) = WindowDrag::begin() else {
+        return;
+    };
+    // AppKit hands movement to WindowServer and may never deliver mouseUp.
+    cx.spawn(async move |cx| {
+        while WindowDrag::left_button_down() {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+        }
+        cx.update(|cx| {
+            if cx.has_global::<MainWindowRef>()
+                && drag.finish(&mut cx.global_mut::<MainWindowRef>().full_screen_host)
+            {
+                cx.activate(true);
+            }
+        });
+    })
+    .detach();
 }
 
 pub(crate) fn foreground_window(window: &mut Window, cx: &mut App) {
