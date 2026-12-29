@@ -599,7 +599,7 @@ fn real_mihomo_validates_generated_composed_profile_yaml() {
         "socks5://home_u:home-pass@104.28.41.91:1080?udp=true#US%20Home",
     )
     .unwrap();
-    let manual = store
+    store
         .upsert_manual_node(imported.into(), None, 100)
         .unwrap();
 
@@ -639,40 +639,127 @@ rules:
         )
         .unwrap();
 
-    for preset in [
-        "cn_direct_global_proxy",
-        "ai_dev_proxy",
-        "minimal_direct_proxy",
-    ] {
-        let recipe = verge::domain::ComposedRecipe {
-            fixed_nodes: vec![verge::domain::ComposedFixedNode {
-                node_id: manual.node_id.clone(),
-                alias: Some("Home-Exit".into()),
-            }],
-            dynamic_sources: vec![verge::domain::ComposedDynamicSource {
-                profile_id: "airport".into(),
-                include_regex: Some("SS$".into()),
-                exclude_regex: Some("Skip".into()),
-                selected_names: None,
-                protocols: vec!["ss".into()],
-            }],
-            groups: Vec::new(),
-            rule_suite: verge::domain::ComposedRuleSuite {
-                preset: preset.into(),
-                custom_rules: vec!["DOMAIN-SUFFIX,example.com,Proxy".into()],
+    let pool = store.pool_proxies().unwrap();
+    let pool_id = |name: &str| -> String {
+        pool.iter()
+            .find_map(|(id, map)| {
+                (map.get(serde_yaml::Value::String("name".into()))
+                    .and_then(serde_yaml::Value::as_str)
+                    == Some(name))
+                .then(|| id.clone())
+            })
+            .unwrap_or_else(|| panic!("pool proxy '{name}' not found"))
+    };
+    let home_id = pool_id("US Home");
+    let japan_id = pool_id("Japan-SS");
+
+    let cases = [
+        (
+            "default-proxy-and-chain",
+            verge::domain::ComposedRecipe {
+                version: 1,
+                nodes: vec![
+                    verge::domain::ComposedNode {
+                        node_id: japan_id.clone(),
+                        alias: Some("Relay-JP".into()),
+                        dialer: None,
+                    },
+                    verge::domain::ComposedNode {
+                        node_id: home_id.clone(),
+                        alias: Some("Home-Direct".into()),
+                        dialer: None,
+                    },
+                    verge::domain::ComposedNode {
+                        node_id: home_id.clone(),
+                        alias: Some("Home-Chained".into()),
+                        dialer: Some("Relay-JP".into()),
+                    },
+                ],
+                groups: Vec::new(),
+                routing: verge::domain::ComposedRouting {
+                    download_proxy: None,
+                    rules: Vec::new(),
+                    fallback: "Proxy".into(),
+                },
             },
-        };
+            3usize,
+        ),
+        (
+            "multi-group-dag",
+            verge::domain::ComposedRecipe {
+                version: 1,
+                nodes: vec![
+                    verge::domain::ComposedNode {
+                        node_id: japan_id,
+                        alias: Some("Relay-JP".into()),
+                        dialer: None,
+                    },
+                    verge::domain::ComposedNode {
+                        node_id: home_id,
+                        alias: Some("Home-Chained".into()),
+                        dialer: Some("Relay-JP".into()),
+                    },
+                ],
+                groups: vec![
+                    verge::domain::ComposedGroupSpec {
+                        name: "Auto".into(),
+                        group_type: "url-test".into(),
+                        proxies: vec!["Relay-JP".into(), "Home-Chained".into()],
+                        url: None,
+                        interval: None,
+                    },
+                    verge::domain::ComposedGroupSpec {
+                        name: "Failover".into(),
+                        group_type: "fallback".into(),
+                        proxies: vec!["Home-Chained".into(), "Relay-JP".into()],
+                        url: None,
+                        interval: Some(120),
+                    },
+                    verge::domain::ComposedGroupSpec {
+                        name: "Balanced".into(),
+                        group_type: "load-balance".into(),
+                        proxies: vec!["Relay-JP".into(), "Home-Chained".into()],
+                        url: None,
+                        interval: None,
+                    },
+                    verge::domain::ComposedGroupSpec {
+                        name: "Main".into(),
+                        group_type: "select".into(),
+                        proxies: vec![
+                            "Auto".into(),
+                            "Failover".into(),
+                            "Balanced".into(),
+                            "DIRECT".into(),
+                        ],
+                        url: None,
+                        interval: None,
+                    },
+                ],
+                routing: verge::domain::ComposedRouting {
+                    download_proxy: None,
+                    rules: Vec::new(),
+                    fallback: "Main".into(),
+                },
+            },
+            2usize,
+        ),
+    ];
 
+    for (label, recipe, expected_nodes) in cases {
         let output = verge::config::compose_profile_yaml(&recipe, store.nodes(), &store).unwrap();
-        assert_eq!(output.fixed_count, 1, "preset={preset}");
-        assert_eq!(output.dynamic_count, 1, "preset={preset}");
-        assert!(!output.yaml.contains("\ndns:"), "preset={preset}");
-        assert!(!output.yaml.contains("GEOSITE,"), "preset={preset}");
-        assert!(output.yaml.contains("Home-Exit"), "preset={preset}");
-        assert!(output.yaml.contains("Japan-SS"), "preset={preset}");
-        assert!(!output.yaml.contains("Skip-HTTP"), "preset={preset}");
+        assert_eq!(output.node_count, expected_nodes, "case={label}");
+        assert!(output.missing_node_ids.is_empty(), "case={label}");
+        assert!(output.warnings.is_empty(), "case={label}");
+        assert!(!output.yaml.contains("\ndns:"), "case={label}");
+        assert!(output.yaml.contains("Relay-JP"), "case={label}");
+        assert!(output.yaml.contains("Home-Chained"), "case={label}");
+        assert!(
+            output.yaml.contains("dialer-proxy: Relay-JP"),
+            "case={label}"
+        );
+        assert!(!output.yaml.contains("Skip-HTTP"), "case={label}");
 
-        let core_dir = dir.0.join(format!("core-{preset}"));
+        let core_dir = dir.0.join(format!("core-{label}"));
         fs::create_dir_all(&core_dir).unwrap();
         let config_path = core_dir.join("composed.yaml");
         fs::write(&config_path, &output.yaml).unwrap();
@@ -686,7 +773,7 @@ rules:
             .expect("failed to execute real verge-mihomo -t");
         assert!(
             result.status.success(),
-            "real verge-mihomo -t rejected generated composed YAML for preset '{preset}':\nstdout: {}\nstderr: {}\nyaml:\n{}",
+            "real verge-mihomo -t rejected generated composed YAML for case '{label}':\nstdout: {}\nstderr: {}\nyaml:\n{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr),
             output.yaml

@@ -121,8 +121,8 @@ impl DataPaths {
         self.profiles_dir().join("nodes.json")
     }
 
-    pub fn node_telemetry_file(&self) -> PathBuf {
-        self.profiles_dir().join("node-telemetry.json")
+    pub fn node_metrics_file(&self) -> PathBuf {
+        self.profiles_dir().join("node-metrics.json")
     }
 
     pub fn profile_dir(&self, id: &str) -> PathBuf {
@@ -131,6 +131,10 @@ impl DataPaths {
 
     pub fn profile_source_file(&self, id: &str) -> PathBuf {
         self.profile_dir(id).join("source.yaml")
+    }
+
+    pub fn profile_composed_file(&self, id: &str) -> PathBuf {
+        self.profile_dir(id).join("composed.yaml")
     }
 
     pub fn profile_previous_file(&self, id: &str) -> PathBuf {
@@ -278,13 +282,17 @@ mod tests {
         );
         assert_eq!(paths.nodes_file(), root.join("profiles/nodes.json"));
         assert_eq!(
-            paths.node_telemetry_file(),
-            root.join("profiles/node-telemetry.json")
+            paths.node_metrics_file(),
+            root.join("profiles/node-metrics.json")
         );
         assert_eq!(paths.profile_dir("daily"), root.join("profiles/daily"));
         assert_eq!(
             paths.profile_source_file("daily"),
             root.join("profiles/daily/source.yaml")
+        );
+        assert_eq!(
+            paths.profile_composed_file("daily"),
+            root.join("profiles/daily/composed.yaml")
         );
         assert_eq!(
             paths.profile_previous_file("daily"),
