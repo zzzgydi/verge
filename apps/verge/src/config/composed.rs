@@ -718,7 +718,10 @@ impl FileProfileStore {
             &self.snapshot_path(id),
             snapshot.previous_bytes.as_deref(),
         ));
-        record(self.restore_runtime_snapshot(snapshot.runtime_bytes.as_deref()));
+        record(
+            self.restore_runtime_snapshot(snapshot.runtime_bytes.as_deref())
+                .map(|_| ()),
+        );
         record(self.save_manifest());
         match first_error {
             Some(err) => Err(err),
