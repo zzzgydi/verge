@@ -9769,7 +9769,11 @@ pub(super) fn handle_nodes_list(
             }
             let redacted_proxy = crate::config::redact_yaml_value(&entry.proxy);
             let proxy_json = serde_json::to_value(redacted_proxy).ok();
-            let observation = if entry.proxy.get("dialer-proxy").is_none() {
+            let observation = if !entry.proxy.as_mapping().is_some_and(|m| {
+                m.keys()
+                    .filter_map(serde_yaml::Value::as_str)
+                    .any(crate::config::nodes::is_dialer_key)
+            }) {
                 telemetry.get(&entry.node_ref, "direct")
             } else if telemetry.latest_for_node(&entry.node_ref).is_some() {
                 let target = RawProbeTarget::Subscription {

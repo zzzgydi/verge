@@ -161,6 +161,7 @@ pub(super) fn validate_and_normalize_proxy_mapping(
     mut map: serde_yaml::Mapping,
 ) -> Result<serde_yaml::Mapping, AppError> {
     validate_json_safe_mapping(&map, 0)?;
+    super::normalize_dialer_key(&mut map)?;
 
     // Strip reserved controller keys and any redundant embedded `name` key.
     map.remove(yaml_key("name"));

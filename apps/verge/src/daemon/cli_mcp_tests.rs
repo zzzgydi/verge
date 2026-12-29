@@ -9515,7 +9515,7 @@ proxies:
     server: 198.51.100.20
     port: 1080
     password: same-secret
-    dialer-proxy: Entry-JP
+    dialer_proxy: Entry-JP
   - name: Group-Chain
     type: socks5
     server: 198.51.100.30

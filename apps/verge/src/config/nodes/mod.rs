@@ -55,6 +55,34 @@ impl Default for NodesFile {
     }
 }
 
+pub(crate) fn is_dialer_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("dialer-proxy") || key.eq_ignore_ascii_case("dialer_proxy")
+}
+
+/// Mihomo accepts both spellings. All chain consumers need a single, unambiguous edge.
+pub(crate) fn normalize_dialer_key(map: &mut serde_yaml::Mapping) -> Result<(), AppError> {
+    let mut keys = map
+        .keys()
+        .filter_map(serde_yaml::Value::as_str)
+        .filter(|k| is_dialer_key(k));
+    let Some(key) = keys.next() else {
+        return Ok(());
+    };
+    if keys.next().is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "conflicting dialer-proxy fields",
+        ));
+    }
+    if key != "dialer-proxy" {
+        let key = key.to_owned();
+        if let Some(value) = map.remove(&key) {
+            map.insert("dialer-proxy".into(), value);
+        }
+    }
+    Ok(())
+}
+
 /// Persistent manual node entry stored in `profiles/nodes.json`.
 ///
 /// `auto_name` is intentionally NEVER persisted: when `display_name` is `None`,

@@ -107,7 +107,9 @@ pub fn index_proxies_by_name(
     let mut indexed = BTreeMap::new();
     for proxy in proxies {
         let name = proxy_name(proxy)?;
-        if indexed.insert(name.to_owned(), proxy.clone()).is_some() {
+        let mut normalized = proxy.clone();
+        crate::config::nodes::normalize_dialer_key(&mut normalized)?;
+        if indexed.insert(name.to_owned(), normalized).is_some() {
             return Err(AppError::new(
                 ErrorCode::ValidationFailed,
                 format!("duplicate proxy name '{name}' in probe proxy set"),

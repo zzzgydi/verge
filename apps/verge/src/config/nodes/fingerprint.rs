@@ -9,8 +9,7 @@ const FINGERPRINT_DOMAIN_PREFIX: &[u8] = b"verge-proxy-content-fp:v1\0";
 
 /// Top-level proxy keys that describe display naming or local routing topology
 /// rather than the proxy endpoint and credentials themselves.
-const NON_IDENTITY_PROXY_KEYS: [&str; 4] =
-    ["name", "dialer-proxy", "interface-name", "routing-mark"];
+const NON_IDENTITY_PROXY_KEYS: [&str; 3] = ["name", "interface-name", "routing-mark"];
 
 /// Compute a deterministic `sha256:<64-hex>` content fingerprint for a Mihomo
 /// proxy mapping.
@@ -30,7 +29,9 @@ pub fn compute_proxy_content_fingerprint(proxy: &serde_yaml::Mapping) -> String 
 
     for (raw_key, raw_value) in proxy {
         let key_str = yaml_str(raw_key);
-        if key_str.is_some_and(|key| NON_IDENTITY_PROXY_KEYS.contains(&key)) {
+        if key_str
+            .is_some_and(|key| NON_IDENTITY_PROXY_KEYS.contains(&key) || super::is_dialer_key(key))
+        {
             continue;
         }
 

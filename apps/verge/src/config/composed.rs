@@ -483,24 +483,20 @@ fn validate_dialer_proxies(
 ) -> Result<(), AppError> {
     let mut dialer_edges: BTreeMap<String, String> = BTreeMap::new();
     for proxy in collected.iter_mut() {
-        let mut dialer_keys = proxy
-            .mapping
-            .keys()
-            .filter_map(Value::as_str)
-            .filter(|key| {
-                key.eq_ignore_ascii_case("dialer-proxy") || key.eq_ignore_ascii_case("dialer_proxy")
-            });
-        let Some(key) = dialer_keys.next() else {
+        super::nodes::normalize_dialer_key(&mut proxy.mapping).map_err(|error| {
+            AppError::new(
+                error.code,
+                format!(
+                    "proxy '{}' ({}): {}",
+                    proxy.name,
+                    proxy.origin.describe(),
+                    error.message
+                ),
+            )
+        })?;
+        let Some(raw_value) = proxy.mapping.get("dialer-proxy") else {
             continue;
         };
-        if dialer_keys.next().is_some() {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                format!("proxy '{}' has conflicting dialer-proxy fields", proxy.name),
-            ));
-        }
-        let key = key.to_owned();
-        let raw_value = &proxy.mapping[&key];
         if raw_value.is_null() {
             continue;
         }
@@ -518,8 +514,7 @@ fn validate_dialer_proxies(
         if dialer.is_empty() {
             continue;
         }
-        if raw_str != dialer || key != "dialer-proxy" {
-            proxy.mapping.remove(yaml_key(&key));
+        if raw_str != dialer {
             proxy
                 .mapping
                 .insert(yaml_key("dialer-proxy"), Value::String(dialer.clone()));
