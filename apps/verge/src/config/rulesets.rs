@@ -682,6 +682,12 @@ fn read_user_ruleset_file(src: &Path) -> Result<Vec<u8>, AppError> {
             format!("ruleset source '{}' is not a regular file", src.display()),
         ));
     }
+    if meta.len() == 0 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "rule set file is empty",
+        ));
+    }
     if meta.len() > MAX_RULESET_FILE_BYTES as u64 {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -785,19 +791,14 @@ pub fn upsert(paths: &DataPaths, rule: RuleSet) -> Result<(), AppError> {
     }
 
     if let Some(index) = existing_index {
-        custom[index] = normalized.clone();
+        custom[index] = normalized;
     } else {
-        custom.push(normalized.clone());
+        custom.push(normalized);
     }
 
     save_custom_rulesets(paths, &custom)?;
 
-    if let Some(old_rel) = previous_managed_path
-        && normalized.path.as_deref() != Some(old_rel.as_str())
-    {
-        remove_unreferenced_managed_file(paths, &old_rel, &custom);
-    }
-
+    // Generated profiles and their rollback snapshots keep using the previous content-addressed file.
     Ok(())
 }
 
@@ -1454,7 +1455,7 @@ mod tests {
             interval: None,
             builtin: false,
         };
-        upsert(&paths, file_rule).unwrap();
+        upsert(&paths, file_rule.clone()).unwrap();
 
         let loaded = load(&paths).unwrap();
         let saved = loaded.iter().find(|r| r.id == "corp-file").unwrap();
@@ -1472,6 +1473,11 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        let original = fs::read(&copied_disk_path).unwrap();
+        fs::write(&user_src, "payload: ['+.new.example']").unwrap();
+        upsert(&paths, file_rule).unwrap();
+        assert_eq!(fs::read(&copied_disk_path).unwrap(), original);
 
         // Apply routing on a fresh DataPaths with an HTTP ruleset must not write to disk.
         let (preview_dir, preview_paths) = temp_data_paths("preview-ro");
