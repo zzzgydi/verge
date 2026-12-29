@@ -888,7 +888,6 @@ fn recovery_status(mut errors: Vec<AppError>) -> RecoveryStatus {
 pub struct SupervisorControl<'a> {
     supervisor: &'a mut CoreSupervisor,
     health_timeout: Duration,
-    check_rule_sets: bool,
 }
 
 impl<'a> SupervisorControl<'a> {
@@ -896,23 +895,13 @@ impl<'a> SupervisorControl<'a> {
         Self {
             supervisor,
             health_timeout,
-            check_rule_sets: false,
         }
-    }
-
-    pub(crate) fn check_rule_sets(mut self, enabled: bool) -> Self {
-        self.check_rule_sets = enabled;
-        self
     }
 }
 
 impl CoreControl for SupervisorControl<'_> {
     fn validate_candidate(&mut self, path: &Path) -> Result<(), AppError> {
-        self.supervisor.validate_candidate(path)?;
-        if self.check_rule_sets {
-            self.supervisor.ensure_rule_sets(path)?;
-        }
-        Ok(())
+        self.supervisor.validate_candidate(path)
     }
 
     fn apply_config(&mut self, path: &Path) -> Result<(), AppError> {
@@ -1124,7 +1113,6 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         yaml: &str,
         now: i64,
     ) -> Result<ApplyProfileResult, CommandFailure> {
-        let previous_selected = self.profiles.selected().cloned();
         let candidate = self
             .profiles
             .prepare_candidate(id, yaml)
@@ -1149,6 +1137,18 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                     .map_or_else(|| candidate.path(), |candidate| candidate.path()),
             )
             .map_err(no_recovery)?;
+        self.commit_validated_yaml(candidate, runtime_candidate, now)
+    }
+
+    pub(crate) fn commit_validated_yaml(
+        &mut self,
+        candidate: crate::config::CandidateConfig,
+        runtime_candidate: Option<crate::config::CandidateConfig>,
+        now: i64,
+    ) -> Result<ApplyProfileResult, CommandFailure> {
+        let previous_selected = self.profiles.selected().cloned();
+        let profile_id = candidate.id().clone();
+        let id = &profile_id;
         let previous_runtime = self.snapshot_runtime().map_err(no_recovery)?;
         let previous_source = self
             .profiles
@@ -1213,37 +1213,36 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         id: &ProfileId,
         _now: i64,
     ) -> Result<ApplyProfileResult, CommandFailure> {
-        let previous_selected = self.profiles.selected().cloned();
-        let (active_path, previous_runtime) = match &self.runtime_credentials {
-            Some(credentials) => {
-                let source = self.profiles.yaml(id).map_err(no_recovery)?;
-                let candidate = self
-                    .profiles
-                    .prepare_runtime_candidate(
-                        id,
-                        &source,
-                        credentials.controller,
-                        &credentials.secret,
-                    )
-                    .map_err(no_recovery)?;
-                self.core
-                    .validate_candidate(candidate.path())
-                    .map_err(no_recovery)?;
-                let previous_runtime = self.snapshot_runtime().map_err(no_recovery)?;
-                let active_path = self
-                    .profiles
-                    .commit_runtime_candidate(candidate)
-                    .map_err(no_recovery)?;
-                (active_path, previous_runtime)
-            }
-            None => {
-                let active_path = self.profiles.yaml_path(id).map_err(no_recovery)?;
-                self.core
-                    .validate_candidate(&active_path)
-                    .map_err(no_recovery)?;
-                (active_path, None)
-            }
+        let runtime_candidate = if let Some(credentials) = &self.runtime_credentials {
+            let source = self.profiles.yaml(id).map_err(no_recovery)?;
+            let candidate = self
+                .profiles
+                .prepare_runtime_candidate(id, &source, credentials.controller, &credentials.secret)
+                .map_err(no_recovery)?;
+            self.core
+                .validate_candidate(candidate.path())
+                .map_err(no_recovery)?;
+            Some(candidate)
+        } else {
+            let path = self.profiles.yaml_path(id).map_err(no_recovery)?;
+            self.core.validate_candidate(&path).map_err(no_recovery)?;
+            None
         };
+        self.select_validated(id, runtime_candidate)
+    }
+
+    pub(crate) fn select_validated(
+        &mut self,
+        id: &ProfileId,
+        runtime_candidate: Option<crate::config::CandidateConfig>,
+    ) -> Result<ApplyProfileResult, CommandFailure> {
+        let previous_selected = self.profiles.selected().cloned();
+        let previous_runtime = self.snapshot_runtime().map_err(no_recovery)?;
+        let active_path = match runtime_candidate {
+            Some(candidate) => self.profiles.commit_runtime_candidate(candidate),
+            None => self.profiles.yaml_path(id),
+        }
+        .map_err(no_recovery)?;
         if let Err(cause) = self.core.apply_config(&active_path) {
             return Err(self.recover_runtime(
                 cause,

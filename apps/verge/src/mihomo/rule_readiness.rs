@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 use super::{ControllerRequest, ControllerTransport, TcpControllerTransport};
 use crate::domain::{AppError, ErrorCode};
 
-const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONTROLLER_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -73,15 +73,33 @@ const RESERVED_BUILTIN_NAMES: [&str; 6] = [
 /// into the isolated working directory so Mihomo verifies it natively without
 /// unnecessary re-downloads; only newly downloaded or repaired HTTP cache files
 /// are atomically promoted back into `working_dir` once after verification.
+#[cfg(test)]
 pub(crate) fn ensure_ready(binary: &Path, working_dir: &Path, yaml: &str) -> Result<(), AppError> {
     ensure_ready_with_timeout(binary, working_dir, yaml, DEFAULT_READINESS_TIMEOUT)
 }
 
+#[cfg(test)]
 fn ensure_ready_with_timeout(
     binary: &Path,
     working_dir: &Path,
     yaml: &str,
     timeout: Duration,
+) -> Result<(), AppError> {
+    check(
+        binary,
+        working_dir,
+        yaml,
+        timeout,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub(crate) fn check(
+    binary: &Path,
+    working_dir: &Path,
+    yaml: &str,
+    timeout: Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), AppError> {
     if timeout.is_zero() {
         return Err(AppError::new(
@@ -139,6 +157,7 @@ fn ensure_ready_with_timeout(
         &seeded_http_digests,
         timeout,
         &isolated.sensitive_values,
+        cancelled,
     );
 
     // Stop and reap the isolated core before inspecting or promoting temp cache
@@ -1347,6 +1366,7 @@ enum ProvidersCheckState {
     PermanentFailure(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_providers_until_ready(
     process: &mut IsolatedCoreProcess,
     controller_addr: SocketAddr,
@@ -1355,11 +1375,15 @@ fn poll_providers_until_ready(
     seeded_http_digests: &HashMap<PathBuf, [u8; 32]>,
     timeout: Duration,
     sensitive_values: &[String],
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), AppError> {
     let deadline = Instant::now() + timeout;
     let mut last_pending: Option<String> = None;
 
     loop {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AppError::new(ErrorCode::Conflict, "Rule check cancelled"));
+        }
         if let Some(status) = process.check_exited()? {
             let detail = process.collect_redacted_output(secret, sensitive_values);
             let message = if detail.is_empty() {
@@ -2720,6 +2744,7 @@ rules:
             &HashMap::new(),
             Duration::from_secs(2),
             &[],
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
         server.join().unwrap();

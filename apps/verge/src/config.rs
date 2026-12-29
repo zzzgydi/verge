@@ -3289,10 +3289,31 @@ impl FileProfileStore {
             .compile(id, yaml, &self.merge, &profile_merge, CompileMode::Runtime)?
             .0;
         let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
+        self.stage_runtime_candidate(id, runtime.as_bytes())
+    }
+
+    pub(crate) fn prepare_network_restart(
+        &self,
+        id: &ProfileId,
+        settings: crate::domain::CoreNetworkSettings,
+        controller: SocketAddr,
+        secret: &str,
+    ) -> Result<CandidateConfig, AppError> {
+        settings.validate()?;
+        let mut preview = self.clone();
+        preview.network = Some(settings);
+        preview.prepare_runtime_candidate(id, &self.yaml(id)?, controller, secret)
+    }
+
+    pub(crate) fn stage_runtime_candidate(
+        &self,
+        id: &ProfileId,
+        runtime: &[u8],
+    ) -> Result<CandidateConfig, AppError> {
         let compiled_dir = self.paths().compiled_dir();
         DataPaths::ensure_private_dir(&compiled_dir).map_err(storage_error)?;
         let path = compiled_dir.join(format!("{}.runtime.yaml", id.as_str()));
-        atomic_write_private(&path, runtime.as_bytes()).map_err(storage_error)?;
+        atomic_write_private(&path, runtime).map_err(storage_error)?;
         Ok(CandidateConfig {
             id: id.clone(),
             path,

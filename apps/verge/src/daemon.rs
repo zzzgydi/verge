@@ -277,6 +277,7 @@ mod dev;
 mod mcp;
 mod optimization;
 mod proxy_job;
+mod rule_job;
 mod scenes;
 mod scripts;
 mod system_proxy;
@@ -311,6 +312,7 @@ struct Backend {
     tap: tap::TapManager,
     geo_job_running: bool,
     provider_update_jobs: usize,
+    rule_job: Option<rule_job::Pending>,
     pending_provider_ops: std::collections::HashMap<(u64, u64), Vec<UiRequestEnvelope>>,
     tun_lease: Option<crate::platform::TunLease>,
     tun_session: Option<tun::TunSessionContext>,
@@ -466,6 +468,7 @@ impl Backend {
             tap: tap::TapManager::default(),
             geo_job_running: false,
             provider_update_jobs: 0,
+            rule_job: None,
             pending_provider_ops: Default::default(),
             tun_lease: None,
             tun_session: None,
@@ -532,7 +535,10 @@ impl Backend {
             realtime_logs_for_generation: false,
             event_tx: None,
         };
-        if backend.profiles.selected().is_some()
+        if backend
+            .profiles
+            .selected()
+            .is_some_and(|id| !backend.is_composed(id))
             && let Err(error) = backend.start_selected()
         {
             backend.log_app("error", format!("选中配置启动内核失败: {}", error.message));
@@ -552,7 +558,7 @@ impl Backend {
     fn build_engine(
         &self,
         profile: &crate::domain::ProfileId,
-        allow_pending_rules: bool,
+        validated: Option<crate::config::CandidateConfig>,
     ) -> Result<Engine, AppError> {
         let config = &self.config;
         let manifest = SidecarManifest::load(&config.manifest)?;
@@ -565,17 +571,19 @@ impl Backend {
         let working_dir = paths.mihomo_work_dir();
         fs::create_dir_all(&working_dir)
             .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
-        let source = self.profiles.yaml(profile)?;
-        let candidate = self.profiles.prepare_runtime_candidate(
-            profile,
-            &source,
-            config.controller,
-            &config.secret,
-        )?;
-        crate::mihomo::validate_config_file(&config.binary, &working_dir, candidate.path())?;
-        if !allow_pending_rules && self.is_composed(profile) {
-            crate::mihomo::ensure_rule_sets(&config.binary, &working_dir, candidate.path())?;
-        }
+        let candidate = if let Some(candidate) = validated {
+            candidate
+        } else {
+            let source = self.profiles.yaml(profile)?;
+            let candidate = self.profiles.prepare_runtime_candidate(
+                profile,
+                &source,
+                config.controller,
+                &config.secret,
+            )?;
+            crate::mihomo::validate_config_file(&config.binary, &working_dir, candidate.path())?;
+            candidate
+        };
         let runtime_config = self.profiles.commit_runtime_candidate(candidate)?;
         let mut supervisor = CoreSupervisor::new(
             MihomoConfig {
@@ -607,16 +615,37 @@ impl Backend {
         })
     }
 
-    fn start_selected(&mut self) -> Result<(), AppError> {
-        self.start_selected_with_rules(false)
+    fn select_and_start(
+        &mut self,
+        id: &ProfileId,
+        validated: Option<crate::config::CandidateConfig>,
+    ) -> Result<(), AppError> {
+        self.profiles.yaml(id)?;
+        let previous = self.profiles.selected().cloned();
+        self.profiles.select(id)?;
+        if let Err(error) = self.start_selected_with_candidate(validated) {
+            match previous {
+                Some(previous) => self.profiles.select(&previous)?,
+                None => self.profiles.clear_selection()?,
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
-    fn start_selected_with_rules(&mut self, allow_pending_rules: bool) -> Result<(), AppError> {
+    fn start_selected(&mut self) -> Result<(), AppError> {
+        self.start_selected_with_candidate(None)
+    }
+
+    fn start_selected_with_candidate(
+        &mut self,
+        validated: Option<crate::config::CandidateConfig>,
+    ) -> Result<(), AppError> {
         let selected = self.profiles.selected().cloned().ok_or_else(|| {
             AppError::new(ErrorCode::NotFound, "no selected profile to start Mihomo")
         })?;
         self.log_app("info", format!("启动内核 (profile={})", selected.as_str()));
-        let mut engine = self.build_engine(&selected, allow_pending_rules)?;
+        let mut engine = self.build_engine(&selected, validated)?;
         let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
         ApplicationLifecycle::new(&mut core, &mut engine.runtime, &mut self.system_proxy)
             .start()
@@ -1668,6 +1697,23 @@ impl Backend {
         let candidate =
             profiles.prepare_runtime_candidate(id, candidate_yaml, controller, secret)?;
         core.validate_candidate(candidate.path())?;
+        Self::commit_validated_composition(profiles, core, candidate, controller, secret, persist)
+    }
+
+    fn commit_validated_composition<C, F, T>(
+        profiles: &mut FileProfileStore,
+        core: &mut C,
+        candidate: crate::config::CandidateConfig,
+        controller: SocketAddr,
+        secret: &str,
+        persist: F,
+    ) -> Result<T, AppError>
+    where
+        C: crate::application::CoreControl,
+        F: FnOnce(&mut FileProfileStore) -> Result<T, AppError>,
+    {
+        let profile_id = candidate.id().clone();
+        let id = &profile_id;
         let snapshot = profiles.snapshot_composed_profile(id)?;
         let mut apply_attempted = false;
         let outcome = (|| -> Result<T, AppError> {
@@ -1744,15 +1790,13 @@ impl Backend {
         (references, unreadable)
     }
 
-    fn execute_compose_profile(
-        &mut self,
+    fn prepare_composition(
+        &self,
         id: Option<ProfileId>,
-        name: String,
-        recipe: crate::domain::ComposedRecipe,
+        name: &str,
+        recipe: &crate::domain::ComposedRecipe,
         context: crate::domain::CommandContext,
-        allow_pending_rules: bool,
-        now: i64,
-    ) -> Result<AppCommandResult, AppError> {
+    ) -> Result<rule_job::Composition, AppError> {
         if name.trim().is_empty() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -1778,19 +1822,19 @@ impl Backend {
             ));
         }
         let output =
-            crate::config::compose_profile_yaml(&recipe, self.profiles.nodes(), &self.profiles)?;
+            crate::config::compose_profile_yaml(recipe, self.profiles.nodes(), &self.profiles)?;
 
         if !output.warnings.is_empty() {
             if context.actor == crate::domain::CommandActor::UserInterface
                 && context.approval.is_none()
             {
-                return Ok(AppCommandResult {
+                return Ok(rule_job::Composition::Review(Box::new(AppCommandResult {
                     summary: "Review the composition before saving".into(),
                     output: AppCommandOutput::CompositionReview {
                         node_count: output.node_count,
                         warnings: output.warnings,
                     },
-                });
+                })));
             }
             if context.actor == crate::domain::CommandActor::Agent {
                 return Err(AppError::new(
@@ -1799,12 +1843,25 @@ impl Backend {
                 ));
             }
         }
-        let is_active_existing =
-            existing.is_some() && self.engine.is_some() && self.profiles.selected() == Some(&id);
+        Ok(rule_job::Composition::Ready(id, output))
+    }
+
+    fn execute_compose_profile(
+        &mut self,
+        id: Option<ProfileId>,
+        name: String,
+        recipe: crate::domain::ComposedRecipe,
+        context: crate::domain::CommandContext,
+        now: i64,
+    ) -> Result<AppCommandResult, AppError> {
+        let (id, output) = match self.prepare_composition(id, &name, &recipe, context)? {
+            rule_job::Composition::Review(result) => return Ok(*result),
+            rule_job::Composition::Ready(id, output) => (id, output),
+        };
+        let is_active_existing = self.engine.is_some() && self.profiles.selected() == Some(&id);
         let (profile, output) = if is_active_existing {
             let engine = self.engine.as_mut().expect("engine was checked above");
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5))
-                .check_rule_sets(!allow_pending_rules);
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
             let candidate_yaml = output.yaml.clone();
             let id_clone = id.clone();
             Self::commit_active_composed_transaction(
@@ -1822,6 +1879,15 @@ impl Backend {
             self.profiles
                 .persist_composed_profile(id, name, recipe, output, now)?
         };
+        self.composition_result(profile, output, is_active_existing)
+    }
+
+    fn composition_result(
+        &mut self,
+        profile: Profile,
+        output: crate::config::ComposedYamlOutput,
+        is_active_existing: bool,
+    ) -> Result<AppCommandResult, AppError> {
         if is_active_existing && let Err(error) = self.synchronize_owned_proxy() {
             self.log_app("error", format!("同步系统代理失败: {}", error.message));
         }
@@ -2022,7 +2088,7 @@ impl Backend {
         command: AppCommand,
         command_context: crate::domain::CommandContext,
     ) -> Result<AppCommandResult, AppError> {
-        let (command, allow_pending_rules) = match command {
+        let command = match command {
             AppCommand::ApplyWithPendingRules { request } => {
                 if command_context.actor != crate::domain::CommandActor::UserInterface
                     || command_context.approval.is_none()
@@ -2038,9 +2104,9 @@ impl Backend {
                         "Explicit desktop confirmation is required to proceed without rule sets",
                     ));
                 }
-                (*request, true)
+                *request
             }
-            other => (other, false),
+            other => other,
         };
         self.check_dev_request(&UiRequest::Profile(command.clone()))?;
         let now = unix_timestamp()?;
@@ -2272,7 +2338,6 @@ impl Backend {
                     name.clone(),
                     (**recipe).clone(),
                     command_context,
-                    allow_pending_rules,
                     now,
                 );
             }
@@ -2289,7 +2354,6 @@ impl Backend {
                     existing.name.clone(),
                     recipe,
                     command_context,
-                    allow_pending_rules,
                     now,
                 );
             }
@@ -2888,20 +2952,7 @@ impl Backend {
                     .set_update_policy(id, update_policy.clone(), now)?;
             }
             AppCommand::SelectProfile { id } if self.engine.is_none() => {
-                self.profiles.yaml(id)?;
-                let previous = self.profiles.selected().cloned();
-                self.profiles.select(id)?;
-                if let Err(error) = self.start_selected_with_rules(allow_pending_rules) {
-                    match previous {
-                        Some(previous) => {
-                            let _ = self.profiles.select(&previous);
-                        }
-                        None => {
-                            let _ = self.profiles.clear_selection();
-                        }
-                    }
-                    return Err(error);
-                }
+                self.select_and_start(id, None)?;
             }
             AppCommand::UpdateProfileYaml { id, yaml } if self.engine.is_none() => {
                 self.validate_offline_yaml(id, yaml)?;
@@ -3201,19 +3252,9 @@ impl Backend {
                 if self.tun_recovery_active() {
                     self.cancel_tun_recovery();
                 }
-                let check_rule_sets = match &command {
-                    AppCommand::SelectProfile { id } => {
-                        !allow_pending_rules && self.is_composed(id)
-                    }
-                    AppCommand::UpdateProfileYaml { id, .. } => {
-                        self.profiles.selected() == Some(id) && self.is_composed(id)
-                    }
-                    _ => false,
-                };
                 let engine = self.engine.as_mut().expect("engine was checked above");
                 let mut core =
-                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5))
-                        .check_rule_sets(check_rule_sets);
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
                 let credentials = RuntimeCredentials {
                     controller: self.config.controller,
                     secret: self.config.secret.clone(),
@@ -3572,6 +3613,14 @@ impl Backend {
         &mut self,
         settings: crate::domain::CoreNetworkSettings,
     ) -> Result<(), AppError> {
+        self.update_network_with_candidate(settings, None)
+    }
+
+    fn update_network_with_candidate(
+        &mut self,
+        settings: crate::domain::CoreNetworkSettings,
+        validated: Option<crate::config::CandidateConfig>,
+    ) -> Result<(), AppError> {
         settings.validate()?;
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
         if self.tun_recovery_active() {
@@ -3607,7 +3656,7 @@ impl Backend {
                 }
                 let previous = self.profiles.network_override();
                 self.profiles.set_network_override(Some(settings))?;
-                if let Err(error) = self.start_selected() {
+                if let Err(error) = self.start_selected_with_candidate(validated) {
                     let _ = self.profiles.set_network_override(previous);
                     return Err(error);
                 }
@@ -4125,12 +4174,35 @@ impl Backend {
         candidate: updates::Candidate,
         version: String,
     ) -> Result<String, AppError> {
+        self.install_mihomo_candidate(candidate, version, None)
+    }
+
+    fn restore_after_upgrade(&mut self, previous: Option<&[u8]>) -> Result<(), AppError> {
+        let validated = match (self.profiles.selected(), previous) {
+            (Some(id), Some(bytes)) => Some(self.profiles.stage_runtime_candidate(id, bytes)?),
+            _ => None,
+        };
+        self.start_selected_with_candidate(validated)
+    }
+
+    fn install_mihomo_candidate(
+        &mut self,
+        candidate: updates::Candidate,
+        version: String,
+        validated: Option<crate::config::CandidateConfig>,
+    ) -> Result<String, AppError> {
         let old_manifest = self.config.manifest.clone();
         let manifest = self.config.paths().bin_dir().join("mihomo-manifest.json");
         let restart = self.engine.is_some();
         let managed_binary = managed_sidecar_path(&self.config.data_dir);
         let old_binary = self.config.binary.clone();
 
+        // Recovery must use the last running bytes, even for non-deterministic scripts.
+        let previous = if validated.is_some() {
+            self.profiles.snapshot_runtime_artifact()?
+        } else {
+            None
+        };
         if restart {
             self.stop_mihomo();
         }
@@ -4141,7 +4213,7 @@ impl Backend {
         ) {
             Ok(install) => install,
             Err(error) => {
-                if restart && let Err(recovery) = self.start_selected() {
+                if restart && let Err(recovery) = self.restore_after_upgrade(previous.as_deref()) {
                     return Err(AppError::new(
                         ErrorCode::CoreUnavailable,
                         format!(
@@ -4156,7 +4228,7 @@ impl Backend {
         self.config.binary = managed_binary;
         self.config.manifest = candidate.manifest.clone();
         let activate = if restart {
-            self.start_selected()
+            self.start_selected_with_candidate(validated)
         } else {
             Ok(())
         };
@@ -4171,7 +4243,7 @@ impl Backend {
             self.config.manifest = old_manifest;
             let rollback_error = install.rollback().err();
             let restart_error = if restart {
-                self.start_selected().err()
+                self.restore_after_upgrade(previous.as_deref()).err()
             } else {
                 None
             };
@@ -5081,6 +5153,20 @@ fn run_daemon_backend(
     backend.queue_hotkey_sync(backend.settings.get().global_hotkey.as_deref());
     let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
     backend.event_tx = Some(event_tx.clone());
+    if let Some(id) = backend.profiles.selected().cloned()
+        && backend.is_composed(&id)
+    {
+        rule_job::start(
+            &mut backend,
+            &event_tx,
+            &AppCommand::SelectProfile { id },
+            crate::domain::CommandContext {
+                actor: crate::domain::CommandActor::Scheduler,
+                approval: None,
+            },
+            rule_job::Origin::Startup,
+        );
+    }
     {
         let activity_tx = event_tx.clone();
         let auth_pending_tx = event_tx.clone();
@@ -5164,8 +5250,15 @@ fn run_daemon_backend(
     let mut isolated_jobs = 0_usize;
     let mut quit = false;
     let mut deferred = std::collections::VecDeque::new();
-    while !quit || backend.proxy_job_running || backend.tun_recovery_in_flight() {
-        let next = if !backend.proxy_job_running && !backend.tun_recovery_in_flight() {
+    while !quit
+        || backend.proxy_job_running
+        || backend.tun_recovery_in_flight()
+        || backend.rule_job.is_some()
+    {
+        let next = if !backend.proxy_job_running
+            && !backend.tun_recovery_in_flight()
+            && backend.rule_job.is_none()
+        {
             deferred.pop_front()
         } else {
             None
@@ -5174,7 +5267,20 @@ fn run_daemon_backend(
             Ok(event) => event,
             Err(_) => break,
         };
-        if backend.proxy_job_running && proxy_job::deferred(&event, backend.proxy_job_operation) {
+        // Preserve operation order even when the first write is queued behind an unrelated one.
+        let follows_deferred = matches!(&event, DaemonEvent::Ipc(IpcServerEvent::Request {conn_id,envelope})
+        if envelope.operation_index > 0 && deferred.iter().any(|queued| {
+            matches!(queued,DaemonEvent::Ipc(IpcServerEvent::Request {conn_id:owner,envelope:earlier})
+                if owner==conn_id && earlier.operation_id==envelope.operation_id && earlier.operation_index < envelope.operation_index)
+        }));
+        if follows_deferred
+            || (backend.proxy_job_running
+                && proxy_job::deferred(&event, backend.proxy_job_operation))
+            || backend
+                .rule_job
+                .as_ref()
+                .is_some_and(|job| job.deferred(&event))
+        {
             // A long transaction must not accumulate periodic guard/update work.
             if !matches!(event, DaemonEvent::PollTick)
                 || !deferred.iter().any(|e| matches!(e, DaemonEvent::PollTick))
@@ -5204,6 +5310,17 @@ fn run_daemon_backend(
             }
         }
         match event {
+            DaemonEvent::RulesChecked(result) => {
+                rule_job::finish(
+                    &mut backend,
+                    &server,
+                    &mut command_buses,
+                    &mut tray_state,
+                    &event_tx,
+                    &mut isolated_jobs,
+                    result,
+                );
+            }
             DaemonEvent::ProxyCompleted(completed) => {
                 proxy_job::finish(
                     &mut backend,
@@ -5357,6 +5474,27 @@ fn run_daemon_backend(
                     }
                     continue;
                 };
+                if backend.engine.is_some()
+                    && let Some(id) = backend
+                        .profiles
+                        .selected()
+                        .filter(|id| backend.is_composed(id))
+                        .cloned()
+                    && let Ok(candidate) = result
+                {
+                    rule_job::start_upgrade(
+                        &mut backend,
+                        &event_tx,
+                        id,
+                        candidate,
+                        version,
+                        rule_job::Origin::Ipc {
+                            conn_id,
+                            envelope: Box::new(envelope),
+                        },
+                    );
+                    continue;
+                }
                 let result = result.and_then(|candidate| {
                     backend.optimization.invalidate();
                     let applied = backend.apply_mihomo_candidate(candidate, version.clone());
@@ -5698,7 +5836,23 @@ fn run_daemon_backend(
             }
             DaemonEvent::Tray(command) => {
                 tray_state.invalidate();
-                if let Some(state) = tray::execute(&mut backend, &server, command) {
+                let selection = match &command {
+                    TrayCommand::SelectProfile(id) => Some(id),
+                    TrayCommand::RestartCore => backend.profiles.selected(),
+                    _ => None,
+                };
+                if let Some(id) = selection.filter(|id| backend.is_composed(id)).cloned() {
+                    rule_job::start(
+                        &mut backend,
+                        &event_tx,
+                        &AppCommand::SelectProfile { id: id.clone() },
+                        crate::domain::CommandContext {
+                            actor: crate::domain::CommandActor::Tray,
+                            approval: None,
+                        },
+                        rule_job::Origin::Tray(id),
+                    );
+                } else if let Some(state) = tray::execute(&mut backend, &server, command) {
                     tray_state.accept_system_proxy(state);
                 }
             }
@@ -5713,7 +5867,8 @@ fn run_daemon_backend(
             }
             DaemonEvent::NodeRoutesCompared(result) => {
                 if let Ok(rows) = &result
-                    && let Err(error) = backend.profiles.save_route_comparison(rows.clone()) {
+                    && let Err(error) = backend.profiles.save_route_comparison(rows.clone())
+                {
                     backend.log_app("error", format!("保存线路指标失败: {}", error.message));
                 }
                 server.broadcast_gui_realtime(RealtimeEvent::NodeRoutesCompared(result));
@@ -5935,6 +6090,9 @@ fn run_daemon_backend(
         }
         // 重启或退出请求已受理：随本次事件一起收尾退出。
         if quit || backend.restart_requested || backend.quit_requested {
+            if let Some(job) = &backend.rule_job {
+                job.cancel();
+            }
             tray_updates.begin_shutdown();
             quit = true;
         } else {
@@ -6211,6 +6369,38 @@ fn handle_daemon_request(
             ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                 &envelope, response,
             ))),
+        );
+        return None;
+    }
+    if let UiRequest::Profile(command) = &request
+        && rule_job::required(backend, command)
+    {
+        if let Err(error) = command_bus.authorize(envelope.operation_id, envelope.context, risk) {
+            command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+            let _ = server.send(
+                conn_id,
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                    &envelope,
+                    failed_response(request, error),
+                ))),
+            );
+            return None;
+        }
+        if !last_in_operation {
+            backend
+                .pending_provider_ops
+                .entry((conn_id, envelope.operation_id))
+                .or_default();
+        }
+        rule_job::start(
+            backend,
+            event_tx,
+            command,
+            envelope.context,
+            rule_job::Origin::Ipc {
+                conn_id,
+                envelope: Box::new(envelope),
+            },
         );
         return None;
     }
@@ -7072,6 +7262,7 @@ fn build_node_upsert_output(
 }
 
 enum DaemonEvent {
+    RulesChecked(Result<(), AppError>),
     ProxyCompleted(Box<proxy_job::Completion>),
     TunRecoveryAttemptDone(Box<tun::TunRecoveryCompletion>),
     GeoDownloaded {

@@ -281,7 +281,7 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
         "mixed-port: 0\nmode: rule\nlog-level: warning\nrules: ['MATCH,DIRECT']\ndns:\n  enable: false\n",
     ).unwrap();
     backend.profiles.select(&id).unwrap();
-    let mut engine = backend.build_engine(&id, false).unwrap();
+    let mut engine = backend.build_engine(&id, None).unwrap();
     engine.supervisor.start().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while engine
@@ -943,4 +943,279 @@ fn slow_provider_update_does_not_block_concurrent_ipc_and_orders_followup_list()
         "follow-up ListProviders must observe completed provider update"
     );
     mock_server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
+fn slow_rule_download_keeps_old_runtime_and_ipc_available() {
+    use crate::ipc::frame::{read_message, write_message};
+    use std::io::{Read, Write};
+    let (dir, mut config) = fixture();
+    config.binary = env::var_os("MIHOMO_BIN").unwrap().into();
+    let mut backend = Backend::new(config).unwrap();
+    let active = ProfileId::parse("old").unwrap();
+    let target = ProfileId::parse("next").unwrap();
+    let feed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let yaml = format!(
+        "mode: rule\nmixed-port: 0\nrule-providers:\n  test:\n    type: http\n    behavior: domain\n    format: yaml\n    path: rulesets/slow.yaml\n    proxy: DIRECT\n    url: http://{}/slow.yaml\n    interval: 86400\nrules: ['RULE-SET,test,REJECT', 'MATCH,DIRECT']\n",
+        feed.local_addr().unwrap()
+    );
+    for (id, source, text) in [
+        (
+            &active,
+            ProfileSource::Local,
+            "mode: rule\nmixed-port: 0\nrules: ['MATCH,DIRECT']\n",
+        ),
+        (&target, ProfileSource::Composed, yaml.as_str()),
+    ] {
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    id.clone(),
+                    id.as_str(),
+                    source,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+                text,
+            )
+            .unwrap();
+    }
+    backend
+        .execute_profile(AppCommand::SelectProfile { id: active.clone() })
+        .unwrap();
+    let runtime = backend.config.paths().runtime_config_yaml();
+    let old = fs::read(&runtime).unwrap();
+    let socket = dir.0.join("rules.sock");
+    let (server, ipc) = IpcServer::bind(&socket).unwrap();
+    server.spawn_accept();
+    let mut client = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write_message(
+        &mut client,
+        &crate::ipc::DaemonMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            app_version: "test".into(),
+            maintenance: false,
+            channel: "stable".into(),
+            agent: false,
+        },
+    )
+    .unwrap();
+    let IpcServerEvent::Connected { conn_id, .. } =
+        ipc.recv_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("connection")
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut buses = std::collections::HashMap::from([(conn_id, CommandBus::default())]);
+    let mut tray = tray::TrayState::new();
+    let mut jobs = 0;
+    let request = |request_id: u64, operation_id: u64, command: AppCommand| UiRequestEnvelope {
+        request_id,
+        operation_id,
+        operation_index: (request_id - operation_id) as usize,
+        operation_len: if operation_id == 1 { 2 } else { 1 },
+        context: CommandContext {
+            actor: CommandActor::UserInterface,
+            approval: None,
+        },
+        request: UiRequest::Profile(command),
+    };
+    let read_reply = |client: &mut std::os::unix::net::UnixStream| {
+        let ClientMessage::Response(reply) = read_message(client).unwrap() else {
+            panic!("response")
+        };
+        *reply
+    };
+    for envelope in [
+        request(1, 1, AppCommand::SelectProfile { id: target.clone() }),
+        request(2, 1, AppCommand::ListProfiles),
+    ] {
+        handle_daemon_request(
+            &mut backend,
+            &server,
+            buses.get_mut(&conn_id).unwrap(),
+            &tx,
+            conn_id,
+            envelope,
+            &mut jobs,
+        );
+    }
+    feed.set_nonblocking(true).unwrap();
+    let pending_download = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            if let Ok((stream, _)) = feed.accept() {
+                break stream;
+            }
+            if let Ok(DaemonEvent::RulesChecked(result)) = rx.try_recv() {
+                panic!("premature readiness result {result:?}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Mihomo did not request the rule set"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        assert!(stream.read(&mut buf).unwrap() > 0);
+        stream
+    };
+    let mut stream = pending_download();
+    let query = request(3, 3, AppCommand::ListProfiles);
+    let pending = backend.rule_job.as_ref().unwrap();
+    assert!(!pending.deferred(&DaemonEvent::RealtimeTick));
+    assert!(
+        !pending.deferred(&DaemonEvent::Ipc(IpcServerEvent::Request {
+            conn_id,
+            envelope: Box::new(query.clone())
+        }))
+    );
+    handle_daemon_request(
+        &mut backend,
+        &server,
+        buses.get_mut(&conn_id).unwrap(),
+        &tx,
+        conn_id,
+        query,
+        &mut jobs,
+    );
+    let reply = read_reply(&mut client);
+    assert_eq!(reply.request_id, Some(3));
+    assert!(
+        matches!(reply.response,UiResponse::Profile {result:Ok(AppCommandResult {output:AppCommandOutput::Profiles {selected:Some(ref id),..},..}),..} if id==&active)
+    );
+    assert_eq!(fs::read(&runtime).unwrap(), old);
+    assert!(response_succeeded(
+        &backend.execute(UiRequest::Runtime(RuntimeCommand::GetMode))
+    ));
+    let body = "payload:\n  - '+.example.test'\n";
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    drop(stream);
+    let DaemonEvent::RulesChecked(result) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("completion")
+    };
+    result.as_ref().unwrap();
+    rule_job::finish(
+        &mut backend,
+        &server,
+        &mut buses,
+        &mut tray,
+        &tx,
+        &mut jobs,
+        result,
+    );
+    for expected in [1, 2] {
+        let reply = read_reply(&mut client);
+        assert_eq!(reply.request_id, Some(expected));
+        assert!(response_succeeded(&reply.response), "{:?}", reply.response);
+    }
+    assert_eq!(backend.profiles.selected(), Some(&target));
+    let current = fs::read(&runtime).unwrap();
+    assert_ne!(current, old);
+    let broken = "mode: rule\nrule-providers:\n  bad:\n    type: inline\n    behavior: classical\n    payload: ['BOGUS,x']\nrules: ['RULE-SET,bad,REJECT','MATCH,DIRECT']\n";
+    let edit = request(
+        4,
+        4,
+        AppCommand::UpdateProfileYaml {
+            id: target.clone(),
+            yaml: broken.into(),
+        },
+    );
+    handle_daemon_request(
+        &mut backend,
+        &server,
+        buses.get_mut(&conn_id).unwrap(),
+        &tx,
+        conn_id,
+        edit,
+        &mut jobs,
+    );
+    let DaemonEvent::RulesChecked(result) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("completion")
+    };
+    assert_eq!(
+        result.as_ref().unwrap_err().code,
+        ErrorCode::RuleSetsUnavailable
+    );
+    rule_job::finish(
+        &mut backend,
+        &server,
+        &mut buses,
+        &mut tray,
+        &tx,
+        &mut jobs,
+        result,
+    );
+    assert!(!response_succeeded(&read_reply(&mut client).response));
+    assert_eq!(backend.profiles.yaml(&target).unwrap(), yaml);
+    assert_eq!(fs::read(&runtime).unwrap(), current);
+    assert!(backend.rule_job.is_none());
+    // Cold startup queues the GUI subscription until a core is available. Quit
+    // cancels even a stalled download without publishing a new runtime.
+    backend.stop_mihomo();
+    fs::remove_file(
+        backend
+            .config
+            .paths()
+            .mihomo_work_dir()
+            .join("rulesets/slow.yaml"),
+    )
+    .unwrap();
+    rule_job::start(
+        &mut backend,
+        &tx,
+        &AppCommand::SelectProfile { id: target },
+        CommandContext {
+            actor: CommandActor::Scheduler,
+            approval: None,
+        },
+        rule_job::Origin::Startup,
+    );
+    let blocked = pending_download();
+    let startup = backend.rule_job.as_ref().unwrap();
+    let mut subscribe = request(5, 5, AppCommand::ListProfiles);
+    subscribe.request = UiRequest::Runtime(RuntimeCommand::StartRealtime {
+        topics: vec![crate::domain::RealtimeTopic::Traffic],
+    });
+    assert!(startup.deferred(&DaemonEvent::Ipc(IpcServerEvent::Request {
+        conn_id,
+        envelope: Box::new(subscribe)
+    })));
+    assert!(!startup.deferred(&DaemonEvent::Tray(TrayCommand::Quit)));
+    startup.cancel();
+    let DaemonEvent::RulesChecked(result) = rx.recv_timeout(Duration::from_secs(3)).unwrap() else {
+        panic!("cancellation")
+    };
+    assert!(result.is_err());
+    rule_job::finish(
+        &mut backend,
+        &server,
+        &mut buses,
+        &mut tray,
+        &tx,
+        &mut jobs,
+        result,
+    );
+    drop(blocked);
+    assert!(backend.rule_job.is_none());
+    assert!(backend.engine.is_none());
+    assert_eq!(fs::read(&runtime).unwrap(), current);
+    backend.shutdown();
+    server.shutdown();
 }

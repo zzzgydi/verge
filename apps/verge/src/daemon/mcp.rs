@@ -1207,6 +1207,64 @@ impl McpBackend for DaemonMcpBackend {
     }
 }
 
+type AfterWrite<T> =
+    Box<dyn FnOnce(&mut Backend, crate::domain::AppCommandResult) -> Result<T, AppError> + Send>;
+
+enum ProfileWrite<T> {
+    Immediate(T),
+    Apply(Box<AppCommand>, AfterWrite<T>),
+}
+
+// Share the response/undo logic between normal writes and deferred rule checks.
+fn dispatch_profile_write<T: Send + 'static>(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    tray_state: &mut tray::TrayState,
+    events: &Sender<DaemonEvent>,
+    auth: AuthContext,
+    reply: oneshot::Sender<Result<T, AppError>>,
+    prepared: Result<ProfileWrite<T>, AppError>,
+) {
+    let (command, after) = match prepared {
+        Ok(ProfileWrite::Apply(command, after)) => (*command, after),
+        Ok(ProfileWrite::Immediate(output)) => {
+            let _ = reply.send(Ok(output));
+            return;
+        }
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    let finish = move |backend: &mut Backend,
+                       server: &Arc<crate::ipc::IpcServer>,
+                       tray_state: &mut tray::TrayState,
+                       result: Result<crate::domain::AppCommandResult, AppError>| {
+        let output = result.and_then(|res| {
+            let output = after(backend, res)?;
+            tray_state.invalidate();
+            broadcast_profiles_list(backend, server);
+            Ok(output)
+        });
+        let _ = reply.send(output);
+    };
+    if super::rule_job::required(backend, &command) {
+        super::rule_job::start(
+            backend,
+            events,
+            &command,
+            mcp_command_context(CommandRisk::LowRiskWrite),
+            super::rule_job::Origin::Mcp {
+                auth,
+                reply: Box::new(finish),
+            },
+        );
+    } else {
+        let result = execute_profile_write_via_pipeline(backend, command);
+        finish(backend, server, tray_state, result);
+    }
+}
+
 pub(super) fn handle_task(
     backend: &mut Backend,
     server: &Arc<crate::ipc::IpcServer>,
@@ -2000,32 +2058,20 @@ pub(super) fn handle_task(
                 };
                 backend.profiles.validate_agent_profile_switch(&target.id)?;
                 backend.mcp.shared_state().revalidate_write(&auth)?;
-                let res = execute_profile_write_via_pipeline(
-                    backend,
-                    AppCommand::SelectProfile {
+                Ok(ProfileWrite::Apply(
+                    Box::new(AppCommand::SelectProfile {
                         id: target.id.clone(),
-                    },
-                )?;
-                tray_state.invalidate();
-                if let Ok(list) = backend.execute_profile_with_context(
-                    AppCommand::ListProfiles,
-                    mcp_command_context(CommandRisk::ReadOnly),
-                ) {
-                    tray::send_response(
-                        server,
-                        crate::ui::UiResponse::Profile {
-                            request: AppCommand::ListProfiles,
-                            result: Ok(list),
-                        },
-                    );
-                }
-                Ok(McpSwitchProfileOutput {
-                    profile_id: target.id.as_str().to_owned(),
-                    profile_name: target.name,
-                    summary: res.summary,
-                })
+                    }),
+                    Box::new(move |_, res| {
+                        Ok(McpSwitchProfileOutput {
+                            profile_id: target.id.as_str().to_owned(),
+                            profile_name: target.name,
+                            summary: res.summary,
+                        })
+                    }),
+                ))
             })();
-            let _ = reply.send(result);
+            dispatch_profile_write(backend, server, tray_state, event_tx, auth, reply, result);
         }
         DaemonMcpTask::UpdateProfile {
             auth,
@@ -2540,7 +2586,7 @@ pub(super) fn handle_task(
                         usize::MAX,
                     )?;
                     let revision = backend.profiles.nodes().revision();
-                    return Ok(McpComposeProfileOutput {
+                    return Ok(ProfileWrite::Immediate(McpComposeProfileOutput {
                         profile_id: parsed_id.map(|id| id.as_str().to_owned()),
                         name: trimmed_name.clone(),
                         dry_run: true,
@@ -2554,60 +2600,59 @@ pub(super) fn handle_task(
                             "Previewed composed profile '{trimmed_name}' ({} nodes); not saved",
                             output.node_count
                         ),
-                    });
+                    }));
                 }
                 let id = match parsed_id {
                     Some(id) => id,
                     None => generate_composed_profile_id(backend)?,
                 };
-                let res = execute_profile_write_via_pipeline(
-                    backend,
-                    AppCommand::ComposeProfile {
+                Ok(ProfileWrite::Apply(
+                    Box::new(AppCommand::ComposeProfile {
                         id: Some(id),
                         name: trimmed_name,
                         recipe: Box::new(recipe),
-                    },
-                )?;
-                let AppCommandOutput::ComposedProfile(composed) = res.output else {
-                    return Err(AppError::new(
-                        ErrorCode::PlatformFailed,
-                        "unexpected response for composed profile write",
-                    ));
-                };
-                let node_count = composed.node_count;
-                let sensitive = backend.sensitive_values();
-                let sensitive_refs: Vec<&str> = sensitive
-                    .iter()
-                    .filter(|value| !value.is_empty())
-                    .map(String::as_str)
-                    .collect();
-                let (yaml, _, _, _) = crate::config::redact_yaml_str(
-                    &composed.yaml,
-                    &backend.config.secret,
-                    &sensitive_refs,
-                    None,
-                    usize::MAX,
-                )?;
-                tray_state.invalidate();
-                broadcast_profiles_list(backend, server);
-                Ok(McpComposeProfileOutput {
-                    profile_id: Some(composed.id.as_str().to_owned()),
-                    name: composed.name.clone(),
-                    dry_run: false,
-                    saved: true,
-                    node_count,
-                    yaml,
-                    missing_node_ids: composed.missing_node_ids,
-                    warnings: composed.warnings,
-                    revision: composed.revision,
-                    summary: format!(
-                        "Saved composed profile '{}' ({}) ({node_count} nodes)",
-                        composed.name,
-                        composed.id.as_str()
-                    ),
-                })
+                    }),
+                    Box::new(move |backend, res| {
+                        let AppCommandOutput::ComposedProfile(composed) = res.output else {
+                            return Err(AppError::new(
+                                ErrorCode::PlatformFailed,
+                                "unexpected response for composed profile write",
+                            ));
+                        };
+                        let node_count = composed.node_count;
+                        let sensitive = backend.sensitive_values();
+                        let sensitive_refs: Vec<&str> = sensitive
+                            .iter()
+                            .filter(|value| !value.is_empty())
+                            .map(String::as_str)
+                            .collect();
+                        let (yaml, _, _, _) = crate::config::redact_yaml_str(
+                            &composed.yaml,
+                            &backend.config.secret,
+                            &sensitive_refs,
+                            None,
+                            usize::MAX,
+                        )?;
+                        Ok(McpComposeProfileOutput {
+                            profile_id: Some(composed.id.as_str().to_owned()),
+                            name: composed.name.clone(),
+                            dry_run: false,
+                            saved: true,
+                            node_count,
+                            yaml,
+                            missing_node_ids: composed.missing_node_ids,
+                            warnings: composed.warnings,
+                            revision: composed.revision,
+                            summary: format!(
+                                "Saved composed profile '{}' ({}) ({node_count} nodes)",
+                                composed.name,
+                                composed.id.as_str()
+                            ),
+                        })
+                    }),
+                ))
             })();
-            let _ = reply.send(result);
+            dispatch_profile_write(backend, server, tray_state, event_tx, auth, reply, result);
         }
         DaemonMcpTask::GetProfileDetail {
             profile_id,
@@ -2944,7 +2989,7 @@ pub(super) fn handle_task(
                 let source_kind = profile.kind_str().to_owned();
                 if matches!(profile.source, ProfileSource::Remote { .. }) && !allow_remote_overwrite
                 {
-                    return Ok(McpUpdateProfileYamlOutput {
+                    return Ok(ProfileWrite::Immediate(McpUpdateProfileYamlOutput {
                         applied: false,
                         needs_confirmation: true,
                         recommended_tool: Some("verge_set_profile_script".into()),
@@ -2959,7 +3004,7 @@ pub(super) fn handle_task(
                         snapshot_id: None,
                         summary: "Remote subscription profile: soft guidance to prefer verge_set_profile_script"
                             .into(),
-                    });
+                    }));
                 }
                 let previous_yaml = backend.profiles.yaml(&profile.id)?;
                 let resolved_yaml =
@@ -2967,51 +3012,59 @@ pub(super) fn handle_task(
                 let compiled = backend
                     .profiles
                     .validate_agent_profile_yaml_write(&profile.id, &resolved_yaml)?;
-                backend.validate_compiled_offline(&compiled)?;
+                // The rule worker validates the exact runtime output for an active composition.
+                if !profile.is_composed()
+                    || backend.engine.is_none()
+                    || backend.profiles.selected() != Some(&profile.id)
+                {
+                    backend.validate_compiled_offline(&compiled)?;
+                }
+
                 backend.mcp.shared_state().revalidate_write(&auth)?;
                 let is_active = backend.profiles.selected() == Some(&profile.id);
                 let reloaded = is_active && backend.engine.is_some();
-                let res = execute_profile_write_via_pipeline(
-                    backend,
-                    AppCommand::UpdateProfileYaml {
+                Ok(ProfileWrite::Apply(
+                    Box::new(AppCommand::UpdateProfileYaml {
                         id: profile.id.clone(),
                         yaml: resolved_yaml,
-                    },
-                )?;
-                backend.refresh_sensitive_values();
-                tray_state.invalidate();
-                broadcast_profiles_list(backend, server);
-                let after_fingerprint =
-                    compute_profile_yaml_fingerprint(backend, &profile.id)?.unwrap_or_default();
-                let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
-                    "profile_yaml",
-                    profile.id.as_str(),
-                    format!("Updated YAML of profile '{}'", profile.name),
-                    after_fingerprint,
-                    McpUndoPayload::ProfileYaml {
-                        profile_id: profile.id.clone(),
-                        profile_name: profile.name.clone(),
-                        previous_yaml,
-                    },
-                );
-                let impact_warning =
-                    matches!(profile.source, ProfileSource::Remote { .. }).then(|| {
-                        "已直接覆写远程订阅 YAML；下次远程订阅刷新时可能会覆盖此次修改。".into()
-                    });
-                Ok(McpUpdateProfileYamlOutput {
-                    applied: true,
-                    needs_confirmation: false,
-                    recommended_tool: None,
-                    impact_warning,
-                    profile_id: profile.id.as_str().to_owned(),
-                    profile_name: profile.name,
-                    source_kind,
-                    reloaded,
-                    snapshot_id,
-                    summary: res.summary,
-                })
+                    }),
+                    Box::new(move |backend, res| {
+                        backend.refresh_sensitive_values();
+                        let after_fingerprint =
+                            compute_profile_yaml_fingerprint(backend, &profile.id)?
+                                .unwrap_or_default();
+                        let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+                            "profile_yaml",
+                            profile.id.as_str(),
+                            format!("Updated YAML of profile '{}'", profile.name),
+                            after_fingerprint,
+                            McpUndoPayload::ProfileYaml {
+                                profile_id: profile.id.clone(),
+                                profile_name: profile.name.clone(),
+                                previous_yaml,
+                            },
+                        );
+                        let impact_warning = matches!(profile.source, ProfileSource::Remote { .. })
+                            .then(|| {
+                                "已直接覆写远程订阅 YAML；下次远程订阅刷新时可能会覆盖此次修改。"
+                                    .into()
+                            });
+                        Ok(McpUpdateProfileYamlOutput {
+                            applied: true,
+                            needs_confirmation: false,
+                            recommended_tool: None,
+                            impact_warning,
+                            profile_id: profile.id.as_str().to_owned(),
+                            profile_name: profile.name,
+                            source_kind,
+                            reloaded,
+                            snapshot_id,
+                            summary: res.summary,
+                        })
+                    }),
+                ))
             })();
-            let _ = reply.send(result);
+            dispatch_profile_write(backend, server, tray_state, event_tx, auth, reply, result);
         }
         DaemonMcpTask::SetProfileScript {
             auth,
@@ -3459,6 +3512,57 @@ pub(super) fn handle_task(
                     });
                     let _ = reply.send(result);
                 });
+                return;
+            }
+            let command = match &entry.payload {
+                McpUndoPayload::ProfileYaml {
+                    profile_id,
+                    previous_yaml,
+                    ..
+                } => Some(AppCommand::UpdateProfileYaml {
+                    id: profile_id.clone(),
+                    yaml: previous_yaml.clone(),
+                }),
+                McpUndoPayload::CreateLocalProfile {
+                    profile_id,
+                    previous_selected: Some(previous),
+                    ..
+                } if backend.profiles.selected() == Some(profile_id) => {
+                    Some(AppCommand::SelectProfile {
+                        id: previous.clone(),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(command) =
+                command.filter(|command| super::rule_job::required(backend, command))
+            {
+                let prepared = check_undo_target(backend, &entry).map(|()| {
+                    ProfileWrite::Apply(
+                        Box::new(command),
+                        Box::new(move |backend, _| {
+                            let summary = match &entry.payload {
+                                McpUndoPayload::ProfileYaml { profile_name, .. } => {
+                                    format!("Reverted YAML of profile '{profile_name}'")
+                                }
+                                McpUndoPayload::CreateLocalProfile {
+                                    profile_id,
+                                    profile_name,
+                                    ..
+                                } => {
+                                    backend.profiles.delete(profile_id)?;
+                                    backend.refresh_sensitive_values();
+                                    format!("Reverted creation of local profile '{profile_name}'")
+                                }
+                                _ => unreachable!(),
+                            };
+                            Ok(finish_undo(backend, entry, summary))
+                        }),
+                    )
+                });
+                dispatch_profile_write(
+                    backend, server, tray_state, event_tx, auth, reply, prepared,
+                );
                 return;
             }
             let result = handle_revert_last_change(backend, server, tray_state, &auth, entry);
@@ -5402,14 +5506,10 @@ fn handle_update_network_settings(
     })
 }
 
-fn handle_revert_last_change(
+fn check_undo_target(
     backend: &mut Backend,
-    server: &Arc<crate::ipc::IpcServer>,
-    tray_state: &mut tray::TrayState,
-    auth: &AuthContext,
-    entry: crate::mcp::undo::McpUndoEntry,
-) -> Result<McpRevertChangeOutput, AppError> {
-    backend.mcp.shared_state().revalidate_write(auth)?;
+    entry: &crate::mcp::undo::McpUndoEntry,
+) -> Result<(), AppError> {
     let current_fingerprint = compute_current_undo_target_fingerprint(backend, &entry.payload)?;
     if current_fingerprint.as_deref() != Some(entry.after_fingerprint.as_str()) {
         return Err(AppError::new(
@@ -5421,6 +5521,18 @@ fn handle_revert_last_change(
         ));
     }
 
+    Ok(())
+}
+
+fn handle_revert_last_change(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    entry: crate::mcp::undo::McpUndoEntry,
+) -> Result<McpRevertChangeOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    check_undo_target(backend, &entry)?;
     let summary = match &entry.payload {
         McpUndoPayload::ProfileYaml {
             profile_id,
@@ -5616,17 +5728,25 @@ fn handle_revert_last_change(
         }
     };
 
-    let remaining_snapshots = backend.mcp.shared_state().remove_undo_snapshot(&entry.id);
     tray_state.invalidate();
     broadcast_profiles_list(backend, server);
-    Ok(McpRevertChangeOutput {
+    Ok(finish_undo(backend, entry, summary))
+}
+
+fn finish_undo(
+    backend: &Backend,
+    entry: crate::mcp::undo::McpUndoEntry,
+    summary: String,
+) -> McpRevertChangeOutput {
+    let remaining_snapshots = backend.mcp.shared_state().remove_undo_snapshot(&entry.id);
+    McpRevertChangeOutput {
         reverted: true,
         snapshot_id: entry.id,
         change_kind: entry.change_kind,
         target: entry.target,
         remaining_snapshots,
         summary,
-    })
+    }
 }
 
 fn apply_network_settings_transactional(

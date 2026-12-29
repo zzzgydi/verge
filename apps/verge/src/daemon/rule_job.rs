@@ -1,0 +1,458 @@
+//! Only the daemon writes profile state. A worker validates the exact runtime
+//! candidate while the event loop continues serving queries and realtime events.
+use super::*;
+use crate::config::{CandidateConfig, ComposedYamlOutput};
+use crate::domain::{CommandContext, CommandRisk, ComposedRecipe};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) enum Composition {
+    Review(Box<AppCommandResult>),
+    Ready(ProfileId, ComposedYamlOutput),
+}
+
+type McpReply = Box<
+    dyn FnOnce(
+            &mut Backend,
+            &Arc<IpcServer>,
+            &mut tray::TrayState,
+            Result<AppCommandResult, AppError>,
+        ) + Send,
+>;
+
+pub(super) enum Origin {
+    Startup,
+    Ipc {
+        conn_id: u64,
+        envelope: Box<UiRequestEnvelope>,
+    },
+    Tray(ProfileId),
+    Mcp {
+        auth: crate::mcp::state::AuthContext,
+        reply: McpReply,
+    },
+}
+
+pub(super) struct Pending {
+    origin: Origin,
+    plan: Result<Plan, AppError>,
+    cancelled: Arc<AtomicBool>,
+}
+
+enum Plan {
+    Review(Box<AppCommandResult>),
+    Apply {
+        runtime: CandidateConfig,
+        action: Action,
+    },
+}
+
+enum Action {
+    Select,
+    Edit(CandidateConfig),
+    RecoverNetwork(Box<crate::domain::CoreNetworkSettings>),
+    Upgrade(updates::Candidate, String),
+    Compose {
+        name: String,
+        recipe: Box<ComposedRecipe>,
+        output: ComposedYamlOutput,
+    },
+}
+
+pub(super) fn required(backend: &Backend, command: &AppCommand) -> bool {
+    match command {
+        AppCommand::SelectProfile { id } => backend.is_composed(id),
+        AppCommand::UpdateCoreNetworkSettings { .. } => {
+            backend.engine.is_none()
+                && backend
+                    .runtime_error
+                    .as_ref()
+                    .is_some_and(|err| err.code == ErrorCode::Conflict)
+                && backend
+                    .profiles
+                    .selected()
+                    .is_some_and(|id| backend.is_composed(id))
+        }
+        AppCommand::ComposeProfile { id: Some(id), .. }
+        | AppCommand::RegenerateComposedProfile { id }
+        | AppCommand::UpdateProfileYaml { id, .. } => {
+            backend.engine.is_some()
+                && backend.profiles.selected() == Some(id)
+                && backend.is_composed(id)
+        }
+        _ => false,
+    }
+}
+
+fn prepare(
+    backend: &Backend,
+    command: &AppCommand,
+    context: CommandContext,
+) -> Result<Plan, AppError> {
+    backend.check_dev_request(&UiRequest::Profile(command.clone()))?;
+    if backend.optimization.verifying() {
+        return Err(crate::optimization::error("optimization.verifying"));
+    }
+    let profiles = &backend.profiles;
+    let compile = |id: &ProfileId, source: &str| {
+        profiles.prepare_runtime_candidate(
+            id,
+            source,
+            backend.config.controller,
+            &backend.config.secret,
+        )
+    };
+    let (id, name, recipe) = match command {
+        AppCommand::SelectProfile { id } => {
+            if backend.engine.is_none() {
+                let manifest = SidecarManifest::load(&backend.config.manifest)?;
+                manifest
+                    .target(sidecar_target()?)?
+                    .verify_executable(&backend.config.binary)?;
+            }
+            return Ok(Plan::Apply {
+                runtime: compile(id, &profiles.yaml(id)?)?,
+                action: Action::Select,
+            });
+        }
+        AppCommand::UpdateCoreNetworkSettings { settings } => {
+            let id = profiles
+                .selected()
+                .ok_or_else(|| AppError::new(ErrorCode::NotFound, "No selected profile"))?;
+            return Ok(Plan::Apply {
+                runtime: profiles.prepare_network_restart(
+                    id,
+                    settings.clone(),
+                    backend.config.controller,
+                    &backend.config.secret,
+                )?,
+                action: Action::RecoverNetwork(Box::new(settings.clone())),
+            });
+        }
+        AppCommand::UpdateProfileYaml { id, yaml } => {
+            let source = profiles.prepare_candidate(id, yaml)?;
+            return Ok(Plan::Apply {
+                runtime: compile(id, yaml)?,
+                action: Action::Edit(source),
+            });
+        }
+        AppCommand::ComposeProfile {
+            id: Some(id),
+            name,
+            recipe,
+        } => (id, name.clone(), recipe.clone()),
+        AppCommand::RegenerateComposedProfile { id } => {
+            let profile = profiles
+                .list()
+                .iter()
+                .find(|p| &p.id == id)
+                .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+            (
+                id,
+                profile.name.clone(),
+                Box::new(profiles.composed_recipe(id)?),
+            )
+        }
+        _ => unreachable!("only composed runtime changes require readiness checks"),
+    };
+    match backend.prepare_composition(Some(id.clone()), &name, &recipe, context)? {
+        Composition::Review(result) => Ok(Plan::Review(result)),
+        Composition::Ready(_, output) => Ok(Plan::Apply {
+            runtime: compile(id, &output.yaml)?,
+            action: Action::Compose {
+                name,
+                recipe,
+                output,
+            },
+        }),
+    }
+}
+
+pub(super) fn start(
+    backend: &mut Backend,
+    events: &Sender<DaemonEvent>,
+    command: &AppCommand,
+    context: CommandContext,
+    origin: Origin,
+) {
+    let plan = prepare(backend, command, context);
+    launch(backend, events, origin, plan, backend.config.binary.clone());
+}
+
+pub(super) fn start_upgrade(
+    backend: &mut Backend,
+    events: &Sender<DaemonEvent>,
+    id: ProfileId,
+    candidate: updates::Candidate,
+    version: String,
+    origin: Origin,
+) {
+    let binary = candidate.binary.clone();
+    let plan = (|| {
+        SidecarManifest::load(&candidate.manifest)?
+            .target(sidecar_target()?)?
+            .verify_executable(&binary)?;
+        let runtime = backend.profiles.prepare_runtime_candidate(
+            &id,
+            &backend.profiles.yaml(&id)?,
+            backend.config.controller,
+            &backend.config.secret,
+        )?;
+        Ok(Plan::Apply {
+            runtime,
+            action: Action::Upgrade(candidate, version),
+        })
+    })();
+    launch(backend, events, origin, plan, binary);
+}
+
+fn launch(
+    backend: &mut Backend,
+    events: &Sender<DaemonEvent>,
+    origin: Origin,
+    plan: Result<Plan, AppError>,
+    binary: PathBuf,
+) {
+    assert!(backend.rule_job.is_none(), "profile writes are serialized");
+    backend.optimization.invalidate();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let path = match &plan {
+        Ok(Plan::Apply { runtime, .. }) => Some(runtime.path().to_owned()),
+        _ => None,
+    };
+    backend.rule_job = Some(Pending {
+        origin,
+        plan,
+        cancelled: cancelled.clone(),
+    });
+    let Some(path) = path else {
+        let _ = events.send(DaemonEvent::RulesChecked(Ok(())));
+        return;
+    };
+    let paths = backend.config.paths();
+    let tx = events.clone();
+    let worker = std::thread::Builder::new()
+        .name("verge-rule-check".into())
+        .spawn(move || {
+            let result = (|| {
+                let dir = paths.mihomo_work_dir();
+                DataPaths::ensure_private_dir(&dir)
+                    .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+                crate::mihomo::validate_config_file_with_timeout(
+                    &binary,
+                    &dir,
+                    &path,
+                    Duration::from_secs(10),
+                    &cancelled,
+                )?;
+                crate::mihomo::ensure_rule_sets(&binary, &dir, &path, &cancelled)
+            })();
+            let _ = tx.send(DaemonEvent::RulesChecked(result));
+        });
+    if let Err(error) = worker {
+        let _ = events.send(DaemonEvent::RulesChecked(Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            error.to_string(),
+        ))));
+    }
+}
+
+fn commit(backend: &mut Backend, plan: Plan) -> Result<AppCommandResult, AppError> {
+    let (runtime, action) = match plan {
+        Plan::Review(result) => return Ok(*result),
+        Plan::Apply { runtime, action } => (runtime, action),
+    };
+    let id = runtime.id().clone();
+    let now = unix_timestamp()?;
+    if backend.tun_recovery_active() {
+        backend.cancel_tun_recovery();
+    }
+    if let Some(engine) = backend.engine.as_mut() {
+        let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+        let credentials = RuntimeCredentials {
+            controller: backend.config.controller,
+            secret: backend.config.secret.clone(),
+        };
+        match action {
+            Action::Upgrade(candidate, version) => {
+                let version =
+                    backend.install_mihomo_candidate(candidate, version, Some(runtime))?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::MihomoUpdated { version },
+                    summary: "Mihomo update installed".into(),
+                });
+            }
+            Action::RecoverNetwork(_) => {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "The core already restarted",
+                ));
+            }
+            Action::Compose {
+                name,
+                recipe,
+                output,
+            } => {
+                let (profile, output) = Backend::commit_validated_composition(
+                    &mut backend.profiles,
+                    &mut core,
+                    runtime,
+                    credentials.controller,
+                    &credentials.secret,
+                    move |profiles| {
+                        profiles.persist_composed_profile(id, name, *recipe, output, now)
+                    },
+                )?;
+                return backend.composition_result(profile, output, true);
+            }
+            Action::Select => {
+                ConfigCommandHandler::with_runtime_credentials(
+                    &mut backend.profiles,
+                    &mut core,
+                    credentials,
+                )
+                .select_validated(&id, Some(runtime))
+                .map_err(|e| e.cause)?;
+            }
+            Action::Edit(source) => {
+                ConfigCommandHandler::with_runtime_credentials(
+                    &mut backend.profiles,
+                    &mut core,
+                    credentials,
+                )
+                .commit_validated_yaml(source, Some(runtime), now)
+                .map_err(|e| e.cause)?;
+            }
+        }
+    } else if let Action::RecoverNetwork(settings) = action {
+        backend.update_network_with_candidate(*settings, Some(runtime))?;
+        return Ok(AppCommandResult {
+            output: AppCommandOutput::CoreNetworkSettings(backend.profiles.network_settings()?),
+            summary: "Network overrides saved and applied".into(),
+        });
+    } else if matches!(action, Action::Select) {
+        backend.select_and_start(&id, Some(runtime))?;
+    } else {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "The active core stopped during rule validation",
+        ));
+    }
+    backend.synchronize_owned_proxy()?;
+    backend.refresh_sensitive_values();
+    Ok(AppCommandResult {
+        output: AppCommandOutput::None,
+        summary: "Profile command completed".into(),
+    })
+}
+
+pub(super) fn finish(
+    backend: &mut Backend,
+    server: &Arc<IpcServer>,
+    buses: &mut std::collections::HashMap<u64, CommandBus>,
+    tray_state: &mut tray::TrayState,
+    events: &Sender<DaemonEvent>,
+    isolated_jobs: &mut usize,
+    checked: Result<(), AppError>,
+) {
+    let Some(Pending {
+        origin,
+        plan,
+        cancelled,
+    }) = backend.rule_job.take()
+    else {
+        return;
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    let result = checked.and_then(|()| {
+        if let Origin::Mcp { auth, .. } = &origin {
+            backend.mcp.shared_state().revalidate_write(auth)?;
+        }
+        commit(backend, plan?)
+    });
+    tray_state.invalidate();
+    match origin {
+        Origin::Ipc { conn_id, envelope } => {
+            if let Some(bus) = buses.get_mut(&conn_id) {
+                let UiRequest::Profile(request) = envelope.request.clone() else {
+                    unreachable!()
+                };
+                finish_queued_ipc_operation(
+                    backend,
+                    server,
+                    bus,
+                    events,
+                    conn_id,
+                    *envelope,
+                    UiResponse::Profile { request, result },
+                    isolated_jobs,
+                );
+            }
+        }
+        Origin::Mcp { reply, .. } => reply(backend, server, tray_state, result),
+        Origin::Tray(id) => {
+            tray::finish_profile_action(backend, server, AppCommand::SelectProfile { id }, result)
+        }
+        Origin::Startup => {
+            if let Err(error) = result {
+                backend.log_app("error", format!("选中配置启动内核失败: {}", error.message));
+                backend.runtime_error = Some(error);
+            }
+            for request in [AppCommand::ListProfiles, AppCommand::GetRuntimeSettings] {
+                tray::send_response(server, backend.execute(UiRequest::Profile(request)));
+            }
+        }
+    }
+}
+
+impl Pending {
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn deferred(&self, event: &DaemonEvent) -> bool {
+        match event {
+            DaemonEvent::RulesChecked(_) => false,
+            DaemonEvent::ProviderUpdateDone { .. } => true,
+            DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => {
+                if matches!(
+                    envelope.request,
+                    UiRequest::Profile(AppCommand::QuitApplication)
+                ) {
+                    return false;
+                }
+                if matches!(self.origin, Origin::Startup)
+                    && matches!(&envelope.request, UiRequest::Runtime(_))
+                {
+                    return true;
+                }
+                if let Origin::Ipc {
+                    conn_id: owner,
+                    envelope: request,
+                } = &self.origin
+                    && conn_id == owner
+                    && envelope.operation_id == request.operation_id
+                {
+                    return true;
+                }
+                envelope.request.risk() != CommandRisk::ReadOnly
+                    && tun::deferred_while_in_flight(event)
+            }
+            DaemonEvent::McpTask(task) => !matches!(
+                task.as_ref(),
+                mcp::DaemonMcpTask::Status(_)
+                    | mcp::DaemonMcpTask::Profiles(_)
+                    | mcp::DaemonMcpTask::Proxies(_)
+                    | mcp::DaemonMcpTask::Rules { .. }
+                    | mcp::DaemonMcpTask::RulesSummary(_)
+                    | mcp::DaemonMcpTask::Logs { .. }
+                    | mcp::DaemonMcpTask::Connections { .. }
+                    | mcp::DaemonMcpTask::NodesList { .. }
+                    | mcp::DaemonMcpTask::GetAppSettings(_)
+                    | mcp::DaemonMcpTask::GetProfileDetail { .. }
+            ),
+            _ => tun::deferred_while_in_flight(event),
+        }
+    }
+}

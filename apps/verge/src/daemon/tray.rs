@@ -293,14 +293,22 @@ pub(super) fn finish_profile_update(
     id: crate::domain::ProfileId,
     result: Result<AppCommandResult, AppError>,
 ) {
-    let error = result.as_ref().err().cloned();
-    send_response(
+    finish_profile_action(
+        backend,
         server,
-        UiResponse::Profile {
-            request: AppCommand::UpdateRemoteProfile { id },
-            result,
-        },
-    );
+        AppCommand::UpdateRemoteProfile { id },
+        result,
+    )
+}
+
+pub(super) fn finish_profile_action(
+    backend: &mut Backend,
+    server: &IpcServer,
+    request: AppCommand,
+    result: Result<AppCommandResult, AppError>,
+) {
+    let error = result.as_ref().err().cloned();
+    send_response(server, UiResponse::Profile { request, result });
     if let Some(error) = error {
         notify_error(backend, &error);
         return;

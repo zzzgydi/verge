@@ -184,10 +184,17 @@ pub(crate) fn ensure_rule_sets(
     binary: &Path,
     working_dir: &Path,
     path: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), AppError> {
     let yaml = std::fs::read_to_string(path).map_err(core_io_error)?;
-    rule_readiness::ensure_ready(binary, working_dir, &yaml)
-        .map_err(|error| AppError::new(ErrorCode::RuleSetsUnavailable, error.message))
+    rule_readiness::check(
+        binary,
+        working_dir,
+        &yaml,
+        rule_readiness::DEFAULT_READINESS_TIMEOUT,
+        cancelled,
+    )
+    .map_err(|error| AppError::new(ErrorCode::RuleSetsUnavailable, error.message))
 }
 
 pub fn validate_config_file(
@@ -195,14 +202,21 @@ pub fn validate_config_file(
     working_dir: &Path,
     candidate: &Path,
 ) -> Result<(), AppError> {
-    validate_config_file_with_timeout(binary, working_dir, candidate, Duration::from_secs(10))
+    validate_config_file_with_timeout(
+        binary,
+        working_dir,
+        candidate,
+        Duration::from_secs(10),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
 }
 
-fn validate_config_file_with_timeout(
+pub(crate) fn validate_config_file_with_timeout(
     binary: &Path,
     working_dir: &Path,
     candidate: &Path,
     timeout: Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), AppError> {
     if !candidate.is_file() {
         return Err(AppError::new(
@@ -241,6 +255,15 @@ fn validate_config_file_with_timeout(
         bytes
     });
     let deadline = Instant::now() + timeout;
+    let check_deadline = || {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(core_error("Mihomo configuration validation cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(core_error("Mihomo configuration validation timed out"));
+        }
+        Ok(())
+    };
     #[cfg(unix)]
     let (observed, cleanup, status) = {
         let observed = loop {
@@ -250,8 +273,8 @@ fn validate_config_file_with_timeout(
                 Err(error) => break Err(core_io_error(error)),
                 Ok(false) => {}
             }
-            if Instant::now() >= deadline {
-                break Err(core_error("Mihomo configuration validation timed out"));
+            if let Err(error) = check_deadline() {
+                break Err(error);
             }
             thread::sleep(Duration::from_millis(10));
         };
@@ -268,9 +291,9 @@ fn validate_config_file_with_timeout(
                 Ok(None) => {}
                 Err(error) => break Err(core_io_error(error)),
             }
-            if Instant::now() >= deadline {
+            if let Err(error) = check_deadline() {
                 let _ = child.kill();
-                break Err(core_error("Mihomo configuration validation timed out"));
+                break Err(error);
             }
             thread::sleep(Duration::from_millis(10));
         };
@@ -605,10 +628,6 @@ impl CoreSupervisor {
 
     pub fn validate_candidate(&self, candidate: &Path) -> Result<(), AppError> {
         validate_config_file(&self.config.binary, &self.config.working_dir, candidate)
-    }
-
-    pub(crate) fn ensure_rule_sets(&self, path: &Path) -> Result<(), AppError> {
-        ensure_rule_sets(&self.config.binary, &self.config.working_dir, path)
     }
 
     pub fn apply_config(&mut self, config_path: &Path) -> Result<(), AppError> {
@@ -1184,9 +1203,14 @@ rules:
         let candidate = dir.0.join("candidate.yaml");
         fs::write(&candidate, broken).unwrap();
         assert_eq!(
-            ensure_rule_sets(&binary, &dir.0, &candidate)
-                .unwrap_err()
-                .code,
+            ensure_rule_sets(
+                &binary,
+                &dir.0,
+                &candidate,
+                &std::sync::atomic::AtomicBool::new(false)
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::RuleSetsUnavailable
         );
         assert!(
@@ -1233,6 +1257,7 @@ rules:
             &directory.0,
             &candidate,
             Duration::from_secs(2),
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap_err();
         assert!(error.message.contains("timed out"));
