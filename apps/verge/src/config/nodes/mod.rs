@@ -327,8 +327,9 @@ impl NodeStore {
             ));
         }
 
+        let new_count = inputs.iter().filter(|item| item.node_id.is_none()).count();
+        self.check_capacity(new_count)?;
         let mut prepared = Vec::with_capacity(inputs.len());
-        let mut new_count = 0usize;
         for (index, input) in inputs.into_iter().enumerate() {
             let wrap_err = |err: AppError| {
                 if is_batch {
@@ -360,9 +361,6 @@ impl NodeStore {
             let content_fp = compute_proxy_content_fingerprint(&normalized_map);
             let proxy_value = serde_yaml::Value::Mapping(normalized_map);
 
-            if input.node_id.is_none() {
-                new_count += 1;
-            }
             prepared.push(PreparedManualNodeUpsert {
                 node_id: input.node_id,
                 display_name,
@@ -371,13 +369,6 @@ impl NodeStore {
                 proxy: proxy_value,
                 content_fp,
             });
-        }
-
-        if self.file.nodes.len().saturating_add(new_count) > MAX_MANUAL_NODES {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                format!("manual node pool limit reached ({MAX_MANUAL_NODES} nodes)"),
-            ));
         }
 
         let mut next = self.file.clone();
@@ -560,6 +551,17 @@ impl NodeStore {
         Ok(())
     }
 
+    pub(crate) fn check_capacity(&self, new_count: usize) -> Result<(), AppError> {
+        if self.file.nodes.len().saturating_add(new_count) > MAX_MANUAL_NODES {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("manual node pool limit reached ({MAX_MANUAL_NODES} nodes)"),
+            ));
+        }
+
+        Ok(())
+    }
+
     fn check_revision(&self, expected_revision: Option<u64>) -> Result<(), AppError> {
         if let Some(expected) = expected_revision
             && expected != self.file.revision
@@ -693,7 +695,7 @@ fn allocate_unique_node_id(existing: &[ManualNodeRecord]) -> Result<String, AppE
     Err(storage_error("failed to allocate unique manual node_id"))
 }
 
-fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AppError> {
+pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AppError> {
     let mut normalized = Vec::with_capacity(tags.len());
     let mut seen = HashSet::with_capacity(tags.len());
 

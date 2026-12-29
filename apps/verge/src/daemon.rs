@@ -1071,6 +1071,8 @@ impl Backend {
                     ));
                 }
 
+                self.profiles.nodes().check_capacity(parsed.len())?;
+                let tags = tags.map(crate::config::nodes::normalize_tags).transpose()?;
                 let mut upsert_inputs = Vec::with_capacity(parsed.len());
                 for (index, imported) in parsed.into_iter().enumerate() {
                     let mut proxy_val = serde_yaml::Value::Mapping(imported.proxy);
@@ -1100,14 +1102,14 @@ impl Backend {
                     });
                 }
 
-                let (saved_nodes, reloaded_core) =
-                    self.upsert_manual_nodes_and_reload(upsert_inputs, expected_revision, now)?;
-                let revision = self.profiles.nodes().revision();
+                // Fresh random IDs cannot be referenced by an existing pipeline.
+                let saved_nodes = self.profiles.upsert_manual_nodes_batch(upsert_inputs, expected_revision, now)?;
+                self.refresh_sensitive_values();
                 return Ok(build_node_upsert_output(
                     &saved_nodes,
-                    revision,
+                    self.profiles.nodes().revision(),
                     true,
-                    reloaded_core,
+                    false,
                     None,
                 ));
             }
@@ -4138,34 +4140,6 @@ impl Backend {
         }
         self.refresh_sensitive_values();
         Ok((record, reloaded))
-    }
-
-    /// Upsert one or more manual nodes atomically in `NodeStore` (single disk
-    /// write and single revision bump). Single-entry inputs delegate to
-    /// [`Self::upsert_manual_node_and_reload`] so existing-node updates still
-    /// validate and reload referenced pipelines.
-    pub(crate) fn upsert_manual_nodes_and_reload(
-        &mut self,
-        inputs: Vec<crate::config::UpsertManualNodeInput>,
-        expected_revision: Option<u64>,
-        now: i64,
-    ) -> Result<(Vec<crate::config::ManualNodeRecord>, bool), AppError> {
-        if inputs.len() == 1 {
-            let single = inputs.into_iter().next().expect("checked len == 1");
-            let (record, reloaded) =
-                self.upsert_manual_node_and_reload(single, expected_revision, now)?;
-            return Ok((vec![record], reloaded));
-        }
-
-        let previous_digest = self.profiles.preview_digest().ok();
-        let records = self
-            .profiles
-            .upsert_manual_nodes_batch(inputs, expected_revision, now)?;
-        if self.profiles.preview_digest().ok() != previous_digest {
-            self.optimization.invalidate();
-        }
-        self.refresh_sensitive_values();
-        Ok((records, false))
     }
 
     /// Restore manual node pool contents (for MCP UndoRing v2) and reload Mihomo
