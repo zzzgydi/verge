@@ -4549,7 +4549,7 @@ mod tests {
             timeout_ms: 5_000,
         }));
         assert!(state.node_delay_pending.contains(&manual_ref));
-        state.disconnect();
+        state.disconnect("Disconnected".into());
         assert!(state.node_delay_pending.is_empty());
     }
 }

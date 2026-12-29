@@ -740,12 +740,12 @@ fn node_delay_command_output_and_realtime_event_wire_round_trip() {
         ],
     };
     let mut bytes = Vec::new();
-    frame::write_message(&mut bytes, &ClientMessage::Event(event.clone())).unwrap();
-    let ClientMessage::Event(decoded_event) = frame::read_message(&mut bytes.as_slice()).unwrap()
+    frame::write_message(&mut bytes, &ClientMessage::RealtimeBatch(vec![event.clone()])).unwrap();
+    let ClientMessage::RealtimeBatch(decoded_events) = frame::read_message(&mut bytes.as_slice()).unwrap()
     else {
         panic!("expected realtime event message");
     };
-    assert_eq!(decoded_event, event);
+    assert_eq!(decoded_events, vec![event]);
 
     let forward_item: crate::domain::NodeDelayCompletedItem = serde_json::from_value(json!({
         "node_ref": "provider:airport:hk:HK-01",

@@ -9781,7 +9781,7 @@ fn node_delay_concurrency_guard_provider_batch_bounds_and_offline_execute() {
                 ErrorCode::CoreUnavailable
             );
         }
-        other => panic!("expected NodeDelayCompleted, got {other:?}"),
+        _ => panic!("expected NodeDelayCompleted"),
     }
 
     backend.shutdown();

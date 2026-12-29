@@ -7051,6 +7051,7 @@ impl scenes::SceneActionTarget for Backend {
 
 const MAX_CONCURRENT_NODE_DELAY_JOBS: usize = 8;
 
+#[derive(Debug)]
 struct ActiveNodeDelayJobGuard(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Drop for ActiveNodeDelayJobGuard {
@@ -7064,7 +7065,7 @@ fn try_acquire_node_delay_slot(
 ) -> Result<ActiveNodeDelayJobGuard, AppError> {
     use std::sync::atomic::Ordering;
     counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             (current < MAX_CONCURRENT_NODE_DELAY_JOBS).then_some(current + 1)
         })
         .map_err(|_| {
