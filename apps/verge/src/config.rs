@@ -3463,6 +3463,35 @@ impl FileProfileStore {
             &nodes::compute_proxy_content_fingerprint,
             &external_used,
         )?;
+        // Compiling a replacement still sees the current on-disk ID map. Reject a
+        // candidate that would invalidate its own active Pipeline on commit.
+        if self.selected() == Some(id)
+            && let Some(previous) = old_node_ids
+        {
+            let referenced: HashSet<_> = pipeline::referenced_node_ids(&self.merge)
+                .into_iter()
+                .chain(
+                    self.profile_merges
+                        .get(id.as_str())
+                        .into_iter()
+                        .flat_map(pipeline::referenced_node_ids),
+                )
+                .filter_map(|(_, _, enabled, id)| enabled.then_some(id))
+                .collect();
+            if !referenced.is_empty() {
+                let remaining: HashSet<_> = next_node_ids.values().collect();
+                if let Some((name, node_id)) = previous.iter().find(|(_, node_id)| {
+                    referenced.contains(*node_id) && !remaining.contains(*node_id)
+                }) {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "Refresh would remove '{name}' ({node_id}) used by the active Pipeline. Replace or disable the reference first."
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(lock::ProfileLock::for_source_with_node_ids(
             new_yaml.as_bytes(),
             now,

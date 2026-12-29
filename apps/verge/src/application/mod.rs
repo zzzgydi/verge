@@ -5588,6 +5588,17 @@ proxies:
         let compiled_after_yaml = store.merged_yaml(&consumer_id).unwrap();
         assert!(compiled_after_yaml.contains("us-v1"));
         assert!(compiled_after_yaml.contains("jp-v1"));
+
+        store
+            .set_profile_merge_yaml(&sub_id, &pipeline_yaml)
+            .unwrap();
+        let conflict = store.replace_yaml(&sub_id, sub_v2, 4_000).unwrap_err();
+        assert_eq!(conflict.code, ErrorCode::Conflict);
+        assert!(
+            conflict.message.contains(&us_v1.node_id) || conflict.message.contains(&jp_v1.node_id)
+        );
+        assert_eq!(fs::read(&lock_path).unwrap(), v1_b_lock_bytes);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), v1_b_runtime);
     }
 
     #[test]
