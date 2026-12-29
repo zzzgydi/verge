@@ -9,6 +9,7 @@ pub use mcp::{
     RegisteredOAuthClient, StoredOAuthToken, generate_static_token,
     validate_registered_client_bounds,
 };
+pub mod composed;
 pub mod lock;
 mod network;
 pub mod network_test;
@@ -17,6 +18,10 @@ pub mod paths;
 pub mod pipeline;
 mod preview;
 pub mod telemetry;
+pub use composed::{
+    ComposedDynamicSource, ComposedFixedNode, ComposedGroupSpec, ComposedRecipe, ComposedRuleSuite,
+    ComposedYamlOutput, compose_profile_yaml,
+};
 pub use lock::{
     PROFILE_LOCK_VERSION, ProfileLock, RenamedProxy, SelectorReselection, SubscriptionDiff,
     compute_selector_reselections, diff_subscription_yamls, load_profile_lock, save_profile_lock,

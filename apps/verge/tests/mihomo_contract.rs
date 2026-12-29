@@ -277,6 +277,7 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             source_yaml,
         )
@@ -579,4 +580,117 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
         !probe_work_dir.exists(),
         "EphemeralProbeCore Drop must delete temporary probe-* directory"
     );
+}
+
+#[test]
+fn real_mihomo_validates_generated_composed_profile_yaml() {
+    let Some(binary) = resolve_contract_mihomo_binary() else {
+        eprintln!(
+            "skipping real_mihomo_validates_generated_composed_profile_yaml: no MIHOMO_BIN or .cache/mihomo binary found"
+        );
+        return;
+    };
+
+    let dir = TestDir::new();
+    let data_dir = dir.0.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mut store = verge::config::FileProfileStore::open(&data_dir).unwrap();
+
+    let imported = verge::config::parse_proxy_uri(
+        "socks5://home_u:home-pass@104.28.41.91:1080?udp=true#US%20Home",
+    )
+    .unwrap();
+    let manual = store
+        .upsert_manual_node(imported.into(), None, 100)
+        .unwrap();
+
+    let source_id = verge::domain::ProfileId::parse("airport").unwrap();
+    store
+        .import(
+            verge::domain::Profile {
+                id: source_id.clone(),
+                name: "Airport".into(),
+                source: verge::domain::ProfileSource::Local,
+                update_policy: verge::domain::UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+                composed: None,
+            },
+            r#"mode: rule
+proxies:
+  - name: Japan-SS
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: composed-test-secret
+  - name: Skip-HTTP
+    type: http
+    server: 198.51.100.11
+    port: 8080
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Japan-SS, DIRECT]
+rules:
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+
+    for preset in [
+        "cn_direct_global_proxy",
+        "ai_dev_proxy",
+        "minimal_direct_proxy",
+    ] {
+        let recipe = verge::domain::ComposedRecipe {
+            fixed_nodes: vec![verge::domain::ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: Some("Home-Exit".into()),
+            }],
+            dynamic_sources: vec![verge::domain::ComposedDynamicSource {
+                profile_id: "airport".into(),
+                include_regex: Some("SS$".into()),
+                exclude_regex: Some("Skip".into()),
+                protocols: vec!["ss".into()],
+            }],
+            groups: Vec::new(),
+            rule_suite: verge::domain::ComposedRuleSuite {
+                preset: preset.into(),
+                custom_rules: vec!["DOMAIN-SUFFIX,example.com,Proxy".into()],
+            },
+        };
+
+        let output = verge::config::compose_profile_yaml(&recipe, store.nodes(), &store).unwrap();
+        assert_eq!(output.fixed_count, 1, "preset={preset}");
+        assert_eq!(output.dynamic_count, 1, "preset={preset}");
+        assert!(!output.yaml.contains("\ndns:"), "preset={preset}");
+        assert!(!output.yaml.contains("GEOSITE,"), "preset={preset}");
+        assert!(output.yaml.contains("Home-Exit"), "preset={preset}");
+        assert!(output.yaml.contains("Japan-SS"), "preset={preset}");
+        assert!(!output.yaml.contains("Skip-HTTP"), "preset={preset}");
+
+        let core_dir = dir.0.join(format!("core-{preset}"));
+        fs::create_dir_all(&core_dir).unwrap();
+        let config_path = core_dir.join("composed.yaml");
+        fs::write(&config_path, &output.yaml).unwrap();
+        let result = std::process::Command::new(&binary)
+            .arg("-t")
+            .arg("-d")
+            .arg(&core_dir)
+            .arg("-f")
+            .arg(&config_path)
+            .output()
+            .expect("failed to execute real verge-mihomo -t");
+        assert!(
+            result.status.success(),
+            "real verge-mihomo -t rejected generated composed YAML for preset '{preset}':\nstdout: {}\nstderr: {}\nyaml:\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+            output.yaml
+        );
+    }
 }

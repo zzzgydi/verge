@@ -27,9 +27,9 @@ use crate::{
     mcp::backend::{
         BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
         McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
-        McpCloseConnectionsOutput, McpConnectionEntry, McpConnectionsOutput,
-        McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
-        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
+        McpCloseConnectionsOutput, McpComposeProfileOutput, McpConnectionEntry,
+        McpConnectionsOutput, McpCreateLocalProfileOutput, McpDelayTestOutput,
+        McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
         McpExternalControllerSummary, McpFailoverEventSummary, McpFailoverPolicy,
         McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus,
         McpIpFamilyObservation, McpLogItem, McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange,
@@ -231,6 +231,14 @@ pub(super) enum DaemonMcpTask {
         auth: AuthContext,
         input: McpNodeProbeIpInput,
         reply: oneshot::Sender<Result<McpNodeProbeIpOutput, AppError>>,
+    },
+    ComposeProfile {
+        auth: AuthContext,
+        profile_id: Option<String>,
+        name: String,
+        recipe: crate::domain::ComposedRecipe,
+        dry_run: bool,
+        reply: oneshot::Sender<Result<McpComposeProfileOutput, AppError>>,
     },
     GetProfileDetail {
         profile_id: Option<String>,
@@ -832,6 +840,24 @@ impl McpBackend for DaemonMcpBackend {
         input: McpNodeProbeIpInput,
     ) -> BoxFutureResult<McpNodeProbeIpOutput> {
         self.dispatch(|reply| DaemonMcpTask::NodeProbeIp { auth, input, reply })
+    }
+
+    fn compose_profile(
+        &self,
+        auth: AuthContext,
+        profile_id: Option<String>,
+        name: String,
+        recipe: crate::domain::ComposedRecipe,
+        dry_run: bool,
+    ) -> BoxFutureResult<McpComposeProfileOutput> {
+        self.dispatch(|reply| DaemonMcpTask::ComposeProfile {
+            auth,
+            profile_id,
+            name,
+            recipe,
+            dry_run,
+            reply,
+        })
     }
 
     fn get_profile_detail(
@@ -1605,10 +1631,7 @@ pub(super) fn handle_task(
                             (rules, groups)
                         })
                         .unwrap_or((0, 0));
-                    let source_kind = match profile.source {
-                        ProfileSource::Local => "local",
-                        ProfileSource::Remote { .. } => "remote",
-                    };
+                    let source_kind = profile.kind_str();
                     McpProfileSummary {
                         id: profile.id.as_str().to_owned(),
                         name: profile.name.clone(),
@@ -2463,6 +2486,121 @@ pub(super) fn handle_task(
                 }
             });
         }
+        DaemonMcpTask::ComposeProfile {
+            auth,
+            profile_id,
+            name,
+            recipe,
+            dry_run,
+            reply,
+        } => {
+            let result = (|| {
+                backend.mcp.shared_state().revalidate_write(&auth)?;
+                let trimmed_name = name.trim().to_owned();
+                if trimmed_name.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "profile name must not be empty",
+                    ));
+                }
+                let parsed_id = profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ProfileId::parse)
+                    .transpose()?;
+                if dry_run {
+                    let output = crate::config::compose_profile_yaml(
+                        &recipe,
+                        backend.profiles.nodes(),
+                        &backend.profiles,
+                    )?;
+                    let sensitive = backend.sensitive_values();
+                    let sensitive_refs: Vec<&str> = sensitive
+                        .iter()
+                        .filter(|value| !value.is_empty())
+                        .map(String::as_str)
+                        .collect();
+                    let (yaml, _, _, _) = crate::config::redact_yaml_str(
+                        &output.yaml,
+                        &backend.config.secret,
+                        &sensitive_refs,
+                        None,
+                        usize::MAX,
+                    )?;
+                    let revision = backend.profiles.nodes().revision();
+                    return Ok(McpComposeProfileOutput {
+                        profile_id: parsed_id.map(|id| id.as_str().to_owned()),
+                        name: trimmed_name.clone(),
+                        dry_run: true,
+                        saved: false,
+                        fixed_count: output.fixed_count,
+                        dynamic_count: output.dynamic_count,
+                        yaml,
+                        missing_node_ids: output.missing_node_ids,
+                        warnings: output.warnings,
+                        revision,
+                        summary: format!(
+                            "Previewed composed profile '{trimmed_name}' (fixed={}, dynamic={}); not saved",
+                            output.fixed_count, output.dynamic_count
+                        ),
+                    });
+                }
+                let id = match parsed_id {
+                    Some(id) => id,
+                    None => generate_composed_profile_id(backend)?,
+                };
+                let res = execute_profile_write_via_pipeline(
+                    backend,
+                    AppCommand::ComposeProfile {
+                        id: Some(id),
+                        name: trimmed_name,
+                        recipe: Box::new(recipe),
+                    },
+                )?;
+                let AppCommandOutput::ComposedProfile(composed) = res.output else {
+                    return Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "unexpected response for composed profile write",
+                    ));
+                };
+                let fixed_count = composed.fixed_count;
+                let dynamic_count = composed.dynamic_count;
+                let sensitive = backend.sensitive_values();
+                let sensitive_refs: Vec<&str> = sensitive
+                    .iter()
+                    .filter(|value| !value.is_empty())
+                    .map(String::as_str)
+                    .collect();
+                let (yaml, _, _, _) = crate::config::redact_yaml_str(
+                    &composed.yaml,
+                    &backend.config.secret,
+                    &sensitive_refs,
+                    None,
+                    usize::MAX,
+                )?;
+                tray_state.invalidate();
+                broadcast_profiles_list(backend, server);
+                Ok(McpComposeProfileOutput {
+                    profile_id: Some(composed.id.as_str().to_owned()),
+                    name: composed.name.clone(),
+                    dry_run: false,
+                    saved: true,
+                    fixed_count,
+                    dynamic_count,
+                    yaml,
+                    missing_node_ids: composed.missing_node_ids,
+                    warnings: composed.warnings,
+                    revision: composed.revision,
+                    summary: format!(
+                        "Saved composed profile '{}' ({}) (fixed={fixed_count}, dynamic={dynamic_count})",
+                        composed.name,
+                        composed.id.as_str()
+                    ),
+                })
+            })();
+            let _ = reply.send(result);
+        }
         DaemonMcpTask::GetProfileDetail {
             profile_id,
             name,
@@ -2495,10 +2633,11 @@ pub(super) fn handle_task(
                 let script = backend.profiles.script(Some(&profile.id))?;
                 let (auto_update_enabled, update_interval_minutes) =
                     summarize_update_policy(&profile.update_policy);
+                let source_kind: String = profile.kind_str().into();
                 Ok(McpProfileDetailOutput {
                     id: profile.id.as_str().to_owned(),
                     name: profile.name,
-                    source_kind: profile_source_kind(&profile.source).into(),
+                    source_kind,
                     is_active: backend.profiles.selected() == Some(&profile.id),
                     auto_update_enabled,
                     update_interval_minutes,
@@ -2589,10 +2728,11 @@ pub(super) fn handle_task(
                         Ok(()) => (true, None),
                         Err(err) => (false, Some(backend.redact_log_text(&err.message))),
                     };
+                let source_kind: String = profile.kind_str().into();
                 Ok(McpMergedProfilePreviewOutput {
                     profile_id: profile.id.as_str().to_owned(),
                     profile_name: profile.name,
-                    source_kind: profile_source_kind(&profile.source).into(),
+                    source_kind,
                     is_active: backend.profiles.selected() == Some(&profile.id),
                     proxy_count,
                     proxy_group_count,
@@ -2793,7 +2933,7 @@ pub(super) fn handle_task(
                 backend.mcp.shared_state().revalidate_write(&auth)?;
                 let profile =
                     resolve_profile_target(backend, Some(profile_id.as_str()), None, false)?;
-                let source_kind = profile_source_kind(&profile.source).to_owned();
+                let source_kind = profile.kind_str().to_owned();
                 if matches!(profile.source, ProfileSource::Remote { .. }) && !allow_remote_overwrite
                 {
                     return Ok(McpUpdateProfileYamlOutput {
@@ -3136,7 +3276,7 @@ pub(super) fn handle_task(
                 Ok(McpUpdateProfileMetaOutput {
                     profile_id: previous.id.as_str().to_owned(),
                     name: next_name.clone(),
-                    source_kind: profile_source_kind(&previous.source).into(),
+                    source_kind: previous.kind_str().into(),
                     auto_update_enabled: auto_enabled,
                     update_interval_minutes: interval_minutes,
                     snapshot_id,
@@ -3155,7 +3295,7 @@ pub(super) fn handle_task(
                 backend.mcp.shared_state().revalidate_write(&auth)?;
                 let profile =
                     resolve_profile_target(backend, Some(profile_id.as_str()), None, false)?;
-                let source_kind = profile_source_kind(&profile.source).to_owned();
+                let source_kind = profile.kind_str().to_owned();
                 if backend.profiles.selected() == Some(&profile.id) {
                     return Err(AppError::new(
                         ErrorCode::Conflict,
@@ -4734,8 +4874,29 @@ pub(super) fn handle_commit(
             items,
             reply,
         } => {
+            let realtime_items: Vec<crate::domain::NodeProbeCompletedItem> = items
+                .iter()
+                .map(|item| crate::domain::NodeProbeCompletedItem {
+                    node_ref: item.node_ref.clone(),
+                    ipv4: item.probe.ipv4.clone(),
+                    ipv6: item.probe.ipv6.clone(),
+                    ipv4_error: item.probe.ipv4_error.clone(),
+                    ipv6_error: item.probe.ipv6_error.clone(),
+                    probed_at: item.probed_at,
+                    provider_id: item.probe.provider_id.clone(),
+                    node_revision: item.node_revision.clone(),
+                    chain_fingerprint: item.chain_fingerprint.clone(),
+                })
+                .collect();
             let outcome =
                 commit_node_probe_telemetry(backend, &auth, timeout_secs, provider, items);
+            if outcome.is_ok() {
+                let revision = backend.profiles.nodes().revision();
+                server.broadcast_gui_realtime(crate::domain::RealtimeEvent::NodeProbeCompleted {
+                    revision,
+                    items: realtime_items,
+                });
+            }
             let _ = reply.send(outcome);
         }
     }
@@ -4791,13 +4952,6 @@ fn clamp_yaml_max_chars(requested: Option<usize>) -> usize {
     requested
         .unwrap_or(DEFAULT_PROFILE_YAML_MAX_CHARS)
         .clamp(MIN_PROFILE_YAML_MAX_CHARS, MAX_PROFILE_YAML_MAX_CHARS)
-}
-
-fn profile_source_kind(source: &ProfileSource) -> &'static str {
-    match source {
-        ProfileSource::Local => "local",
-        ProfileSource::Remote { .. } => "remote",
-    }
 }
 
 fn summarize_update_policy(policy: &UpdatePolicy) -> (bool, Option<u64>) {
@@ -4953,6 +5107,32 @@ fn generate_unique_profile_id(backend: &Backend, name: &str) -> Result<ProfileId
     Err(AppError::new(
         ErrorCode::Conflict,
         "Could not allocate a unique profile ID",
+    ))
+}
+
+pub(super) fn generate_composed_profile_id(backend: &Backend) -> Result<ProfileId, AppError> {
+    let existing: BTreeSet<String> = backend
+        .profiles
+        .list()
+        .iter()
+        .map(|profile| profile.id.as_str().to_owned())
+        .collect();
+    for _ in 0..16 {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).map_err(|error| {
+            AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("failed to generate composed profile ID: {error}"),
+            )
+        })?;
+        let candidate = format!("composed-{}", hex::encode(bytes));
+        if !existing.contains(&candidate) {
+            return ProfileId::parse(&candidate);
+        }
+    }
+    Err(AppError::new(
+        ErrorCode::Conflict,
+        "Could not allocate a unique composed profile ID",
     ))
 }
 
@@ -8924,6 +9104,8 @@ pub(super) fn handle_nodes_list(
                 .latest_for_node(&node_ref)
                 .map(|entry| to_mcp_node_telemetry(entry, &record.content_fp));
             nodes.push(McpNodePoolEntry {
+                source: "manual".to_owned(),
+                source_label: "Manual".to_owned(),
                 origin: "manual".to_owned(),
                 node_id: Some(record.node_id.clone()),
                 node_ref,
@@ -8965,6 +9147,8 @@ pub(super) fn handle_nodes_list(
                 .latest_for_node(&entry.node_ref)
                 .map(|item| to_mcp_node_telemetry(item, &entry.content_fp));
             nodes.push(McpNodePoolEntry {
+                source: "subscription".to_owned(),
+                source_label: "Subscription".to_owned(),
                 origin: "subscription".to_owned(),
                 node_id: None,
                 node_ref: entry.node_ref,
@@ -9021,6 +9205,8 @@ pub(super) fn handle_nodes_list(
                         // Strictly read-only Provider projection: NEVER fabricate
                         // credentials, proxy mappings, endpoint_fp, or content_fp.
                         nodes.push(McpNodePoolEntry {
+                            source: "provider".to_owned(),
+                            source_label: "Provider".to_owned(),
                             origin: "provider".to_owned(),
                             node_id: None,
                             node_ref,
@@ -9502,7 +9688,7 @@ fn provider_probe_rejected_error(raw: &str) -> AppError {
     )
 }
 
-fn ip_provider_kind_label(kind: crate::domain::IpProviderKind) -> &'static str {
+pub(super) fn ip_provider_kind_label(kind: crate::domain::IpProviderKind) -> &'static str {
     match kind {
         crate::domain::IpProviderKind::Auto => "auto",
         crate::domain::IpProviderKind::Cloudflare => "cloudflare",

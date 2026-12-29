@@ -22,18 +22,18 @@ use super::{
     backend::{
         BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
         McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
-        McpCloseConnectionsOutput, McpConnectionEntry, McpConnectionsOutput,
-        McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
-        McpDiagnosticsReportOutput, McpDoctorFinding, McpDoctorOutput, McpExplainRuleOutput,
-        McpExternalControllerSummary, McpFailoverPolicy, McpGlobalLayersOutput, McpGroupDelayItem,
-        McpGroupDelayOutput, McpHelperStatus, McpLogItem, McpLogsOutput, McpMergeApplyOutput,
-        McpMergeKeyChange, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
-        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpNodeDeleteOutput, McpNodeProbeIpInput,
-        McpNodeProbeIpOutput, McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput,
-        McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
-        McpPipelinePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
-        McpProfileSummary, McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary,
-        McpProxyNodeSummary, McpProxyProtocolStatus, McpRevertChangeOutput,
+        McpCloseConnectionsOutput, McpComposeProfileOutput, McpConnectionEntry,
+        McpConnectionsOutput, McpCreateLocalProfileOutput, McpDelayTestOutput,
+        McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorFinding, McpDoctorOutput,
+        McpExplainRuleOutput, McpExternalControllerSummary, McpFailoverPolicy,
+        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus, McpLogItem,
+        McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
+        McpMergedProfilePreviewOutput, McpNetworkSceneStatus, McpNetworkSettingsSummary,
+        McpNodeDeleteOutput, McpNodeProbeIpInput, McpNodeProbeIpOutput, McpNodeSetHiddenOutput,
+        McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput,
+        McpPipelineMutationOutput, McpPipelinePreviewOutput, McpPreviewScriptOutput,
+        McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
+        McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus, McpRevertChangeOutput,
         McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem, McpRulesOutput,
         McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
         McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput, McpStatusOutput,
@@ -936,6 +936,37 @@ impl McpBackend for MockBackend {
                 provider: "auto".into(),
                 results: Vec::new(),
                 summary: "Mock node probe".into(),
+            })
+        })
+    }
+
+    fn compose_profile(
+        &self,
+        _auth: AuthContext,
+        profile_id: Option<String>,
+        name: String,
+        recipe: crate::domain::ComposedRecipe,
+        dry_run: bool,
+    ) -> BoxFutureResult<McpComposeProfileOutput> {
+        Box::pin(async move {
+            let saved = !dry_run;
+            Ok(McpComposeProfileOutput {
+                profile_id: if saved {
+                    Some(profile_id.unwrap_or_else(|| "composed-mock0001".into()))
+                } else {
+                    None
+                },
+                name,
+                dry_run,
+                saved,
+                yaml: "mode: rule\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"
+                    .into(),
+                fixed_count: recipe.fixed_nodes.len(),
+                dynamic_count: recipe.dynamic_sources.len(),
+                missing_node_ids: Vec::new(),
+                warnings: Vec::new(),
+                revision: if saved { 2 } else { 0 },
+                summary: "Mock compose profile".into(),
             })
         })
     }
@@ -2087,7 +2118,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 65);
+    assert_eq!(tools.len(), 66);
     for ro_pipeline_tool in [
         "verge_pipeline_get",
         "verge_pipeline_preview",
@@ -2110,6 +2141,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_node_set_hidden",
         "verge_node_delete",
         "verge_node_probe_ip",
+        "verge_compose_profile",
     ] {
         let found = tools
             .iter()

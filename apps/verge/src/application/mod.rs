@@ -3117,7 +3117,16 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::UpdateApplication { .. }
             | AppCommand::RestartApplication
             | AppCommand::QuitApplication
-            | AppCommand::DismissTunFailureAlert => {
+            | AppCommand::DismissTunFailureAlert
+            | AppCommand::ListNodes { .. }
+            | AppCommand::UpsertManualNode { .. }
+            | AppCommand::SetNodeHidden { .. }
+            | AppCommand::DeleteManualNode { .. }
+            | AppCommand::ProbeNodeIp { .. }
+            | AppCommand::ComposeProfile { .. }
+            | AppCommand::RegenerateComposedProfile { .. }
+            | AppCommand::GetPipelineConfig { .. }
+            | AppCommand::SavePipelineConfig { .. } => {
                 return Err(no_recovery(AppError::new(
                     ErrorCode::InvalidInput,
                     "application settings are owned by the application backend",

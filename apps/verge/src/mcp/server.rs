@@ -28,26 +28,26 @@ use crate::{
 use super::{
     backend::{
         McpAddRuleOutput, McpAppSettingsOutput, McpAppUpdateStatusOutput, McpAutomationOutput,
-        McpBackend, McpCloseConnectionsOutput, McpConnectionsOutput, McpCreateLocalProfileOutput,
-        McpDelayTestOutput, McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput,
-        McpExplainRuleOutput, McpFailoverPolicyPatch, McpGlobalLayersOutput, McpGroupDelayOutput,
-        McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
-        McpNetworkScene, McpNodeDeleteOutput, McpNodeProbeIpInput, McpNodeProbeIpOutput,
-        McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput,
-        McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
-        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfilesOutput, McpProxiesOutput,
-        McpRevertChangeOutput, McpRevertFailoverOutput, McpRulesOutput,
-        McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
-        McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpTailRemoteTarget,
-        McpTailscaleStatusOutput, McpTapBreakpointRule, McpTapComposeInput, McpTapComposeOutput,
-        McpTapConfigOutput, McpTapControlOutput, McpTapFlowSummary, McpTapFlowsOutput,
-        McpTapInspectFlowOutput, McpTapRuleGroup, McpTapRulesetOutput, McpTapStatusOutput,
-        McpTapUpdateRulesInput, McpTapUpdateRulesOutput, McpTapUpdateScopeInput,
-        McpTapUpdateScopeOutput, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput,
-        McpUpdateAutomationInput, McpUpdateAutomationOutput, McpUpdateGeoDataOutput,
-        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
-        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput,
-        McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
+        McpBackend, McpCloseConnectionsOutput, McpComposeProfileOutput, McpConnectionsOutput,
+        McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
+        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpFailoverPolicyPatch,
+        McpGlobalLayersOutput, McpGroupDelayOutput, McpLogsOutput, McpMergeApplyOutput,
+        McpMergePreviewOutput, McpMergedProfilePreviewOutput, McpNetworkScene, McpNodeDeleteOutput,
+        McpNodeProbeIpInput, McpNodeProbeIpOutput, McpNodeSetHiddenOutput, McpNodeUpsertInput,
+        McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
+        McpPipelinePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
+        McpProfilesOutput, McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput,
+        McpRulesOutput, McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput,
+        McpSetScriptOutput, McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput,
+        McpTailRemoteTarget, McpTailscaleStatusOutput, McpTapBreakpointRule, McpTapComposeInput,
+        McpTapComposeOutput, McpTapConfigOutput, McpTapControlOutput, McpTapFlowSummary,
+        McpTapFlowsOutput, McpTapInspectFlowOutput, McpTapRuleGroup, McpTapRulesetOutput,
+        McpTapStatusOutput, McpTapUpdateRulesInput, McpTapUpdateRulesOutput,
+        McpTapUpdateScopeInput, McpTapUpdateScopeOutput, McpUpdateAppSettingsInput,
+        McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
+        McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
+        McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
+        McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
         McpUpdateTailscaleSettingsOutput,
     },
     state::{AuthContext, McpSharedState},
@@ -83,6 +83,7 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_node_set_hidden"
             | "verge_node_delete"
             | "verge_node_probe_ip"
+            | "verge_compose_profile"
             | "verge_create_local_profile"
             | "verge_update_profile_yaml"
             | "verge_set_profile_script"
@@ -401,6 +402,19 @@ struct NodeProbeIpArgs {
     profile_id: Option<String>,
     /// Optional per-node probe timeout in seconds (clamped to 5..=30, default 15).
     timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ComposeProfileArgs {
+    /// Existing Composed profile ID to overwrite; omit to allocate a fresh profile.
+    profile_id: Option<String>,
+    /// Display name for the Composed profile.
+    name: String,
+    /// Deterministic composition recipe (fixed manual nodes, dynamic static source.yaml sources, groups, offline rule suite).
+    recipe: crate::domain::ComposedRecipe,
+    /// When true, generate the YAML without saving or reloading Mihomo.
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -973,6 +987,13 @@ fn build_tools() -> Vec<Tool> {
         .with_output_schema::<McpNodeProbeIpOutput>()
         .annotate(write_annotations("Probe Node Exit IP", false, true, true)),
         Tool::new(
+            "verge_compose_profile",
+            "Generate a deterministic `composed` profile from a recipe: deep-copy fixed manual nodes from the Node Pool, deep-copy filtered static `source.yaml` proxies from `dynamic_sources` (never recursive Composed or providers), assemble proxy-groups with non-empty fallback members, and apply an offline-safe built-in rule suite (no external rule-providers and never emits a `dns:` key). Pass `dry_run: true` to preview without saving; otherwise creates or overwrites the full profile + recipe (`profiles/<id>/source.yaml`, rotating `previous.yaml`) and reloads Mihomo when active. Because it writes a complete profile and recipe, it is not reverted by `verge_revert_last_change`.",
+            schema_for_type::<ComposeProfileArgs>(),
+        )
+        .with_output_schema::<McpComposeProfileOutput>()
+        .annotate(write_annotations("Compose Profile", false, false, false)),
+        Tool::new(
             "verge_get_profile_detail",
             "Read any Verge profile (active or inactive): metadata, source kind (local/remote), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
             schema_for_type::<ProfileDetailArgs>(),
@@ -1329,7 +1350,7 @@ impl ServerHandler for VergeMcpHandler {
             .with_instructions(
                 "Verge local proxy diagnostics and configuration MCP server. Follow these operating rules:\n\
 1. Always inspect first (`verge_status`, `verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_get_app_settings`) to check redacted configuration and runtime state. When troubleshooting unavailable TUN mode, check `verge_status.helper_status` first. Before editing DNS overrides, read the existing persisted `dns_yaml` via `verge_get_global_layers`.\n\
-2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for independent residential/landing nodes use the Node Pool (`verge_nodes_list`, `verge_node_upsert`, `verge_node_set_hidden`, `verge_node_delete`, `verge_node_probe_ip`); for structured 9-op transforms (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`) use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
+2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for independent residential/landing nodes use the Node Pool (`verge_nodes_list`, `verge_node_upsert`, `verge_node_set_hidden`, `verge_node_delete`, `verge_node_probe_ip`); for reproducible recipe-based profiles use `verge_compose_profile` (preview with `dry_run: true` first; never emits a `dns:` key and deep-copies fixed/dynamic nodes); for structured 9-op transforms (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`) use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
 3. Prefer incremental, non-destructive tools when adjusting lists: for system proxy bypass edits, call `verge_get_system_proxy` then `verge_update_system_proxy` with `add_bypass`/`remove_bypass` so existing user entries are never accidentally cleared; for Wi-Fi network scenes and smart failover, use `verge_get_automation` + `verge_update_automation` (`upsert_scene` / `delete_scene_id`) and `verge_revert_failover`.\n\
 4. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
 5. For destructive or connectivity-affecting changes (`verge_delete_profile`, high-impact `verge_update_network_settings`, high-impact `verge_update_system_proxy`, high-impact `verge_update_tailscale_settings`, `verge_update_geodata`, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
@@ -2157,6 +2178,25 @@ impl VergeMcpHandler {
                     timeout_secs: parsed.timeout_secs,
                 };
                 let out = self.backend.node_probe_ip(auth.clone(), input).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_compose_profile" => {
+                let parsed: ComposeProfileArgs = parse_args(args)?;
+                let profile_id = parsed
+                    .profile_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let out = self
+                    .backend
+                    .compose_profile(
+                        auth.clone(),
+                        profile_id,
+                        parsed.name,
+                        parsed.recipe,
+                        parsed.dry_run.unwrap_or(false),
+                    )
+                    .await?;
                 let summary = out.summary.clone();
                 Ok((to_json_value(out)?, summary))
             }

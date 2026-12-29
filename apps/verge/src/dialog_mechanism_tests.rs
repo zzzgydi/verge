@@ -1091,6 +1091,7 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
                         consecutive_failures: 0,
                         last_error: None,
                         user_agent: None,
+                        composed: None,
                     }];
                     v.state.selected_profile = Some(profile_id);
                     v.state.rules = vec![
@@ -2797,6 +2798,7 @@ fn overview_profile_resource_counts_navigate_to_proxies_rules_and_profiles(
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             }];
             v.state.selected_profile = Some(profile_id);
             v.state.proxies = std::sync::Arc::new(ProxySnapshot {
@@ -4346,7 +4348,11 @@ fn cmd_w_closes_main_window_with_focused_input(cx: &mut TestAppContext) {
         view.update(cx, |view, cx| view.open_import_dialog(window, cx));
     });
     visual.run_until_parked();
-    let close_key = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
+    let close_key = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
     visual.simulate_keystrokes(close_key);
     assert!(
         cx.windows().is_empty(),
@@ -4359,7 +4365,11 @@ fn cmd_w_closes_window_from_main_view(cx: &mut TestAppContext) {
     let (_, _, visual) = setup(cx);
     visual.update(|_, cx| super::bind_window_actions(cx));
     visual.run_until_parked();
-    let close_key = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
+    let close_key = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
     visual.simulate_keystrokes(close_key);
     assert!(cx.windows().is_empty());
 }
@@ -6867,7 +6877,9 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("mcp-audit-entry-11").is_some());
     assert!(cx.debug_bounds("mcp-audit-entry-10").is_some());
     assert_eq!(
-        rx.try_recv().expect("refresh capture identity on audit open").request,
+        rx.try_recv()
+            .expect("refresh capture identity on audit open")
+            .request,
         UiRequest::Tap(crate::tap::TapCommand::GetStatus)
     );
     let clear_btn = cx.debug_bounds("mcp-clear-audit").unwrap();
@@ -8309,7 +8321,8 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.tap_status.binary_available = true;
-            v.state.tap_status.diagnostics_capability = crate::tap::TapDiagnosticsCapability::Legacy;
+            v.state.tap_status.diagnostics_capability =
+                crate::tap::TapDiagnosticsCapability::Legacy;
             v.settings_category = crate::pages::settings::SettingsCategory::Core;
             cx.notify();
         });
@@ -9152,7 +9165,8 @@ fn manual_update_feedback_never_inserts_settings_rows(cx: &mut TestAppContext) {
             let newer = release == Some("2.0.0");
             cx.update(|window, cx| window.clear_notifications(cx));
             // GPUI retains dismissed notifications through their 200 ms exit.
-            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
             cx.run_until_parked();
             cx.update(|window, cx| {
                 view.update(cx, |v, cx| {

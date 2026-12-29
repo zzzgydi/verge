@@ -6066,6 +6066,7 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             base_yaml,
         )
@@ -6535,6 +6536,7 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             base_yaml,
         )
@@ -6908,6 +6910,7 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             yaml_v1,
         )
@@ -7144,6 +7147,7 @@ fn mcp_undo_node_pool_blocks_removing_referenced_node_across_enabled_and_disable
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             "mixed-port: 7890\nproxies:\n  - name: Entry-JP\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [Entry-JP, DIRECT]\nrules:\n  - MATCH,Proxy\n",
         )
@@ -7378,6 +7382,7 @@ rules:
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             &yaml_v1,
         )
@@ -7609,6 +7614,593 @@ fn daemon_startup_cleans_stale_probe_dirs_and_preserves_profile_compiled_dirs() 
 }
 
 #[test]
+fn phase4_node_pool_gui_commands_end_to_end() {
+    let (mut backend, dir) = super::tests::test_backend("p4-node-pool-gui");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+
+    let listed = backend
+        .execute_profile(AppCommand::ListNodes {
+            source: "all".into(),
+            include_hidden: false,
+            profile_id: None,
+        })
+        .unwrap();
+    let AppCommandOutput::NodesList(listed) = listed.output else {
+        panic!("expected nodes list output");
+    };
+    assert_eq!(listed.revision, 0);
+    assert_eq!(listed.source, "all");
+    assert!(listed.nodes.is_empty());
+
+    let upserted = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Home Exit".into()),
+            tags: Some(vec!["home".into()]),
+            uri: Some("socks5://alice:pass-secret@104.28.41.91:1080?udp=true#US%20Home".into()),
+            yaml: None,
+            proxy: None,
+            expected_revision: Some(0),
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(upserted) = upserted.output else {
+        panic!("expected manual node upsert output");
+    };
+    assert!(upserted.created);
+    assert_eq!(upserted.revision, 1);
+    assert!(upserted.node_id.starts_with("nd_"));
+    assert!(
+        !serde_json::to_string(&upserted)
+            .unwrap()
+            .contains("pass-secret")
+    );
+    let node_id = upserted.node_id.clone();
+
+    let conflict = backend.execute_profile(AppCommand::UpsertManualNode {
+        node_id: Some(node_id.clone()),
+        display_name: None,
+        tags: None,
+        uri: None,
+        yaml: None,
+        proxy: None,
+        expected_revision: Some(0),
+    });
+    assert!(matches!(conflict, Err(error) if error.code == ErrorCode::Conflict));
+
+    let listed = backend
+        .execute_profile(AppCommand::ListNodes {
+            source: "manual".into(),
+            include_hidden: false,
+            profile_id: None,
+        })
+        .unwrap();
+    let AppCommandOutput::NodesList(listed) = listed.output else {
+        panic!("expected nodes list output");
+    };
+    assert_eq!(listed.total_count, 1);
+    assert_eq!(listed.nodes[0].source, "manual");
+    assert_eq!(listed.nodes[0].source_label, "Manual");
+    assert_eq!(listed.nodes[0].node_id.as_deref(), Some(node_id.as_str()));
+
+    let hidden = backend
+        .execute_profile(AppCommand::SetNodeHidden {
+            node_id: Some(node_id.clone()),
+            node_ref: None,
+            hidden: true,
+            expected_revision: Some(1),
+        })
+        .unwrap();
+    let AppCommandOutput::NodeHiddenUpdated(hidden) = hidden.output else {
+        panic!("expected node hidden output");
+    };
+    assert!(hidden.hidden);
+    assert!(hidden.changed);
+    assert_eq!(hidden.revision, 2);
+
+    let listed = backend
+        .execute_profile(AppCommand::ListNodes {
+            source: "all".into(),
+            include_hidden: false,
+            profile_id: None,
+        })
+        .unwrap();
+    let AppCommandOutput::NodesList(listed) = listed.output else {
+        panic!("expected nodes list output");
+    };
+    assert_eq!(listed.hidden_filtered_count, 1);
+    assert!(listed.nodes.is_empty());
+
+    let listed = backend
+        .execute_profile(AppCommand::ListNodes {
+            source: "all".into(),
+            include_hidden: true,
+            profile_id: None,
+        })
+        .unwrap();
+    let AppCommandOutput::NodesList(listed) = listed.output else {
+        panic!("expected nodes list output");
+    };
+    assert_eq!(listed.total_count, 1);
+    assert!(listed.nodes[0].hidden);
+
+    let deleted = backend
+        .execute_profile(AppCommand::DeleteManualNode {
+            node_id: node_id.clone(),
+            expected_revision: Some(2),
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeDeleted {
+        node_id: deleted_id,
+        revision,
+        summary,
+    } = deleted.output
+    else {
+        panic!("expected manual node deleted output");
+    };
+    assert_eq!(deleted_id, node_id);
+    assert_eq!(revision, 3);
+    assert!(summary.contains("Deleted manual node"));
+
+    let missing = backend.execute_profile(AppCommand::DeleteManualNode {
+        node_id: node_id.clone(),
+        expected_revision: Some(3),
+    });
+    assert!(matches!(missing, Err(error) if error.code == ErrorCode::NotFound));
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase4_composed_profile_gui_commands_end_to_end() {
+    let (mut backend, dir) = super::tests::test_backend("p4-composed-gui");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+
+    let source_id = ProfileId::parse("airport").unwrap();
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: source_id.clone(),
+                name: "Airport".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+                composed: None,
+            },
+            r#"mode: rule
+proxies:
+  - name: Japan-SS
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: composed-unit-secret
+  - name: Skip-HTTP
+    type: http
+    server: 198.51.100.11
+    port: 8080
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Japan-SS, DIRECT]
+rules:
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+    backend.profiles.select(&source_id).unwrap();
+
+    let manual = backend
+        .profiles
+        .upsert_manual_node(
+            crate::config::parse_proxy_uri(
+                "socks5://home_u:home-pass@104.28.41.91:1080?udp=true#US%20Home",
+            )
+            .unwrap()
+            .into(),
+            None,
+            100,
+        )
+        .unwrap();
+
+    let recipe = crate::domain::ComposedRecipe {
+        fixed_nodes: vec![crate::domain::ComposedFixedNode {
+            node_id: manual.node_id.clone(),
+            alias: Some("Home-Exit".into()),
+        }],
+        dynamic_sources: vec![crate::domain::ComposedDynamicSource {
+            profile_id: "airport".into(),
+            include_regex: Some("Japan|Skip".into()),
+            exclude_regex: Some("Skip".into()),
+            protocols: vec!["SS".into()],
+        }],
+        groups: Vec::new(),
+        rule_suite: crate::domain::ComposedRuleSuite {
+            preset: "ai_dev_proxy".into(),
+            custom_rules: vec!["DOMAIN-SUFFIX,example.com,Proxy".into()],
+        },
+    };
+
+    let composed = backend
+        .execute_profile(AppCommand::ComposeProfile {
+            id: None,
+            name: "Composed Home".into(),
+            recipe: Box::new(recipe.clone()),
+        })
+        .unwrap();
+    let AppCommandOutput::ComposedProfile(composed) = composed.output else {
+        panic!("expected composed profile output");
+    };
+    assert!(composed.id.as_str().starts_with("composed-"));
+    assert_eq!(composed.name, "Composed Home");
+    assert!(composed.missing_node_ids.is_empty());
+    assert!(!composed.yaml.contains("\ndns:"));
+    assert!(composed.yaml.contains("Home-Exit"));
+    assert!(composed.yaml.contains("Japan-SS"));
+    assert!(!composed.yaml.contains("Skip-HTTP"));
+    assert!(composed.yaml.contains("DOMAIN-SUFFIX,openai.com,Proxy"));
+    assert!(composed.yaml.contains("DOMAIN-SUFFIX,anthropic.com,Proxy"));
+    assert!(!composed.yaml.contains("GEOSITE,"));
+    assert_eq!(composed.fixed_count, 1);
+    assert_eq!(composed.dynamic_count, 1);
+    assert!(composed.yaml.contains("DOMAIN-SUFFIX,example.com,Proxy"));
+    let first_yaml = composed.yaml.clone();
+    let composed_id = composed.id.clone();
+    let composed_path = dir
+        .join("profiles")
+        .join(composed_id.as_str())
+        .join("source.yaml");
+    assert_eq!(fs::read_to_string(&composed_path).unwrap(), first_yaml);
+
+    let profiles = backend.execute_profile(AppCommand::ListProfiles).unwrap();
+    let AppCommandOutput::Profiles { profiles, selected } = profiles.output else {
+        panic!("expected profiles output");
+    };
+    assert_eq!(selected.as_ref(), Some(&source_id));
+    let stored = profiles
+        .iter()
+        .find(|profile| profile.id == composed_id)
+        .expect("composed profile must be persisted");
+    assert!(stored.is_composed());
+    assert_eq!(stored.kind_str(), "composed");
+    assert_eq!(
+        stored
+            .composed
+            .as_ref()
+            .and_then(|recipe| recipe.fixed_nodes.first())
+            .map(|node| node.node_id.as_str()),
+        Some(manual.node_id.as_str())
+    );
+
+    // Deep-copy guarantee: deleting the manual node must not mutate the existing source.yaml.
+    let deleted = backend
+        .execute_profile(AppCommand::DeleteManualNode {
+            node_id: manual.node_id.clone(),
+            expected_revision: Some(1),
+        })
+        .unwrap();
+    assert!(matches!(
+        deleted.output,
+        AppCommandOutput::ManualNodeDeleted { .. }
+    ));
+    assert_eq!(fs::read_to_string(&composed_path).unwrap(), first_yaml);
+
+    // Explicit regenerate reports the missing node, prunes it from the recipe, and rotates previous.yaml.
+    let regenerated = backend
+        .execute_profile(AppCommand::RegenerateComposedProfile {
+            id: composed_id.clone(),
+        })
+        .unwrap();
+    let AppCommandOutput::ComposedProfile(regenerated) = regenerated.output else {
+        panic!("expected composed profile output");
+    };
+    assert_eq!(regenerated.missing_node_ids, vec![manual.node_id.clone()]);
+    assert!(!regenerated.yaml.contains("Home-Exit"));
+    assert!(regenerated.yaml.contains("Japan-SS"));
+    assert!(
+        regenerated
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(&manual.node_id))
+    );
+    let previous_path = dir
+        .join("profiles")
+        .join(composed_id.as_str())
+        .join("previous.yaml");
+    assert_eq!(fs::read_to_string(&previous_path).unwrap(), first_yaml);
+    assert_eq!(
+        fs::read_to_string(&composed_path).unwrap(),
+        regenerated.yaml
+    );
+    let profiles = backend.execute_profile(AppCommand::ListProfiles).unwrap();
+    let AppCommandOutput::Profiles { profiles, .. } = profiles.output else {
+        panic!("expected profiles output");
+    };
+    let stored = profiles
+        .iter()
+        .find(|profile| profile.id == composed_id)
+        .unwrap();
+    assert!(
+        stored
+            .composed
+            .as_ref()
+            .is_some_and(|recipe| recipe.fixed_nodes.is_empty())
+    );
+
+    // Regenerating a non-composed profile is rejected.
+    let not_composed = backend.execute_profile(AppCommand::RegenerateComposedProfile {
+        id: source_id.clone(),
+    });
+    assert!(matches!(not_composed, Err(error) if error.code == ErrorCode::InvalidInput));
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase4_pipeline_config_gui_commands_end_to_end() {
+    let (mut backend, dir) = super::tests::test_backend("p4-pipeline-gui");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+
+    let profile_id = ProfileId::parse("main").unwrap();
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Main".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+                composed: None,
+            },
+            "mixed-port: 7897\nmode: rule\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    let initial = backend
+        .execute_profile(AppCommand::GetPipelineConfig { id: None })
+        .unwrap();
+    let AppCommandOutput::PipelineConfig {
+        id,
+        yaml,
+        enabled,
+        revision,
+        steps,
+        ..
+    } = initial.output
+    else {
+        panic!("expected pipeline config output");
+    };
+    assert!(id.is_none());
+    assert_eq!(yaml, "version: 1\nsteps: []\n");
+    assert_eq!(enabled, Some(false));
+    assert!(steps.is_empty());
+
+    let commented_yaml = r#"# keep this header comment
+version: 1
+steps:
+  - id: stp-global
+    name: Keep Comment Step
+    enabled: true
+    op: prepend-rules
+    with:
+      rules:
+        - DOMAIN,keep.example.com,DIRECT
+"#;
+    let saved = backend
+        .execute_profile(AppCommand::SavePipelineConfig {
+            id: None,
+            yaml: commented_yaml.into(),
+            enabled: Some(true),
+            expected_revision: Some(revision.clone()),
+        })
+        .unwrap();
+    let AppCommandOutput::PipelineConfig {
+        yaml: saved_yaml,
+        enabled: saved_enabled,
+        steps: saved_steps,
+        revision: saved_revision,
+        ..
+    } = saved.output
+    else {
+        panic!("expected pipeline config output");
+    };
+    assert_eq!(saved_yaml, commented_yaml);
+    assert_eq!(saved_enabled, Some(true));
+    assert_eq!(saved_steps.len(), 1);
+    assert_eq!(saved_steps[0]["id"], "stp-global");
+    assert_ne!(saved_revision, revision);
+    let global_path = dir.join("profiles/global-pipeline.yaml");
+    assert_eq!(fs::read_to_string(&global_path).unwrap(), commented_yaml);
+
+    // Stale CAS revision must be rejected.
+    let stale = backend.execute_profile(AppCommand::SavePipelineConfig {
+        id: None,
+        yaml: commented_yaml.into(),
+        enabled: Some(true),
+        expected_revision: Some("stale-revision".into()),
+    });
+    assert!(matches!(stale, Err(error) if error.code == ErrorCode::Conflict));
+
+    let profile_yaml = r#"# profile pipeline comment
+version: 1
+steps:
+  - id: stp-profile
+    name: Profile Append
+    enabled: true
+    op: append-rules
+    with:
+      rules:
+        - DOMAIN,profile.example.com,DIRECT
+"#;
+    let profile_saved = backend
+        .execute_profile(AppCommand::SavePipelineConfig {
+            id: Some(profile_id.clone()),
+            yaml: profile_yaml.into(),
+            enabled: Some(true),
+            expected_revision: None,
+        })
+        .unwrap();
+    let AppCommandOutput::PipelineConfig {
+        id: saved_id,
+        yaml: saved_profile_yaml,
+        enabled: saved_profile_enabled,
+        steps: saved_profile_steps,
+        ..
+    } = profile_saved.output
+    else {
+        panic!("expected pipeline config output");
+    };
+    assert_eq!(saved_id.as_ref(), Some(&profile_id));
+    assert_eq!(saved_profile_yaml, profile_yaml);
+    assert_eq!(saved_profile_enabled, Some(true));
+    assert_eq!(saved_profile_steps.len(), 1);
+    assert_eq!(saved_profile_steps[0]["id"], "stp-profile");
+
+    let read_profile = backend
+        .execute_profile(AppCommand::GetPipelineConfig {
+            id: Some(profile_id.clone()),
+        })
+        .unwrap();
+    let AppCommandOutput::PipelineConfig {
+        yaml: read_profile_yaml,
+        enabled: read_profile_enabled,
+        steps: read_profile_steps,
+        ..
+    } = read_profile.output
+    else {
+        panic!("expected pipeline config output");
+    };
+    assert_eq!(read_profile_yaml, profile_yaml);
+    assert_eq!(read_profile_enabled, Some(true));
+    assert_eq!(read_profile_steps.len(), 1);
+
+    // Agent-connection writes must reject `op: js` mutations.
+    let agent_ctx = CommandContext {
+        actor: CommandActor::Agent,
+        approval: Some(CommandApproval {
+            max_risk: crate::domain::CommandRisk::Destructive,
+        }),
+    };
+    let agent_js_yaml = r#"version: 1
+steps:
+  - id: stp-js
+    name: Agent JS
+    enabled: true
+    op: js
+    with:
+      code: |
+        function main(config) { return config; }
+"#;
+    let rejected = backend.execute_with_context(
+        UiRequest::Profile(AppCommand::SavePipelineConfig {
+            id: None,
+            yaml: agent_js_yaml.into(),
+            enabled: None,
+            expected_revision: None,
+        }),
+        agent_ctx,
+    );
+    let UiResponse::Profile { result, .. } = rejected else {
+        panic!("expected profile response");
+    };
+    assert!(matches!(
+        result,
+        Err(error) if error.code == ErrorCode::PermissionDenied
+    ));
+    assert_eq!(fs::read_to_string(&global_path).unwrap(), commented_yaml);
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase4_gui_probe_node_ip_returns_started_and_realtime_event_roundtrips() {
+    let (mut backend, dir) = super::tests::test_backend("p4-probe-gui");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+
+    let created = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Probe Me".into()),
+            tags: None,
+            uri: Some("socks5://bob:pass@203.0.113.9:1080#Probe%20Me".into()),
+            yaml: None,
+            proxy: None,
+            expected_revision: None,
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(created) = created.output else {
+        panic!("expected manual node upsert output");
+    };
+
+    let started = backend
+        .execute_profile(AppCommand::ProbeNodeIp {
+            node_ids: vec![created.node_id.clone()],
+            node_refs: Vec::new(),
+            timeout_secs: Some(5),
+        })
+        .unwrap();
+    let AppCommandOutput::NodeProbeStarted { requested, summary } = started.output else {
+        panic!("expected node probe started output");
+    };
+    assert_eq!(requested, 1);
+    assert!(summary.contains("1 node"));
+
+    let empty = backend.execute_profile(AppCommand::ProbeNodeIp {
+        node_ids: Vec::new(),
+        node_refs: Vec::new(),
+        timeout_secs: None,
+    });
+    assert!(matches!(empty, Err(error) if error.code == ErrorCode::InvalidInput));
+
+    let provider = backend.execute_profile(AppCommand::ProbeNodeIp {
+        node_ids: Vec::new(),
+        node_refs: vec!["provider:airport:http:HK".into()],
+        timeout_secs: None,
+    });
+    assert!(matches!(provider, Err(error) if error.code == ErrorCode::ValidationFailed));
+
+    let event = crate::domain::RealtimeEvent::NodeProbeCompleted {
+        revision: 7,
+        items: vec![crate::domain::NodeProbeCompletedItem {
+            node_ref: format!("manual:{}", created.node_id),
+            ipv4: None,
+            ipv6: None,
+            ipv4_error: Some("probe timeout".into()),
+            ipv6_error: None,
+            probed_at: 1_700_000_000,
+            provider_id: "auto".into(),
+            node_revision: "content-fp".into(),
+            chain_fingerprint: "direct".into(),
+        }],
+    };
+    let wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(wire["type"], "node_probe_completed");
+    assert_eq!(wire["value"]["revision"], 7);
+    assert_eq!(
+        wire["value"]["items"][0]["node_ref"],
+        format!("manual:{}", created.node_id)
+    );
+    let decoded: crate::domain::RealtimeEvent = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, event);
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_cleanup() {
     let (mut backend, dir) = super::tests::test_backend("p3-node-probe-telemetry");
     backend.config.binary = super::tests::test_validator_binary(&dir, true);
@@ -7627,6 +8219,7 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             "mixed-port: 7897\nmode: rule\nproxies:\n  - name: Relay-JP\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n    password: relay-secret\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [Relay-JP, DIRECT]\nrules:\n  - MATCH,Proxy\n",
         )
@@ -8070,6 +8663,7 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
                 consecutive_failures: 0,
                 last_error: None,
                 user_agent: None,
+                composed: None,
             },
             "mixed-port: 7897\nmode: rule\nproxies:\n  - name: Entry-JP\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n    password: entry-secret\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [Entry-JP, DIRECT]\nrules:\n  - MATCH,Proxy\n",
         )
@@ -8188,4 +8782,290 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase4_upsert_manual_node_tags_json_omitted_empty_and_non_empty_semantics() {
+    let omitted: AppCommand = serde_json::from_str(
+        r#"{"type":"upsert_manual_node","node_id":"nd_1","display_name":"A"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        omitted,
+        AppCommand::UpsertManualNode { tags: None, .. }
+    ));
+
+    let empty: AppCommand =
+        serde_json::from_str(r#"{"type":"upsert_manual_node","node_id":"nd_1","tags":[]}"#)
+            .unwrap();
+    assert!(matches!(
+        empty,
+        AppCommand::UpsertManualNode {
+            tags: Some(ref t),
+            ..
+        } if t.is_empty()
+    ));
+
+    let non_empty: AppCommand = serde_json::from_str(
+        r#"{"type":"upsert_manual_node","node_id":"nd_1","tags":["us","home"]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        non_empty,
+        AppCommand::UpsertManualNode {
+            tags: Some(ref t),
+            ..
+        } if t == &["us", "home"]
+    ));
+
+    let (mut backend, dir) = super::tests::test_backend("p4-tags-option");
+    let created = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Tag Node".into()),
+            tags: Some(vec!["residential".into(), "us".into()]),
+            uri: Some("socks5://u:p@198.51.100.77:1080#Tag".into()),
+            yaml: None,
+            proxy: None,
+            expected_revision: None,
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(created) = created.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    let node_id = created.node_id.clone();
+    assert_eq!(
+        created.node["tags"],
+        serde_json::json!(["residential", "us"])
+    );
+
+    // Updating with tags: None MUST preserve existing tags.
+    let kept = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: Some(node_id.clone()),
+            display_name: Some("Tag Node Renamed".into()),
+            tags: None,
+            uri: None,
+            yaml: None,
+            proxy: None,
+            expected_revision: Some(created.revision),
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(kept) = kept.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    assert_eq!(kept.node["tags"], serde_json::json!(["residential", "us"]));
+
+    // Updating with tags: Some(vec![]) MUST explicitly clear tags.
+    let cleared = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: Some(node_id),
+            display_name: None,
+            tags: Some(Vec::new()),
+            uri: None,
+            yaml: None,
+            proxy: None,
+            expected_revision: Some(kept.revision),
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(cleared) = cleared.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    assert_eq!(cleared.node["tags"], serde_json::json!([]));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reload_failure() {
+    struct FakeCore {
+        fail_validate: bool,
+        fail_first_apply: bool,
+        fail_second_apply: bool,
+        apply_calls: usize,
+        health_calls: usize,
+    }
+
+    impl crate::application::CoreControl for FakeCore {
+        fn validate_candidate(&mut self, _path: &std::path::Path) -> Result<(), AppError> {
+            if self.fail_validate {
+                Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "candidate validation failed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn apply_config(&mut self, _path: &std::path::Path) -> Result<(), AppError> {
+            self.apply_calls += 1;
+            if (self.apply_calls == 1 && self.fail_first_apply)
+                || (self.apply_calls >= 2 && self.fail_second_apply)
+            {
+                Err(AppError::new(
+                    ErrorCode::CoreUnavailable,
+                    format!("apply failed on call {}", self.apply_calls),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn start(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn health(&mut self) -> Result<(), AppError> {
+            self.health_calls += 1;
+            Ok(())
+        }
+    }
+
+    let (mut backend, dir) = super::tests::test_backend("p4-composed-rollback");
+    let created = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Orig-Exit".into()),
+            tags: None,
+            uri: Some("socks5://u:p@198.51.100.88:1080#Orig".into()),
+            yaml: None,
+            proxy: None,
+            expected_revision: None,
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(created) = created.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    let recipe_v1 = crate::domain::ComposedRecipe {
+        fixed_nodes: vec![crate::domain::ComposedFixedNode {
+            node_id: created.node_id.clone(),
+            alias: Some("V1-Exit".into()),
+        }],
+        ..Default::default()
+    };
+    let composed = backend
+        .execute_profile(AppCommand::ComposeProfile {
+            id: None,
+            name: "Composed V1".into(),
+            recipe: Box::new(recipe_v1.clone()),
+        })
+        .unwrap();
+    let AppCommandOutput::ComposedProfile(composed) = composed.output else {
+        panic!("expected ComposedProfile");
+    };
+    let id = composed.id.clone();
+    backend.profiles.select(&id).unwrap();
+    let runtime_path = backend
+        .profiles
+        .materialize_runtime(&id, backend.config.controller, &backend.config.secret)
+        .unwrap();
+
+    let source_path = dir.join("profiles").join(id.as_str()).join("source.yaml");
+    let lock_path = dir.join("profiles").join(id.as_str()).join("lock.json");
+    let prev_path = dir.join("profiles").join(id.as_str()).join("previous.yaml");
+    let orig_source = fs::read(&source_path).unwrap();
+    let orig_lock = fs::read(&lock_path).unwrap();
+    let orig_runtime = fs::read(&runtime_path).unwrap();
+    assert!(!prev_path.exists());
+
+    let recipe_v2 = crate::domain::ComposedRecipe {
+        fixed_nodes: vec![crate::domain::ComposedFixedNode {
+            node_id: created.node_id.clone(),
+            alias: Some("V2-Exit".into()),
+        }],
+        ..Default::default()
+    };
+    let out_v2 = crate::config::compose_profile_yaml(
+        &recipe_v2,
+        backend.profiles.nodes(),
+        &backend.profiles,
+    )
+    .unwrap();
+
+    // 1) Reload failure after persist MUST restore source.yaml, lock.json, previous.yaml (deleted),
+    //    runtime YAML, manifest profile metadata, AND re-apply the old runtime to core.
+    let mut failing_core = FakeCore {
+        fail_validate: false,
+        fail_first_apply: true,
+        fail_second_apply: false,
+        apply_calls: 0,
+        health_calls: 0,
+    };
+    let err = Backend::commit_active_composed_transaction(
+        &mut backend.profiles,
+        &mut failing_core,
+        &id,
+        &out_v2.yaml,
+        backend.config.controller,
+        &backend.config.secret,
+        |profiles| {
+            profiles.persist_composed_profile(
+                id.clone(),
+                "Composed V2".into(),
+                recipe_v2.clone(),
+                out_v2.clone(),
+                999,
+            )
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CoreUnavailable);
+    assert_eq!(
+        failing_core.apply_calls, 2,
+        "must re-apply restored runtime"
+    );
+    assert_eq!(
+        failing_core.health_calls, 1,
+        "must check core health on recovery"
+    );
+    assert_eq!(fs::read(&source_path).unwrap(), orig_source);
+    assert_eq!(fs::read(&lock_path).unwrap(), orig_lock);
+    assert_eq!(fs::read(&runtime_path).unwrap(), orig_runtime);
+    assert!(
+        !prev_path.exists(),
+        "previous.yaml must be removed on rollback"
+    );
+    let manifest_profile = backend.profiles.list().iter().find(|p| p.id == id).unwrap();
+    assert_eq!(manifest_profile.name, "Composed V1");
+    assert_eq!(manifest_profile.composed.as_deref(), Some(&recipe_v1));
+
+    // 2) If core recovery itself fails, the error MUST explicitly report the recovery failure.
+    let mut double_fail = FakeCore {
+        fail_validate: false,
+        fail_first_apply: true,
+        fail_second_apply: true,
+        apply_calls: 0,
+        health_calls: 0,
+    };
+    let err = Backend::commit_active_composed_transaction(
+        &mut backend.profiles,
+        &mut double_fail,
+        &id,
+        &out_v2.yaml,
+        backend.config.controller,
+        &backend.config.secret,
+        |profiles| {
+            profiles.persist_composed_profile(
+                id.clone(),
+                "Composed V2".into(),
+                recipe_v2.clone(),
+                out_v2.clone(),
+                1000,
+            )
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("rollback recovery also failed"),
+        "recovery failure must be explicitly surfaced: {}",
+        err.message
+    );
+    assert_eq!(fs::read(&source_path).unwrap(), orig_source);
+
+    let _ = fs::remove_dir_all(dir);
 }

@@ -486,6 +486,54 @@ pub enum UiAction {
         site_id: String,
     },
     UpdateIpProviderSettings(IpProviderSettings),
+    ListNodes {
+        source: String,
+        include_hidden: bool,
+        profile_id: Option<ProfileId>,
+    },
+    UpsertManualNode {
+        node_id: Option<String>,
+        display_name: Option<String>,
+        tags: Option<Vec<String>>,
+        uri: Option<String>,
+        yaml: Option<String>,
+        proxy: Option<serde_json::Value>,
+        expected_revision: Option<u64>,
+        include_hidden: bool,
+    },
+    SetNodeHidden {
+        node_id: Option<String>,
+        node_ref: Option<String>,
+        hidden: bool,
+        expected_revision: Option<u64>,
+        include_hidden: bool,
+    },
+    DeleteManualNode {
+        node_id: String,
+        expected_revision: Option<u64>,
+        include_hidden: bool,
+    },
+    ProbeNodeIp {
+        node_ids: Vec<String>,
+        node_refs: Vec<String>,
+        timeout_secs: Option<u64>,
+    },
+    ComposeProfile {
+        name: String,
+        recipe: crate::domain::ComposedRecipe,
+    },
+    RegenerateComposedProfile {
+        id: ProfileId,
+    },
+    GetPipelineConfig {
+        id: Option<ProfileId>,
+    },
+    SavePipelineConfig {
+        id: Option<ProfileId>,
+        yaml: String,
+        enabled: Option<bool>,
+        expected_revision: Option<String>,
+    },
 }
 
 impl UiAction {
@@ -873,6 +921,109 @@ impl UiAction {
                     settings: Box::new(settings),
                 },
             )],
+            Self::ListNodes {
+                source,
+                include_hidden,
+                profile_id,
+            } => vec![UiRequest::Profile(AppCommand::ListNodes {
+                source,
+                include_hidden,
+                profile_id,
+            })],
+            Self::UpsertManualNode {
+                node_id,
+                display_name,
+                tags,
+                uri,
+                yaml,
+                proxy,
+                expected_revision,
+                include_hidden,
+            } => vec![
+                UiRequest::Profile(AppCommand::UpsertManualNode {
+                    node_id,
+                    display_name,
+                    tags,
+                    uri,
+                    yaml,
+                    proxy: proxy.map(Box::new),
+                    expected_revision,
+                }),
+                UiRequest::Profile(AppCommand::ListNodes {
+                    source: "all".into(),
+                    include_hidden,
+                    profile_id: None,
+                }),
+            ],
+            Self::SetNodeHidden {
+                node_id,
+                node_ref,
+                hidden,
+                expected_revision,
+                include_hidden,
+            } => vec![
+                UiRequest::Profile(AppCommand::SetNodeHidden {
+                    node_id,
+                    node_ref,
+                    hidden,
+                    expected_revision,
+                }),
+                UiRequest::Profile(AppCommand::ListNodes {
+                    source: "all".into(),
+                    include_hidden,
+                    profile_id: None,
+                }),
+            ],
+            Self::DeleteManualNode {
+                node_id,
+                expected_revision,
+                include_hidden,
+            } => vec![
+                UiRequest::Profile(AppCommand::DeleteManualNode {
+                    node_id,
+                    expected_revision,
+                }),
+                UiRequest::Profile(AppCommand::ListNodes {
+                    source: "all".into(),
+                    include_hidden,
+                    profile_id: None,
+                }),
+            ],
+            Self::ProbeNodeIp {
+                node_ids,
+                node_refs,
+                timeout_secs,
+            } => vec![UiRequest::Profile(AppCommand::ProbeNodeIp {
+                node_ids,
+                node_refs,
+                timeout_secs,
+            })],
+            Self::ComposeProfile { name, recipe } => vec![
+                UiRequest::Profile(AppCommand::ComposeProfile {
+                    id: None,
+                    name,
+                    recipe: Box::new(recipe),
+                }),
+                UiRequest::Profile(AppCommand::ListProfiles),
+            ],
+            Self::RegenerateComposedProfile { id } => vec![
+                UiRequest::Profile(AppCommand::RegenerateComposedProfile { id }),
+                UiRequest::Profile(AppCommand::ListProfiles),
+            ],
+            Self::GetPipelineConfig { id } => {
+                vec![UiRequest::Profile(AppCommand::GetPipelineConfig { id })]
+            }
+            Self::SavePipelineConfig {
+                id,
+                yaml,
+                enabled,
+                expected_revision,
+            } => vec![UiRequest::Profile(AppCommand::SavePipelineConfig {
+                id,
+                yaml,
+                enabled,
+                expected_revision,
+            })],
         }
     }
 }
@@ -993,6 +1144,22 @@ pub struct UiState {
     pub network_test_sites: Vec<NetworkTestSite>,
     /// 守护进程持久化的 IP/ASN 检测源设置（由 `InitialSnapshot` 与 `UiResponse::NetworkTest` 同步）。
     pub ip_provider_settings: IpProviderSettings,
+    /// 统一节点池（manual / subscription / provider）列表快照。
+    pub nodes: Vec<crate::mcp::backend::McpNodeSummary>,
+    pub nodes_revision: u64,
+    pub nodes_include_hidden: bool,
+    pub nodes_hidden_filtered_count: usize,
+    pub nodes_loading: bool,
+    pub node_probe_pending: bool,
+    pub node_probe_failed_batch_count: Option<usize>,
+    /// 当前处理链（Global 或 Profile Pipeline）原始 YAML（保留注释）。
+    pub pipeline_yaml: Option<String>,
+    pub pipeline_steps: Vec<serde_json::Value>,
+    pub pipeline_enabled: Option<bool>,
+    pub pipeline_revision: Option<String>,
+    pub pipeline_revisions: HashMap<Option<ProfileId>, String>,
+    pub pipeline_warnings: Vec<String>,
+    pub pipeline_warnings_by_scope: HashMap<Option<ProfileId>, Vec<String>>,
     /// 每次测试页自定义站点或 IP 检测源配置从守护进程同步时递增。
     pub network_test_config_revision: u64,
     pub tap_status: TapSessionStatus,
@@ -1092,6 +1259,19 @@ impl UiState {
         self.profile_merge_enabled.get(id).copied()
     }
 
+    pub fn pipeline_revision_for(&self, id: Option<&ProfileId>) -> Option<&str> {
+        self.pipeline_revisions
+            .get(&id.cloned())
+            .map(String::as_str)
+    }
+
+    pub fn pipeline_warnings_for(&self, id: Option<&ProfileId>) -> &[String] {
+        self.pipeline_warnings_by_scope
+            .get(&id.cloned())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn has_pending_refresh(&self, request: &UiRequest) -> bool {
         self.pending_refreshes
             .values()
@@ -1116,6 +1296,8 @@ impl UiState {
         self.latest_requests.clear();
         self.latest_delay_requests.clear();
         self.delay_pending.clear();
+        self.nodes_loading = false;
+        self.node_probe_pending = false;
         self.core_status = CoreStatus::Offline;
     }
 
@@ -1201,6 +1383,9 @@ impl UiState {
 
     pub fn begin(&mut self, request: &UiRequest) {
         self.pending.insert(request_key(request));
+        if matches!(request, UiRequest::Profile(AppCommand::ListNodes { .. })) {
+            self.nodes_loading = true;
+        }
         if let UiRequest::Profile(AppCommand::CheckUpdate { target }) = request {
             self.update_checks.remove(target);
         }
@@ -1247,6 +1432,9 @@ impl UiState {
 
     fn fail_with_origin(&mut self, request: &UiRequest, error: AppError, is_connect_refresh: bool) {
         self.pending.remove(request_key(request));
+        if matches!(request, UiRequest::Profile(AppCommand::ListNodes { .. })) {
+            self.nodes_loading = false;
+        }
         if matches!(request, UiRequest::Profile(AppCommand::CheckTailscale)) {
             self.tailscale_status = crate::domain::TailscaleStatus::Unconfirmed;
         }
@@ -1576,6 +1764,71 @@ impl UiState {
                 self.network_test_cache = Some(snapshot.map(|boxed| *boxed));
                 self.network_test_cache_revision = self.network_test_cache_revision.wrapping_add(1);
             }
+            AppCommandOutput::NodesList(out) => {
+                self.nodes = out.nodes;
+                self.nodes_revision = out.revision;
+                self.nodes_hidden_filtered_count = out.hidden_filtered_count;
+                self.nodes_loading = false;
+            }
+            AppCommandOutput::ManualNodeUpserted(out) => {
+                self.nodes_revision = self.nodes_revision.max(out.revision);
+            }
+            AppCommandOutput::NodeHiddenUpdated(out) => {
+                self.nodes_revision = self.nodes_revision.max(out.revision);
+            }
+            AppCommandOutput::ManualNodeDeleted { revision, .. } => {
+                self.nodes_revision = self.nodes_revision.max(revision);
+                self.node_probe_pending = false;
+            }
+            AppCommandOutput::NodeProbeStarted { .. } => {
+                self.node_probe_pending = true;
+                self.node_probe_failed_batch_count = None;
+            }
+            AppCommandOutput::ComposedProfile(result) => {
+                self.nodes_revision = self.nodes_revision.max(result.revision);
+            }
+            AppCommandOutput::PipelineConfig {
+                id,
+                yaml,
+                enabled,
+                revision,
+                steps,
+                warnings,
+            } => {
+                match &id {
+                    Some(profile_id) => {
+                        if let Some(enabled) = enabled {
+                            self.profile_merge_enabled
+                                .insert(profile_id.clone(), enabled);
+                        } else if !self.profile_merge_enabled.contains_key(profile_id)
+                            && let Ok(config) = crate::config::parse_merge_yaml(&yaml)
+                        {
+                            self.profile_merge_enabled
+                                .insert(profile_id.clone(), !config.steps.is_empty());
+                        }
+                        self.profile_merge_externally_changed.remove(profile_id);
+                        self.authoritative_profile_merge
+                            .insert(profile_id.clone(), yaml.clone());
+                    }
+                    None => {
+                        if let Some(enabled) = enabled {
+                            self.merge_config_enabled = Some(enabled);
+                        } else if self.merge_config_enabled.is_none() {
+                            self.merge_config_enabled = crate::config::parse_merge_yaml(&yaml)
+                                .ok()
+                                .map(|config| !config.steps.is_empty());
+                        }
+                        self.merge_yaml = Some(yaml.clone());
+                    }
+                }
+                self.pipeline_revisions.insert(id.clone(), revision.clone());
+                self.pipeline_warnings_by_scope.insert(id, warnings.clone());
+                self.pipeline_yaml = Some(yaml);
+                self.pipeline_steps = steps;
+                self.pipeline_enabled = enabled;
+                self.pipeline_revision = Some(revision);
+                self.pipeline_warnings = warnings;
+            }
             AppCommandOutput::None => {
                 if matches!(request, AppCommand::DismissTunFailureAlert) {
                     self.tun_failure_alert = None;
@@ -1626,6 +1879,8 @@ impl UiState {
                 }
                 if let AppCommand::DeleteProfile { id } = request {
                     self.profile_merge_enabled.remove(id);
+                    self.pipeline_revisions.remove(&Some(id.clone()));
+                    self.pipeline_warnings_by_scope.remove(&Some(id.clone()));
                     self.authoritative_profile_merge.remove(id);
                     self.profile_merge_externally_changed.remove(id);
                     if self.last_pinned_profile.as_ref() == Some(id) {
@@ -1775,6 +2030,20 @@ impl UiState {
             }
             RealtimeEvent::TunFailureAlert(alert) => {
                 self.tun_failure_alert = alert;
+            }
+            RealtimeEvent::NodeProbeCompleted { revision, items } => {
+                self.nodes_revision = self.nodes_revision.max(revision);
+                self.node_probe_pending = false;
+                if !items.is_empty() {
+                    if items
+                        .iter()
+                        .all(|item| item.ipv4.is_none() && item.ipv6.is_none())
+                    {
+                        self.node_probe_failed_batch_count = Some(items.len());
+                    } else {
+                        self.node_probe_failed_batch_count = None;
+                    }
+                }
             }
         }
     }
@@ -2074,6 +2343,15 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::PreviewPinConnectionRule { .. }) => "pin_rule_preview",
         UiRequest::Profile(AppCommand::AuditRuntimeConfig) => "runtime_config_audit",
         UiRequest::Profile(AppCommand::GetRecentLogs { .. }) => "recent_logs",
+        UiRequest::Profile(AppCommand::ListNodes { .. }) => "nodes",
+        UiRequest::Profile(
+            AppCommand::UpsertManualNode { .. }
+            | AppCommand::SetNodeHidden { .. }
+            | AppCommand::DeleteManualNode { .. }
+            | AppCommand::ProbeNodeIp { .. },
+        ) => "node_pool_write",
+        UiRequest::Profile(AppCommand::GetPipelineConfig { .. }) => "pipeline_config",
+        UiRequest::Profile(AppCommand::SavePipelineConfig { .. }) => "pipeline_config_write",
         UiRequest::Profile(
             AppCommand::MoveProfile { .. }
             | AppCommand::ImportProfile { .. }
@@ -2088,7 +2366,9 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::UndoLastPinnedRule
             | AppCommand::UpdateRemoteProfile { .. }
             | AppCommand::SetProfileUpdatePolicy { .. }
-            | AppCommand::DeleteProfile { .. },
+            | AppCommand::DeleteProfile { .. }
+            | AppCommand::ComposeProfile { .. }
+            | AppCommand::RegenerateComposedProfile { .. },
         ) => "profile_write",
         UiRequest::Runtime(RuntimeCommand::GetMode | RuntimeCommand::SetMode { .. }) => "mode",
         UiRequest::Runtime(RuntimeCommand::GetVersion) => "version",

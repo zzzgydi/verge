@@ -54,7 +54,8 @@ pub const PINNED_ROUTES_STEP_ID: &str = "verge-pinned-routes";
 pub const PINNED_ROUTES_STEP_NAME: &str = "Pinned Routes";
 
 /// Reserved built-in proxy/policy names that cannot be used as custom proxy group names.
-const RESERVED_GROUP_NAMES: [&str; 5] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+pub(crate) const RESERVED_GROUP_NAMES: [&str; 5] =
+    ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
 
 /// Reserved built-in and system-managed proxy/policy names that managed `proxy-node`
 /// entries must never collide with or target directly.

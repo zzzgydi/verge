@@ -333,6 +333,139 @@ pub enum AppCommand {
         snapshot: Box<NetworkTestCacheSnapshot>,
     },
     DismissTunFailureAlert,
+    ListNodes {
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        include_hidden: bool,
+        #[serde(default)]
+        profile_id: Option<ProfileId>,
+    },
+    UpsertManualNode {
+        #[serde(default)]
+        node_id: Option<String>,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+        #[serde(default)]
+        uri: Option<String>,
+        #[serde(default)]
+        yaml: Option<String>,
+        #[serde(default)]
+        proxy: Option<Box<serde_json::Value>>,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    SetNodeHidden {
+        #[serde(default)]
+        node_id: Option<String>,
+        #[serde(default)]
+        node_ref: Option<String>,
+        hidden: bool,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    DeleteManualNode {
+        node_id: String,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    ProbeNodeIp {
+        #[serde(default)]
+        node_ids: Vec<String>,
+        #[serde(default)]
+        node_refs: Vec<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    ComposeProfile {
+        #[serde(default)]
+        id: Option<ProfileId>,
+        name: String,
+        recipe: Box<ComposedRecipe>,
+    },
+    RegenerateComposedProfile {
+        id: ProfileId,
+    },
+    GetPipelineConfig {
+        #[serde(default)]
+        id: Option<ProfileId>,
+    },
+    SavePipelineConfig {
+        #[serde(default)]
+        id: Option<ProfileId>,
+        yaml: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        expected_revision: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposedRecipe {
+    #[serde(default)]
+    pub fixed_nodes: Vec<ComposedFixedNode>,
+    #[serde(default)]
+    pub dynamic_sources: Vec<ComposedDynamicSource>,
+    #[serde(default)]
+    pub groups: Vec<ComposedGroupSpec>,
+    #[serde(default)]
+    pub rule_suite: ComposedRuleSuite,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposedFixedNode {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposedDynamicSource {
+    pub profile_id: String,
+    #[serde(default)]
+    pub include_regex: Option<String>,
+    #[serde(default)]
+    pub exclude_regex: Option<String>,
+    #[serde(default)]
+    pub protocols: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposedGroupSpec {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub group_type: String,
+    #[serde(default)]
+    pub include_buckets: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub interval: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposedRuleSuite {
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComposedProfileResult {
+    pub id: ProfileId,
+    pub name: String,
+    pub yaml: String,
+    #[serde(default)]
+    pub fixed_count: usize,
+    #[serde(default)]
+    pub dynamic_count: usize,
+    pub missing_node_ids: Vec<String>,
+    pub warnings: Vec<String>,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -364,6 +497,9 @@ pub struct Profile {
     /// 订阅下载请求的自定义 User-Agent；None 使用默认 UA。
     #[serde(default)]
     pub user_agent: Option<String>,
+    /// 可复现的 Composed 配方；仅在 `composed` 配置上存在。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composed: Option<Box<ComposedRecipe>>,
 }
 
 impl Profile {
@@ -417,7 +553,23 @@ impl Profile {
             consecutive_failures: 0,
             last_error: None,
             user_agent,
+            composed: None,
         })
+    }
+
+    pub fn kind_str(&self) -> &'static str {
+        if self.composed.is_some() {
+            "composed"
+        } else {
+            match &self.source {
+                ProfileSource::Local => "local",
+                ProfileSource::Remote { .. } => "remote",
+            }
+        }
+    }
+
+    pub fn is_composed(&self) -> bool {
+        self.composed.is_some()
     }
 }
 
@@ -487,6 +639,31 @@ pub enum AppCommandOutput {
     RecentLogs(Vec<LogEvent>),
     McpSnapshot(McpSnapshot),
     NetworkTestCache(Option<Box<NetworkTestCacheSnapshot>>),
+    NodesList(crate::mcp::backend::McpNodesListOutput),
+    ManualNodeUpserted(Box<crate::mcp::backend::McpNodeUpsertOutput>),
+    NodeHiddenUpdated(crate::mcp::backend::McpNodeSetHiddenOutput),
+    ManualNodeDeleted {
+        node_id: String,
+        revision: u64,
+        summary: String,
+    },
+    NodeProbeStarted {
+        requested: usize,
+        summary: String,
+    },
+    ComposedProfile(Box<ComposedProfileResult>),
+    PipelineConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<ProfileId>,
+        yaml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        revision: String,
+        #[serde(default)]
+        steps: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
     None,
 }
 
@@ -1276,11 +1453,31 @@ pub enum RealtimeEvent {
     Memory(MemoryEvent),
     Connections(ConnectionSnapshot),
     Log(LogEvent),
-    Reconnecting { attempt: u32, delay: Duration },
+    Reconnecting {
+        attempt: u32,
+        delay: Duration,
+    },
     McpActivity(McpAuditEntry),
     McpAuthPending(PendingMcpAuthRequest),
     McpClientsUpdated(Vec<McpClientGrant>),
     TunFailureAlert(Option<TunFailureAlert>),
+    NodeProbeCompleted {
+        revision: u64,
+        items: Vec<NodeProbeCompletedItem>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeProbeCompletedItem {
+    pub node_ref: String,
+    pub ipv4: Option<crate::config::IpFamilyObservation>,
+    pub ipv6: Option<crate::config::IpFamilyObservation>,
+    pub ipv4_error: Option<String>,
+    pub ipv6_error: Option<String>,
+    pub probed_at: i64,
+    pub provider_id: String,
+    pub node_revision: String,
+    pub chain_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1494,7 +1691,9 @@ impl AppCommand {
             | Self::GetRecentLogs { .. }
             | Self::CheckUpdate { .. }
             | Self::GetMcpSnapshot
-            | Self::GetNetworkTestCache => CommandRisk::ReadOnly,
+            | Self::GetNetworkTestCache
+            | Self::ListNodes { .. }
+            | Self::GetPipelineConfig { .. } => CommandRisk::ReadOnly,
             Self::MoveProfile { .. }
             | Self::ImportProfile { .. }
             | Self::ImportRemoteProfile { .. }
@@ -1525,7 +1724,14 @@ impl AppCommand {
             | Self::ClearMcpAuditLog
             | Self::ResolveMcpAuthRequest { .. }
             | Self::SaveNetworkTestCache { .. }
-            | Self::DismissTunFailureAlert => CommandRisk::LowRiskWrite,
+            | Self::DismissTunFailureAlert
+            | Self::UpsertManualNode { .. }
+            | Self::SetNodeHidden { .. }
+            | Self::DeleteManualNode { .. }
+            | Self::ProbeNodeIp { .. }
+            | Self::ComposeProfile { .. }
+            | Self::RegenerateComposedProfile { .. }
+            | Self::SavePipelineConfig { .. } => CommandRisk::LowRiskWrite,
             Self::UpdateNetworkScenes { scenes } => {
                 if scenes.iter().any(|rule| rule.action.system_proxy.is_some()) {
                     CommandRisk::PrivilegedWrite

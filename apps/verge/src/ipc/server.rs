@@ -458,7 +458,8 @@ fn event_topic(event: &RealtimeEvent) -> Option<RealtimeTopic> {
         | RealtimeEvent::McpActivity(_)
         | RealtimeEvent::McpAuthPending(_)
         | RealtimeEvent::McpClientsUpdated(_)
-        | RealtimeEvent::TunFailureAlert(_) => return None,
+        | RealtimeEvent::TunFailureAlert(_)
+        | RealtimeEvent::NodeProbeCompleted { .. } => return None,
     })
 }
 

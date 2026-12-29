@@ -1074,6 +1074,7 @@ impl MainView {
         let mut mcp_toasts = Vec::new();
         let mut pending_mcp_auths = Vec::new();
         let mut refresh_tap_status = false;
+        let mut node_probe_completed = false;
         let lang = self.lang();
         for event in events {
             redraw |= match &event {
@@ -1104,6 +1105,10 @@ impl MainView {
                 }
                 crate::domain::RealtimeEvent::McpClientsUpdated(_) => true,
                 crate::domain::RealtimeEvent::TunFailureAlert(_) => true,
+                crate::domain::RealtimeEvent::NodeProbeCompleted { .. } => {
+                    node_probe_completed = true;
+                    true
+                }
                 _ => false,
             };
             self.state.apply_realtime(event);
@@ -1134,6 +1139,16 @@ impl MainView {
         }
         if refresh_tap_status {
             self.dispatch(UiAction::RefreshTapStatus, cx);
+        }
+        if node_probe_completed {
+            self.dispatch(
+                UiAction::ListNodes {
+                    source: "all".into(),
+                    include_hidden: self.state.nodes_include_hidden,
+                    profile_id: None,
+                },
+                cx,
+            );
         }
         if redraw {
             cx.notify();

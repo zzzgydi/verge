@@ -374,6 +374,8 @@ struct Backend {
     supervisor_log_cursor: u64,
     last_supervisor_generation: u64,
     realtime_logs_for_generation: bool,
+    /// 守护事件循环发送端（GUI 触发的后台节点探测完成后回传事件；测试中为 None）。
+    event_tx: Option<Sender<DaemonEvent>>,
 }
 
 impl Backend {
@@ -526,6 +528,7 @@ impl Backend {
             supervisor_log_cursor: 0,
             last_supervisor_generation: 0,
             realtime_logs_for_generation: false,
+            event_tx: None,
         };
         if backend.profiles.selected().is_some()
             && let Err(error) = backend.start_selected()
@@ -1018,6 +1021,778 @@ impl Backend {
         )
     }
 
+    fn execute_node_pool_upsert(
+        &mut self,
+        args: NodePoolUpsertArgs,
+        now: i64,
+        validate_agent: bool,
+    ) -> Result<crate::mcp::backend::McpNodeUpsertOutput, AppError> {
+        let NodePoolUpsertArgs {
+            node_id,
+            display_name,
+            tags,
+            uri,
+            yaml,
+            proxy,
+            expected_revision,
+        } = args;
+        let provided_sources =
+            usize::from(uri.is_some()) + usize::from(yaml.is_some()) + usize::from(proxy.is_some());
+        if provided_sources > 1 {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "node upsert accepts at most one of 'uri', 'yaml', or 'proxy'",
+            ));
+        }
+        let existing_record = match node_id.as_deref() {
+            Some(id) => Some(
+                self.profiles
+                    .nodes()
+                    .get(id)
+                    .ok_or_else(|| {
+                        AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
+                    })?
+                    .clone(),
+            ),
+            None => None,
+        };
+        if provided_sources == 0 && existing_record.is_none() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "node upsert requires one of 'uri', 'yaml', or 'proxy' when creating a new manual node",
+            ));
+        }
+        let (mut proxy_val, suggested_name) = if let Some(raw_uri) = uri.as_deref() {
+            if raw_uri.contains("[REDACTED") {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "proxy URI contains unresolved redaction placeholder; supply real URI credentials or update via structured 'proxy' mapping",
+                ));
+            }
+            let imported = crate::config::parse_proxy_uri(raw_uri)?;
+            (
+                serde_yaml::Value::Mapping(imported.proxy),
+                imported.suggested_name,
+            )
+        } else if let Some(raw_yaml) = yaml.as_deref() {
+            let mut parsed = crate::config::parse_proxy_yaml(raw_yaml)?;
+            if parsed.len() != 1 {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "node upsert 'yaml' must define exactly one proxy entry (got {})",
+                        parsed.len()
+                    ),
+                ));
+            }
+            let imported = parsed.remove(0);
+            (
+                serde_yaml::Value::Mapping(imported.proxy),
+                imported.suggested_name,
+            )
+        } else if let Some(proxy_json) = proxy {
+            let mut yaml_val: serde_yaml::Value =
+                serde_yaml::to_value(&proxy_json).map_err(|error| {
+                    AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("invalid proxy object: {error}"),
+                    )
+                })?;
+            let extracted_name = yaml_val
+                .as_mapping_mut()
+                .and_then(|map| map.remove(serde_yaml::Value::String("name".to_owned())))
+                .and_then(|v| v.as_str().map(str::to_owned));
+            (yaml_val, extracted_name)
+        } else {
+            let existing = existing_record
+                .as_ref()
+                .expect("checked existing_record is_some when provided_sources == 0");
+            (existing.proxy.clone(), None)
+        };
+        self.profiles
+            .nodes()
+            .restore_proxy_placeholders(node_id.as_deref(), &mut proxy_val)?;
+        if validate_agent {
+            crate::config::validate_agent_proxy_mapping(&proxy_val)?;
+        }
+        let effective_display_name = match display_name {
+            Some(explicit) => Some(explicit),
+            None => match (&suggested_name, &existing_record) {
+                (Some(name), _) => Some(name.clone()),
+                (None, Some(existing)) => existing.display_name.clone(),
+                (None, None) => None,
+            },
+        };
+        let created = existing_record.is_none();
+        let upsert_input = crate::config::UpsertManualNodeInput {
+            node_id,
+            display_name: effective_display_name,
+            hidden: None,
+            tags,
+            proxy: proxy_val,
+        };
+        let (saved, reloaded_core) =
+            self.upsert_manual_node_and_reload(upsert_input, expected_revision, now)?;
+        let revision = self.profiles.nodes().revision();
+        let node_json = crate::config::redact_manual_node_for_mcp(&saved);
+        let action_label = if created { "Created" } else { "Updated" };
+        let summary = if reloaded_core {
+            format!(
+                "{action_label} manual node '{}' ({}) and reloaded Mihomo",
+                saved.effective_name(),
+                saved.node_id
+            )
+        } else {
+            format!(
+                "{action_label} manual node '{}' ({})",
+                saved.effective_name(),
+                saved.node_id
+            )
+        };
+        Ok(crate::mcp::backend::McpNodeUpsertOutput {
+            node_id: saved.node_id,
+            revision,
+            created,
+            reloaded_core,
+            node: node_json,
+            undo_snapshot_id: None,
+            summary,
+        })
+    }
+
+    fn execute_node_set_hidden(
+        &mut self,
+        node_id: Option<String>,
+        node_ref: Option<String>,
+        hidden: bool,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<crate::mcp::backend::McpNodeSetHiddenOutput, AppError> {
+        if node_id.is_some() == node_ref.is_some() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "set hidden requires exactly one of 'node_id' or 'node_ref'",
+            ));
+        }
+        let previous_revision = self.profiles.nodes().revision();
+        let (target, changed) = if let Some(id) = node_id {
+            let was_hidden = self
+                .profiles
+                .nodes()
+                .get(&id)
+                .ok_or_else(|| {
+                    AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
+                })?
+                .hidden;
+            if was_hidden == hidden {
+                if let Some(expected) = expected_revision
+                    && expected != previous_revision
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "nodes.json revision mismatch: expected {expected}, actual {previous_revision}"
+                        ),
+                    ));
+                }
+                (format!("manual:{id}"), false)
+            } else {
+                self.profiles
+                    .set_manual_node_hidden(&id, hidden, expected_revision, now)?;
+                (format!("manual:{id}"), true)
+            }
+        } else if let Some(raw_ref) = node_ref {
+            if let Some(manual_id) = raw_ref.strip_prefix("manual:") {
+                let was_hidden = self
+                    .profiles
+                    .nodes()
+                    .get(manual_id)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::NotFound,
+                            format!("manual node '{manual_id}' not found"),
+                        )
+                    })?
+                    .hidden;
+                if was_hidden == hidden {
+                    if let Some(expected) = expected_revision
+                        && expected != previous_revision
+                    {
+                        return Err(AppError::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "nodes.json revision mismatch: expected {expected}, actual {previous_revision}"
+                            ),
+                        ));
+                    }
+                    (raw_ref.clone(), false)
+                } else {
+                    self.profiles.set_manual_node_hidden(
+                        manual_id,
+                        hidden,
+                        expected_revision,
+                        now,
+                    )?;
+                    (raw_ref.clone(), true)
+                }
+            } else {
+                let mutated =
+                    self.profiles
+                        .set_node_ref_hidden(&raw_ref, hidden, expected_revision)?;
+                (raw_ref, mutated)
+            }
+        } else {
+            unreachable!("checked xor above")
+        };
+        let revision = self.profiles.nodes().revision();
+        let summary = if changed {
+            format!(
+                "{} node '{target}' (revision {revision})",
+                if hidden { "Hid" } else { "Unhid" }
+            )
+        } else {
+            format!(
+                "Node '{target}' was already {} (revision {revision})",
+                if hidden { "hidden" } else { "visible" }
+            )
+        };
+        Ok(crate::mcp::backend::McpNodeSetHiddenOutput {
+            target,
+            hidden,
+            changed,
+            revision,
+            undo_snapshot_id: None,
+            summary,
+        })
+    }
+
+    fn execute_delete_manual_node(
+        &mut self,
+        node_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<(String, u64, String), AppError> {
+        let revision = self.profiles.nodes().revision();
+        if let Some(expected) = expected_revision
+            && expected != revision
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!("nodes.json revision mismatch: expected {expected}, actual {revision}"),
+            ));
+        }
+        let record = self
+            .profiles
+            .nodes()
+            .get(node_id)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::NotFound,
+                    format!("manual node '{node_id}' not found"),
+                )
+            })?
+            .clone();
+        let effective_name = record.effective_name();
+        let references = self.profiles.find_detailed_node_references(node_id);
+        if !references.is_empty() {
+            let summary = references
+                .iter()
+                .map(|reference| format!("{}:{}", reference.scope, reference.step_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "manual node '{effective_name}' ({node_id}) is referenced by {} pipeline step(s): {summary}",
+                    references.len()
+                ),
+            ));
+        }
+        self.profiles
+            .delete_manual_node(node_id, expected_revision)?;
+        let new_revision = self.profiles.nodes().revision();
+        let summary =
+            format!("Deleted manual node '{effective_name}' ({node_id}) (revision {new_revision})");
+        Ok((node_id.to_owned(), new_revision, summary))
+    }
+
+    fn execute_probe_node_ip(
+        &mut self,
+        node_ids: Vec<String>,
+        node_refs: Vec<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<AppCommandOutput, AppError> {
+        let input = crate::mcp::backend::McpNodeProbeIpInput {
+            node_ids: if node_ids.is_empty() {
+                None
+            } else {
+                Some(node_ids)
+            },
+            node_refs: if node_refs.is_empty() {
+                None
+            } else {
+                Some(node_refs)
+            },
+            profile_id: None,
+            timeout_secs,
+        };
+        let prepared = mcp::prepare_node_probe_batch(&self.profiles, &input)?;
+        let requested = prepared.targets.len();
+        let timeout_secs = prepared.timeout_secs;
+        let summary =
+            format!("Started exit IP probe for {requested} node(s) (timeout {timeout_secs}s)");
+        if let Some(event_tx) = self.event_tx.clone() {
+            let worker = self.probes.worker.clone();
+            let binary = self.config.binary.clone();
+            let compiled_dir = self.config.paths().compiled_dir();
+            let provider_settings = self.ip_provider_settings.clone();
+            let provider_label =
+                mcp::ip_provider_kind_label(self.ip_provider_settings.active).to_owned();
+            let probed_at = unix_timestamp().unwrap_or(0);
+            let targets = prepared.targets;
+            std::thread::spawn(move || {
+                let timeout = Duration::from_secs(timeout_secs);
+                let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
+                    targets.iter().map(|target| target.spec.clone()).collect();
+                let provider_fallback = provider_label.clone();
+                let batch_result = crate::mihomo::probe::run_probe_batch(
+                    &worker,
+                    &binary,
+                    &compiled_dir,
+                    &specs,
+                    |endpoint| match crate::network_test::probe_exit_ip_via_proxy(
+                        &endpoint.proxy_url,
+                        &provider_settings,
+                        timeout,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => crate::network_test::NodeIpProbeResult {
+                            ipv4: None,
+                            ipv6: None,
+                            ipv4_error: Some(error.message.clone()),
+                            ipv6_error: Some(error.message),
+                            provider_id: provider_fallback.clone(),
+                        },
+                    },
+                );
+                let items: Vec<crate::domain::NodeProbeCompletedItem> = match batch_result {
+                    Ok(observations) => targets
+                        .into_iter()
+                        .zip(observations)
+                        .map(|(target, probe)| crate::domain::NodeProbeCompletedItem {
+                            node_ref: target.node_ref,
+                            ipv4: probe.ipv4,
+                            ipv6: probe.ipv6,
+                            ipv4_error: probe.ipv4_error,
+                            ipv6_error: probe.ipv6_error,
+                            probed_at,
+                            provider_id: probe.provider_id,
+                            node_revision: target.node_revision,
+                            chain_fingerprint: target.chain_fingerprint,
+                        })
+                        .collect(),
+                    Err(error) => {
+                        let message = error.message;
+                        targets
+                            .into_iter()
+                            .map(|target| crate::domain::NodeProbeCompletedItem {
+                                node_ref: target.node_ref,
+                                ipv4: None,
+                                ipv6: None,
+                                ipv4_error: Some(message.clone()),
+                                ipv6_error: Some(message.clone()),
+                                probed_at,
+                                provider_id: provider_fallback.clone(),
+                                node_revision: target.node_revision,
+                                chain_fingerprint: target.chain_fingerprint,
+                            })
+                            .collect()
+                    }
+                };
+                let _ = event_tx.send(DaemonEvent::NodeProbeCompleted { items });
+            });
+        }
+        Ok(AppCommandOutput::NodeProbeStarted { requested, summary })
+    }
+
+    fn commit_active_composed_transaction<C, F, T>(
+        profiles: &mut FileProfileStore,
+        core: &mut C,
+        id: &ProfileId,
+        candidate_yaml: &str,
+        controller: SocketAddr,
+        secret: &str,
+        persist: F,
+    ) -> Result<T, AppError>
+    where
+        C: crate::application::CoreControl,
+        F: FnOnce(&mut FileProfileStore) -> Result<T, AppError>,
+    {
+        // Compile and validate candidate once through the exact pipeline/script/network stack
+        // before mutating any persisted profile or runtime artifact on disk.
+        let candidate =
+            profiles.prepare_runtime_candidate(id, candidate_yaml, controller, secret)?;
+        core.validate_candidate(candidate.path())?;
+        let candidate_runtime_bytes = fs::read(candidate.path()).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to read validated composed runtime candidate: {error}"),
+            )
+        })?;
+
+        let snapshot = profiles.snapshot_composed_profile(id)?;
+        let mut apply_attempted = false;
+        let outcome = (|| -> Result<T, AppError> {
+            let persisted = persist(profiles)?;
+            let paths = profiles.paths();
+            paths.ensure_private_runtime_dir().map_err(|error| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("failed to prepare runtime directory: {error}"),
+                )
+            })?;
+            let runtime_path = paths.runtime_config_yaml();
+            crate::config::restore_runtime_artifact(&runtime_path, &candidate_runtime_bytes)?;
+            apply_attempted = true;
+            core.apply_config(&runtime_path)?;
+            core.health()?;
+            Ok(persisted)
+        })();
+
+        match outcome {
+            Ok(value) => Ok(value),
+            Err(cause) => {
+                let mut recovery_error =
+                    profiles.restore_composed_profile_snapshot(&snapshot).err();
+                if recovery_error.is_none() && apply_attempted {
+                    let restore_core = (|| -> Result<(), AppError> {
+                        let runtime_path = if snapshot.runtime_bytes.is_some() {
+                            profiles.paths().runtime_config_yaml()
+                        } else {
+                            profiles.materialize_runtime(id, controller, secret)?
+                        };
+                        core.apply_config(&runtime_path)?;
+                        core.health()
+                    })();
+                    if let Err(err) = restore_core {
+                        recovery_error = Some(err);
+                    }
+                }
+                if let Some(rec_err) = recovery_error {
+                    Err(AppError::new(
+                        cause.code,
+                        format!(
+                            "{} (rollback recovery also failed: {})",
+                            cause.message, rec_err.message
+                        ),
+                    ))
+                } else {
+                    Err(cause)
+                }
+            }
+        }
+    }
+
+    fn execute_compose_profile(
+        &mut self,
+        id: Option<ProfileId>,
+        name: String,
+        recipe: crate::domain::ComposedRecipe,
+        now: i64,
+    ) -> Result<crate::domain::ComposedProfileResult, AppError> {
+        if name.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "profile name is empty",
+            ));
+        }
+        let id = match id {
+            Some(id) => id,
+            None => mcp::generate_composed_profile_id(self)?,
+        };
+        let existing = self
+            .profiles
+            .list()
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned();
+        if let Some(existing) = &existing
+            && existing.composed.is_none()
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "profile already exists and is not composed",
+            ));
+        }
+        let output =
+            crate::config::compose_profile_yaml(&recipe, self.profiles.nodes(), &self.profiles)?;
+
+        let is_active_existing =
+            existing.is_some() && self.engine.is_some() && self.profiles.selected() == Some(&id);
+        let (profile, output) = if is_active_existing {
+            let engine = self.engine.as_mut().expect("engine was checked above");
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            let candidate_yaml = output.yaml.clone();
+            let id_clone = id.clone();
+            Self::commit_active_composed_transaction(
+                &mut self.profiles,
+                &mut core,
+                &id,
+                &candidate_yaml,
+                self.config.controller,
+                &self.config.secret,
+                move |profiles| {
+                    profiles.persist_composed_profile(id_clone, name, recipe, output, now)
+                },
+            )?
+        } else {
+            self.profiles
+                .persist_composed_profile(id, name, recipe, output, now)?
+        };
+        self.refresh_sensitive_values();
+        Ok(crate::domain::ComposedProfileResult {
+            id: profile.id,
+            name: profile.name,
+            yaml: output.yaml,
+            fixed_count: output.fixed_count,
+            dynamic_count: output.dynamic_count,
+            missing_node_ids: output.missing_node_ids,
+            warnings: output.warnings,
+            revision: self.profiles.nodes().revision(),
+        })
+    }
+
+    fn execute_regenerate_composed_profile(
+        &mut self,
+        id: &ProfileId,
+        now: i64,
+    ) -> Result<crate::domain::ComposedProfileResult, AppError> {
+        let existing = self
+            .profiles
+            .list()
+            .iter()
+            .find(|profile| &profile.id == id)
+            .cloned()
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+        let recipe = existing.composed.as_deref().cloned().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "profile is not composed and cannot be regenerated",
+            )
+        })?;
+        let output =
+            crate::config::compose_profile_yaml(&recipe, self.profiles.nodes(), &self.profiles)?;
+        let is_active = self.engine.is_some() && self.profiles.selected() == Some(id);
+        let output = if is_active {
+            let engine = self.engine.as_mut().expect("engine was checked above");
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            let candidate_yaml = output.yaml.clone();
+            let id_clone = id.clone();
+            Self::commit_active_composed_transaction(
+                &mut self.profiles,
+                &mut core,
+                id,
+                &candidate_yaml,
+                self.config.controller,
+                &self.config.secret,
+                move |profiles| {
+                    profiles.persist_regenerated_composed_profile(&id_clone, recipe, output, now)
+                },
+            )?
+        } else {
+            self.profiles
+                .persist_regenerated_composed_profile(id, recipe, output, now)?
+        };
+        let profile_name = self
+            .profiles
+            .list()
+            .iter()
+            .find(|profile| &profile.id == id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or(existing.name);
+        self.refresh_sensitive_values();
+        Ok(crate::domain::ComposedProfileResult {
+            id: id.clone(),
+            name: profile_name,
+            yaml: output.yaml,
+            fixed_count: output.fixed_count,
+            dynamic_count: output.dynamic_count,
+            missing_node_ids: output.missing_node_ids,
+            warnings: output.warnings,
+            revision: self.profiles.nodes().revision(),
+        })
+    }
+
+    fn execute_get_pipeline_config(
+        &self,
+        id: Option<ProfileId>,
+        actor: crate::domain::CommandActor,
+    ) -> Result<AppCommandOutput, AppError> {
+        let sensitive = self.sensitive_values();
+        let sensitive_refs: Vec<&str> = sensitive
+            .iter()
+            .filter(|value| !value.is_empty())
+            .map(String::as_str)
+            .collect();
+        let (raw_yaml, enabled, revision, draft) = match &id {
+            None => {
+                let raw_yaml = self.profiles.merge_yaml()?;
+                let enabled = Some(self.profiles.global_merge_enabled());
+                let revision = self.profiles.global_pipeline_revision();
+                let draft = self.profiles.global_pipeline_draft().clone();
+                (raw_yaml, enabled, revision, draft)
+            }
+            Some(profile_id) => {
+                let raw_yaml = self.profiles.profile_merge_yaml(profile_id)?;
+                let enabled = Some(self.profiles.profile_merge_enabled(profile_id));
+                let revision = self.profiles.profile_pipeline_revision(profile_id)?;
+                let draft = self.profiles.profile_merge_draft(profile_id);
+                (raw_yaml, enabled, revision, draft)
+            }
+        };
+        let yaml = if actor == crate::domain::CommandActor::Agent {
+            crate::config::redact_merge_yaml_str(
+                &raw_yaml,
+                &self.config.secret,
+                &sensitive_refs,
+                usize::MAX,
+            )?
+        } else {
+            raw_yaml
+        };
+        let mut pipeline_json = crate::config::pipeline::redact_pipeline_for_mcp(&draft);
+        scrub_json_sensitive_values(&mut pipeline_json, &self.config.secret, &sensitive_refs);
+        let steps = pipeline_json
+            .get("steps")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let target_profile = match &id {
+            Some(profile_id) => Some(profile_id.clone()),
+            None => self.profiles.selected().cloned().or_else(|| {
+                self.profiles
+                    .list()
+                    .first()
+                    .map(|profile| profile.id.clone())
+            }),
+        };
+        let warnings = match target_profile {
+            Some(target_id) => {
+                match self.profiles.preview_pipeline_diff_ephemeral(
+                    id.as_ref(),
+                    &target_id,
+                    &draft,
+                    &self.config.secret,
+                    &sensitive_refs,
+                ) {
+                    Ok((_, _, raw_warnings)) => raw_warnings
+                        .into_iter()
+                        .map(|warning| {
+                            let message = self.redact_log_text(&warning.message);
+                            if warning.step_id.is_empty() {
+                                message
+                            } else {
+                                format!("{}: {message}", warning.step_id)
+                            }
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            }
+            None => Vec::new(),
+        };
+        Ok(AppCommandOutput::PipelineConfig {
+            id,
+            yaml,
+            enabled,
+            revision,
+            steps,
+            warnings,
+        })
+    }
+
+    fn execute_save_pipeline_config(
+        &mut self,
+        id: Option<ProfileId>,
+        yaml: String,
+        enabled: Option<bool>,
+        expected_revision: Option<String>,
+        actor: crate::domain::CommandActor,
+        now: i64,
+    ) -> Result<AppCommandOutput, AppError> {
+        match &id {
+            None => {
+                let current_revision = self.profiles.global_pipeline_revision();
+                if let Some(expected) = expected_revision.as_deref()
+                    && expected != current_revision
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "pipeline revision mismatch (expected '{expected}', current '{current_revision}')"
+                        ),
+                    ));
+                }
+                if actor == crate::domain::CommandActor::Agent {
+                    self.profiles.validate_agent_merge_update(&yaml)?;
+                }
+                let enabled_override =
+                    enabled.or_else(|| self.profiles.global_merge_enabled_override());
+                self.apply_merge_yaml_with_enabled(&yaml, enabled_override, now)?;
+                if let Err(error) = self.synchronize_owned_proxy() {
+                    self.log_app(
+                        "error",
+                        format!("保存全局处理链后同步系统代理失败: {}", error.message),
+                    );
+                }
+            }
+            Some(profile_id) => {
+                let current_revision = self.profiles.profile_pipeline_revision(profile_id)?;
+                if let Some(expected) = expected_revision.as_deref()
+                    && expected != current_revision
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "pipeline revision mismatch (expected '{expected}', current '{current_revision}')"
+                        ),
+                    ));
+                }
+                if actor == crate::domain::CommandActor::Agent {
+                    self.profiles.validate_agent_profile_merge_update(
+                        profile_id,
+                        &yaml,
+                        "agent profile pipeline write",
+                    )?;
+                }
+                let enabled_override =
+                    enabled.or_else(|| self.profiles.profile_merge_enabled_override(profile_id));
+                self.apply_profile_merge_yaml_with_enabled(
+                    profile_id,
+                    &yaml,
+                    enabled_override,
+                    now,
+                )?;
+                if self
+                    .last_pinned_rule
+                    .as_ref()
+                    .is_some_and(|undo| &undo.profile_id == profile_id)
+                {
+                    self.last_pinned_rule = None;
+                }
+                if self.profiles.selected() == Some(profile_id)
+                    && let Err(error) = self.synchronize_owned_proxy()
+                {
+                    self.log_app(
+                        "error",
+                        format!("保存配置处理链后同步系统代理失败: {}", error.message),
+                    );
+                }
+            }
+        }
+        self.refresh_sensitive_values();
+        self.execute_get_pipeline_config(id, actor)
+    }
+
     fn execute_profile_with_context(
         &mut self,
         command: AppCommand,
@@ -1046,6 +1821,149 @@ impl Backend {
             | AppCommand::PublishScriptDraft { .. }
             | AppCommand::UpdateProfileDetails { .. } => {
                 return self.execute_script_command(command, now);
+            }
+            AppCommand::ListNodes {
+                source,
+                include_hidden,
+                profile_id,
+            } => {
+                let output = mcp::handle_nodes_list(
+                    self,
+                    source,
+                    profile_id.as_ref().map(ProfileId::as_str),
+                    *include_hidden,
+                )?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::NodesList(output),
+                    summary: "Node pool listed".into(),
+                });
+            }
+            AppCommand::UpsertManualNode {
+                node_id,
+                display_name,
+                tags,
+                uri,
+                yaml,
+                proxy,
+                expected_revision,
+            } => {
+                let output = self.execute_node_pool_upsert(
+                    NodePoolUpsertArgs {
+                        node_id: node_id.clone(),
+                        display_name: display_name.clone(),
+                        tags: tags.clone(),
+                        uri: uri.clone(),
+                        yaml: yaml.clone(),
+                        proxy: proxy.as_deref().cloned(),
+                        expected_revision: *expected_revision,
+                    },
+                    now,
+                    command_context.actor == crate::domain::CommandActor::Agent,
+                )?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::ManualNodeUpserted(Box::new(output)),
+                    summary: "Manual node saved".into(),
+                });
+            }
+            AppCommand::SetNodeHidden {
+                node_id,
+                node_ref,
+                hidden,
+                expected_revision,
+            } => {
+                let output = self.execute_node_set_hidden(
+                    node_id.clone(),
+                    node_ref.clone(),
+                    *hidden,
+                    *expected_revision,
+                    now,
+                )?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::NodeHiddenUpdated(output),
+                    summary: "Node hidden state updated".into(),
+                });
+            }
+            AppCommand::DeleteManualNode {
+                node_id,
+                expected_revision,
+            } => {
+                let (node_id, revision, summary) =
+                    self.execute_delete_manual_node(node_id, *expected_revision)?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::ManualNodeDeleted {
+                        node_id,
+                        revision,
+                        summary: summary.clone(),
+                    },
+                    summary,
+                });
+            }
+            AppCommand::ProbeNodeIp {
+                node_ids,
+                node_refs,
+                timeout_secs,
+            } => {
+                let output =
+                    self.execute_probe_node_ip(node_ids.clone(), node_refs.clone(), *timeout_secs)?;
+                return Ok(AppCommandResult {
+                    output,
+                    summary: "Node IP probe started".into(),
+                });
+            }
+            AppCommand::ComposeProfile { id, name, recipe } => {
+                let result = self.execute_compose_profile(
+                    id.clone(),
+                    name.clone(),
+                    (**recipe).clone(),
+                    now,
+                )?;
+                let summary = format!(
+                    "Composed profile '{}' ({}) saved",
+                    result.name,
+                    result.id.as_str()
+                );
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::ComposedProfile(Box::new(result)),
+                    summary,
+                });
+            }
+            AppCommand::RegenerateComposedProfile { id } => {
+                let result = self.execute_regenerate_composed_profile(id, now)?;
+                let summary = format!(
+                    "Regenerated composed profile '{}' ({})",
+                    result.name,
+                    result.id.as_str()
+                );
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::ComposedProfile(Box::new(result)),
+                    summary,
+                });
+            }
+            AppCommand::GetPipelineConfig { id } => {
+                let output = self.execute_get_pipeline_config(id.clone(), command_context.actor)?;
+                return Ok(AppCommandResult {
+                    output,
+                    summary: "Pipeline config loaded".into(),
+                });
+            }
+            AppCommand::SavePipelineConfig {
+                id,
+                yaml,
+                enabled,
+                expected_revision,
+            } => {
+                let output = self.execute_save_pipeline_config(
+                    id.clone(),
+                    yaml.clone(),
+                    *enabled,
+                    expected_revision.clone(),
+                    command_context.actor,
+                    now,
+                )?;
+                return Ok(AppCommandResult {
+                    output,
+                    summary: "Pipeline config saved".into(),
+                });
             }
             AppCommand::MoveProfile { id, up } => {
                 self.profiles.move_profile(id, *up)?;
@@ -3889,6 +4807,7 @@ fn run_daemon_backend(
     // 启动即按已持久化设置同步一次全局快捷键注册。
     backend.queue_hotkey_sync(backend.settings.get().global_hotkey.as_deref());
     let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
+    backend.event_tx = Some(event_tx.clone());
     {
         let activity_tx = event_tx.clone();
         let auth_pending_tx = event_tx.clone();
@@ -4518,6 +5437,26 @@ fn run_daemon_backend(
             }
             DaemonEvent::McpCommit(commit) => {
                 mcp::handle_commit(&mut backend, &server, &mut tray_state, *commit);
+            }
+            DaemonEvent::NodeProbeCompleted { items } => {
+                let observations: Vec<crate::config::NodeTelemetryEntry> = items
+                    .iter()
+                    .filter(|item| item.ipv4.is_some() || item.ipv6.is_some())
+                    .map(|item| crate::config::NodeTelemetryEntry {
+                        node_ref: item.node_ref.clone(),
+                        node_revision: item.node_revision.clone(),
+                        chain_fingerprint: item.chain_fingerprint.clone(),
+                        ipv4: item.ipv4.clone(),
+                        ipv6: item.ipv6.clone(),
+                        probed_at: item.probed_at,
+                    })
+                    .collect();
+                if !observations.is_empty() {
+                    let _ = backend.profiles.record_observations_batch(observations);
+                }
+                let revision = backend.profiles.nodes().revision();
+                server
+                    .broadcast_gui_realtime(RealtimeEvent::NodeProbeCompleted { revision, items });
             }
             DaemonEvent::McpActivity(entry) => {
                 server.broadcast_gui_realtime(RealtimeEvent::McpActivity(entry));
@@ -5783,6 +6722,16 @@ fn spawn_remote_profile_fetch(
 }
 
 /// 守护进程事件队列的统一事件。
+struct NodePoolUpsertArgs {
+    node_id: Option<String>,
+    display_name: Option<String>,
+    tags: Option<Vec<String>>,
+    uri: Option<String>,
+    yaml: Option<String>,
+    proxy: Option<serde_json::Value>,
+    expected_revision: Option<u64>,
+}
+
 enum DaemonEvent {
     ProxyCompleted(Box<proxy_job::Completion>),
     TunRecoveryAttemptDone(Box<tun::TunRecoveryCompletion>),
@@ -5849,6 +6798,9 @@ enum DaemonEvent {
     TrayRefreshed(Box<tray::RefreshResult>),
     McpTask(Box<mcp::DaemonMcpTask>),
     McpCommit(Box<mcp::DaemonMcpCommit>),
+    NodeProbeCompleted {
+        items: Vec<crate::domain::NodeProbeCompletedItem>,
+    },
     McpActivity(crate::domain::McpAuditEntry),
     McpAuthPending(crate::domain::PendingMcpAuthRequest),
     McpClientsUpdated(Vec<crate::domain::McpClientGrant>),
@@ -6090,6 +7042,30 @@ pub(crate) fn sidecar_target() -> Result<&'static str, AppError> {
             ErrorCode::CoreUnavailable,
             "this build has no pinned Mihomo sidecar target",
         ))
+    }
+}
+
+fn scrub_json_sensitive_values(
+    value: &mut serde_json::Value,
+    secret: &str,
+    sensitive_refs: &[&str],
+) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = crate::application::redact_sensitive_text(text, secret, sensitive_refs)
+                .into_owned();
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_json_sensitive_values(item, secret, sensitive_refs);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                scrub_json_sensitive_values(item, secret, sensitive_refs);
+            }
+        }
+        _ => {}
     }
 }
 

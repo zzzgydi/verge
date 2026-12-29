@@ -487,6 +487,12 @@ pub struct McpNodeTelemetrySummary {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpNodePoolEntry {
+    /// Node source bucket: `"manual"`, `"subscription"`, or `"provider"`.
+    #[serde(default)]
+    pub source: String,
+    /// Human-readable source bucket label: `"Manual"`, `"Subscription"`, or `"Provider"`.
+    #[serde(default)]
+    pub source_label: String,
     /// Node source origin: `"manual"`, `"subscription"`, or `"provider"`.
     pub origin: String,
     /// Stable opaque manual node ID (`nd_...`); only present for `"manual"` nodes.
@@ -531,6 +537,9 @@ pub struct McpNodePoolEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<i64>,
 }
+
+/// Shared node pool entry type consumed by MCP and GUI IPC (`ListNodes`).
+pub type McpNodeSummary = McpNodePoolEntry;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpNodesListOutput {
@@ -633,6 +642,24 @@ pub struct McpNodeProbeIpOutput {
     pub timeout_secs: u64,
     pub provider: String,
     pub results: Vec<McpNodeProbeResultItem>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpComposeProfileOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub name: String,
+    pub dry_run: bool,
+    pub saved: bool,
+    pub yaml: String,
+    pub fixed_count: usize,
+    pub dynamic_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub revision: u64,
     pub summary: String,
 }
 
@@ -1739,6 +1766,14 @@ pub trait McpBackend: Send + Sync + 'static {
         auth: AuthContext,
         input: McpNodeProbeIpInput,
     ) -> BoxFutureResult<McpNodeProbeIpOutput>;
+    fn compose_profile(
+        &self,
+        auth: AuthContext,
+        profile_id: Option<String>,
+        name: String,
+        recipe: crate::domain::ComposedRecipe,
+        dry_run: bool,
+    ) -> BoxFutureResult<McpComposeProfileOutput>;
     fn get_profile_detail(
         &self,
         profile_id: Option<String>,
