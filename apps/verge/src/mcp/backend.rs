@@ -567,10 +567,16 @@ pub struct McpNodeUpsertInput {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpNodeUpsertOutput {
     pub node_id: String,
+    #[serde(default)]
+    pub node_ids: Vec<String>,
     pub revision: u64,
     pub created: bool,
     pub reloaded_core: bool,
+    #[serde(default)]
+    pub count: usize,
     pub node: serde_json::Value,
+    #[serde(default)]
+    pub nodes: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_snapshot_id: Option<String>,
     pub summary: String,

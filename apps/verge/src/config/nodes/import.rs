@@ -99,8 +99,8 @@ pub fn parse_proxy_uri(uri: &str) -> Result<ImportedProxy, AppError> {
 /// Validates required fields (`type`, `server`, `port` in `1..=65535`) and strips
 /// reserved controller keys.
 pub fn parse_proxy_yaml(raw: &str) -> Result<Vec<ImportedProxy>, AppError> {
-    let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).trim();
-    if cleaned.is_empty() {
+    let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if cleaned.trim().is_empty() {
         return Err(validation_error("proxy YAML must not be empty"));
     }
 

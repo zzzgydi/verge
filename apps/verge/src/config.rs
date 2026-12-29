@@ -1412,6 +1412,15 @@ impl FileProfileStore {
         self.nodes.upsert(input, expected_revision, now)
     }
 
+    pub fn upsert_manual_nodes_batch(
+        &mut self,
+        inputs: Vec<UpsertManualNodeInput>,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<Vec<ManualNodeRecord>, AppError> {
+        self.nodes.upsert_batch(inputs, expected_revision, now)
+    }
+
     pub fn set_manual_node_hidden(
         &mut self,
         node_id: &str,

@@ -9089,3 +9089,380 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn manual_node_yaml_batch_import_ui_and_mcp_atomic_revision_undo_and_guards() {
+    let (mut backend, dir) = super::tests::test_backend("yaml-batch-import");
+    let socket = unique_sock("yaml-batch-import");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // 1. UI entry: bare YAML list (including duplicate content + indented lines) imports atomically
+    //    with a single revision bump and preserves independent node IDs and redacts secrets.
+    let bare_yaml = "\
+  - name: Batch-Dup
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    username: alice
+    password: secret-ui-batch-password
+  - name: Batch-Dup
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    username: alice
+    password: secret-ui-batch-password
+  - type: vless
+    server: jp.example.com
+    port: 443
+    uuid: 550e8400-e29b-41d4-a716-446655440010
+";
+    let ui_batch = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: None,
+            tags: Some(vec!["residential".into(), "batch".into()]),
+            uri: None,
+            yaml: Some(bare_yaml.into()),
+            proxy: None,
+            expected_revision: Some(0),
+        })
+        .unwrap();
+    assert_eq!(ui_batch.summary, "Imported 3 manual nodes");
+    let AppCommandOutput::ManualNodeUpserted(ui_out) = ui_batch.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    assert!(ui_out.created);
+    assert_eq!(ui_out.revision, 1);
+    assert_eq!(ui_out.count, 3);
+    assert_eq!(ui_out.node_ids.len(), 3);
+    assert_eq!(ui_out.nodes.len(), 3);
+    assert_eq!(ui_out.node_id, ui_out.node_ids[0]);
+    assert_ne!(ui_out.node_ids[0], ui_out.node_ids[1]);
+    assert_ne!(ui_out.node_ids[0], ui_out.node_ids[2]);
+    assert_eq!(ui_out.nodes[0]["effective_name"], "Batch-Dup");
+    assert_eq!(ui_out.nodes[1]["effective_name"], "Batch-Dup");
+    assert_eq!(
+        ui_out.nodes[0]["content_fp"],
+        ui_out.nodes[1]["content_fp"]
+    );
+    assert_eq!(
+        ui_out.nodes[2]["effective_name"],
+        "VLESS · jp.example.com:443"
+    );
+    assert_eq!(
+        ui_out.nodes[0]["tags"],
+        serde_json::json!(["residential", "batch"])
+    );
+    assert_eq!(
+        ui_out.nodes[2]["tags"],
+        serde_json::json!(["residential", "batch"])
+    );
+    let ui_out_json = serde_json::to_string(&ui_out).unwrap();
+    assert!(!ui_out_json.contains("secret-ui-batch-password"));
+    assert_eq!(backend.profiles.nodes().list().len(), 3);
+
+    // 2. Guards on UI entry:
+    //    (a) Existing node_id cannot be batch-overwritten.
+    let existing_id = ui_out.node_ids[0].clone();
+    let overwrite_err = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: Some(existing_id.clone()),
+            display_name: None,
+            tags: None,
+            uri: None,
+            yaml: Some(bare_yaml.into()),
+            proxy: None,
+            expected_revision: Some(1),
+        })
+        .unwrap_err();
+    assert_eq!(overwrite_err.code, ErrorCode::InvalidInput);
+    assert_eq!(backend.profiles.nodes().revision(), 1);
+    assert_eq!(backend.profiles.nodes().list().len(), 3);
+
+    //    (b) Non-empty display_name must not be silently applied to a multi-entry YAML batch.
+    let shared_name_err = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Same-Name".into()),
+            tags: None,
+            uri: None,
+            yaml: Some(bare_yaml.into()),
+            proxy: None,
+            expected_revision: Some(1),
+        })
+        .unwrap_err();
+    assert_eq!(shared_name_err.code, ErrorCode::InvalidInput);
+    assert_eq!(backend.profiles.nodes().revision(), 1);
+    assert_eq!(backend.profiles.nodes().list().len(), 3);
+
+    //    (c) Partial invalid YAML batch (entry #1 invalid port) writes nothing and keeps revision.
+    let partial_bad_yaml = "\
+proxies:
+  - name: Good-One
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+  - name: Bad-Port
+    type: socks5
+    server: 198.51.100.21
+    port: 0
+";
+    let partial_err = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: None,
+            tags: None,
+            uri: None,
+            yaml: Some(partial_bad_yaml.into()),
+            proxy: None,
+            expected_revision: Some(1),
+        })
+        .unwrap_err();
+    assert_eq!(partial_err.code, ErrorCode::ValidationFailed);
+    assert_eq!(backend.profiles.nodes().revision(), 1);
+    assert_eq!(backend.profiles.nodes().list().len(), 3);
+
+    //    (d) Single-node update with existing node_id + single-entry YAML still works in place.
+    let single_update = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: Some(existing_id.clone()),
+            display_name: Some("Batch-Dup-Updated".into()),
+            tags: None,
+            uri: None,
+            yaml: Some(
+                "proxies:\n  - type: socks5\n    server: 198.51.100.10\n    port: 1080\n    username: alice\n    password: rotated-single-pass\n"
+                    .into(),
+            ),
+            proxy: None,
+            expected_revision: Some(1),
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(updated_out) = single_update.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    assert!(!updated_out.created);
+    assert_eq!(updated_out.count, 1);
+    assert_eq!(updated_out.node_id, existing_id);
+    assert_eq!(updated_out.node_ids, vec![existing_id.clone()]);
+    assert_eq!(updated_out.revision, 2);
+    assert_eq!(updated_out.node["effective_name"], "Batch-Dup-Updated");
+    assert_eq!(backend.profiles.nodes().list().len(), 3);
+
+    // 3. MCP entry: `proxies:` list imports atomically with 1 revision bump and 1 Undo snapshot
+    //    that reverts the entire batch in a single verge_revert_last_change call.
+    let mcp_proxies_yaml = "\
+proxies:
+  - name: MCP-Node-A
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret-mcp-ss-password
+  - name: MCP-Node-B
+    type: socks5
+    server: 203.0.113.11
+    port: 1080
+    username: bob
+    password: secret-mcp-socks-password
+";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: None,
+                tags: Some(vec!["mcp".into()]),
+                uri: None,
+                yaml: Some(mcp_proxies_yaml.into()),
+                proxy: None,
+                expected_revision: Some(2),
+            },
+            reply: tx,
+        },
+    );
+    let mcp_batch = rx.blocking_recv().unwrap().unwrap();
+    assert!(mcp_batch.created);
+    assert_eq!(mcp_batch.count, 2);
+    assert_eq!(mcp_batch.node_ids.len(), 2);
+    assert_eq!(mcp_batch.nodes.len(), 2);
+    assert_eq!(mcp_batch.revision, 3);
+    assert!(mcp_batch.undo_snapshot_id.is_some());
+    let mcp_batch_json = serde_json::to_string(&mcp_batch).unwrap();
+    assert!(!mcp_batch_json.contains("secret-mcp-ss-password"));
+    assert!(!mcp_batch_json.contains("secret-mcp-socks-password"));
+    assert_eq!(backend.profiles.nodes().list().len(), 5);
+
+    // 4. MCP entry guards:
+    //    (a) Agent dangerous key on entry #1 rejects whole batch with PermissionDenied.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: None,
+                tags: None,
+                uri: None,
+                yaml: Some(
+                    "- name: Safe\n  type: socks5\n  server: 203.0.113.30\n  port: 1080\n- name: Evil\n  type: socks5\n  server: 203.0.113.31\n  port: 1080\n  mixed-port: 7890\n"
+                        .into(),
+                ),
+                proxy: None,
+                expected_revision: Some(3),
+            },
+            reply: tx,
+        },
+    );
+    let perm_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(perm_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(backend.profiles.nodes().revision(), 3);
+    assert_eq!(backend.profiles.nodes().list().len(), 5);
+
+    //    (b) Unresolved [REDACTED] in entry #1 rejects whole batch with ValidationFailed.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: None,
+                tags: None,
+                uri: None,
+                yaml: Some(
+                    "- name: Real\n  type: socks5\n  server: 203.0.113.40\n  port: 1080\n  password: ok\n- name: Redacted\n  type: socks5\n  server: 203.0.113.41\n  port: 1080\n  password: \"[REDACTED]\"\n"
+                        .into(),
+                ),
+                proxy: None,
+                expected_revision: Some(3),
+            },
+            reply: tx,
+        },
+    );
+    let redact_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(redact_err.code, ErrorCode::ValidationFailed);
+    assert_eq!(backend.profiles.nodes().revision(), 3);
+    assert_eq!(backend.profiles.nodes().list().len(), 5);
+
+    //    (c) MCP batch with node_id or non-empty display_name rejected with InvalidInput.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: Some(existing_id),
+                display_name: None,
+                tags: None,
+                uri: None,
+                yaml: Some(mcp_proxies_yaml.into()),
+                proxy: None,
+                expected_revision: Some(3),
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: Some("No-Broadcast-Name".into()),
+                tags: None,
+                uri: None,
+                yaml: Some(mcp_proxies_yaml.into()),
+                proxy: None,
+                expected_revision: Some(3),
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(backend.profiles.nodes().revision(), 3);
+    assert_eq!(backend.profiles.nodes().list().len(), 5);
+
+    // 5. Single Undo reverts BOTH MCP batch-imported nodes back to the 3 pre-batch nodes.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: mcp_batch.undo_snapshot_id.clone(),
+            reply: tx,
+        },
+    );
+    let reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted.reverted);
+    assert_eq!(reverted.change_kind, "node_pool");
+    assert_eq!(backend.profiles.nodes().list().len(), 3);
+    assert!(
+        backend
+            .profiles
+            .nodes()
+            .get(&mcp_batch.node_ids[0])
+            .is_none()
+    );
+    assert!(
+        backend
+            .profiles
+            .nodes()
+            .get(&mcp_batch.node_ids[1])
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

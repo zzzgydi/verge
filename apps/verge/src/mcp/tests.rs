@@ -862,12 +862,16 @@ impl McpBackend for MockBackend {
         Box::pin(async move {
             let created = input.node_id.is_none();
             let node_id = input.node_id.unwrap_or_else(|| "nd_mock0001".into());
+            let node = serde_json::json!({ "node_id": node_id });
             Ok(McpNodeUpsertOutput {
                 node_id: node_id.clone(),
+                node_ids: vec![node_id],
                 revision: 2,
                 created,
                 reloaded_core: false,
-                node: serde_json::json!({ "node_id": node_id }),
+                count: 1,
+                node: node.clone(),
+                nodes: vec![node],
                 undo_snapshot_id: Some("undo_mock_node_1".into()),
                 summary: "Manual node upserted".into(),
             })
@@ -4854,6 +4858,91 @@ fn tap_status_distinguishes_unknown_supported_and_legacy_for_same_0_1_0_version(
     assert!(legacy_text.contains(hint));
     assert!(legacy_text.contains("pagination"));
     assert!(legacy_text.contains("waiting"));
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn verge_node_upsert_tool_schema_documents_yaml_batch_and_exposes_batch_output_fields() {
+    let dir = temp_data_dir("node-upsert-schema");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("not used".into())),
+        backend,
+        None,
+        None,
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let token = handle
+        .shared_state()
+        .ensure_static_token()
+        .unwrap()
+        .expect("static token");
+    let client = http_client();
+
+    let tools_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    assert_eq!(tools_resp.status(), 200);
+    let tools_json = resp_json(tools_resp);
+    let tools = tools_json["result"]["tools"].as_array().unwrap();
+    let upsert_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "verge_node_upsert")
+        .expect("verge_node_upsert tool must be registered");
+    let description = upsert_tool["description"].as_str().unwrap_or_default();
+    assert!(description.contains("proxies:"));
+    assert!(description.contains("display_name"));
+    let out_props = &upsert_tool["outputSchema"]["properties"];
+    assert!(out_props["node_id"].is_object());
+    assert!(out_props["node_ids"].is_object());
+    assert!(out_props["count"].is_object());
+    assert!(out_props["node"].is_object());
+    assert!(out_props["nodes"].is_object());
+
+    let call_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verge_node_upsert",
+                "arguments": {
+                    "yaml": "  - name: A\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\n"
+                }
+            }
+        }),
+    );
+    assert_eq!(call_resp.status(), 200);
+    let call_json = resp_json(call_resp);
+    let sc = &call_json["result"]["structuredContent"];
+    assert_eq!(sc["count"], 1);
+    assert_eq!(sc["node_ids"], json!(["nd_mock0001"]));
+    assert_eq!(sc["nodes"].as_array().unwrap().len(), 1);
 
     handle.shutdown();
     let _ = fs::remove_dir_all(dir);

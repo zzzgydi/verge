@@ -1026,6 +1026,7 @@ impl Backend {
         args: NodePoolUpsertArgs,
         now: i64,
         validate_agent: bool,
+        caller: &str,
     ) -> Result<crate::mcp::backend::McpNodeUpsertOutput, AppError> {
         let NodePoolUpsertArgs {
             node_id,
@@ -1041,9 +1042,80 @@ impl Backend {
         if provided_sources > 1 {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
-                "node upsert accepts at most one of 'uri', 'yaml', or 'proxy'",
+                format!("{caller} accepts at most one of 'uri', 'yaml', or 'proxy'"),
             ));
         }
+
+        let single_yaml_imported = if let Some(raw_yaml) = yaml.as_deref() {
+            let mut parsed = crate::config::parse_proxy_yaml(raw_yaml)?;
+            if parsed.len() > 1 {
+                if node_id.is_some() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "{caller} cannot batch-import {} YAML proxy entries when 'node_id' is set; omit 'node_id' to import multiple nodes or provide a single proxy entry to update an existing node",
+                            parsed.len()
+                        ),
+                    ));
+                }
+                if display_name
+                    .as_deref()
+                    .is_some_and(|name| !name.trim().is_empty())
+                {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "{caller} cannot apply a single 'display_name' across {} imported YAML proxy entries; set per-node 'name' in YAML or omit 'display_name'",
+                            parsed.len()
+                        ),
+                    ));
+                }
+
+                let mut upsert_inputs = Vec::with_capacity(parsed.len());
+                for (index, imported) in parsed.into_iter().enumerate() {
+                    let mut proxy_val = serde_yaml::Value::Mapping(imported.proxy);
+                    self.profiles
+                        .nodes()
+                        .restore_proxy_placeholders(None, &mut proxy_val)
+                        .map_err(|err| {
+                            AppError::new(
+                                err.code,
+                                format!("proxy YAML entry #{index}: {}", err.message),
+                            )
+                        })?;
+                    if validate_agent {
+                        crate::config::validate_agent_proxy_mapping(&proxy_val).map_err(|err| {
+                            AppError::new(
+                                err.code,
+                                format!("proxy YAML entry #{index}: {}", err.message),
+                            )
+                        })?;
+                    }
+                    upsert_inputs.push(crate::config::UpsertManualNodeInput {
+                        node_id: None,
+                        display_name: imported.suggested_name,
+                        hidden: None,
+                        tags: tags.clone(),
+                        proxy: proxy_val,
+                    });
+                }
+
+                let (saved_nodes, reloaded_core) =
+                    self.upsert_manual_nodes_and_reload(upsert_inputs, expected_revision, now)?;
+                let revision = self.profiles.nodes().revision();
+                return Ok(build_node_upsert_output(
+                    &saved_nodes,
+                    revision,
+                    true,
+                    reloaded_core,
+                    None,
+                ));
+            }
+            Some(parsed.remove(0))
+        } else {
+            None
+        };
+
         let existing_record = match node_id.as_deref() {
             Some(id) => Some(
                 self.profiles
@@ -1059,7 +1131,9 @@ impl Backend {
         if provided_sources == 0 && existing_record.is_none() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
-                "node upsert requires one of 'uri', 'yaml', or 'proxy' when creating a new manual node",
+                format!(
+                    "{caller} requires one of 'uri', 'yaml', or 'proxy' when creating a new manual node"
+                ),
             ));
         }
         let (mut proxy_val, suggested_name) = if let Some(raw_uri) = uri.as_deref() {
@@ -1074,18 +1148,7 @@ impl Backend {
                 serde_yaml::Value::Mapping(imported.proxy),
                 imported.suggested_name,
             )
-        } else if let Some(raw_yaml) = yaml.as_deref() {
-            let mut parsed = crate::config::parse_proxy_yaml(raw_yaml)?;
-            if parsed.len() != 1 {
-                return Err(AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!(
-                        "node upsert 'yaml' must define exactly one proxy entry (got {})",
-                        parsed.len()
-                    ),
-                ));
-            }
-            let imported = parsed.remove(0);
+        } else if let Some(imported) = single_yaml_imported {
             (
                 serde_yaml::Value::Mapping(imported.proxy),
                 imported.suggested_name,
@@ -1134,30 +1197,13 @@ impl Backend {
         let (saved, reloaded_core) =
             self.upsert_manual_node_and_reload(upsert_input, expected_revision, now)?;
         let revision = self.profiles.nodes().revision();
-        let node_json = crate::config::redact_manual_node_for_mcp(&saved);
-        let action_label = if created { "Created" } else { "Updated" };
-        let summary = if reloaded_core {
-            format!(
-                "{action_label} manual node '{}' ({}) and reloaded Mihomo",
-                saved.effective_name(),
-                saved.node_id
-            )
-        } else {
-            format!(
-                "{action_label} manual node '{}' ({})",
-                saved.effective_name(),
-                saved.node_id
-            )
-        };
-        Ok(crate::mcp::backend::McpNodeUpsertOutput {
-            node_id: saved.node_id,
+        Ok(build_node_upsert_output(
+            std::slice::from_ref(&saved),
             revision,
             created,
             reloaded_core,
-            node: node_json,
-            undo_snapshot_id: None,
-            summary,
-        })
+            None,
+        ))
     }
 
     fn execute_node_set_hidden(
@@ -1835,10 +1881,16 @@ impl Backend {
                     },
                     now,
                     command_context.actor == crate::domain::CommandActor::Agent,
+                    "node upsert",
                 )?;
+                let summary = if output.count > 1 {
+                    format!("Imported {} manual nodes", output.count)
+                } else {
+                    "Manual node saved".into()
+                };
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::ManualNodeUpserted(Box::new(output)),
-                    summary: "Manual node saved".into(),
+                    summary,
                 });
             }
             AppCommand::SetNodeHidden {
@@ -4086,6 +4138,34 @@ impl Backend {
         }
         self.refresh_sensitive_values();
         Ok((record, reloaded))
+    }
+
+    /// Upsert one or more manual nodes atomically in `NodeStore` (single disk
+    /// write and single revision bump). Single-entry inputs delegate to
+    /// [`Self::upsert_manual_node_and_reload`] so existing-node updates still
+    /// validate and reload referenced pipelines.
+    pub(crate) fn upsert_manual_nodes_and_reload(
+        &mut self,
+        inputs: Vec<crate::config::UpsertManualNodeInput>,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<(Vec<crate::config::ManualNodeRecord>, bool), AppError> {
+        if inputs.len() == 1 {
+            let single = inputs.into_iter().next().expect("checked len == 1");
+            let (record, reloaded) =
+                self.upsert_manual_node_and_reload(single, expected_revision, now)?;
+            return Ok((vec![record], reloaded));
+        }
+
+        let previous_digest = self.profiles.preview_digest().ok();
+        let records = self
+            .profiles
+            .upsert_manual_nodes_batch(inputs, expected_revision, now)?;
+        if self.profiles.preview_digest().ok() != previous_digest {
+            self.optimization.invalidate();
+        }
+        self.refresh_sensitive_values();
+        Ok((records, false))
     }
 
     /// Restore manual node pool contents (for MCP UndoRing v2) and reload Mihomo
@@ -6693,6 +6773,57 @@ struct NodePoolUpsertArgs {
     yaml: Option<String>,
     proxy: Option<serde_json::Value>,
     expected_revision: Option<u64>,
+}
+
+fn build_node_upsert_output(
+    saved_nodes: &[crate::config::ManualNodeRecord],
+    revision: u64,
+    created: bool,
+    reloaded_core: bool,
+    undo_snapshot_id: Option<String>,
+) -> crate::mcp::backend::McpNodeUpsertOutput {
+    debug_assert!(!saved_nodes.is_empty());
+    let first = &saved_nodes[0];
+    let node_ids: Vec<String> = saved_nodes
+        .iter()
+        .map(|record| record.node_id.clone())
+        .collect();
+    let nodes: Vec<serde_json::Value> = saved_nodes
+        .iter()
+        .map(crate::config::redact_manual_node_for_mcp)
+        .collect();
+    let node = nodes[0].clone();
+    let count = saved_nodes.len();
+    let summary = if count > 1 {
+        format!("Created {count} manual nodes")
+    } else {
+        let action_label = if created { "Created" } else { "Updated" };
+        if reloaded_core {
+            format!(
+                "{action_label} manual node '{}' ({}) and reloaded Mihomo",
+                first.effective_name(),
+                first.node_id
+            )
+        } else {
+            format!(
+                "{action_label} manual node '{}' ({})",
+                first.effective_name(),
+                first.node_id
+            )
+        }
+    };
+    crate::mcp::backend::McpNodeUpsertOutput {
+        node_id: first.node_id.clone(),
+        node_ids,
+        revision,
+        created,
+        reloaded_core,
+        count,
+        node,
+        nodes,
+        undo_snapshot_id,
+        summary,
+    }
 }
 
 enum DaemonEvent {

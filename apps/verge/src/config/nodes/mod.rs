@@ -119,6 +119,15 @@ pub struct UpsertManualNodeInput {
     pub proxy: serde_yaml::Value,
 }
 
+struct PreparedManualNodeUpsert {
+    node_id: Option<String>,
+    display_name: Option<String>,
+    hidden: Option<bool>,
+    tags: Option<Vec<String>>,
+    proxy: serde_yaml::Value,
+    content_fp: String,
+}
+
 impl From<ImportedProxy> for UpsertManualNodeInput {
     fn from(imported: ImportedProxy) -> Self {
         Self {
@@ -284,74 +293,141 @@ impl NodeStore {
         expected_revision: Option<u64>,
         now: i64,
     ) -> Result<ManualNodeRecord, AppError> {
+        let mut saved = self.upsert_batch(vec![input], expected_revision, now)?;
+        Ok(saved.remove(0))
+    }
+
+    /// Insert one or more new manual nodes (`node_id: None`) atomically in a
+    /// single disk write and single revision bump, or update a single existing
+    /// manual node (`inputs.len() == 1` with `node_id: Some(id)`).
+    ///
+    /// All entries are validated before mutating or persisting `nodes.json` so
+    /// the entire batch succeeds or fails atomically. Duplicate proxy contents
+    /// are permitted and each entry receives its own distinct `nd_...` ID.
+    pub fn upsert_batch(
+        &mut self,
+        inputs: Vec<UpsertManualNodeInput>,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<Vec<ManualNodeRecord>, AppError> {
         self.check_revision(expected_revision)?;
 
-        let display_name = import::validate_optional_display_name(input.display_name.as_deref())?;
-        let normalized_tags = match input.tags {
-            Some(tags) => Some(normalize_tags(tags)?),
-            None => None,
-        };
-
-        let serde_yaml::Value::Mapping(raw_map) = input.proxy else {
+        if inputs.is_empty() {
             return Err(AppError::new(
                 ErrorCode::ValidationFailed,
-                "manual node 'proxy' must be a YAML/JSON object mapping",
+                "manual node upsert batch must not be empty",
             ));
-        };
-        let normalized_map = import::validate_and_normalize_proxy_mapping(raw_map)?;
-        let content_fp = compute_proxy_content_fingerprint(&normalized_map);
-        let proxy_value = serde_yaml::Value::Mapping(normalized_map);
+        }
 
-        let mut next = self.file.clone();
-        let saved_record = if let Some(target_id) = input.node_id {
-            let record = next
-                .nodes
-                .iter_mut()
-                .find(|node| node.node_id == target_id)
-                .ok_or_else(|| {
+        let is_batch = inputs.len() > 1;
+        if is_batch && inputs.iter().any(|input| input.node_id.is_some()) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "batch manual node import cannot specify 'node_id'",
+            ));
+        }
+
+        let mut prepared = Vec::with_capacity(inputs.len());
+        let mut new_count = 0usize;
+        for (index, input) in inputs.into_iter().enumerate() {
+            let wrap_err = |err: AppError| {
+                if is_batch {
                     AppError::new(
-                        ErrorCode::NotFound,
-                        format!("manual node '{target_id}' not found"),
+                        err.code,
+                        format!("manual node entry #{index}: {}", err.message),
                     )
-                })?;
+                } else {
+                    err
+                }
+            };
 
-            record.display_name = display_name;
-            if let Some(hidden) = input.hidden {
-                record.hidden = hidden;
-            }
-            if let Some(tags) = normalized_tags {
-                record.tags = tags;
-            }
-            record.proxy = proxy_value;
-            record.content_fp = content_fp;
-            record.updated_at = now;
-            record.clone()
-        } else {
-            if next.nodes.len() >= MAX_MANUAL_NODES {
-                return Err(AppError::new(
+            let display_name =
+                import::validate_optional_display_name(input.display_name.as_deref())
+                    .map_err(&wrap_err)?;
+            let normalized_tags = match input.tags {
+                Some(tags) => Some(normalize_tags(tags).map_err(&wrap_err)?),
+                None => None,
+            };
+
+            let serde_yaml::Value::Mapping(raw_map) = input.proxy else {
+                return Err(wrap_err(AppError::new(
                     ErrorCode::ValidationFailed,
-                    format!("manual node pool limit reached ({MAX_MANUAL_NODES} nodes)"),
-                ));
+                    "manual node 'proxy' must be a YAML/JSON object mapping",
+                )));
+            };
+            let normalized_map =
+                import::validate_and_normalize_proxy_mapping(raw_map).map_err(&wrap_err)?;
+            let content_fp = compute_proxy_content_fingerprint(&normalized_map);
+            let proxy_value = serde_yaml::Value::Mapping(normalized_map);
+
+            if input.node_id.is_none() {
+                new_count += 1;
             }
-            let node_id = allocate_unique_node_id(&next.nodes)?;
-            let record = ManualNodeRecord {
-                node_id,
+            prepared.push(PreparedManualNodeUpsert {
+                node_id: input.node_id,
                 display_name,
-                hidden: input.hidden.unwrap_or(false),
-                tags: normalized_tags.unwrap_or_default(),
+                hidden: input.hidden,
+                tags: normalized_tags,
                 proxy: proxy_value,
                 content_fp,
-                created_at: now,
-                updated_at: now,
+            });
+        }
+
+        if self.file.nodes.len().saturating_add(new_count) > MAX_MANUAL_NODES {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("manual node pool limit reached ({MAX_MANUAL_NODES} nodes)"),
+            ));
+        }
+
+        let mut next = self.file.clone();
+        let mut saved_records = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let saved_record = if let Some(target_id) = item.node_id {
+                let record = next
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.node_id == target_id)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::NotFound,
+                            format!("manual node '{target_id}' not found"),
+                        )
+                    })?;
+
+                record.display_name = item.display_name;
+                if let Some(hidden) = item.hidden {
+                    record.hidden = hidden;
+                }
+                if let Some(tags) = item.tags {
+                    record.tags = tags;
+                }
+                record.proxy = item.proxy;
+                record.content_fp = item.content_fp;
+                record.updated_at = now;
+                record.clone()
+            } else {
+                let node_id = allocate_unique_node_id(&next.nodes)?;
+                let record = ManualNodeRecord {
+                    node_id,
+                    display_name: item.display_name,
+                    hidden: item.hidden.unwrap_or(false),
+                    tags: item.tags.unwrap_or_default(),
+                    proxy: item.proxy,
+                    content_fp: item.content_fp,
+                    created_at: now,
+                    updated_at: now,
+                };
+                next.nodes.push(record.clone());
+                record
             };
-            next.nodes.push(record.clone());
-            record
-        };
+            saved_records.push(saved_record);
+        }
 
         next.revision = next_revision(next.revision)?;
         self.persist_file(&next)?;
         self.file = next;
-        Ok(saved_record)
+        Ok(saved_records)
     }
 
     /// Toggle the `hidden` flag on a manual node identified by `node_id`.

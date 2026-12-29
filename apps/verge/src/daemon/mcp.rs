@@ -9259,125 +9259,46 @@ fn handle_node_upsert(
 ) -> Result<McpNodeUpsertOutput, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
 
-    let provided_sources = usize::from(input.uri.is_some())
-        + usize::from(input.yaml.is_some())
-        + usize::from(input.proxy.is_some());
-    if provided_sources > 1 {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "verge_node_upsert accepts at most one of 'uri', 'yaml', or 'proxy'",
-        ));
-    }
-
-    let existing_record = match input.node_id.as_deref() {
-        Some(id) => Some(
-            backend
-                .profiles
-                .nodes()
-                .get(id)
-                .ok_or_else(|| {
-                    AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
-                })?
-                .clone(),
-        ),
-        None => None,
-    };
-
-    if provided_sources == 0 && existing_record.is_none() {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "verge_node_upsert requires one of 'uri', 'yaml', or 'proxy' when creating a new manual node",
-        ));
-    }
-
-    let (mut proxy_val, suggested_name) = if let Some(raw_uri) = input.uri.as_deref() {
-        if raw_uri.contains("[REDACTED") {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                "proxy URI contains unresolved redaction placeholder; supply real URI credentials or update via structured 'proxy' mapping",
-            ));
-        }
-        let imported = crate::config::parse_proxy_uri(raw_uri)?;
-        (
-            serde_yaml::Value::Mapping(imported.proxy),
-            imported.suggested_name,
-        )
-    } else if let Some(raw_yaml) = input.yaml.as_deref() {
-        let mut parsed = crate::config::parse_proxy_yaml(raw_yaml)?;
-        if parsed.len() != 1 {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                format!(
-                    "verge_node_upsert 'yaml' must define exactly one proxy entry (got {})",
-                    parsed.len()
-                ),
-            ));
-        }
-        let imported = parsed.remove(0);
-        (
-            serde_yaml::Value::Mapping(imported.proxy),
-            imported.suggested_name,
-        )
-    } else if let Some(proxy_json) = input.proxy {
-        let mut yaml_val: serde_yaml::Value =
-            serde_yaml::to_value(&proxy_json).map_err(|error| {
-                AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!("invalid proxy object: {error}"),
-                )
-            })?;
-        let extracted_name = yaml_val
-            .as_mapping_mut()
-            .and_then(|map| map.remove(serde_yaml::Value::String("name".to_owned())))
-            .and_then(|v| v.as_str().map(str::to_owned));
-        (yaml_val, extracted_name)
-    } else {
-        let existing = existing_record
-            .as_ref()
-            .expect("checked existing_record is_some when provided_sources == 0");
-        (existing.proxy.clone(), None)
-    };
-
-    backend
-        .profiles
-        .nodes()
-        .restore_proxy_placeholders(input.node_id.as_deref(), &mut proxy_val)?;
-    crate::config::validate_agent_proxy_mapping(&proxy_val)?;
-
-    let effective_display_name = match input.display_name {
-        Some(explicit) => Some(explicit),
-        None => match (&suggested_name, &existing_record) {
-            (Some(name), _) => Some(name.clone()),
-            (None, Some(existing)) => existing.display_name.clone(),
-            (None, None) => None,
-        },
-    };
-
-    let created = existing_record.is_none();
     let previous_snapshot = backend.profiles.nodes().snapshot_file();
     let now = super::unix_timestamp()?;
 
-    let upsert_input = crate::config::UpsertManualNodeInput {
-        node_id: input.node_id,
-        display_name: effective_display_name,
-        hidden: None,
-        tags: input.tags,
-        proxy: proxy_val,
-    };
-
-    let (saved, reloaded_core) =
-        backend.upsert_manual_node_and_reload(upsert_input, input.expected_revision, now)?;
+    let mut output = backend.execute_node_pool_upsert(
+        super::NodePoolUpsertArgs {
+            node_id: input.node_id,
+            display_name: input.display_name,
+            tags: input.tags,
+            uri: input.uri,
+            yaml: input.yaml,
+            proxy: input.proxy,
+            expected_revision: input.expected_revision,
+        },
+        now,
+        true,
+        "verge_node_upsert",
+    )?;
 
     let after_fingerprint = compute_node_pool_fingerprint(backend);
-    let action_label = if created { "Created" } else { "Updated" };
-    let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
-        "node_pool",
-        saved.node_id.clone(),
+    let undo_target = if output.count > 1 {
+        format!("batch:{}", output.count)
+    } else {
+        output.node_id.clone()
+    };
+    let undo_summary = if output.count > 1 {
+        format!("Created {} manual nodes", output.count)
+    } else {
+        let action_label = if output.created { "Created" } else { "Updated" };
+        let effective_name = output.node["effective_name"]
+            .as_str()
+            .unwrap_or(output.node_id.as_str());
         format!(
-            "{action_label} manual node '{}' ({})",
-            saved.effective_name(),
-            saved.node_id
-        ),
+            "{action_label} manual node '{effective_name}' ({})",
+            output.node_id
+        )
+    };
+    output.undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "node_pool",
+        undo_target,
+        undo_summary,
         after_fingerprint,
         McpUndoPayload::NodePool {
             previous_nodes: previous_snapshot.nodes,
@@ -9385,31 +9306,7 @@ fn handle_node_upsert(
         },
     );
 
-    let revision = backend.profiles.nodes().revision();
-    let node_json = crate::config::redact_manual_node_for_mcp(&saved);
-    let summary = if reloaded_core {
-        format!(
-            "{action_label} manual node '{}' ({}) and reloaded Mihomo",
-            saved.effective_name(),
-            saved.node_id
-        )
-    } else {
-        format!(
-            "{action_label} manual node '{}' ({})",
-            saved.effective_name(),
-            saved.node_id
-        )
-    };
-
-    Ok(McpNodeUpsertOutput {
-        node_id: saved.node_id,
-        revision,
-        created,
-        reloaded_core,
-        node: node_json,
-        undo_snapshot_id,
-        summary,
-    })
+    Ok(output)
 }
 
 fn handle_node_set_hidden(

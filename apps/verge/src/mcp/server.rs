@@ -351,17 +351,17 @@ struct NodesListArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeUpsertArgs {
-    /// Omit to create a new manual node (`nd_...`); provide an existing `node_id` to update in place (preserving `node_id` across password/session rotations).
+    /// Omit to create new manual node(s) (`nd_...`); provide an existing `node_id` to update a single node in place (preserving `node_id` across password/session rotations). Rejected when `yaml` defines multiple proxy entries.
     node_id: Option<String>,
-    /// Optional human-readable display name. Pass empty string "" to clear and use runtime `PROTO · server:port`.
+    /// Optional human-readable display name for single-node upsert. Pass empty string "" to clear and use runtime `PROTO · server:port`. Rejected when `yaml` defines multiple proxy entries (set per-node `name` in YAML or omit `display_name`).
     display_name: Option<String>,
-    /// Optional node tags (deduplicated, trimmed). Omit when updating to keep existing tags.
+    /// Optional node tags (deduplicated, trimmed). Applied to every imported node on batch YAML creation; omit when updating a single node to keep existing tags.
     tags: Option<Vec<String>>,
     /// Single proxy share URI (`socks5://`, `vless://`, `ss://`). Mutually exclusive with `yaml` and `proxy`.
     uri: Option<String>,
-    /// Native Mihomo single proxy YAML snippet. Mutually exclusive with `uri` and `proxy`.
+    /// Native Mihomo proxy YAML: accepts a single proxy mapping, a bare YAML sequence (`- type: ...`), or a `{ proxies: [...] }` list. Multi-entry YAML validates upfront and imports atomically (single disk write, single revision bump, single Undo snapshot; duplicate content creates distinct nodes). Mutually exclusive with `uri` and `proxy`.
     yaml: Option<String>,
-    /// Structured Mihomo proxy mapping object (`type`, `server`, `port`, credentials, etc.). Mutually exclusive with `uri` and `yaml`. Keep `[REDACTED]` on unchanged credentials for same destination to auto-preserve secrets.
+    /// Structured Mihomo single proxy mapping object (`type`, `server`, `port`, credentials, etc.). Mutually exclusive with `uri` and `yaml`. Keep `[REDACTED]` on unchanged credentials for same destination to auto-preserve secrets.
     proxy: Option<Value>,
     /// Optional optimistic-concurrency revision returned by `verge_nodes_list`; write is rejected with Conflict on mismatch.
     expected_revision: Option<u64>,
@@ -960,7 +960,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("List Node Pool", false)),
         Tool::new(
             "verge_node_upsert",
-            "Create or update a manual node in `profiles/nodes.json` via `uri` (`socks5://`, `vless://`, `ss://`), native Mihomo `yaml`, or structured `proxy` mapping. Updating an existing `node_id` preserves its stable ID across password/session rotations, supports destination-bound `[REDACTED]` credential restoration, validates and reloads Mihomo if referenced by the active profile, and records an UndoRing v2 snapshot.",
+            "Create manual node(s) or update a single manual node in `profiles/nodes.json` via `uri` (`socks5://`, `vless://`, `ss://`), native Mihomo `yaml` (single mapping, bare list, or `proxies:` list), or structured `proxy` mapping. Multi-entry YAML validates upfront and imports atomically (single disk write, single revision bump, single UndoRing v2 snapshot; duplicate content keeps distinct nodes; `node_id` and non-empty `display_name` are rejected for multi-entry YAML). Updating an existing `node_id` (single node only) preserves its stable ID across password/session rotations, supports destination-bound `[REDACTED]` credential restoration, validates and reloads Mihomo if referenced by the active profile, and records an UndoRing v2 snapshot.",
             schema_for_type::<NodeUpsertArgs>(),
         )
         .with_output_schema::<McpNodeUpsertOutput>()
@@ -2109,10 +2109,7 @@ impl VergeMcpHandler {
                         .uri
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty()),
-                    yaml: parsed
-                        .yaml
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty()),
+                    yaml: parsed.yaml.filter(|s| !s.trim().is_empty()),
                     proxy: parsed.proxy,
                     expected_revision: parsed.expected_revision,
                 };

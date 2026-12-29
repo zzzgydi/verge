@@ -1146,3 +1146,177 @@ fn parse_ss_uri_rejects_unsupported_plugin_query_param() {
     assert!(err.message.contains("plugin"));
     assert!(err.message.contains("YAML"));
 }
+
+#[test]
+fn parse_proxy_yaml_supports_indented_bare_sequence() {
+    let raw = "\n  - name: Indented A\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\n  - name: Indented B\n    type: socks5\n    server: 198.51.100.2\n    port: 1081\n";
+    let parsed = parse_proxy_yaml(raw).expect("indented bare YAML sequence must parse");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].suggested_name.as_deref(), Some("Indented A"));
+    assert_eq!(parsed[1].suggested_name.as_deref(), Some("Indented B"));
+}
+
+#[test]
+fn node_store_upsert_batch_is_atomic_single_revision_and_allows_duplicate_content() {
+    let dir = TempDataDir::new("store-upsert-batch");
+    let paths = dir.paths();
+    let mut store = NodeStore::open(&paths).expect("open empty store");
+
+    let dup_proxy = serde_yaml::Value::Mapping(yaml_map(
+        r#"
+type: socks5
+server: 104.28.41.91
+port: 1080
+username: alice
+password: secret-dup-value
+"#,
+    ));
+    let other_proxy = serde_yaml::Value::Mapping(yaml_map(
+        r#"
+type: vless
+server: jp.example.com
+port: 443
+uuid: 550e8400-e29b-41d4-a716-446655440000
+"#,
+    ));
+
+    // 1. Atomic batch create: 3 nodes (including 2 identical proxies) -> 1 revision bump, 3 distinct IDs.
+    let saved = store
+        .upsert_batch(
+            vec![
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Dup-1".into()),
+                    hidden: None,
+                    tags: Some(vec!["batch".into(), "us".into()]),
+                    proxy: dup_proxy.clone(),
+                },
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Dup-1".into()),
+                    hidden: None,
+                    tags: Some(vec!["batch".into(), "us".into()]),
+                    proxy: dup_proxy.clone(),
+                },
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: None,
+                    hidden: None,
+                    tags: Some(vec!["batch".into()]),
+                    proxy: other_proxy.clone(),
+                },
+            ],
+            Some(0),
+            500,
+        )
+        .expect("batch upsert must succeed");
+
+    assert_eq!(saved.len(), 3);
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.list().len(), 3);
+    assert!(saved[0].node_id.starts_with("nd_"));
+    assert!(saved[1].node_id.starts_with("nd_"));
+    assert!(saved[2].node_id.starts_with("nd_"));
+    assert_ne!(saved[0].node_id, saved[1].node_id);
+    assert_ne!(saved[0].node_id, saved[2].node_id);
+    assert_ne!(saved[1].node_id, saved[2].node_id);
+    assert_eq!(saved[0].content_fp, saved[1].content_fp);
+    assert_eq!(saved[2].display_name, None);
+    assert_eq!(saved[2].effective_name(), "VLESS · jp.example.com:443");
+
+    let reloaded = NodeStore::open(&paths).expect("reload store after batch");
+    assert_eq!(reloaded.revision(), 1);
+    assert_eq!(reloaded.list().len(), 3);
+
+    // 2. Partial invalid batch (valid #0 + invalid #1) must fail atomically with zero writes.
+    let invalid_batch_err = store
+        .upsert_batch(
+            vec![
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Valid-Should-Not-Persist".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: other_proxy.clone(),
+                },
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("DIRECT".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: dup_proxy.clone(),
+                },
+            ],
+            Some(1),
+            600,
+        )
+        .expect_err("invalid entry in batch must fail whole batch");
+    assert_eq!(invalid_batch_err.code, ErrorCode::ValidationFailed);
+    assert!(invalid_batch_err.message.contains("entry #1"));
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.list().len(), 3);
+    let reloaded_after_fail = NodeStore::open(&paths).expect("reload store after failed batch");
+    assert_eq!(reloaded_after_fail.revision(), 1);
+    assert_eq!(reloaded_after_fail.list().len(), 3);
+
+    // 3. Stale expected_revision must fail with Conflict without writing.
+    let cas_err = store
+        .upsert_batch(
+            vec![
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("A".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: dup_proxy.clone(),
+                },
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("B".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: other_proxy.clone(),
+                },
+            ],
+            Some(0),
+            650,
+        )
+        .expect_err("stale revision must be rejected");
+    assert_eq!(cas_err.code, ErrorCode::Conflict);
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.list().len(), 3);
+
+    // 4. Specifying node_id inside a multi-node batch must be rejected.
+    let overwrite_err = store
+        .upsert_batch(
+            vec![
+                UpsertManualNodeInput {
+                    node_id: Some(saved[0].node_id.clone()),
+                    display_name: Some("Attempt-Overwrite".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: dup_proxy.clone(),
+                },
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Second".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: other_proxy,
+                },
+            ],
+            Some(1),
+            700,
+        )
+        .expect_err("batch with node_id must be rejected");
+    assert_eq!(overwrite_err.code, ErrorCode::InvalidInput);
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.list().len(), 3);
+
+    // 5. Empty batch must be rejected.
+    let empty_err = store
+        .upsert_batch(Vec::new(), Some(1), 750)
+        .expect_err("empty batch must fail");
+    assert_eq!(empty_err.code, ErrorCode::ValidationFailed);
+    assert_eq!(store.revision(), 1);
+}
