@@ -3730,8 +3730,10 @@ pub fn run_daemon() {
         }
     };
     server.spawn_accept();
-    initialize_daemon_appkit();
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+    // NSApplication holds its delegate weakly. Keep it alive for the entire event loop.
+    #[cfg(target_os = "macos")]
+    let _app_delegate = initialize_daemon_appkit(tray_tx.clone());
     let tray = match TrayService::new() {
         Ok(tray) => tray,
         Err(error) => {
@@ -3817,17 +3819,46 @@ pub fn run_daemon() {
 /// spawned directly from the executable has not gone through LaunchServices, so
 /// creating the tray before `NSApplication` aborts in `CGSConnectionByID`.
 #[cfg(target_os = "macos")]
-fn initialize_daemon_appkit() {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+fn initialize_daemon_appkit(
+    tray_tx: Sender<TrayCommand>,
+) -> objc2::rc::Retained<impl objc2_app_kit::NSApplicationDelegate> {
+    use objc2::{
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+        runtime::ProtocolObject,
+    };
+    use objc2_app_kit::{NSApplication, NSApplicationDelegate};
+    use objc2_foundation::{NSObject, NSObjectProtocol};
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements. AppKit calls this on the main thread.
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Sender<TrayCommand>]
+        struct VergeDaemonDelegate;
+
+        unsafe impl NSObjectProtocol for VergeDaemonDelegate {}
+
+        unsafe impl NSApplicationDelegate for VergeDaemonDelegate {
+            // When the last GPUI window closes, Launch Services can deliver the
+            // next Finder/Dock reopen to the daemon in the same app bundle.
+            #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+            fn reopen(&self, app: &NSApplication, _has_visible_windows: bool) -> bool {
+                TrayService::ensure_accessory_policy(app);
+                let _ = self.ivars().send(TrayCommand::ShowMainWindow);
+                false
+            }
+        }
+    );
 
     let marker = MainThreadMarker::new().expect("daemon main must run on the main thread");
     let app = NSApplication::sharedApplication(marker);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    TrayService::ensure_accessory_policy(&app);
+    let delegate = VergeDaemonDelegate::alloc(marker).set_ivars(tray_tx);
+    // SAFETY: NSObject's init initializes the allocated delegate with its Rust ivars.
+    let delegate: Retained<VergeDaemonDelegate> = unsafe { msg_send![super(delegate), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    delegate
 }
-
-#[cfg(not(target_os = "macos"))]
-fn initialize_daemon_appkit() {}
 
 /// backend 事件循环：所有事件源投递到统一队列，单线程阻塞消费。
 #[cfg_attr(target_os = "windows", allow(clippy::too_many_arguments))]
@@ -5574,12 +5605,10 @@ fn run_daemon_appkit(
     use crate::platform::{GlobalHotKeyBackend, HotkeyRegistration, MacNotifier};
     use dispatch2::MainThreadBound;
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_app_kit::NSApplication;
 
     let marker = MainThreadMarker::new().expect("daemon main must run on the main thread");
     let app = NSApplication::sharedApplication(marker);
-    // spawn 出来的守护进程不走 LaunchServices，激活策略必须在代码里设置。
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     match GlobalHotKeyBackend::new() {
         Ok(backend) => {
             // MainThreadBound 只提供 &T 访问；注册变更多路复用互斥锁保护。
