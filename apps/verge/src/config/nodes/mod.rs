@@ -11,7 +11,7 @@ use super::{
     pipeline::redact::validate_proxy_placeholder_restore_binding, read_bounded, redact_yaml_value,
     restore_redacted_yaml_value, storage_error,
 };
-use crate::domain::{AppError, ErrorCode};
+use crate::domain::{AppError, ErrorCode, ProfileId};
 
 pub mod fingerprint;
 pub mod import;
@@ -25,13 +25,13 @@ pub use fingerprint::{
 pub use import::{ImportedProxy, parse_proxy_uri, parse_proxy_yaml};
 
 pub const NODES_FILE_VERSION: u32 = 1;
+pub const NODE_ID_LEN: usize = 8;
 pub const MAX_NODES_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MANUAL_NODES: usize = 2048;
 const MAX_HIDDEN_REFS: usize = 8192;
 const MAX_TAGS_PER_NODE: usize = 32;
 const MAX_TAG_LEN: usize = 64;
 const MAX_NODE_REF_LEN: usize = 256;
-const MAX_NODE_ID_LEN: usize = 64;
 
 /// On-disk JSON schema for `profiles/nodes.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -85,10 +85,12 @@ pub(crate) fn normalize_dialer_key(map: &mut serde_yaml::Mapping) -> Result<(), 
 
 /// Persistent manual node entry stored in `profiles/nodes.json`.
 ///
-/// `auto_name` is intentionally NEVER persisted: when `display_name` is `None`,
-/// [`ManualNodeRecord::effective_name`] computes `PROTO · server:port` on demand.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `auto_name` and `content_fp` are intentionally NEVER persisted to disk:
+/// - when `display_name` is `None`, [`ManualNodeRecord::effective_name`] computes
+///   `PROTO · server:port` on demand;
+/// - `content_fp` is kept as a runtime field and recomputed from `proxy` on load
+///   and upsert.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ManualNodeRecord {
     pub node_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,9 +100,49 @@ pub struct ManualNodeRecord {
     #[serde(default)]
     pub tags: Vec<String>,
     pub proxy: serde_yaml::Value,
+    #[serde(skip)]
     pub content_fp: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedManualNodeRecord {
+    node_id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+    proxy: serde_yaml::Value,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl<'de> Deserialize<'de> for ManualNodeRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = PersistedManualNodeRecord::deserialize(deserializer)?;
+        let content_fp = raw
+            .proxy
+            .as_mapping()
+            .map(compute_proxy_content_fingerprint)
+            .unwrap_or_default();
+        Ok(Self {
+            node_id: raw.node_id,
+            display_name: raw.display_name,
+            hidden: raw.hidden,
+            tags: raw.tags,
+            proxy: raw.proxy,
+            content_fp,
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+        })
+    }
 }
 
 impl ManualNodeRecord {
@@ -251,7 +293,8 @@ impl NodeStore {
 
     /// Roll back `profiles/nodes.json` to an exact prior snapshot (preserving
     /// revision) after a failed validation or runtime reload.
-    pub fn rollback_file(&mut self, previous: NodesFile) -> Result<(), AppError> {
+    pub fn rollback_file(&mut self, mut previous: NodesFile) -> Result<(), AppError> {
+        hydrate_missing_content_fps(&mut previous.nodes);
         validate_loaded_nodes_file(&previous)?;
         if previous == NodesFile::default() && !self.path.exists() {
             self.file = previous;
@@ -266,9 +309,10 @@ impl NodeStore {
     /// `revision` monotonically so stale CAS tokens remain rejected.
     pub fn restore_contents(
         &mut self,
-        nodes: Vec<ManualNodeRecord>,
+        mut nodes: Vec<ManualNodeRecord>,
         hidden_refs: Vec<String>,
     ) -> Result<u64, AppError> {
+        hydrate_missing_content_fps(&mut nodes);
         let mut next = NodesFile {
             version: NODES_FILE_VERSION,
             revision: next_revision(self.file.revision)?,
@@ -331,12 +375,22 @@ impl NodeStore {
     ///
     /// All entries are validated before mutating or persisting `nodes.json` so
     /// the entire batch succeeds or fails atomically. Duplicate proxy contents
-    /// are permitted and each entry receives its own distinct `nd_...` ID.
+    /// are permitted and each entry receives its own distinct 8-char hex ID.
     pub fn upsert_batch(
         &mut self,
         inputs: Vec<UpsertManualNodeInput>,
         expected_revision: Option<u64>,
         now: i64,
+    ) -> Result<Vec<ManualNodeRecord>, AppError> {
+        self.upsert_batch_avoiding(inputs, expected_revision, now, &HashSet::new())
+    }
+
+    pub(crate) fn upsert_batch_avoiding(
+        &mut self,
+        inputs: Vec<UpsertManualNodeInput>,
+        expected_revision: Option<u64>,
+        now: i64,
+        reserved_ids: &HashSet<String>,
     ) -> Result<Vec<ManualNodeRecord>, AppError> {
         self.check_revision(expected_revision)?;
 
@@ -400,6 +454,18 @@ impl NodeStore {
         }
 
         let mut next = self.file.clone();
+        let mut used_ids = if new_count > 0 {
+            let mut set = HashSet::with_capacity(reserved_ids.len() + next.nodes.len() + new_count);
+            for id in reserved_ids {
+                set.insert(id.clone());
+            }
+            for node in &next.nodes {
+                set.insert(node.node_id.clone());
+            }
+            set
+        } else {
+            HashSet::new()
+        };
         let mut saved_records = Vec::with_capacity(prepared.len());
         for item in prepared {
             let saved_record = if let Some(target_id) = item.node_id {
@@ -426,7 +492,7 @@ impl NodeStore {
                 record.updated_at = now;
                 record.clone()
             } else {
-                let node_id = allocate_unique_node_id(&next.nodes)?;
+                let node_id = allocate_unique_node_id_from_set(&mut used_ids)?;
                 let record = ManualNodeRecord {
                     node_id,
                     display_name: item.display_name,
@@ -481,7 +547,7 @@ impl NodeStore {
         Ok(updated)
     }
 
-    /// Hide or unhide a non-manual node reference (`sub:<profile_id>:<content_fp>`
+    /// Hide or unhide a non-manual node reference (`sub:<profile_id>:<node_id>`
     /// or `provider:<profile_id>:<provider>:<name>`) in `hidden_refs`.
     ///
     /// Returns `Ok(true)` if the persisted hidden set changed, or `Ok(false)` if
@@ -702,25 +768,38 @@ fn validate_loaded_nodes_file(file: &NodesFile) -> Result<(), AppError> {
     Ok(())
 }
 
-fn is_valid_node_id(node_id: &str) -> bool {
-    node_id.starts_with("nd_")
-        && node_id.len() > 3
-        && node_id.len() <= MAX_NODE_ID_LEN
-        && node_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+fn hydrate_missing_content_fps(nodes: &mut [ManualNodeRecord]) {
+    for record in nodes {
+        if record.content_fp.is_empty()
+            && let Some(map) = record.proxy.as_mapping()
+        {
+            record.content_fp = compute_proxy_content_fingerprint(map);
+        }
+    }
 }
 
-fn allocate_unique_node_id(existing: &[ManualNodeRecord]) -> Result<String, AppError> {
-    for _ in 0..8 {
-        let mut bytes = [0u8; 8];
+/// Validates a unified pool node ID: 8 lowercase hexadecimal characters without prefix.
+pub fn is_valid_node_id(node_id: &str) -> bool {
+    node_id.len() == NODE_ID_LEN
+        && node_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn allocate_unique_node_id_from_set(
+    used: &mut HashSet<String>,
+) -> Result<String, AppError> {
+    for _ in 0..64 {
+        let mut bytes = [0u8; 4];
         getrandom::fill(&mut bytes).map_err(storage_error)?;
-        let candidate = format!("nd_{}", hex::encode(bytes));
-        if existing.iter().all(|node| node.node_id != candidate) {
+        let candidate = hex::encode(bytes);
+        if used.insert(candidate.clone()) {
             return Ok(candidate);
         }
     }
-    Err(storage_error("failed to allocate unique manual node_id"))
+    Err(storage_error(
+        "failed to allocate unique 8-char hex node_id",
+    ))
 }
 
 pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AppError> {
@@ -780,15 +859,23 @@ fn validate_node_ref(raw: &str) -> Result<String, AppError> {
             "node_ref must not contain control characters",
         ));
     }
-    let valid_prefix = trimmed
-        .strip_prefix("sub:")
-        .or_else(|| trimmed.strip_prefix("provider:"))
-        .is_some_and(|rest| !rest.is_empty());
-    if !valid_prefix {
+    let valid = if let Some(rest) = trimmed.strip_prefix("sub:") {
+        rest.split_once(':').is_some_and(|(profile_id, node_id)| {
+            !profile_id.is_empty()
+                && profile_id == profile_id.trim()
+                && ProfileId::parse(profile_id).is_ok()
+                && is_valid_node_id(node_id)
+        })
+    } else if let Some(rest) = trimmed.strip_prefix("provider:") {
+        !rest.is_empty()
+    } else {
+        false
+    };
+    if !valid {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
             format!(
-                "invalid hidden node_ref '{trimmed}': expected 'sub:<profile_id>:<content_fp>' or 'provider:<profile_id>:<provider>:<name>'"
+                "invalid hidden node_ref '{trimmed}': expected 'sub:<profile_id>:<node_id>' or 'provider:<profile_id>:<provider>:<name>'"
             ),
         ));
     }

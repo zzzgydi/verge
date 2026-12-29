@@ -2,7 +2,7 @@
 //! (`previous.yaml` vs `source.yaml`), and unique-match selector auto-reselection.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::Path,
 };
@@ -12,21 +12,29 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::{AppError, ErrorCode};
 
-use super::{atomic_write_private, read_bounded, storage_error};
+use super::{
+    atomic_write_private,
+    nodes::{allocate_unique_node_id_from_set, is_valid_node_id},
+    read_bounded, storage_error,
+};
 
 pub const PROFILE_LOCK_VERSION: u32 = 1;
-pub const PROFILE_LOCK_FILE_LIMIT: usize = 16 * 1024;
+pub const PROFILE_LOCK_FILE_LIMIT: usize = 2 * 1024 * 1024;
 
-/// Minimal refresh metadata persisted at `profiles/<id>/lock.json`.
+/// Compact refresh metadata persisted at `profiles/<id>/lock.json`.
 ///
-/// Refresh diffs and rename mappings are intentionally NOT stored here; they
-/// are computed on demand from `previous.yaml` and `source.yaml`.
+/// Refresh diffs and rename mappings are computed on demand from `previous.yaml`
+/// and `source.yaml`. Remote/Local profiles persist their compact `node_ids`
+/// (`proxy name -> 8-char lowercase hex ID`) mapping here; Composed profiles leave
+/// `node_ids` empty (omitted from disk).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileLock {
     pub version: u32,
     pub source_sha256: String,
     pub refreshed_at: i64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_ids: BTreeMap<String, String>,
 }
 
 impl ProfileLock {
@@ -35,6 +43,20 @@ impl ProfileLock {
             version: PROFILE_LOCK_VERSION,
             source_sha256: sha256_hex(source_bytes),
             refreshed_at,
+            node_ids: BTreeMap::new(),
+        }
+    }
+
+    pub fn for_source_with_node_ids(
+        source_bytes: &[u8],
+        refreshed_at: i64,
+        node_ids: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            version: PROFILE_LOCK_VERSION,
+            source_sha256: sha256_hex(source_bytes),
+            refreshed_at,
+            node_ids,
         }
     }
 }
@@ -60,10 +82,42 @@ fn validate_profile_lock(lock: &ProfileLock) -> Result<(), AppError> {
             "profile lock source_sha256 must not be empty",
         ));
     }
+    let mut seen_ids = HashSet::with_capacity(lock.node_ids.len());
+    for (name, node_id) in &lock.node_ids {
+        if name.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "profile lock node_ids must not contain empty proxy names",
+            ));
+        }
+        if !is_valid_node_id(node_id) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("profile lock node_ids entry '{name}' has invalid node_id '{node_id}'"),
+            ));
+        }
+        if !seen_ids.insert(node_id.as_str()) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("profile lock node_ids contains duplicate node_id '{node_id}'"),
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Load and validate `profiles/<id>/lock.json` with a 16 KiB bounded read.
+pub(crate) fn parse_profile_lock_bytes(bytes: &[u8]) -> Result<ProfileLock, AppError> {
+    let lock: ProfileLock = serde_json::from_slice(bytes).map_err(|error| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid profile lock JSON: {error}"),
+        )
+    })?;
+    validate_profile_lock(&lock)?;
+    Ok(lock)
+}
+
+/// Load and validate `profiles/<id>/lock.json` with a bounded read.
 /// Returns `Ok(None)` when the file does not exist.
 pub fn load_profile_lock(path: &Path) -> Result<Option<ProfileLock>, AppError> {
     let bytes = match read_bounded(path, PROFILE_LOCK_FILE_LIMIT) {
@@ -71,20 +125,13 @@ pub fn load_profile_lock(path: &Path) -> Result<Option<ProfileLock>, AppError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(storage_error(error)),
     };
-    let lock: ProfileLock = serde_json::from_slice(&bytes).map_err(|error| {
-        AppError::new(
-            ErrorCode::ValidationFailed,
-            format!("invalid profile lock JSON: {error}"),
-        )
-    })?;
-    validate_profile_lock(&lock)?;
-    Ok(Some(lock))
+    parse_profile_lock_bytes(&bytes).map(Some)
 }
 
-/// Validate and atomically write `profiles/<id>/lock.json` with `0600` permissions.
+/// Validate and atomically write compact `profiles/<id>/lock.json` with `0600` permissions.
 pub fn save_profile_lock(path: &Path, lock: &ProfileLock) -> Result<(), AppError> {
     validate_profile_lock(lock)?;
-    let bytes = serde_json::to_vec_pretty(lock).map_err(storage_error)?;
+    let bytes = serde_json::to_vec(lock).map_err(storage_error)?;
     if bytes.len() > PROFILE_LOCK_FILE_LIMIT {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
@@ -293,12 +340,14 @@ fn extract_proxy_fingerprints(
         let Some(proxy) = item.as_mapping() else {
             continue;
         };
-        let Some(name) = proxy.get("name").and_then(serde_yaml::Value::as_str) else {
+        let Some(name) = proxy
+            .get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
             continue;
         };
-        if name.trim().is_empty() {
-            continue;
-        }
         extracted.insert(name.to_owned(), fingerprint_fn(proxy));
     }
     Ok(extracted)
@@ -317,14 +366,20 @@ pub fn diff_subscription_yamls(
 ) -> Result<SubscriptionDiff, AppError> {
     let previous = extract_proxy_fingerprints(previous_yaml, "previous", fingerprint_fn)?;
     let current = extract_proxy_fingerprints(current_yaml, "current", fingerprint_fn)?;
+    Ok(diff_proxy_fingerprints(&previous, &current))
+}
 
+fn diff_proxy_fingerprints(
+    previous: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> SubscriptionDiff {
     let mut unchanged = Vec::new();
     let mut modified_same_name = Vec::new();
     let mut retained_name_fps = BTreeSet::new();
     let mut removed_by_fp: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut added_by_fp: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    for (name, prev_fp) in &previous {
+    for (name, prev_fp) in previous {
         if let Some(curr_fp) = current.get(name) {
             if prev_fp == curr_fp {
                 unchanged.push(name.clone());
@@ -342,7 +397,7 @@ pub fn diff_subscription_yamls(
         }
     }
 
-    for (name, curr_fp) in &current {
+    for (name, curr_fp) in current {
         if !previous.contains_key(name) {
             added_by_fp
                 .entry(curr_fp.clone())
@@ -393,14 +448,85 @@ pub fn diff_subscription_yamls(
     unchanged.sort();
     ambiguous_fingerprints.sort();
 
-    Ok(SubscriptionDiff {
+    SubscriptionDiff {
         added,
         removed,
         renamed,
         modified_same_name,
         unchanged,
         ambiguous_fingerprints,
-    })
+    }
+}
+
+/// Reconcile a Remote/Local profile's `lock.json` `node_ids` (`proxy name -> 8-char hex ID`)
+/// across import or refresh:
+/// - Same name + same fingerprint (`unchanged`): preserve existing ID (if valid & collision-free).
+/// - Unique 1-to-1 same-content rename (`renamed`): preserve existing ID under the new name.
+/// - Parameter change with same name (`modified_same_name`): allocate a brand-new ID.
+/// - Newly added or ambiguous fingerprint (`added`): allocate a brand-new ID.
+/// - Avoids collisions with `external_used_ids`, already-assigned IDs, and retired IDs from
+///   `previous_node_ids`.
+pub fn reconcile_subscription_node_ids(
+    previous_yaml: Option<&str>,
+    previous_node_ids: Option<&BTreeMap<String, String>>,
+    current_yaml: &str,
+    fingerprint_fn: &dyn Fn(&serde_yaml::Mapping) -> String,
+    external_used_ids: &HashSet<String>,
+) -> Result<BTreeMap<String, String>, AppError> {
+    let current = extract_proxy_fingerprints(current_yaml, "current", fingerprint_fn)?;
+    if current.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut next_ids = BTreeMap::new();
+    let mut assigned_ids: HashSet<String> = HashSet::with_capacity(current.len());
+    let mut alloc_forbidden: HashSet<String> =
+        HashSet::with_capacity(external_used_ids.len() + current.len());
+    for id in external_used_ids {
+        alloc_forbidden.insert(id.clone());
+    }
+    if let Some(prev_ids) = previous_node_ids {
+        for id in prev_ids.values() {
+            alloc_forbidden.insert(id.clone());
+        }
+    }
+
+    if let (Some(prev_yaml), Some(prev_ids)) = (previous_yaml, previous_node_ids)
+        && !prev_ids.is_empty()
+        && let Ok(previous) = extract_proxy_fingerprints(prev_yaml, "previous", fingerprint_fn)
+    {
+        let diff = diff_proxy_fingerprints(&previous, &current);
+
+        for name in &diff.unchanged {
+            if let Some(old_id) = prev_ids.get(name)
+                && is_valid_node_id(old_id)
+                && !external_used_ids.contains(old_id)
+                && assigned_ids.insert(old_id.clone())
+            {
+                next_ids.insert(name.clone(), old_id.clone());
+            }
+        }
+
+        for renamed in &diff.renamed {
+            if let Some(old_id) = prev_ids.get(&renamed.old_name)
+                && is_valid_node_id(old_id)
+                && !external_used_ids.contains(old_id)
+                && assigned_ids.insert(old_id.clone())
+            {
+                next_ids.insert(renamed.new_name.clone(), old_id.clone());
+            }
+        }
+    }
+
+    for name in current.keys() {
+        if !next_ids.contains_key(name) {
+            let fresh_id = allocate_unique_node_id_from_set(&mut alloc_forbidden)?;
+            assigned_ids.insert(fresh_id.clone());
+            next_ids.insert(name.clone(), fresh_id);
+        }
+    }
+
+    Ok(next_ids)
 }
 
 /// A deterministic selector group reselection derived from a unique 1-to-1 rename.
@@ -538,6 +664,7 @@ mod tests {
             version: 99,
             source_sha256: sha256_hex(b"yaml"),
             refreshed_at: 100,
+            node_ids: BTreeMap::new(),
         };
         assert_eq!(
             save_profile_lock(&unsaved_path, &invalid_lock)
@@ -959,5 +1086,180 @@ proxies:
             vec!["JP-New-A".to_owned(), "JP-New-B".to_owned()],
         )]);
         assert!(compute_selector_reselections(&dup_selections, &dup_members, &dup_diff).is_empty());
+    }
+
+    #[test]
+    fn profile_lock_persists_compact_node_ids_above_16kib_and_validates_entries() {
+        let dir = TestDir::new("node-ids-large");
+        let path = dir.0.join("profiles/large/lock.json");
+
+        let mut node_ids = BTreeMap::new();
+        for i in 0..800u32 {
+            node_ids.insert(format!("Node-Long-Display-Name-{i:04}"), format!("{i:08x}"));
+        }
+        let lock = ProfileLock::for_source_with_node_ids(b"proxies: []\n", 1_766_900_999, node_ids);
+        save_profile_lock(&path, &lock).unwrap();
+        let raw_bytes = fs::read(&path).unwrap();
+        assert!(raw_bytes.len() > 16 * 1024);
+        assert!(!raw_bytes.contains(&b'\n'));
+        assert_eq!(load_profile_lock(&path).unwrap(), Some(lock));
+
+        let bad_id_lock = ProfileLock::for_source_with_node_ids(
+            b"yaml",
+            1,
+            BTreeMap::from([("HK".to_owned(), "nd_12345".to_owned())]),
+        );
+        assert_eq!(
+            save_profile_lock(&dir.0.join("bad-id.json"), &bad_id_lock)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+
+        let dup_id_lock = ProfileLock::for_source_with_node_ids(
+            b"yaml",
+            1,
+            BTreeMap::from([
+                ("HK-1".to_owned(), "a1b2c3d4".to_owned()),
+                ("HK-2".to_owned(), "a1b2c3d4".to_owned()),
+            ]),
+        );
+        assert_eq!(
+            save_profile_lock(&dir.0.join("dup-id.json"), &dup_id_lock)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+    }
+
+    #[test]
+    fn reconcile_subscription_node_ids_handles_continuity_changes_ambiguity_and_collisions() {
+        let v1 = r#"
+proxies:
+  - name: "HK-Stay"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "p1"
+  - name: "US-Rotate"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: "old-password"
+  - name: "JP-Old"
+    type: socks5
+    server: 198.51.100.3
+    port: 1080
+    username: "jp"
+    password: "jp-secret"
+  - name: "Dup-A"
+    type: ss
+    server: 198.51.100.4
+    port: 8388
+    cipher: aes-128-gcm
+    password: "dup"
+  - name: "Dup-B"
+    type: ss
+    server: 198.51.100.4
+    port: 8388
+    cipher: aes-128-gcm
+    password: "dup"
+"#;
+        let v2 = r#"
+proxies:
+  - name: "HK-Stay"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "p1"
+  - name: "US-Rotate"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: "new-password"
+  - name: "JP-New"
+    type: SOCKS5
+    server: 198.51.100.3
+    port: "1080"
+    username: "jp"
+    password: "jp-secret"
+    dialer-proxy: "HK-Stay"
+  - name: "Dup-A"
+    type: ss
+    server: 198.51.100.4
+    port: 8388
+    cipher: aes-128-gcm
+    password: "dup"
+  - name: "Dup-B-Renamed"
+    type: ss
+    server: 198.51.100.4
+    port: 8388
+    cipher: aes-128-gcm
+    password: "dup"
+  - name: "TW-Added"
+    type: ss
+    server: 198.51.100.5
+    port: 8388
+    cipher: aes-128-gcm
+    password: "tw"
+"#;
+
+        let external = HashSet::from(["deadbeef".to_owned()]);
+        let ids_v1 = reconcile_subscription_node_ids(
+            None,
+            None,
+            v1,
+            &default_proxy_content_fingerprint,
+            &external,
+        )
+        .unwrap();
+        assert_eq!(ids_v1.len(), 5);
+        for id in ids_v1.values() {
+            assert!(is_valid_node_id(id));
+            assert_ne!(id, "deadbeef");
+        }
+        assert_eq!(ids_v1.values().collect::<HashSet<_>>().len(), 5);
+
+        let ids_v2 = reconcile_subscription_node_ids(
+            Some(v1),
+            Some(&ids_v1),
+            v2,
+            &default_proxy_content_fingerprint,
+            &external,
+        )
+        .unwrap();
+        assert_eq!(ids_v2.len(), 6);
+        // Same name + same fp -> keep ID (including Dup-A whose fp is shared).
+        assert_eq!(ids_v2["HK-Stay"], ids_v1["HK-Stay"]);
+        assert_eq!(ids_v2["Dup-A"], ids_v1["Dup-A"]);
+        // Unique 1-to-1 same-content rename -> carry over ID.
+        assert_eq!(ids_v2["JP-New"], ids_v1["JP-Old"]);
+        // Parameter change with same name -> brand-new ID.
+        assert_ne!(ids_v2["US-Rotate"], ids_v1["US-Rotate"]);
+        // Ambiguous rename (shares fp with unchanged Dup-A) -> brand-new ID.
+        assert_ne!(ids_v2["Dup-B-Renamed"], ids_v1["Dup-B"]);
+        // All IDs valid, unique, and collision-free.
+        assert_eq!(ids_v2.values().collect::<HashSet<_>>().len(), 6);
+        for id in ids_v2.values() {
+            assert!(is_valid_node_id(id));
+            assert!(!external.contains(id));
+        }
+
+        // External collision on a previously carried ID forces reallocation.
+        let colliding_external = HashSet::from([ids_v2["HK-Stay"].clone()]);
+        let ids_v3 = reconcile_subscription_node_ids(
+            Some(v2),
+            Some(&ids_v2),
+            v2,
+            &default_proxy_content_fingerprint,
+            &colliding_external,
+        )
+        .unwrap();
+        assert_ne!(ids_v3["HK-Stay"], ids_v2["HK-Stay"]);
+        assert_eq!(ids_v3["JP-New"], ids_v2["JP-New"]);
     }
 }

@@ -636,16 +636,17 @@ fn node_store_persists_with_0600_and_enforces_cas_and_stable_node_id_on_rotation
         )
         .expect("create manual node");
 
-    assert!(created.node_id.starts_with("nd_"));
-    assert_eq!(created.node_id.len(), 3 + 16);
+    assert!(is_valid_node_id(&created.node_id));
+    assert_eq!(created.node_id.len(), NODE_ID_LEN);
     assert_eq!(created.display_name, None);
     assert_eq!(created.effective_name(), "SOCKS5 · 104.28.41.91:1080");
     assert_eq!(created.tags, vec!["residential", "us"]);
     assert_eq!(store.revision(), 1);
 
-    // Check file permissions (0600) and verify `auto_name` is never written to disk.
+    // Check file permissions (0600) and verify `auto_name` and `content_fp` are never written to disk.
     let raw_disk = fs::read_to_string(paths.nodes_file()).expect("read nodes.json");
     assert!(!raw_disk.contains("auto_name"));
+    assert!(!raw_disk.contains("content_fp"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -723,7 +724,7 @@ fn node_store_hidden_state_and_delete_reference_guard() {
     assert_eq!(store.revision(), 2);
 
     // Toggle non-manual hidden_refs (subscription & provider).
-    let sub_ref = "sub:airport-main:sha256:1b4e28ba2fa1";
+    let sub_ref = "sub:airport-main:1b4e28ba";
     let provider_ref = "provider:airport-main:hk-provider:HK-IEPL-01";
     assert!(
         store
@@ -879,10 +880,18 @@ fn node_store_rejects_unsupported_version_and_invalid_hidden_refs() {
     let paths = dir.paths();
 
     let mut store = NodeStore::open(&paths).expect("open empty store");
-    let bad_ref = store
-        .set_ref_hidden("manual:nd_1234", true, None)
-        .expect_err("non-sub/provider ref must be rejected");
-    assert_eq!(bad_ref.code, ErrorCode::ValidationFailed);
+    for invalid_ref in [
+        "manual:1b4e28ba",
+        "sub:airport-main:sha256:1b4e28ba2fa1",
+        "sub:airport-main:ABCDEF12",
+        "sub:airport-main:nd_12345678",
+        "sub::1b4e28ba",
+    ] {
+        let bad_ref = store
+            .set_ref_hidden(invalid_ref, true, None)
+            .expect_err("invalid hidden node_ref must be rejected");
+        assert_eq!(bad_ref.code, ErrorCode::ValidationFailed);
+    }
 
     fs::create_dir_all(paths.profiles_dir()).expect("create profiles dir");
     fs::write(
@@ -892,6 +901,17 @@ fn node_store_rejects_unsupported_version_and_invalid_hidden_refs() {
     .expect("write unsupported version");
     let version_err = NodeStore::open(&paths).expect_err("version != 1 must fail");
     assert_eq!(version_err.code, ErrorCode::StorageFailed);
+
+    // Reject legacy prefixed IDs and persisted `content_fp`/`auto_name` fields on disk.
+    for bad_disk_json in [
+        r#"{"version":1,"revision":1,"nodes":[{"node_id":"nd_12345678","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"created_at":1,"updated_at":1}],"hidden_refs":[]}"#,
+        r#"{"version":1,"revision":1,"nodes":[{"node_id":"1a2b3c4d","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"content_fp":"sha256:abc","created_at":1,"updated_at":1}],"hidden_refs":[]}"#,
+        r#"{"version":1,"revision":1,"nodes":[{"node_id":"1a2b3c4d","auto_name":"SOCKS5","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"created_at":1,"updated_at":1}],"hidden_refs":[]}"#,
+    ] {
+        fs::write(paths.nodes_file(), bad_disk_json).expect("write invalid nodes.json");
+        let err = NodeStore::open(&paths).expect_err("invalid persisted record must fail");
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+    }
 }
 
 #[test]
@@ -1214,9 +1234,9 @@ uuid: 550e8400-e29b-41d4-a716-446655440000
     assert_eq!(saved.len(), 3);
     assert_eq!(store.revision(), 1);
     assert_eq!(store.list().len(), 3);
-    assert!(saved[0].node_id.starts_with("nd_"));
-    assert!(saved[1].node_id.starts_with("nd_"));
-    assert!(saved[2].node_id.starts_with("nd_"));
+    assert!(is_valid_node_id(&saved[0].node_id));
+    assert!(is_valid_node_id(&saved[1].node_id));
+    assert!(is_valid_node_id(&saved[2].node_id));
     assert_ne!(saved[0].node_id, saved[1].node_id);
     assert_ne!(saved[0].node_id, saved[2].node_id);
     assert_ne!(saved[1].node_id, saved[2].node_id);

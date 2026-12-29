@@ -37,7 +37,7 @@ pub(super) enum CompileMode<'a> {
     ScriptPreview(Option<&'a ProfileId>, Option<&'a str>),
 }
 
-const SCRIPT_CACHE_VERSION: &[u8] = b"boa-0.22-api-3\0";
+const SCRIPT_CACHE_VERSION: &[u8] = b"boa-0.22-api-4\0";
 
 #[derive(Serialize, Deserialize)]
 struct CachedScriptCompilation {
@@ -577,6 +577,35 @@ impl FileProfileStore {
         profile_merge: &PipelineConfig,
         scripts: &[String],
     ) -> Result<String, AppError> {
+        let mut referenced_sub_ids = std::collections::BTreeSet::new();
+        for (_, _, enabled, node_id) in pipeline::referenced_node_ids(global_merge)
+            .into_iter()
+            .chain(pipeline::referenced_node_ids(profile_merge))
+        {
+            if enabled && self.nodes.get(&node_id).is_none() {
+                referenced_sub_ids.insert(node_id);
+            }
+        }
+        let referenced_sub_nodes: BTreeMap<String, Option<(String, String)>> = if referenced_sub_ids
+            .is_empty()
+        {
+            BTreeMap::new()
+        } else {
+            let mut index = SubscriptionNodeIndex::build(self);
+            let mut resolved_map = BTreeMap::new();
+            for node_id in referenced_sub_ids {
+                let resolved = match index.resolve(self, &node_id) {
+                    Some((profile_id, _, proxy)) => {
+                        let proxy_yaml = serde_yaml::to_string(&proxy).map_err(storage_error)?;
+                        Some((profile_id, proxy_yaml))
+                    }
+                    None => None,
+                };
+                resolved_map.insert(node_id, resolved);
+            }
+            resolved_map
+        };
+
         let mut hasher = Sha256::new();
         hasher.update(SCRIPT_CACHE_VERSION);
         serde_json::to_writer(
@@ -588,6 +617,7 @@ impl FileProfileStore {
                 profile_merge,
                 scripts,
                 self.nodes.list(),
+                &referenced_sub_nodes,
             ),
         )
         .map_err(storage_error)?;
@@ -1317,5 +1347,84 @@ mod tests {
         assert_eq!(third_doc["global_ver"].as_str(), Some("g2"));
         assert_eq!(third_doc["profile_ver"].as_str(), Some("p2"));
         assert_eq!(store.effective_value_ephemeral(&id).unwrap(), third_doc);
+    }
+
+    #[test]
+    fn referenced_subscription_node_change_invalidates_script_compilation_cache() {
+        let directory = TestDir::new("sub-node-script-cache");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let sub_id = ProfileId::parse("airport").unwrap();
+        let main_id = ProfileId::parse("main").unwrap();
+
+        store
+            .import(
+                Profile::new(
+                    sub_id.clone(),
+                    "Airport",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "proxies:\n  - name: JP-V1\n    type: socks5\n    server: 198.51.100.7\n    port: 1080\n    password: p1\n",
+            )
+            .unwrap();
+        let jp_node_id = store.subscription_nodes(Some(&sub_id)).unwrap()[0]
+            .node_id
+            .clone();
+
+        store
+            .import(
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\n",
+            )
+            .unwrap();
+        store
+            .set_profile_merge_yaml(
+                &main_id,
+                &format!(
+                    "version: 1\nsteps:\n  - id: inject-jp\n    name: Inject JP\n    op: proxy-node\n    with:\n      target:\n        node-id: {jp_node_id}\n      groups: [PROXY]\n"
+                ),
+            )
+            .unwrap();
+        let script_src = "function main(c){c.tagged=true;return c}";
+        store
+            .set_script(
+                Some(&main_id),
+                &ProfileScript {
+                    draft: script_src.into(),
+                    active: Some(script_src.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let first = store.merged_yaml(&main_id).unwrap();
+        assert!(first.contains("JP-V1"));
+
+        // Unique rename preserves `jp_node_id` while changing the node's name -> must invalidate script cache.
+        store
+            .replace_yaml(
+                &sub_id,
+                "proxies:\n  - name: JP-V2\n    type: socks5\n    server: 198.51.100.7\n    port: 1080\n    password: p1\n",
+                200,
+            )
+            .unwrap();
+        assert_eq!(
+            store.subscription_nodes(Some(&sub_id)).unwrap()[0].node_id,
+            jp_node_id
+        );
+        let second = store.merged_yaml(&main_id).unwrap();
+        assert!(second.contains("JP-V2"));
+        assert!(!second.contains("JP-V1"));
     }
 }
