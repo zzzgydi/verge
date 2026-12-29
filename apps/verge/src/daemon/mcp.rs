@@ -9157,6 +9157,7 @@ mod pipeline_js_tests {
                 ..McpSettings::default()
             })
             .unwrap();
+        backend.mcp.shared_state().set_runtime_status(Some(McpSettings::default().port), None);
         let token = backend
             .mcp
             .shared_state()

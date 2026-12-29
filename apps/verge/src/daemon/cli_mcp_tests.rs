@@ -5595,7 +5595,7 @@ steps:
     let rev1 = got.revision.clone();
 
     // 2. verge_pipeline_upsert_step enforces CAS expected_revision, 12-key allowlist,
-    //    verge-pinned-routes op guard, and JS mutation block.
+    //    verge-pinned-routes op guard, and protected network fields.
     // 2a. Stale revision -> Conflict.
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
@@ -5687,28 +5687,7 @@ steps:
         );
     }
 
-    // 2d. Agent cannot add or remove `op: js` steps -> PermissionDenied.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    super::mcp::handle_task(
-        &mut backend,
-        &server,
-        &mut tray_state,
-        &event_tx,
-        super::mcp::DaemonMcpTask::PipelineRemoveStep {
-            auth: auth.clone(),
-            scope: "profile".into(),
-            profile_id: Some("daily".into()),
-            step_id: "stp-user-js".into(),
-            expected_revision: Some(rev1.clone()),
-            reply: tx,
-        },
-    );
-    assert_eq!(
-        rx.blocking_recv().unwrap().unwrap_err().code,
-        ErrorCode::PermissionDenied
-    );
-
-    // 2e. Valid upsert succeeds, preserves untouched raw-yaml comments on disk, and records UndoRing v2.
+    // 2d. Valid upsert succeeds, preserves untouched raw-yaml comments on disk, and records UndoRing v2.
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -5744,8 +5723,7 @@ steps:
     );
     let rev2 = upserted.revision.clone();
 
-    // 3. verge_pipeline_reorder refuses shifting/reordering across protected `op: js` steps,
-    //    and permits permuting allowlisted steps after `stp-user-js` with CAS guard.
+    // Moving a JS step is allowed and advances the revision.
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -5761,10 +5739,9 @@ steps:
             reply: tx,
         },
     );
-    assert_eq!(
-        rx.blocking_recv().unwrap().unwrap_err().code,
-        ErrorCode::PermissionDenied
-    );
+    let moved = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(moved.pipeline["steps"][2]["id"], "stp-user-js");
+    let rev2 = moved.revision;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
@@ -8108,7 +8085,7 @@ steps:
     assert_eq!(read_profile_enabled, Some(true));
     assert_eq!(read_profile_steps.len(), 1);
 
-    // Agent-connection writes must reject `op: js` mutations.
+    // Agent-connection writes must reject JS mutations of network fields.
     let agent_ctx = CommandContext {
         actor: CommandActor::Agent,
         approval: Some(CommandApproval {
@@ -8123,7 +8100,7 @@ steps:
     op: js
     with:
       code: |
-        function main(config) { return config; }
+        function main(config) { config["mixed-port"] = 1234; return config; }
 "#;
     let rejected = backend.execute_with_context(
         UiRequest::Profile(AppCommand::SavePipelineConfig {
@@ -9121,7 +9098,7 @@ fn manual_node_yaml_batch_import_ui_and_mcp_atomic_revision_undo_and_guards() {
 
     // 1. UI entry: bare YAML list (including duplicate content + indented lines) imports atomically
     //    with a single revision bump and preserves independent node IDs and redacts secrets.
-    let bare_yaml = "\
+    let bare_yaml = "
   - name: Batch-Dup
     type: socks5
     server: 198.51.100.10
