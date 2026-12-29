@@ -372,7 +372,7 @@ struct NodeUpsertArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeSetHiddenArgs {
-    /// Manual node ID (8 lowercase hex digits) to hide or unhide. Mutually exclusive with `node_ref`.
+    /// Manual or subscription node ID (8 lowercase hex digits) to hide or unhide. Mutually exclusive with `node_ref`.
     node_id: Option<String>,
     /// Non-manual node reference (`sub:<profile_id>:<node_id>` or `provider:<profile_id>:<provider>:<name>`) to hide or unhide. Mutually exclusive with `node_id`.
     node_ref: Option<String>,
@@ -396,7 +396,7 @@ struct NodeDeleteArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeProbeIpArgs {
-    /// Manual node IDs (8-char hex pool IDs) to probe via an isolated ephemeral `verge-mihomo` process (combined batch limit: 24 targets per call).
+    /// Manual or subscription node IDs (8-char hex pool IDs) to probe via an isolated ephemeral `verge-mihomo` process (combined batch limit: 24 targets per call).
     node_ids: Option<Vec<String>>,
     /// Node references (`manual:<id>` or `sub:<profile_id>:<id>`) to probe (combined batch limit: 24 targets per call). Read-only `provider:...` refs are rejected.
     node_refs: Option<Vec<String>>,
