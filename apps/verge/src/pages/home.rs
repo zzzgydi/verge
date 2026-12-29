@@ -743,6 +743,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
     let is_offline = view.state.core_status == CoreStatus::Offline;
     let core_badge = div()
         .id("home-core-status")
+        .debug_selector(|| "home-core-status".into())
         .flex_shrink_0()
         .child(status_pill(status_color, core_status, cx))
         .when(is_offline, |badge| {
@@ -750,6 +751,13 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                 Tooltip::new(tr(lang, "home.core_offline_hint")).build(window, cx)
             })
         });
+
+    let title_suffix = h_flex()
+        .gap_1p5()
+        .when(crate::identity::AppChannel::current().is_dev(), |row| {
+            row.child(tag_pill("Dev", true, cx).debug_selector(|| "home-dev-tag".into()))
+        })
+        .child(core_badge);
 
     let groups = visible_route_groups(view);
     let group_count = groups.len();
@@ -827,7 +835,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
         .child(
             full_bleed_topbar("home-topbar", hairline).child(
                 PageHeader::new(tr(lang, "home.title"))
-                    .title_suffix(core_badge)
+                    .title_suffix(title_suffix)
                     .child(crate::kubai_icons::attach_kubai_button_icon(
                         Button::new("refresh-home")
                             .debug_selector(|| "refresh-home".into())

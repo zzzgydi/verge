@@ -100,7 +100,6 @@
   "connections.view.stream": "连接流",
   "connections.view.table": "表格",
   "connections.waiting": "等待连接快照…",
-  "dev.notice": "Verge Dev · 独立开发数据 · 系统代理与 TUN 操作已禁用",
   "dev.system_read_only": "开发版只读取系统代理状态，由正式版管理系统网络。",
   "dialog.delete_profile.desc": "该配置的本地文件将被移除，此操作不可恢复。",
   "dialog.delete_profile_title": "删除“{name}”？",

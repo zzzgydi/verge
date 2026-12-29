@@ -647,6 +647,7 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
         crate::ui::Page::Connections,
         crate::ui::Page::Profiles,
         crate::ui::Page::Test,
+        crate::ui::Page::Mitm,
         crate::ui::Page::Logs,
         crate::ui::Page::Settings,
     ] {
@@ -693,6 +694,18 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
         let topbar = cx
             .debug_bounds(topbar_sel)
             .expect("every full-bleed page renders a flush topbar");
+        assert_eq!(topbar.top(), page_content.top(), "{page:?}");
+        let dev_tag = cx.debug_bounds("home-dev-tag");
+        assert_eq!(
+            dev_tag.is_some(),
+            page == crate::ui::Page::Home && crate::identity::AppChannel::current().is_dev(),
+            "Dev tag belongs only to the Overview header in Dev builds"
+        );
+        if let Some(tag) = dev_tag {
+            let status = cx.debug_bounds("home-core-status").unwrap();
+            assert!(tag.top() >= header.top() && tag.bottom() <= header.bottom());
+            assert!(tag.left() > header.left() && tag.right() < status.left());
+        }
         assert!(
             (topbar.left() - page_content.left()).abs() <= gpui_kit::px(1.),
             "full-bleed topbar sits flush to pane left on {page:?}"
@@ -712,7 +725,7 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
         );
         let corner_mask = cx
             .debug_bounds("content-pane-corner-mask")
-            .expect("content-pane renders four-corner mask on all 8 pages");
+            .expect("content-pane renders four-corner mask on every page");
         assert!(
             (corner_mask.left() - pane.left()).abs() <= gpui_kit::px(2.)
                 && (corner_mask.right() - pane.right()).abs() <= gpui_kit::px(2.)

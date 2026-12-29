@@ -100,7 +100,6 @@
   "connections.view.stream": "Stream",
   "connections.view.table": "Table",
   "connections.waiting": "Waiting for connection snapshot…",
-  "dev.notice": "Verge Dev · Separate development data · System proxy and TUN controls disabled",
   "dev.system_read_only": "Verge Dev only reads system proxy status. The installed app manages system networking.",
   "dialog.delete_profile.desc": "The local files of this profile will be removed. This cannot be undone.",
   "dialog.delete_profile_title": "Delete \"{name}\"?",

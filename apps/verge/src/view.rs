@@ -2108,17 +2108,6 @@ impl Render for MainView {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .when(crate::identity::AppChannel::current().is_dev(), |view| {
-                view.child(
-                    div()
-                        .text_xs()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(tr(self.lang(), "dev.notice")),
-                )
-            })
             .child(content);
         let mut has_new_notification = false;
         if window
