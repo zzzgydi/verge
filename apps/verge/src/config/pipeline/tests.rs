@@ -1256,13 +1256,9 @@ fn redacts_sensitive_healthcheck_urls_and_enforces_protected_network_keys() {
 }
 
 #[test]
-fn regex_compile_enforces_repeat_work_budget_on_nested_and_empty_repeats() {
-    for pathological in [
-        "((a?){100}){100}",
-        "((?:){100}){100}",
-        "((((?:){20}){20}){20}){20}",
-        "(a{100}){100}",
-    ] {
+fn regex_compile_enforces_size_length_and_nesting_limits_and_semantics() {
+    // Compiled automaton size budget rejects pathological nested quantifiers.
+    for pathological in ["((a?){100}){100}", "(a{100}){100}", "(?:ab|cd){5000}"] {
         let filter = FilterGroupOp {
             group: "Auto".into(),
             include_regex: Some(pathological.into()),
@@ -1276,6 +1272,63 @@ fn regex_compile_enforces_repeat_work_budget_on_nested_and_empty_repeats() {
             "pathological regex '{pathological}' must fail closed with ValidationFailed"
         );
     }
+
+    // Pattern byte length limit (> 512 bytes) is enforced.
+    let too_long = FilterGroupOp {
+        group: "Auto".into(),
+        include_regex: Some("a".repeat(513)),
+        exclude_regex: None,
+        add: None,
+        remove: None,
+    };
+    assert_eq!(
+        too_long.validate().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // AST nesting depth limit (> 32) is enforced.
+    let too_nested = FilterGroupOp {
+        group: "Auto".into(),
+        include_regex: Some(format!("{}a{}", "(".repeat(40), ")".repeat(40))),
+        exclude_regex: None,
+        add: None,
+        remove: None,
+    };
+    assert_eq!(
+        too_nested.validate().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // Empty subexpression repetitions are simplified in O(1) by `regex-syntax` and compile safely.
+    let empty_repeat = FilterGroupOp {
+        group: "Auto".into(),
+        include_regex: Some("((?:){100}){100}".into()),
+        exclude_regex: None,
+        add: None,
+        remove: None,
+    };
+    assert!(empty_repeat.validate().is_ok());
+
+    // Shared compile_regex preserves case-sensitive default (pipeline) and case-insensitive mode (composed).
+    let cs = compile::compile_regex("^HK-\\d+$", false).unwrap();
+    assert!(cs.is_match("HK-01"));
+    assert!(!cs.is_match("hk-01"));
+
+    let cs_inline = compile::compile_regex("(?i)^HK-\\d+$", false).unwrap();
+    assert!(cs_inline.is_match("hk-01"));
+
+    let ci = compile::compile_regex("^HK-\\d+$", true).unwrap();
+    assert!(ci.is_match("hk-01"));
+    assert!(ci.is_match("HK-01"));
+
+    let ci_override = compile::compile_regex("(?-i)^HK-\\d+$", true).unwrap();
+    assert!(ci_override.is_match("HK-01"));
+    assert!(!ci_override.is_match("hk-01"));
+
+    // Unicode literals and word classes compile within budget.
+    let unicode = compile::compile_regex("(?i)香港|日本|\\w+", false).unwrap();
+    assert!(unicode.is_match("香港-IEPL-01"));
+    assert!(unicode.is_match("日本-02"));
 }
 
 #[test]

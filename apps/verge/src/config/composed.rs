@@ -1,11 +1,17 @@
-use std::{collections::HashSet, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs, io,
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
 use crate::config::{
     DataPaths, FileProfileStore, NodeStore, Profile, ProfileSource, UpdatePolicy,
-    atomic_write_private, pipeline::RESERVED_GROUP_NAMES, storage_error,
+    atomic_write_private,
+    pipeline::{compile::compile_regex, is_reserved_proxy_name},
+    storage_error,
 };
 use crate::domain::{AppError, ErrorCode, ProfileId};
 
@@ -51,17 +57,30 @@ fn private_proxy_rules() -> Vec<String> {
     ]
 }
 
-fn build_rules(
-    recipe: &ComposedRecipe,
-    primary_group: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<String>, AppError> {
-    let preset = recipe.rule_suite.preset.trim().to_ascii_lowercase();
+fn normalize_rule_preset(raw: &str) -> Result<String, AppError> {
+    let preset = raw.trim().to_ascii_lowercase();
     let preset = if preset.is_empty() {
         "cn_direct_global_proxy".to_owned()
     } else {
         preset
     };
+    match preset.as_str() {
+        "cn_direct_global_proxy" | "ai_dev_proxy" | "minimal_direct_proxy" => Ok(preset),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "unknown composed rule_suite preset '{other}'; expected 'cn_direct_global_proxy', 'ai_dev_proxy', or 'minimal_direct_proxy'"
+            ),
+        )),
+    }
+}
+
+fn build_rules(
+    recipe: &ComposedRecipe,
+    primary_group: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<String>, AppError> {
+    let preset = normalize_rule_preset(&recipe.rule_suite.preset)?;
     let mut rules = match preset.as_str() {
         "cn_direct_global_proxy" => {
             let mut rules = private_proxy_rules();
@@ -80,14 +99,7 @@ fn build_rules(
             rules
         }
         "minimal_direct_proxy" => private_proxy_rules(),
-        other => {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                format!(
-                    "unknown composed rule_suite preset '{other}'; expected 'cn_direct_global_proxy', 'ai_dev_proxy', or 'minimal_direct_proxy'"
-                ),
-            ));
-        }
+        _ => unreachable!("preset already validated"),
     };
 
     for raw in &recipe.rule_suite.custom_rules {
@@ -111,37 +123,24 @@ fn build_rules(
     Ok(rules)
 }
 
-fn default_groups() -> Vec<ComposedGroupSpec> {
-    vec![
-        ComposedGroupSpec {
-            name: DEFAULT_SELECT_GROUP.to_owned(),
-            group_type: "select".to_owned(),
-            include_buckets: vec!["dynamic".to_owned(), "fixed".to_owned()],
-            url: None,
-            interval: None,
-        },
-        ComposedGroupSpec {
+fn default_groups(include_auto: bool) -> Vec<ComposedGroupSpec> {
+    let mut groups = vec![ComposedGroupSpec {
+        name: DEFAULT_SELECT_GROUP.to_owned(),
+        group_type: "select".to_owned(),
+        include_buckets: vec!["dynamic".to_owned(), "fixed".to_owned()],
+        url: None,
+        interval: None,
+    }];
+    if include_auto {
+        groups.push(ComposedGroupSpec {
             name: "Auto".to_owned(),
             group_type: "url-test".to_owned(),
             include_buckets: vec!["dynamic".to_owned()],
             url: Some(DEFAULT_GROUP_URL.to_owned()),
             interval: Some(DEFAULT_GROUP_INTERVAL),
-        },
-    ]
-}
-
-fn allocate_unique_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_owned()) {
-        return base.to_owned();
+        });
     }
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{base} ({suffix})");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        suffix = suffix.saturating_add(1);
-    }
+    groups
 }
 
 struct ResolvedGroupSpec {
@@ -152,12 +151,7 @@ struct ResolvedGroupSpec {
     interval: Option<u64>,
 }
 
-fn resolve_group_specs(recipe: &ComposedRecipe) -> Result<Vec<ResolvedGroupSpec>, AppError> {
-    let specs = if recipe.groups.is_empty() {
-        default_groups()
-    } else {
-        recipe.groups.clone()
-    };
+fn resolve_group_specs(specs: Vec<ComposedGroupSpec>) -> Result<Vec<ResolvedGroupSpec>, AppError> {
     let mut group_names = HashSet::new();
     let mut resolved = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -168,10 +162,7 @@ fn resolve_group_specs(recipe: &ComposedRecipe) -> Result<Vec<ResolvedGroupSpec>
                 "composed proxy group name must not be empty",
             ));
         }
-        if RESERVED_GROUP_NAMES
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(&name))
-        {
+        if is_reserved_proxy_name(&name) {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 format!("composed proxy group name '{name}' is reserved by Mihomo"),
@@ -218,10 +209,10 @@ fn build_proxy_groups(
     fixed_names: &[String],
     dynamic_names: &[String],
     warnings: &mut Vec<String>,
-) -> (Vec<Value>, String) {
+) -> Result<(Vec<Value>, String), AppError> {
     let mut groups = Vec::with_capacity(specs.len());
     let mut first_group: Option<String> = None;
-    for spec in specs {
+    for (index, spec) in specs.iter().enumerate() {
         let name = &spec.name;
         let group_type = &spec.group_type;
 
@@ -252,11 +243,17 @@ fn build_proxy_groups(
             }
         }
         if members.is_empty() {
-            push_warning(
-                warnings,
-                format!("proxy group '{name}' had no matching nodes; appended DIRECT"),
-            );
-            members.push("DIRECT".to_owned());
+            let role = if index == 0 {
+                "primary proxy group"
+            } else {
+                "proxy group"
+            };
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "{role} '{name}' has no matching proxies; composed profile generation aborted"
+                ),
+            ));
         }
 
         let mut group = Mapping::new();
@@ -284,15 +281,62 @@ fn build_proxy_groups(
         }
         groups.push(Value::Mapping(group));
     }
-    (groups, first_group.unwrap_or_else(|| "DIRECT".to_owned()))
+    let primary_group = first_group.ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "composed profile requires at least one proxy group",
+        )
+    })?;
+    Ok((groups, primary_group))
+}
+
+fn compile_dynamic_regex(
+    pattern: Option<&str>,
+    source_label: &str,
+    field: &str,
+) -> Result<Option<regex::Regex>, AppError> {
+    let Some(pattern) = pattern.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    compile_regex(pattern, true).map(Some).map_err(|error| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "dynamic source '{source_label}' has invalid {field}: {}",
+                error.message
+            ),
+        )
+    })
+}
+
+struct DynamicSourceRead {
+    profile_id: String,
+    matched: Vec<Mapping>,
+    all_proxy_names: HashSet<String>,
 }
 
 fn read_dynamic_proxies(
     store: &FileProfileStore,
     source: &ComposedDynamicSource,
     warnings: &mut Vec<String>,
-) -> Result<Vec<serde_yaml::Mapping>, AppError> {
+) -> Result<Option<DynamicSourceRead>, AppError> {
     let raw_profile_id = source.profile_id.trim();
+    let source_label = if raw_profile_id.is_empty() {
+        source.profile_id.as_str()
+    } else {
+        raw_profile_id
+    };
+    let include = compile_dynamic_regex(
+        source.include_regex.as_deref(),
+        source_label,
+        "include_regex",
+    )?;
+    let exclude = compile_dynamic_regex(
+        source.exclude_regex.as_deref(),
+        source_label,
+        "exclude_regex",
+    )?;
+
     let profile_id = match ProfileId::parse(raw_profile_id) {
         Ok(id) => id,
         Err(_) => {
@@ -303,7 +347,7 @@ fn read_dynamic_proxies(
                     source.profile_id
                 ),
             );
-            return Ok(Vec::new());
+            return Ok(None);
         }
     };
     let Some(profile) = store.list().iter().find(|profile| profile.id == profile_id) else {
@@ -314,7 +358,7 @@ fn read_dynamic_proxies(
                 profile_id.as_str()
             ),
         );
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if profile.is_composed() {
         push_warning(
@@ -324,7 +368,7 @@ fn read_dynamic_proxies(
                 profile_id.as_str()
             ),
         );
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let yaml = match store.yaml(&profile_id) {
         Ok(yaml) => yaml,
@@ -337,7 +381,7 @@ fn read_dynamic_proxies(
                     error.message
                 ),
             );
-            return Ok(Vec::new());
+            return Ok(None);
         }
     };
     let cleaned = yaml.strip_prefix('\u{FEFF}').unwrap_or(&yaml);
@@ -351,55 +395,17 @@ fn read_dynamic_proxies(
                     profile_id.as_str()
                 ),
             );
-            return Ok(Vec::new());
+            return Ok(None);
         }
     };
     let Some(proxies) = root.get("proxies").and_then(Value::as_sequence) else {
-        return Ok(Vec::new());
+        return Ok(Some(DynamicSourceRead {
+            profile_id: profile_id.as_str().to_owned(),
+            matched: Vec::new(),
+            all_proxy_names: HashSet::new(),
+        }));
     };
 
-    let include = match source
-        .include_regex
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        Some(pattern) => match NameRegex::compile(pattern) {
-            Ok(regex) => Some(regex),
-            Err(error) => {
-                push_warning(
-                    warnings,
-                    format!(
-                        "dynamic source '{}' has invalid include_regex: {error}; include filter ignored",
-                        profile_id.as_str()
-                    ),
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    let exclude = match source
-        .exclude_regex
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        Some(pattern) => match NameRegex::compile(pattern) {
-            Ok(regex) => Some(regex),
-            Err(error) => {
-                push_warning(
-                    warnings,
-                    format!(
-                        "dynamic source '{}' has invalid exclude_regex: {error}; exclude filter ignored",
-                        profile_id.as_str()
-                    ),
-                );
-                None
-            }
-        },
-        None => None,
-    };
     let protocols: Vec<String> = source
         .protocols
         .iter()
@@ -408,6 +414,7 @@ fn read_dynamic_proxies(
         .collect();
 
     let mut matched = Vec::new();
+    let mut all_proxy_names = HashSet::new();
     for item in proxies {
         let Some(mapping) = item.as_mapping() else {
             continue;
@@ -418,6 +425,7 @@ fn read_dynamic_proxies(
         else {
             continue;
         };
+        all_proxy_names.insert(name.to_owned());
         if let Some(regex) = &include
             && !regex.is_match(name)
         {
@@ -438,7 +446,175 @@ fn read_dynamic_proxies(
         }
         matched.push(mapping.clone());
     }
-    Ok(matched)
+    Ok(Some(DynamicSourceRead {
+        profile_id: profile_id.as_str().to_owned(),
+        matched,
+        all_proxy_names,
+    }))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ProxyOrigin {
+    Fixed { node_id: String },
+    Dynamic { profile_id: String },
+}
+
+impl ProxyOrigin {
+    fn describe(&self) -> String {
+        match self {
+            Self::Fixed { node_id } => format!("fixed node '{node_id}'"),
+            Self::Dynamic { profile_id } => format!("dynamic source '{profile_id}'"),
+        }
+    }
+}
+
+struct CollectedProxy {
+    name: String,
+    origin: ProxyOrigin,
+    mapping: Mapping,
+}
+
+fn validate_dialer_proxies(
+    collected: &mut [CollectedProxy],
+    seen_proxies: &HashMap<String, ProxyOrigin>,
+    group_names: &HashSet<String>,
+    source_all_names: &HashMap<String, HashSet<String>>,
+) -> Result<(), AppError> {
+    let mut dialer_edges: BTreeMap<String, String> = BTreeMap::new();
+    for proxy in collected.iter_mut() {
+        let Some(raw_value) = proxy.mapping.get(yaml_key("dialer-proxy")) else {
+            continue;
+        };
+        if raw_value.is_null() {
+            continue;
+        }
+        let Some(raw_str) = raw_value.as_str() else {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy '{}' ({}) has a non-string dialer-proxy value",
+                    proxy.name,
+                    proxy.origin.describe()
+                ),
+            ));
+        };
+        let dialer = raw_str.trim().to_owned();
+        if dialer.is_empty() {
+            continue;
+        }
+        if raw_str != dialer {
+            proxy
+                .mapping
+                .insert(yaml_key("dialer-proxy"), Value::String(dialer.clone()));
+        }
+        if is_reserved_proxy_name(&dialer) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy '{}' ({}) has invalid dialer-proxy '{dialer}': reserved built-in names cannot be used as dialer-proxy",
+                    proxy.name,
+                    proxy.origin.describe()
+                ),
+            ));
+        }
+        if dialer == proxy.name {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy '{}' ({}) has self-referencing dialer-proxy '{dialer}'",
+                    proxy.name,
+                    proxy.origin.describe()
+                ),
+            ));
+        }
+        if group_names.contains(&dialer) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy '{}' ({}) references dialer-proxy '{dialer}', which collides with composed proxy group '{dialer}' (cross-source dialer-proxy binding is not allowed)",
+                    proxy.name,
+                    proxy.origin.describe()
+                ),
+            ));
+        }
+        let Some(target_origin) = seen_proxies.get(&dialer) else {
+            if let ProxyOrigin::Dynamic { profile_id } = &proxy.origin
+                && source_all_names
+                    .get(profile_id)
+                    .is_some_and(|names| names.contains(&dialer))
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "proxy '{}' ({}) references dialer-proxy '{dialer}', which was filtered out from dynamic source '{profile_id}' and will not be auto-included",
+                        proxy.name,
+                        proxy.origin.describe()
+                    ),
+                ));
+            }
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy '{}' ({}) references missing dialer-proxy '{dialer}'",
+                    proxy.name,
+                    proxy.origin.describe()
+                ),
+            ));
+        };
+        let same_source = match (&proxy.origin, target_origin) {
+            (ProxyOrigin::Fixed { .. }, ProxyOrigin::Fixed { .. }) => true,
+            (
+                ProxyOrigin::Dynamic { profile_id: src },
+                ProxyOrigin::Dynamic { profile_id: dst },
+            ) => src == dst,
+            _ => false,
+        };
+        if !same_source {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy '{}' ({}) references dialer-proxy '{dialer}', which resolves to {} (cross-source dialer-proxy binding is not allowed)",
+                    proxy.name,
+                    proxy.origin.describe(),
+                    target_origin.describe()
+                ),
+            ));
+        }
+        dialer_edges.insert(proxy.name.clone(), dialer);
+    }
+
+    let mut resolved: HashSet<&str> = HashSet::new();
+    for start in dialer_edges.keys() {
+        if resolved.contains(start.as_str()) {
+            continue;
+        }
+        let mut path: Vec<&str> = Vec::new();
+        let mut in_path: HashSet<&str> = HashSet::new();
+        let mut cur = start.as_str();
+        while let Some(next) = dialer_edges.get(cur) {
+            in_path.insert(cur);
+            path.push(cur);
+            let next_str = next.as_str();
+            if in_path.contains(next_str) {
+                let pos = path.iter().position(|&node| node == next_str).unwrap_or(0);
+                let mut cycle: Vec<&str> = path[pos..].to_vec();
+                cycle.push(next_str);
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("dialer-proxy cycle detected: {}", cycle.join(" -> ")),
+                ));
+            }
+            if resolved.contains(next_str) {
+                break;
+            }
+            cur = next_str;
+        }
+        for node in path {
+            resolved.insert(node);
+        }
+    }
+
+    Ok(())
 }
 
 pub fn compose_profile_yaml(
@@ -446,17 +622,18 @@ pub fn compose_profile_yaml(
     nodes: &NodeStore,
     store: &FileProfileStore,
 ) -> Result<ComposedYamlOutput, AppError> {
-    let resolved_groups = resolve_group_specs(recipe)?;
+    normalize_rule_preset(&recipe.rule_suite.preset)?;
+    let explicit_groups = if recipe.groups.is_empty() {
+        None
+    } else {
+        Some(resolve_group_specs(recipe.groups.clone())?)
+    };
+
     let mut warnings = Vec::new();
     let mut missing_node_ids = Vec::new();
-    let mut used_names: HashSet<String> = RESERVED_GROUP_NAMES
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    for group in &resolved_groups {
-        used_names.insert(group.name.clone());
-    }
-    let mut proxies = Vec::new();
+    let mut seen_proxies: HashMap<String, ProxyOrigin> = HashMap::new();
+    let mut source_all_names: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut collected = Vec::new();
     let mut fixed_names = Vec::new();
     let mut dynamic_names = Vec::new();
 
@@ -492,42 +669,162 @@ pub fn compose_profile_yaml(
             .filter(|alias| !alias.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| record.effective_name());
-        if base_name.trim().is_empty() {
+        let proxy_name = base_name.trim().to_owned();
+        if proxy_name.is_empty() {
             push_warning(
                 &mut warnings,
                 format!("fixed node '{}' has no usable name; skipped", fixed.node_id),
             );
             continue;
         }
-        let proxy_name = allocate_unique_name(base_name.trim(), &mut used_names);
+        let origin = ProxyOrigin::Fixed {
+            node_id: fixed.node_id.clone(),
+        };
+        if is_reserved_proxy_name(&proxy_name) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy name '{proxy_name}' from {} conflicts with a reserved name",
+                    origin.describe()
+                ),
+            ));
+        }
+        if let Some(existing_origin) = seen_proxies.get(&proxy_name) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "duplicate proxy name '{proxy_name}': already defined by {}, conflicts with {}",
+                    existing_origin.describe(),
+                    origin.describe()
+                ),
+            ));
+        }
+        seen_proxies.insert(proxy_name.clone(), origin.clone());
         copied.insert(yaml_key("name"), Value::String(proxy_name.clone()));
-        fixed_names.push(proxy_name);
-        proxies.push(Value::Mapping(copied));
+        fixed_names.push(proxy_name.clone());
+        collected.push(CollectedProxy {
+            name: proxy_name,
+            origin,
+            mapping: copied,
+        });
     }
 
     for source in &recipe.dynamic_sources {
-        for mut copied in read_dynamic_proxies(store, source, &mut warnings)? {
-            let Some(base_name) = map_get_str(&copied, "name")
+        let Some(read) = read_dynamic_proxies(store, source, &mut warnings)? else {
+            continue;
+        };
+        source_all_names
+            .entry(read.profile_id.clone())
+            .or_default()
+            .extend(read.all_proxy_names);
+        let origin = ProxyOrigin::Dynamic {
+            profile_id: read.profile_id,
+        };
+        for mut copied in read.matched {
+            let Some(proxy_name) = map_get_str(&copied, "name")
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned)
             else {
                 continue;
             };
-            let proxy_name = allocate_unique_name(&base_name, &mut used_names);
+            if is_reserved_proxy_name(&proxy_name) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "proxy name '{proxy_name}' from {} conflicts with a reserved name",
+                        origin.describe()
+                    ),
+                ));
+            }
+            if let Some(existing_origin) = seen_proxies.get(&proxy_name) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "duplicate proxy name '{proxy_name}': already defined by {}, conflicts with {}",
+                        existing_origin.describe(),
+                        origin.describe()
+                    ),
+                ));
+            }
+            seen_proxies.insert(proxy_name.clone(), origin.clone());
             copied.insert(yaml_key("name"), Value::String(proxy_name.clone()));
-            dynamic_names.push(proxy_name);
-            proxies.push(Value::Mapping(copied));
+            dynamic_names.push(proxy_name.clone());
+            collected.push(CollectedProxy {
+                name: proxy_name,
+                origin: origin.clone(),
+                mapping: copied,
+            });
         }
     }
+
+    if collected.is_empty() {
+        let detail = if !missing_node_ids.is_empty() {
+            format!(
+                "composed profile resolved 0 proxies (missing fixed nodes: {})",
+                missing_node_ids.join(", ")
+            )
+        } else if !warnings.is_empty() {
+            format!(
+                "composed profile resolved 0 proxies ({})",
+                warnings.join("; ")
+            )
+        } else {
+            "composed profile must contain at least one valid proxy".to_owned()
+        };
+        return Err(AppError::new(ErrorCode::InvalidInput, detail));
+    }
+
+    let resolved_groups = match explicit_groups {
+        Some(groups) => groups,
+        None => {
+            let include_auto = !dynamic_names.is_empty();
+            if !include_auto && !recipe.dynamic_sources.is_empty() {
+                push_warning(
+                    &mut warnings,
+                    "default proxy group 'Auto' was omitted because dynamic sources matched no proxies",
+                );
+            }
+            resolve_group_specs(default_groups(include_auto))?
+        }
+    };
+
+    let group_names: HashSet<String> = resolved_groups
+        .iter()
+        .map(|group| group.name.clone())
+        .collect();
+    for proxy in &collected {
+        if group_names.contains(&proxy.name) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "proxy name '{}' from {} conflicts with proxy group '{}'",
+                    proxy.name,
+                    proxy.origin.describe(),
+                    proxy.name
+                ),
+            ));
+        }
+    }
+
+    validate_dialer_proxies(
+        &mut collected,
+        &seen_proxies,
+        &group_names,
+        &source_all_names,
+    )?;
 
     let (groups, primary_group) = build_proxy_groups(
         &resolved_groups,
         &fixed_names,
         &dynamic_names,
         &mut warnings,
-    );
+    )?;
     let rules = build_rules(recipe, &primary_group, &mut warnings)?;
+    let proxies: Vec<Value> = collected
+        .into_iter()
+        .map(|proxy| Value::Mapping(proxy.mapping))
+        .collect();
 
     let mut root = Mapping::new();
     root.insert(yaml_key("mode"), Value::String("rule".to_owned()));
@@ -778,472 +1075,6 @@ impl FileProfileStore {
     }
 }
 
-#[derive(Clone, Debug)]
-struct NameRegex {
-    expr: RegexExpr,
-}
-
-impl NameRegex {
-    fn compile(pattern: &str) -> Result<Self, String> {
-        let chars: Vec<char> = pattern.chars().collect();
-        let mut parser = RegexParser { chars, pos: 0 };
-        let expr = parser.parse_expr(None)?;
-        if parser.pos < parser.chars.len() {
-            return Err(format!(
-                "unexpected character '{}'",
-                parser.chars[parser.pos]
-            ));
-        }
-        Ok(Self { expr })
-    }
-
-    fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        for start in 0..=chars.len() {
-            if !match_expr(&self.expr, &chars, start).is_empty() {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-#[derive(Clone, Debug)]
-struct RegexExpr {
-    alternatives: Vec<Vec<RegexAtom>>,
-}
-
-#[derive(Clone, Debug)]
-struct RegexAtom {
-    kind: RegexAtomKind,
-    min: usize,
-    max: Option<usize>,
-}
-
-#[derive(Clone, Debug)]
-enum RegexAtomKind {
-    Start,
-    End,
-    Literal(char),
-    Any,
-    Class {
-        negated: bool,
-        items: Vec<ClassItem>,
-    },
-    Digit {
-        negated: bool,
-    },
-    Word {
-        negated: bool,
-    },
-    Space {
-        negated: bool,
-    },
-    Group(RegexExpr),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ClassItem {
-    Char(char),
-    Range(char, char),
-}
-
-struct RegexParser {
-    chars: Vec<char>,
-    pos: usize,
-}
-
-impl RegexParser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn next(&mut self) -> Option<char> {
-        let ch = self.peek()?;
-        self.pos += 1;
-        Some(ch)
-    }
-
-    fn parse_expr(&mut self, stop: Option<char>) -> Result<RegexExpr, String> {
-        let mut alternatives = Vec::new();
-        loop {
-            alternatives.push(self.parse_sequence(stop)?);
-            if self.peek() == Some('|') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        Ok(RegexExpr { alternatives })
-    }
-
-    fn parse_sequence(&mut self, stop: Option<char>) -> Result<Vec<RegexAtom>, String> {
-        let mut atoms = Vec::new();
-        while let Some(ch) = self.peek() {
-            if Some(ch) == stop || ch == '|' {
-                break;
-            }
-            let mut atom = self.parse_atom()?;
-            if let Some((min, max)) = self.parse_quantifier()? {
-                atom.min = min;
-                atom.max = max;
-            }
-            atoms.push(atom);
-        }
-        Ok(atoms)
-    }
-
-    fn parse_atom(&mut self) -> Result<RegexAtom, String> {
-        let ch = self
-            .next()
-            .ok_or_else(|| "unexpected end of pattern".to_owned())?;
-        let kind = match ch {
-            '^' => RegexAtomKind::Start,
-            '$' => RegexAtomKind::End,
-            '.' => RegexAtomKind::Any,
-            '(' => {
-                if self.peek() == Some('?') {
-                    self.pos += 1;
-                    match self.next() {
-                        Some(':') => {}
-                        Some('i') if self.next() == Some(')') => {
-                            // Matching is always case-insensitive, so `(?i)` is a no-op.
-                            return Ok(RegexAtom {
-                                kind: RegexAtomKind::Group(RegexExpr {
-                                    alternatives: vec![Vec::new()],
-                                }),
-                                min: 1,
-                                max: Some(1),
-                            });
-                        }
-                        _ => return Err("unsupported group flag".to_owned()),
-                    }
-                }
-                let group = self.parse_expr(Some(')'))?;
-                if self.next() != Some(')') {
-                    return Err("unclosed group".to_owned());
-                }
-                RegexAtomKind::Group(group)
-            }
-            '[' => self.parse_class()?,
-            '\\' => {
-                let escaped = self.next().ok_or_else(|| "trailing escape".to_owned())?;
-                match escaped {
-                    'd' => RegexAtomKind::Digit { negated: false },
-                    'D' => RegexAtomKind::Digit { negated: true },
-                    'w' => RegexAtomKind::Word { negated: false },
-                    'W' => RegexAtomKind::Word { negated: true },
-                    's' => RegexAtomKind::Space { negated: false },
-                    'S' => RegexAtomKind::Space { negated: true },
-                    'n' => RegexAtomKind::Literal('\n'),
-                    't' => RegexAtomKind::Literal('\t'),
-                    other => RegexAtomKind::Literal(other),
-                }
-            }
-            '*' | '+' | '?' => {
-                return Err(format!("quantifier '{ch}' has no preceding atom"));
-            }
-            other => RegexAtomKind::Literal(other),
-        };
-        Ok(RegexAtom {
-            kind,
-            min: 1,
-            max: Some(1),
-        })
-    }
-
-    fn parse_quantifier(&mut self) -> Result<Option<(usize, Option<usize>)>, String> {
-        let Some(ch) = self.peek() else {
-            return Ok(None);
-        };
-        match ch {
-            '*' => {
-                self.pos += 1;
-                Ok(Some((0, None)))
-            }
-            '+' => {
-                self.pos += 1;
-                Ok(Some((1, None)))
-            }
-            '?' => {
-                self.pos += 1;
-                Ok(Some((0, Some(1))))
-            }
-            '{' => {
-                self.pos += 1;
-                let min = self.parse_repeat_number()?;
-                let max = if self.peek() == Some(',') {
-                    self.pos += 1;
-                    if self.peek() == Some('}') {
-                        None
-                    } else {
-                        Some(self.parse_repeat_number()?)
-                    }
-                } else {
-                    Some(min)
-                };
-                if self.next() != Some('}') {
-                    return Err("unclosed repetition quantifier".to_owned());
-                }
-                if let Some(max) = max
-                    && max < min
-                {
-                    return Err("repetition quantifier max is less than min".to_owned());
-                }
-                Ok(Some((min, max)))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn parse_repeat_number(&mut self) -> Result<usize, String> {
-        let mut digits = String::new();
-        while let Some(ch) = self.peek() {
-            if ch.is_ascii_digit() {
-                digits.push(ch);
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if digits.is_empty() {
-            return Err("expected repetition count".to_owned());
-        }
-        digits
-            .parse::<usize>()
-            .map_err(|_| "repetition count is too large".to_owned())
-    }
-
-    fn parse_class(&mut self) -> Result<RegexAtomKind, String> {
-        let negated = if self.peek() == Some('^') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
-        let mut items = Vec::new();
-        let mut first = true;
-        loop {
-            let Some(ch) = self.next() else {
-                return Err("unclosed character class".to_owned());
-            };
-            if ch == ']' && !first {
-                break;
-            }
-            first = false;
-            let items_for_char = self.parse_class_item(ch)?;
-            if items_for_char.is_empty() {
-                continue;
-            }
-            if items_for_char.len() == 1
-                && let ClassItem::Char(start) = items_for_char[0]
-                && self.peek() == Some('-')
-                && self
-                    .chars
-                    .get(self.pos + 1)
-                    .is_some_and(|next| *next != ']')
-            {
-                self.pos += 1;
-                let end_ch = self
-                    .next()
-                    .ok_or_else(|| "unclosed character class range".to_owned())?;
-                let end = match self.parse_class_item(end_ch)?.into_iter().next() {
-                    Some(ClassItem::Char(ch)) => ch,
-                    _ => return Err("invalid character class range".to_owned()),
-                };
-                items.push(ClassItem::Range(start, end));
-            } else {
-                items.extend(items_for_char);
-            }
-        }
-        Ok(RegexAtomKind::Class { negated, items })
-    }
-
-    fn parse_class_item(&mut self, ch: char) -> Result<Vec<ClassItem>, String> {
-        if ch != '\\' {
-            return Ok(vec![ClassItem::Char(ch)]);
-        }
-        let escaped = self
-            .next()
-            .ok_or_else(|| "trailing escape in character class".to_owned())?;
-        match escaped {
-            'd' => Ok(vec![ClassItem::Range('0', '9')]),
-            'w' => Ok(vec![
-                ClassItem::Range('a', 'z'),
-                ClassItem::Range('A', 'Z'),
-                ClassItem::Range('0', '9'),
-                ClassItem::Char('_'),
-            ]),
-            's' => Ok(vec![
-                ClassItem::Char(' '),
-                ClassItem::Char('\t'),
-                ClassItem::Char('\n'),
-                ClassItem::Char('\r'),
-            ]),
-            'n' => Ok(vec![ClassItem::Char('\n')]),
-            't' => Ok(vec![ClassItem::Char('\t')]),
-            other => Ok(vec![ClassItem::Char(other)]),
-        }
-    }
-}
-
-fn char_eq_ci(a: char, b: char) -> bool {
-    a.eq_ignore_ascii_case(&b)
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
-fn match_class(items: &[ClassItem], negated: bool, ch: char) -> bool {
-    let matched = items.iter().any(|item| match item {
-        ClassItem::Char(expected) => char_eq_ci(ch, *expected),
-        ClassItem::Range(start, end) => {
-            let lower_ch = ch.to_ascii_lowercase();
-            let lower_start = start.to_ascii_lowercase();
-            let lower_end = end.to_ascii_lowercase();
-            (ch >= *start && ch <= *end) || (lower_ch >= lower_start && lower_ch <= lower_end)
-        }
-    });
-    matched != negated
-}
-
-fn match_atom_kind(kind: &RegexAtomKind, input: &[char], pos: usize) -> Vec<usize> {
-    match kind {
-        RegexAtomKind::Start => {
-            if pos == 0 {
-                vec![pos]
-            } else {
-                Vec::new()
-            }
-        }
-        RegexAtomKind::End => {
-            if pos == input.len() {
-                vec![pos]
-            } else {
-                Vec::new()
-            }
-        }
-        RegexAtomKind::Group(expr) => match_expr(expr, input, pos),
-        RegexAtomKind::Literal(expected) => {
-            if input
-                .get(pos)
-                .is_some_and(|actual| char_eq_ci(*actual, *expected))
-            {
-                vec![pos + 1]
-            } else {
-                Vec::new()
-            }
-        }
-        RegexAtomKind::Any => {
-            if input.get(pos).is_some_and(|ch| *ch != '\n') {
-                vec![pos + 1]
-            } else {
-                Vec::new()
-            }
-        }
-        RegexAtomKind::Class { negated, items } => {
-            if input
-                .get(pos)
-                .is_some_and(|ch| match_class(items, *negated, *ch))
-            {
-                vec![pos + 1]
-            } else {
-                Vec::new()
-            }
-        }
-        RegexAtomKind::Digit { negated } => {
-            if input
-                .get(pos)
-                .is_some_and(|ch| ch.is_ascii_digit() != *negated)
-            {
-                vec![pos + 1]
-            } else {
-                Vec::new()
-            }
-        }
-        RegexAtomKind::Word { negated } => {
-            if input
-                .get(pos)
-                .is_some_and(|ch| is_word_char(*ch) != *negated)
-            {
-                vec![pos + 1]
-            } else {
-                Vec::new()
-            }
-        }
-        RegexAtomKind::Space { negated } => {
-            if input
-                .get(pos)
-                .is_some_and(|ch| ch.is_whitespace() != *negated)
-            {
-                vec![pos + 1]
-            } else {
-                Vec::new()
-            }
-        }
-    }
-}
-
-fn match_atom_repeat(
-    atom: &RegexAtom,
-    input: &[char],
-    pos: usize,
-    count: usize,
-    out: &mut Vec<usize>,
-    depth_cap: usize,
-) {
-    if count >= atom.min && !out.contains(&pos) {
-        out.push(pos);
-    }
-    if depth_cap == 0 || atom.max.is_some_and(|max| count >= max) {
-        return;
-    }
-    for next in match_atom_kind(&atom.kind, input, pos) {
-        if next == pos {
-            if count < atom.min {
-                match_atom_repeat(atom, input, next, count + 1, out, depth_cap - 1);
-            }
-            continue;
-        }
-        match_atom_repeat(atom, input, next, count + 1, out, depth_cap - 1);
-    }
-}
-
-fn match_atoms(atoms: &[RegexAtom], input: &[char], pos: usize) -> Vec<usize> {
-    let mut positions = vec![pos];
-    for atom in atoms {
-        let mut next_positions = Vec::new();
-        for current in positions {
-            match_atom_repeat(
-                atom,
-                input,
-                current,
-                0,
-                &mut next_positions,
-                input.len() + 1,
-            );
-        }
-        if next_positions.is_empty() {
-            return Vec::new();
-        }
-        positions = next_positions;
-    }
-    positions
-}
-
-fn match_expr(expr: &RegexExpr, input: &[char], pos: usize) -> Vec<usize> {
-    let mut ends = Vec::new();
-    for alternative in &expr.alternatives {
-        for end in match_atoms(alternative, input, pos) {
-            if !ends.contains(&end) {
-                ends.push(end);
-            }
-        }
-    }
-    ends
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs, path::PathBuf};
@@ -1300,6 +1131,27 @@ mod tests {
             .unwrap()
     }
 
+    fn add_manual_with_yaml(
+        store: &mut FileProfileStore,
+        name: &str,
+        yaml: &str,
+    ) -> crate::config::ManualNodeRecord {
+        let proxy = serde_yaml::from_str::<Value>(yaml).unwrap();
+        store
+            .upsert_manual_node(
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some(name.to_owned()),
+                    hidden: None,
+                    tags: None,
+                    proxy,
+                },
+                None,
+                100,
+            )
+            .unwrap()
+    }
+
     fn import_source(store: &mut FileProfileStore, id: &str, yaml: &str) {
         let pid = ProfileId::parse(id).unwrap();
         store
@@ -1332,6 +1184,16 @@ mod tests {
             .collect()
     }
 
+    fn group_names(value: &Value) -> Vec<String> {
+        value
+            .get("proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .map(|item| item.get("name").and_then(Value::as_str).unwrap().to_owned())
+            .collect()
+    }
+
     #[test]
     fn deep_copies_fixed_and_dynamic_nodes_with_filters_and_presets() {
         let (_dir, mut store) = store("deep-copy");
@@ -1344,7 +1206,7 @@ proxies:
   - { name: HK-Alpha, type: socks5, server: 198.51.100.11, port: 1080 }
   - { name: US-Beta, type: ss, server: 198.51.100.12, port: 8388, cipher: aes-128-gcm, password: pass }
   - { name: SG-Gamma, type: vless, server: 198.51.100.13, port: 443, uuid: 00000000-0000-0000-0000-000000000000 }
-  - { name: HK-Alpha, type: socks5, server: 198.51.100.14, port: 1081 }
+  - { name: HK-Beta, type: socks5, server: 198.51.100.14, port: 1081 }
 rules:
   - MATCH,DIRECT
 "#,
@@ -1396,7 +1258,7 @@ rules:
         assert!(!out.yaml.contains("\ndns:"));
         assert_eq!(
             proxy_names(&value),
-            vec!["HK Alias", "HK-Alpha", "HK-Alpha (2)"]
+            vec!["HK Alias", "HK-Alpha", "HK-Beta"]
         );
         let group = root
             .get(yaml_key("proxy-groups"))
@@ -1457,15 +1319,22 @@ rules:
     }
 
     #[test]
-    fn delete_manual_node_keeps_source_until_regenerate_prunes_missing_refs() {
+    fn delete_manual_node_keeps_source_until_regenerate_prunes_partial_and_blocks_total_missing() {
         let (_dir, mut store) = store("regenerate");
-        let manual = add_manual(&mut store, "Landing", 1080);
+        let landing = add_manual(&mut store, "Landing", 1080);
+        let backup = add_manual(&mut store, "Backup", 1081);
         let id = ProfileId::parse("composed_one").unwrap();
         let recipe = ComposedRecipe {
-            fixed_nodes: vec![ComposedFixedNode {
-                node_id: manual.node_id.clone(),
-                alias: None,
-            }],
+            fixed_nodes: vec![
+                ComposedFixedNode {
+                    node_id: landing.node_id.clone(),
+                    alias: None,
+                },
+                ComposedFixedNode {
+                    node_id: backup.node_id.clone(),
+                    alias: None,
+                },
+            ],
             ..Default::default()
         };
         let (profile, first) = store
@@ -1473,85 +1342,150 @@ rules:
             .unwrap();
         assert!(profile.is_composed());
         assert_eq!(profile.kind_str(), "composed");
-        assert_eq!(proxy_names(&parsed_composed(&first.yaml)), vec!["Landing"]);
+        assert_eq!(
+            proxy_names(&parsed_composed(&first.yaml)),
+            vec!["Landing", "Backup"]
+        );
         let original_source = store.yaml(&id).unwrap();
 
-        store.delete_manual_node(&manual.node_id, None).unwrap();
+        // Deleting one of two manual nodes preserves source.yaml until regenerate.
+        store.delete_manual_node(&landing.node_id, None).unwrap();
         assert_eq!(store.yaml(&id).unwrap(), original_source);
 
+        // Partial missing: regenerate succeeds, warns, prunes deleted ref, keeps surviving node.
         let regenerated = store.regenerate_composed_profile(&id, 200).unwrap();
-        assert_eq!(regenerated.missing_node_ids, vec![manual.node_id.clone()]);
-        assert!(regenerated.fixed_count == 0);
+        assert_eq!(regenerated.missing_node_ids, vec![landing.node_id.clone()]);
+        assert_eq!(regenerated.fixed_count, 1);
         assert!(
             regenerated
                 .warnings
                 .iter()
-                .any(|w| w.contains(&manual.node_id))
+                .any(|w| w.contains(&landing.node_id))
         );
         let value = parsed_composed(&regenerated.yaml);
-        assert!(proxy_names(&value).is_empty());
+        assert_eq!(proxy_names(&value), vec!["Backup"]);
         assert_eq!(store.yaml(&id).unwrap(), regenerated.yaml);
         let snapshot = fs::read_to_string(store.snapshot_path(&id)).unwrap();
         assert_eq!(snapshot, original_source);
         let profile = store.list().iter().find(|p| p.id == id).unwrap();
-        assert!(profile.composed_recipe().unwrap().fixed_nodes.is_empty());
+        assert_eq!(profile.composed_recipe().unwrap().fixed_nodes.len(), 1);
+        assert_eq!(
+            profile.composed_recipe().unwrap().fixed_nodes[0].node_id,
+            backup.node_id
+        );
+
+        // Deleting the last remaining node leaves 0 valid proxies -> regenerate is blocked.
+        store.delete_manual_node(&backup.node_id, None).unwrap();
+        let err = store.regenerate_composed_profile(&id, 300).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains(&backup.node_id));
+        assert_eq!(store.yaml(&id).unwrap(), regenerated.yaml);
     }
 
     #[test]
-    fn empty_groups_and_buckets_fall_back_to_direct_never_empty() {
-        let (_dir, store) = store("empty");
-        let out = compose_profile_yaml(&ComposedRecipe::default(), store.nodes(), &store).unwrap();
-        let value = parsed_composed(&out.yaml);
-        let root = value.as_mapping().unwrap();
-        assert!(
-            root.get(yaml_key("proxies"))
-                .unwrap()
-                .as_sequence()
-                .unwrap()
-                .is_empty()
-        );
-        let groups = root
-            .get(yaml_key("proxy-groups"))
-            .unwrap()
-            .as_sequence()
-            .unwrap();
-        assert_eq!(groups.len(), 2);
-        for group in groups {
-            let members = group.get("proxies").and_then(Value::as_sequence).unwrap();
-            assert_eq!(members.len(), 1);
-            assert_eq!(members[0].as_str(), Some("DIRECT"));
-        }
-        assert!(out.warnings.iter().filter(|w| w.contains("DIRECT")).count() >= 2);
+    fn rejects_zero_nodes_and_empty_groups_and_omits_default_auto_for_pure_manual() {
+        let (_dir, mut store) = store("empty-and-manual");
 
-        let custom = ComposedRecipe {
+        // Zero nodes -> generation blocked (no silent DIRECT fallback).
+        let err = compose_profile_yaml(&ComposedRecipe::default(), store.nodes(), &store)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        let manual = add_manual(&mut store, "Home-Exit", 1080);
+
+        // Pure manual with default groups omits Auto (dynamic-only) and emits only Proxy without DIRECT.
+        let pure_manual = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: None,
+            }],
+            ..Default::default()
+        };
+        let out = compose_profile_yaml(&pure_manual, store.nodes(), &store).unwrap();
+        assert_eq!(out.fixed_count, 1);
+        assert_eq!(out.dynamic_count, 0);
+        assert!(out.warnings.is_empty());
+        let value = parsed_composed(&out.yaml);
+        assert_eq!(group_names(&value), vec!["Proxy"]);
+        let proxy_members: Vec<&str> = value["proxy-groups"][0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(proxy_members, vec!["Home-Exit"]);
+        assert!(!proxy_members.contains(&"DIRECT"));
+
+        // Explicit primary group with no matching members -> blocked.
+        let empty_primary = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: None,
+            }],
             groups: vec![ComposedGroupSpec {
-                name: "OnlyFixed".into(),
+                name: "PrimaryDynamic".into(),
                 group_type: "select".into(),
-                include_buckets: vec!["fixed".into()],
+                include_buckets: vec!["dynamic".into()],
                 url: None,
                 interval: None,
             }],
             ..Default::default()
         };
-        let out = compose_profile_yaml(&custom, store.nodes(), &store).unwrap();
-        let value = parsed_composed(&out.yaml);
-        let groups = value
-            .get("proxy-groups")
-            .and_then(Value::as_sequence)
-            .unwrap();
-        assert_eq!(
-            groups[0]
-                .get("proxies")
-                .and_then(Value::as_sequence)
-                .unwrap()[0]
-                .as_str(),
-            Some("DIRECT")
-        );
+        let err = compose_profile_yaml(&empty_primary, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("PrimaryDynamic"));
+
+        // Explicit secondary group with no matching members -> blocked (never falls back to DIRECT).
+        let empty_secondary = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: None,
+            }],
+            groups: vec![
+                ComposedGroupSpec {
+                    name: "Proxy".into(),
+                    group_type: "select".into(),
+                    include_buckets: vec!["fixed".into()],
+                    url: None,
+                    interval: None,
+                },
+                ComposedGroupSpec {
+                    name: "Auto".into(),
+                    group_type: "url-test".into(),
+                    include_buckets: vec!["dynamic".into()],
+                    url: None,
+                    interval: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&empty_secondary, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Auto"));
+
+        // Unknown bucket combined with a valid bucket still warns and succeeds.
+        let unknown_bucket_with_valid = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: None,
+            }],
+            groups: vec![ComposedGroupSpec {
+                name: "Proxy".into(),
+                group_type: "select".into(),
+                include_buckets: vec!["bogus".into(), "fixed".into()],
+                url: None,
+                interval: None,
+            }],
+            ..Default::default()
+        };
+        let out = compose_profile_yaml(&unknown_bucket_with_valid, store.nodes(), &store).unwrap();
+        assert!(out.warnings.iter().any(|w| w.contains("bogus")));
     }
 
     #[test]
     fn presets_emit_expected_offline_rules_without_dns_and_unknown_preset_errors() {
-        let (_dir, store) = store("presets");
+        let (_dir, mut store) = store("presets");
+        let manual = add_manual(&mut store, "Preset-Node", 1080);
         for (preset, expected) in [
             (
                 "cn_direct_global_proxy",
@@ -1575,6 +1509,10 @@ rules:
             ),
         ] {
             let recipe = ComposedRecipe {
+                fixed_nodes: vec![ComposedFixedNode {
+                    node_id: manual.node_id.clone(),
+                    alias: None,
+                }],
                 rule_suite: ComposedRuleSuite {
                     preset: preset.into(),
                     custom_rules: Vec::new(),
@@ -1608,6 +1546,10 @@ rules:
         }
 
         let unknown = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: None,
+            }],
             rule_suite: ComposedRuleSuite {
                 preset: "does_not_exist".into(),
                 custom_rules: Vec::new(),
@@ -1656,11 +1598,18 @@ rules:
             "plain",
             "proxies: []\nrules:\n  - MATCH,DIRECT\n",
         );
+        let valid_recipe = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: Some("Third".into()),
+            }],
+            ..Default::default()
+        };
         let err = store
             .compose_profile(
                 ProfileId::parse("plain").unwrap(),
                 "Plain".into(),
-                ComposedRecipe::default(),
+                valid_recipe,
                 300,
             )
             .unwrap_err();
@@ -1668,114 +1617,301 @@ rules:
     }
 
     #[test]
-    fn name_regex_supports_anchors_alternation_and_case_insensitive_matching() {
-        let pattern = NameRegex::compile("^(HK|US).*[0-9]+$").unwrap();
+    fn unified_regex_preserves_case_insensitive_matching_and_errors_on_invalid_patterns() {
+        let pattern = compile_dynamic_regex(Some("^(HK|US).*[0-9]+$"), "sub", "include_regex")
+            .unwrap()
+            .unwrap();
         assert!(pattern.is_match("hk-node-12"));
         assert!(pattern.is_match("US-01"));
         assert!(!pattern.is_match("SG-01"));
         assert!(!pattern.is_match("HK-node"));
-        let literal = NameRegex::compile("(?:singapore|tokyo)").unwrap();
+
+        let literal = compile_dynamic_regex(Some("(?:singapore|tokyo)"), "sub", "include_regex")
+            .unwrap()
+            .unwrap();
         assert!(literal.is_match("SG Singapore 01"));
         assert!(!literal.is_match("Hong Kong"));
-        assert!(NameRegex::compile("[").is_err());
-    }
-    #[test]
-    fn disambiguates_proxy_names_colliding_with_groups_and_rejects_reserved_group_names() {
-        let (_dir, mut store) = store("group-collision");
-        let manual = store
-            .upsert_manual_node(
-                UpsertManualNodeInput {
-                    node_id: None,
-                    display_name: Some("Proxy".into()),
-                    hidden: None,
-                    tags: None,
-                    proxy: serde_yaml::from_str(
-                        "type: socks5\nserver: 198.51.100.50\nport: 1080\n",
-                    )
-                    .unwrap(),
-                },
-                None,
-                100,
-            )
-            .unwrap();
-        let src = Profile::new(
-            ProfileId::parse("sub-collide").unwrap(),
-            "Sub",
-            ProfileSource::Local,
-            UpdatePolicy::Manual,
-            100,
-            None,
-        )
-        .unwrap();
-        store
-            .import(
-                src,
-                "proxies:\n  - name: Auto\n    type: ss\n    server: 198.51.100.51\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\n  - name: CustomGrp\n    type: ss\n    server: 198.51.100.52\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: G\n    type: select\n    proxies: [Auto, CustomGrp]\nrules:\n  - MATCH,G\n",
-            )
-            .unwrap();
 
-        let recipe = ComposedRecipe {
+        let cs_override = compile_dynamic_regex(Some("(?-i)^HK-\\d+$"), "sub", "include_regex")
+            .unwrap()
+            .unwrap();
+        assert!(cs_override.is_match("HK-01"));
+        assert!(!cs_override.is_match("hk-01"));
+
+        // Invalid syntax, oversized pattern, and pathological size blowup must error directly.
+        assert_eq!(
+            compile_dynamic_regex(Some("["), "sub", "include_regex")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            compile_dynamic_regex(Some(&"a".repeat(513)), "sub", "include_regex")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            compile_dynamic_regex(Some("(a{100}){100}"), "sub", "exclude_regex")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        // compose_profile_yaml rejects invalid include_regex / exclude_regex instead of warning & ignoring.
+        let (_dir, mut store) = store("bad-regex");
+        let manual = add_manual(&mut store, "Fallback-Manual", 1080);
+        import_source(
+            &mut store,
+            "sub",
+            "proxies:\n  - { name: HK-01, type: socks5, server: 198.51.100.11, port: 1080 }\nrules:\n  - MATCH,DIRECT\n",
+        );
+
+        let bad_include = ComposedRecipe {
             fixed_nodes: vec![ComposedFixedNode {
                 node_id: manual.node_id.clone(),
                 alias: None,
             }],
             dynamic_sources: vec![ComposedDynamicSource {
-                profile_id: "sub-collide".into(),
+                profile_id: "sub".into(),
+                include_regex: Some("[unclosed".into()),
                 ..Default::default()
             }],
-            groups: vec![
-                ComposedGroupSpec {
-                    name: "Proxy".into(),
-                    group_type: "select".into(),
-                    include_buckets: vec!["fixed".into(), "dynamic".into()],
-                    url: None,
-                    interval: None,
-                },
-                ComposedGroupSpec {
-                    name: "CustomGrp".into(),
-                    group_type: "select".into(),
-                    include_buckets: vec!["dynamic".into()],
-                    url: None,
-                    interval: None,
-                },
-            ],
-            rule_suite: ComposedRuleSuite::default(),
+            ..Default::default()
         };
-        let out = compose_profile_yaml(&recipe, store.nodes(), &store).unwrap();
-        let doc: Value = serde_yaml::from_str(&out.yaml).unwrap();
-        let root = doc.as_mapping().unwrap();
-        let proxy_names: Vec<&str> = root
-            .get(yaml_key("proxies"))
-            .unwrap()
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .map(|p| {
-                p.as_mapping()
-                    .unwrap()
-                    .get(yaml_key("name"))
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-            })
-            .collect();
-        assert!(proxy_names.contains(&"Proxy (2)"), "got {proxy_names:?}");
-        assert!(
-            proxy_names.contains(&"CustomGrp (2)"),
-            "got {proxy_names:?}"
+        let err = compose_profile_yaml(&bad_include, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("sub"));
+        assert!(err.message.contains("include_regex"));
+
+        let bad_exclude = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: manual.node_id.clone(),
+                alias: None,
+            }],
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub".into(),
+                exclude_regex: Some("(unclosed".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&bad_exclude, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("sub"));
+        assert!(err.message.contains("exclude_regex"));
+    }
+
+    #[test]
+    fn rejects_duplicate_reserved_and_group_name_conflicts_with_sources_without_renaming() {
+        let (_dir, mut store) = store("name-conflicts");
+        let fixed_a = add_manual(&mut store, "Shared-Node", 1080);
+        let fixed_b = add_manual(&mut store, "Other-Fixed", 1081);
+        let fixed_auto = add_manual(&mut store, "Auto", 1082);
+        let fixed_proxy = add_manual(&mut store, "Proxy", 1083);
+
+        import_source(
+            &mut store,
+            "sub-dup",
+            r#"
+proxies:
+  - { name: HK-Dup, type: socks5, server: 198.51.100.11, port: 1080 }
+  - { name: HK-Dup, type: socks5, server: 198.51.100.12, port: 1080 }
+rules:
+  - MATCH,DIRECT
+"#,
         );
-        assert!(
-            !proxy_names.contains(&"Proxy"),
-            "proxy must not collide with group Proxy"
+        import_source(
+            &mut store,
+            "sub-a",
+            r#"
+proxies:
+  - { name: Shared-Node, type: socks5, server: 198.51.100.21, port: 1080 }
+  - { name: CustomGrp, type: socks5, server: 198.51.100.22, port: 1080 }
+rules:
+  - MATCH,DIRECT
+"#,
         );
-        assert!(
-            !proxy_names.contains(&"CustomGrp"),
-            "proxy must not collide with group CustomGrp"
+        import_source(
+            &mut store,
+            "sub-b",
+            r#"
+proxies:
+  - { name: Shared-Node, type: socks5, server: 198.51.100.31, port: 1080 }
+rules:
+  - MATCH,DIRECT
+"#,
+        );
+        import_source(
+            &mut store,
+            "sub-reserved",
+            r#"
+proxies:
+  - { name: REJECT, type: socks5, server: 198.51.100.41, port: 1080 }
+rules:
+  - MATCH,DIRECT
+"#,
         );
 
-        // Reserved Mihomo built-in names must be rejected as custom group names.
-        for reserved in ["DIRECT", "reject", "REJECT-DROP", "PASS", "COMPATIBLE"] {
+        // 1) Duplicate within the same dynamic source.
+        let dup_same_dynamic = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-dup".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&dup_same_dynamic, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("HK-Dup"));
+        assert!(err.message.contains("sub-dup"));
+
+        // 2) Duplicate across two dynamic sources.
+        let dup_two_dynamic = ComposedRecipe {
+            dynamic_sources: vec![
+                ComposedDynamicSource {
+                    profile_id: "sub-a".into(),
+                    include_regex: Some("^Shared-Node$".into()),
+                    ..Default::default()
+                },
+                ComposedDynamicSource {
+                    profile_id: "sub-b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&dup_two_dynamic, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Shared-Node"));
+        assert!(err.message.contains("sub-a"));
+        assert!(err.message.contains("sub-b"));
+
+        // 3) Duplicate across fixed node and dynamic source.
+        let dup_fixed_dynamic = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: fixed_a.node_id.clone(),
+                alias: None,
+            }],
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-a".into(),
+                include_regex: Some("^Shared-Node$".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&dup_fixed_dynamic, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Shared-Node"));
+        assert!(err.message.contains(&fixed_a.node_id));
+        assert!(err.message.contains("sub-a"));
+
+        // 4) Duplicate across two fixed nodes via alias.
+        let dup_fixed_fixed = ComposedRecipe {
+            fixed_nodes: vec![
+                ComposedFixedNode {
+                    node_id: fixed_a.node_id.clone(),
+                    alias: None,
+                },
+                ComposedFixedNode {
+                    node_id: fixed_b.node_id.clone(),
+                    alias: Some("Shared-Node".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&dup_fixed_fixed, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Shared-Node"));
+        assert!(err.message.contains(&fixed_a.node_id));
+        assert!(err.message.contains(&fixed_b.node_id));
+
+        // 5) Reserved proxy name from fixed alias and dynamic source.
+        for reserved in ["DIRECT", "global", "Verge-Tailscale", "Verge-Tap"] {
+            let bad_fixed = ComposedRecipe {
+                fixed_nodes: vec![ComposedFixedNode {
+                    node_id: fixed_b.node_id.clone(),
+                    alias: Some(reserved.into()),
+                }],
+                ..Default::default()
+            };
+            let err = compose_profile_yaml(&bad_fixed, store.nodes(), &store).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "reserved={reserved}");
+            assert!(err.message.contains(&fixed_b.node_id));
+        }
+        let bad_dyn_reserved = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-reserved".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&bad_dyn_reserved, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("REJECT"));
+        assert!(err.message.contains("sub-reserved"));
+
+        // 6) Proxy name colliding with default or custom group name errors (no auto-renaming).
+        let collide_default_proxy = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: fixed_proxy.node_id.clone(),
+                alias: None,
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&collide_default_proxy, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Proxy"));
+        assert!(err.message.contains(&fixed_proxy.node_id));
+
+        let collide_custom_group = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-a".into(),
+                include_regex: Some("^CustomGrp$".into()),
+                ..Default::default()
+            }],
+            groups: vec![ComposedGroupSpec {
+                name: "CustomGrp".into(),
+                group_type: "select".into(),
+                include_buckets: vec!["dynamic".into()],
+                url: None,
+                interval: None,
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&collide_custom_group, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("CustomGrp"));
+        assert!(err.message.contains("sub-a"));
+
+        // Pure manual node named "Auto" does NOT collide when default Auto is omitted.
+        let manual_named_auto = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: fixed_auto.node_id.clone(),
+                alias: None,
+            }],
+            ..Default::default()
+        };
+        let out = compose_profile_yaml(&manual_named_auto, store.nodes(), &store).unwrap();
+        assert_eq!(proxy_names(&parsed_composed(&out.yaml)), vec!["Auto"]);
+        assert_eq!(group_names(&parsed_composed(&out.yaml)), vec!["Proxy"]);
+
+        // Reserved Mihomo/Verge names must be rejected as custom group names.
+        for reserved in [
+            "DIRECT",
+            "reject",
+            "REJECT-DROP",
+            "PASS",
+            "COMPATIBLE",
+            "GLOBAL",
+            "Verge-Tailscale",
+            "Verge-Tap",
+        ] {
             let bad = ComposedRecipe {
+                fixed_nodes: vec![ComposedFixedNode {
+                    node_id: fixed_b.node_id.clone(),
+                    alias: None,
+                }],
                 groups: vec![ComposedGroupSpec {
                     name: reserved.into(),
                     group_type: "select".into(),
@@ -1788,5 +1924,238 @@ rules:
             let err = compose_profile_yaml(&bad, store.nodes(), &store).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput, "reserved={reserved}");
         }
+    }
+
+    #[test]
+    fn dialer_proxy_allows_same_source_and_rejects_filtered_missing_cross_source_and_cycles() {
+        let (_dir, mut store) = store("dialer-proxy");
+
+        import_source(
+            &mut store,
+            "sub-a",
+            r#"
+proxies:
+  - { name: Relay-A, type: ss, server: 198.51.100.1, port: 8388, cipher: aes-128-gcm, password: p }
+  - { name: Exit-A, type: socks5, server: 198.51.100.2, port: 1080, dialer-proxy: Relay-A }
+  - { name: Group-Dialer-A, type: socks5, server: 198.51.100.3, port: 1080, dialer-proxy: Proxy }
+rules:
+  - MATCH,DIRECT
+"#,
+        );
+        import_source(
+            &mut store,
+            "sub-b",
+            r#"
+proxies:
+  - { name: Relay-A, type: ss, server: 198.51.100.99, port: 8388, cipher: aes-128-gcm, password: p2 }
+rules:
+  - MATCH,DIRECT
+"#,
+        );
+        import_source(
+            &mut store,
+            "sub-cycle",
+            r#"
+proxies:
+  - { name: Loop-1, type: socks5, server: 198.51.100.51, port: 1080, dialer-proxy: Loop-2 }
+  - { name: Loop-2, type: socks5, server: 198.51.100.52, port: 1080, dialer-proxy: Loop-1 }
+rules:
+  - MATCH,DIRECT
+"#,
+        );
+
+        let fixed_relay = add_manual(&mut store, "Fixed-Relay", 1080);
+        let fixed_exit = add_manual_with_yaml(
+            &mut store,
+            "Fixed-Exit",
+            "type: socks5\nserver: 198.51.100.60\nport: 1080\ndialer-proxy: Fixed-Relay\n",
+        );
+        let fixed_cross_sub = add_manual_with_yaml(
+            &mut store,
+            "Fixed-Cross",
+            "type: socks5\nserver: 198.51.100.61\nport: 1080\ndialer-proxy: Relay-A\n",
+        );
+        let fixed_named_relay_a = add_manual(&mut store, "Relay-A", 1089);
+
+        // 1) Same dynamic source: Relay-A + Exit-A both selected -> succeeds.
+        let valid_dynamic_chain = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-a".into(),
+                include_regex: Some("^(Relay-A|Exit-A)$".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = compose_profile_yaml(&valid_dynamic_chain, store.nodes(), &store).unwrap();
+        assert_eq!(
+            proxy_names(&parsed_composed(&out.yaml)),
+            vec!["Relay-A", "Exit-A"]
+        );
+
+        // 2) Same fixed node pool: Fixed-Relay + Fixed-Exit both selected -> succeeds.
+        let valid_fixed_chain = ComposedRecipe {
+            fixed_nodes: vec![
+                ComposedFixedNode {
+                    node_id: fixed_relay.node_id.clone(),
+                    alias: None,
+                },
+                ComposedFixedNode {
+                    node_id: fixed_exit.node_id.clone(),
+                    alias: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let out = compose_profile_yaml(&valid_fixed_chain, store.nodes(), &store).unwrap();
+        assert_eq!(
+            proxy_names(&parsed_composed(&out.yaml)),
+            vec!["Fixed-Relay", "Fixed-Exit"]
+        );
+
+        // 3) Filtered-out dialer-proxy in dynamic source is NOT auto-included and errors clearly.
+        let filtered_dialer = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-a".into(),
+                include_regex: Some("^Exit-A$".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&filtered_dialer, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Relay-A"));
+        assert!(err.message.contains("filtered out"));
+        assert!(err.message.contains("sub-a"));
+
+        // 4) Missing dialer-proxy on fixed node errors.
+        let missing_fixed_dialer = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: fixed_exit.node_id.clone(),
+                alias: None,
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&missing_fixed_dialer, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Fixed-Relay"));
+        assert!(err.message.contains(&fixed_exit.node_id));
+
+        // 5) Cross-source misbinding: sub-a Exit-A (dialer-proxy: Relay-A filtered out) must NOT bind to sub-b's Relay-A.
+        let cross_dynamic = ComposedRecipe {
+            dynamic_sources: vec![
+                ComposedDynamicSource {
+                    profile_id: "sub-a".into(),
+                    include_regex: Some("^Exit-A$".into()),
+                    ..Default::default()
+                },
+                ComposedDynamicSource {
+                    profile_id: "sub-b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&cross_dynamic, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("sub-a"));
+        assert!(err.message.contains("sub-b"));
+        assert!(err.message.contains("cross-source"));
+
+        // 6) Cross-source misbinding: sub-a Exit-A must NOT bind to a fixed node named Relay-A.
+        let cross_dynamic_to_fixed = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: fixed_named_relay_a.node_id.clone(),
+                alias: None,
+            }],
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-a".into(),
+                include_regex: Some("^Exit-A$".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&cross_dynamic_to_fixed, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("sub-a"));
+        assert!(err.message.contains(&fixed_named_relay_a.node_id));
+
+        // 7) Cross-source misbinding: fixed node must NOT bind dialer-proxy to a dynamic source proxy.
+        let cross_fixed_to_dynamic = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: fixed_cross_sub.node_id.clone(),
+                alias: None,
+            }],
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-b".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&cross_fixed_to_dynamic, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains(&fixed_cross_sub.node_id));
+        assert!(err.message.contains("sub-b"));
+
+        // 8) Cross-source misbinding: dynamic proxy dialer-proxy colliding with composed group Proxy errors.
+        let cross_to_group = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-a".into(),
+                include_regex: Some("^Group-Dialer-A$".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&cross_to_group, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("Proxy"));
+        assert!(err.message.contains("sub-a"));
+
+        // 9) Dialer-proxy cycle within the same source is rejected.
+        let cyclic = ComposedRecipe {
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "sub-cycle".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = compose_profile_yaml(&cyclic, store.nodes(), &store).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("cycle"));
+    }
+
+    #[test]
+    fn preserves_partial_missing_warnings_when_surviving_nodes_exist() {
+        let (_dir, mut store) = store("partial-missing");
+        let surviving = add_manual(&mut store, "Surviving-Node", 1080);
+
+        let recipe = ComposedRecipe {
+            fixed_nodes: vec![
+                ComposedFixedNode {
+                    node_id: surviving.node_id.clone(),
+                    alias: None,
+                },
+                ComposedFixedNode {
+                    node_id: "nd_missing_01".into(),
+                    alias: None,
+                },
+            ],
+            dynamic_sources: vec![ComposedDynamicSource {
+                profile_id: "missing-sub".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let out = compose_profile_yaml(&recipe, store.nodes(), &store).unwrap();
+        assert_eq!(out.fixed_count, 1);
+        assert_eq!(out.dynamic_count, 0);
+        assert_eq!(out.missing_node_ids, vec!["nd_missing_01".to_owned()]);
+        assert!(out.warnings.iter().any(|w| w.contains("nd_missing_01")));
+        assert!(out.warnings.iter().any(|w| w.contains("missing-sub")));
+        assert!(out.warnings.iter().any(|w| w.contains("Auto")));
+
+        let value = parsed_composed(&out.yaml);
+        assert_eq!(proxy_names(&value), vec!["Surviving-Node"]);
+        assert_eq!(group_names(&value), vec!["Proxy"]);
     }
 }

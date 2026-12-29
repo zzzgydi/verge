@@ -8262,6 +8262,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "percent-encoding",
  "raw-window-handle",
+ "regex",
  "reqwest 0.13.5",
  "rmcp",
  "schemars",
