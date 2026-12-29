@@ -6100,7 +6100,7 @@ rules:
     );
     let created = rx.blocking_recv().unwrap().unwrap();
     assert!(created.created);
-    assert!(created.node_id.starts_with("nd_"));
+    assert!(crate::config::is_valid_node_id(&created.node_id));
     assert_eq!(created.revision, 1);
     let node_id = created.node_id.clone();
     let created_fp = created.node["content_fp"].as_str().unwrap().to_owned();
@@ -6320,7 +6320,10 @@ rules:
         .find(|n| n.origin == "subscription")
         .expect("subscription node");
     let sub_ref = sub_node.node_ref.clone();
-    assert!(sub_ref.starts_with("sub:sub_main:sha256:"));
+    assert_eq!(
+        sub_ref,
+        format!("sub:sub_main:{}", sub_node.node_id.as_ref().unwrap())
+    );
     assert!(sub_node.read_only);
 
     // Hide manual node + subscription node_ref.
@@ -6537,7 +6540,7 @@ steps:
     op: proxy-node
     with:
       target:
-        node-id: {node_id}
+        node-id: '{node_id}'
       dialer: Entry-JP
       groups:
         - Proxy
@@ -7010,7 +7013,7 @@ rules:
         .replace_yaml(&profile_id, yaml_v2, 2000)
         .unwrap();
 
-    // Verify minimal lock.json on disk (ONLY version, source_sha256, refreshed_at).
+    // Verify the compact source lock and stable identity map.
     let lock_path = backend
         .profiles
         .paths()
@@ -7018,7 +7021,10 @@ rules:
     let lock_raw: serde_json::Value =
         serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
     let lock_obj = lock_raw.as_object().unwrap();
-    assert_eq!(lock_obj.len(), 3);
+    assert_eq!(lock_obj.len(), 4);
+    assert!(crate::config::is_valid_node_id(
+        lock_obj["node_ids"]["JP-New"].as_str().unwrap()
+    ));
     assert_eq!(lock_obj["version"], 1);
     assert_eq!(lock_obj["refreshed_at"], 2000);
     assert_eq!(
@@ -7192,7 +7198,7 @@ steps:
     op: proxy-node
     with:
       target:
-        node-id: {node_id}
+        node-id: '{node_id}'
       groups: [Proxy]
 "#
     );
@@ -7620,7 +7626,7 @@ fn phase4_node_pool_gui_commands_end_to_end() {
     };
     assert!(upserted.created);
     assert_eq!(upserted.revision, 1);
-    assert!(upserted.node_id.starts_with("nd_"));
+    assert!(crate::config::is_valid_node_id(&upserted.node_id));
     assert!(
         !serde_json::to_string(&upserted)
             .unwrap()
@@ -7794,23 +7800,41 @@ rules:
         )
         .unwrap();
 
+    let subscription_node = backend
+        .profiles
+        .subscription_nodes(Some(&source_id))
+        .unwrap()
+        .into_iter()
+        .find(|node| node.name == "Japan-SS")
+        .unwrap();
     let recipe = crate::domain::ComposedRecipe {
-        fixed_nodes: vec![crate::domain::ComposedFixedNode {
-            node_id: manual.node_id.clone(),
-            alias: Some("Home-Exit".into()),
+        nodes: vec![
+            crate::domain::ComposedNode {
+                node_id: manual.node_id.clone(),
+                alias: Some("Home-Exit".into()),
+                dialer: None,
+            },
+            crate::domain::ComposedNode {
+                node_id: subscription_node.node_id,
+                alias: Some("Japan-SS".into()),
+                dialer: None,
+            },
+        ],
+        groups: vec![crate::domain::ComposedGroupSpec {
+            name: "Proxy".into(),
+            group_type: "select".into(),
+            proxies: vec!["Home-Exit".into(), "Japan-SS".into()],
+            ..Default::default()
         }],
-        dynamic_sources: vec![crate::domain::ComposedDynamicSource {
-            profile_id: "airport".into(),
-            include_regex: Some("Japan|Skip".into()),
-            exclude_regex: Some("Skip".into()),
-            selected_names: None,
-            protocols: vec!["SS".into()],
-        }],
-        groups: Vec::new(),
-        rule_suite: crate::domain::ComposedRuleSuite {
-            preset: "ai_dev_proxy".into(),
-            custom_rules: vec!["DOMAIN-SUFFIX,example.com,Proxy".into()],
+        routing: crate::domain::ComposedRouting {
+            rules: vec![crate::domain::ComposedRoute {
+                rule: Some("DOMAIN-SUFFIX,example.com".into()),
+                target: "Proxy".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
         },
+        ..Default::default()
     };
 
     let composed = backend
@@ -7830,11 +7854,8 @@ rules:
     assert!(composed.yaml.contains("Home-Exit"));
     assert!(composed.yaml.contains("Japan-SS"));
     assert!(!composed.yaml.contains("Skip-HTTP"));
-    assert!(composed.yaml.contains("DOMAIN-SUFFIX,openai.com,Proxy"));
-    assert!(composed.yaml.contains("DOMAIN-SUFFIX,anthropic.com,Proxy"));
     assert!(!composed.yaml.contains("GEOSITE,"));
-    assert_eq!(composed.fixed_count, 1);
-    assert_eq!(composed.dynamic_count, 1);
+    assert_eq!(composed.node_count, 2);
     assert!(composed.yaml.contains("DOMAIN-SUFFIX,example.com,Proxy"));
     let first_yaml = composed.yaml.clone();
     let composed_id = composed.id.clone();
@@ -7856,11 +7877,16 @@ rules:
     assert!(stored.is_composed());
     assert_eq!(stored.kind_str(), "composed");
     assert_eq!(
-        stored
-            .composed_recipe()
-            .and_then(|recipe| recipe.fixed_nodes.first())
-            .map(|node| node.node_id.as_str()),
-        Some(manual.node_id.as_str())
+        backend.profiles.composed_recipe(&composed_id).unwrap(),
+        recipe
+    );
+    assert!(
+        backend
+            .profiles
+            .subscription_nodes(None)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.profile_id != composed_id.as_str())
     );
 
     backend
@@ -7879,7 +7905,7 @@ rules:
         .find(|p| p.id == composed_id)
         .unwrap();
     assert_eq!(renamed.name, "Renamed");
-    assert_eq!(renamed.composed_recipe(), stored.composed_recipe());
+    assert_eq!(reopened.composed_recipe(&composed_id).unwrap(), recipe);
 
     // Deep-copy guarantee: deleting the manual node must not mutate the existing source.yaml.
     let deleted = backend
@@ -7894,7 +7920,7 @@ rules:
     ));
     assert_eq!(fs::read_to_string(&composed_path).unwrap(), first_yaml);
 
-    // Explicit regenerate reports the missing node, prunes it from the recipe, and rotates previous.yaml.
+    // Explicit regenerate reports the missing node, keeps its original reference, and rotates previous.yaml.
     let regenerate = AppCommand::RegenerateComposedProfile {
         id: composed_id.clone(),
     };
@@ -7936,18 +7962,9 @@ rules:
         fs::read_to_string(&composed_path).unwrap(),
         regenerated.yaml
     );
-    let profiles = backend.execute_profile(AppCommand::ListProfiles).unwrap();
-    let AppCommandOutput::Profiles { profiles, .. } = profiles.output else {
-        panic!("expected profiles output");
-    };
-    let stored = profiles
-        .iter()
-        .find(|profile| profile.id == composed_id)
-        .unwrap();
-    assert!(
-        stored
-            .composed_recipe()
-            .is_some_and(|recipe| recipe.fixed_nodes.is_empty())
+    assert_eq!(
+        backend.profiles.composed_recipe(&composed_id).unwrap(),
+        recipe
     );
 
     // Regenerating a non-composed profile is rejected.
@@ -8193,14 +8210,15 @@ fn phase4_gui_probe_node_ip_returns_started_and_realtime_event_roundtrips() {
         revision: 7,
         items: vec![crate::domain::NodeProbeCompletedItem {
             node_ref: format!("manual:{}", created.node_id),
+            node_id: created.node_id.clone(),
+            dialers: Vec::new(),
             ipv4: None,
             ipv6: None,
             ipv4_error: Some("probe timeout".into()),
             ipv6_error: None,
             probed_at: 1_700_000_000,
             provider_id: "auto".into(),
-            node_revision: "content-fp".into(),
-            chain_fingerprint: "direct".into(),
+            revision: "0123456789abcdef".into(),
         }],
     };
     let wire = serde_json::to_value(&event).unwrap();
@@ -8210,6 +8228,8 @@ fn phase4_gui_probe_node_ip_returns_started_and_realtime_event_roundtrips() {
         wire["value"]["items"][0]["node_ref"],
         format!("manual:{}", created.node_id)
     );
+    assert_eq!(wire["value"]["items"][0]["node_id"], created.node_id);
+    assert_eq!(wire["value"]["items"][0]["revision"], "0123456789abcdef");
     let decoded: crate::domain::RealtimeEvent = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded, event);
 
@@ -8218,7 +8238,7 @@ fn phase4_gui_probe_node_ip_returns_started_and_realtime_event_roundtrips() {
 }
 
 #[test]
-fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_cleanup() {
+fn node_probe_ip_validation_metrics_enrichment_stale_revision_and_delete_cleanup() {
     let (mut backend, dir) = super::tests::test_backend("p3-node-probe-telemetry");
     backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
@@ -8293,9 +8313,11 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
     let created = rx.blocking_recv().unwrap().unwrap();
     let node_id = created.node_id.clone();
     let node_ref = format!("manual:{node_id}");
-    let rev_v1 = created.node["content_fp"].as_str().unwrap().to_owned();
+    let fp_v1 = created.node["content_fp"].as_str().unwrap().to_owned();
+    let rev_v1 = crate::config::compute_route_revision_from_fps(&fp_v1, &[]);
+    assert_eq!(rev_v1.len(), 16);
 
-    // 2. Reject provider:... refs explicitly (both in node_refs and node_ids) with ValidationFailed.
+    // 2. Reject provider:... refs explicitly (in node_refs, node_ids, and dialers) with ValidationFailed.
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -8307,6 +8329,7 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
             input: crate::mcp::backend::McpNodeProbeIpInput {
                 node_ids: None,
                 node_refs: Some(vec!["provider:p3_airport:hk-prov:HK-01".into()]),
+                dialers: None,
                 profile_id: None,
                 timeout_secs: Some(10),
             },
@@ -8332,6 +8355,30 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
             input: crate::mcp::backend::McpNodeProbeIpInput {
                 node_ids: Some(vec!["provider:p3_airport:hk-prov:HK-01".into()]),
                 node_refs: None,
+                dialers: None,
+                profile_id: None,
+                timeout_secs: None,
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeProbeIp {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeProbeIpInput {
+                node_ids: Some(vec![node_id.clone()]),
+                node_refs: None,
+                dialers: Some(vec!["provider:p3_airport:hk-prov:HK-01".into()]),
                 profile_id: None,
                 timeout_secs: None,
             },
@@ -8361,7 +8408,7 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
         ErrorCode::InvalidInput
     );
 
-    let oversized: Vec<String> = (0..25).map(|i| format!("nd_batch_{i:02}")).collect();
+    let oversized: Vec<String> = (0..25).map(|i| format!("{i:08x}")).collect();
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -8373,6 +8420,7 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
             input: crate::mcp::backend::McpNodeProbeIpInput {
                 node_ids: Some(oversized),
                 node_refs: None,
+                dialers: None,
                 profile_id: None,
                 timeout_secs: None,
             },
@@ -8383,8 +8431,8 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
     assert_eq!(oversized_err.code, ErrorCode::ValidationFailed);
     assert!(oversized_err.message.contains("24"));
 
-    // 4. Commit a probe observation via DaemonMcpCommit::RecordNodeProbeTelemetry
-    //    and verify atomic persistence & verge_nodes_list enrichment (revision_stale = false).
+    // 4. Commit a probe observation via DaemonMcpCommit::RecordNodeProbeMetrics
+    //    and verify atomic compact JSON persistence & verge_nodes_list enrichment (revision_stale = false).
     let v4_obs = crate::config::IpFamilyObservation {
         ip: "104.28.41.91".into(),
         country: Some("United States".into()),
@@ -8402,16 +8450,16 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
         &mut backend,
         &server,
         &mut tray_state,
-        super::mcp::DaemonMcpCommit::RecordNodeProbeTelemetry {
+        super::mcp::DaemonMcpCommit::RecordNodeProbeMetrics {
             auth: auth.clone(),
             timeout_secs: 15,
             provider: "ipinfo".into(),
             items: vec![super::mcp::CompletedNodeProbeItem {
                 node_ref: node_ref.clone(),
-                node_id: Some(node_id.clone()),
+                node_id: node_id.clone(),
                 name: "US Residential".into(),
-                node_revision: rev_v1.clone(),
-                chain_fingerprint: "direct".into(),
+                dialers: Vec::new(),
+                revision: rev_v1.clone(),
                 probe: crate::network_test::NodeIpProbeResult {
                     ipv4: Some(v4_obs.clone()),
                     ipv6: None,
@@ -8427,7 +8475,10 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
     let probe_out = rx.blocking_recv().unwrap().unwrap();
     assert_eq!(probe_out.probed_count, 1);
     assert_eq!(probe_out.succeeded_count, 1);
-    assert!(probe_out.results[0].telemetry_saved);
+    assert!(probe_out.results[0].metrics_saved);
+    assert_eq!(probe_out.results[0].node_id, node_id);
+    assert!(probe_out.results[0].dialers.is_empty());
+    assert_eq!(probe_out.results[0].revision, rev_v1);
     assert_eq!(
         probe_out.results[0].ipv4.as_ref().unwrap().ip,
         "104.28.41.91"
@@ -8440,6 +8491,11 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
             .ip_type
             .as_deref(),
         Some("residential")
+    );
+    let raw_metrics_json = fs::read_to_string(backend.config.paths().node_metrics_file()).unwrap();
+    assert!(
+        !raw_metrics_json.contains('\n'),
+        "profiles/node-metrics.json must be compact JSON"
     );
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -8457,18 +8513,18 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
     );
     let listed_v1 = rx.blocking_recv().unwrap().unwrap();
     assert_eq!(listed_v1.nodes.len(), 1);
-    let telem_v1 = listed_v1.nodes[0]
-        .telemetry
+    let metrics_v1 = listed_v1.nodes[0]
+        .metrics
         .as_ref()
-        .expect("verge_nodes_list must surface cached telemetry");
-    assert_eq!(telem_v1.chain_fingerprint, "direct");
-    assert_eq!(telem_v1.probed_at, 1_766_904_000);
-    assert!(!telem_v1.revision_stale);
-    assert_eq!(telem_v1.ipv4.as_ref().unwrap().ip, "104.28.41.91");
-    assert!(telem_v1.ipv6.is_none());
+        .expect("verge_nodes_list must surface cached node metrics");
+    assert!(metrics_v1.dialers.is_empty());
+    assert_eq!(metrics_v1.revision, rev_v1);
+    assert_eq!(metrics_v1.probed_at, 1_766_904_000);
+    assert!(!metrics_v1.revision_stale);
+    assert_eq!(metrics_v1.ipv4.as_ref().unwrap().ip, "104.28.41.91");
+    assert!(metrics_v1.ipv6.is_none());
 
-    // 5. Rotate manual node password (keeping same node_id) -> content_fp changes ->
-    //    verge_nodes_list MUST surface cached telemetry with revision_stale: true!
+    // 4b. Renaming the manual node MUST NOT invalidate revision (revision_stale stays false).
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -8479,7 +8535,53 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
             auth: auth.clone(),
             input: crate::mcp::backend::McpNodeUpsertInput {
                 node_id: Some(node_id.clone()),
-                display_name: Some("US Residential".into()),
+                display_name: Some("US Residential Renamed".into()),
+                tags: None,
+                uri: Some("socks5://home:pass-v1@104.28.41.91:1080?udp=true".into()),
+                yaml: None,
+                proxy: None,
+                expected_revision: None,
+            },
+            reply: tx,
+        },
+    );
+    let _ = rx.blocking_recv().unwrap().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodesList {
+            source: "manual".into(),
+            profile_id: None,
+            include_hidden: false,
+            reply: tx,
+        },
+    );
+    let listed_renamed = rx.blocking_recv().unwrap().unwrap();
+    assert!(
+        !listed_renamed.nodes[0]
+            .metrics
+            .as_ref()
+            .unwrap()
+            .revision_stale,
+        "renaming a manual node must not mark cached node metrics stale"
+    );
+
+    // 5. Rotate manual node password (keeping same node_id) -> content_fp & revision change ->
+    //    verge_nodes_list MUST surface cached node metrics with revision_stale: true!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: Some(node_id.clone()),
+                display_name: Some("US Residential Renamed".into()),
                 tags: None,
                 uri: Some("socks5://home:pass-v2-rotated@104.28.41.91:1080?udp=true".into()),
                 yaml: None,
@@ -8490,7 +8592,8 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
         },
     );
     let rotated = rx.blocking_recv().unwrap().unwrap();
-    let rev_v2 = rotated.node["content_fp"].as_str().unwrap().to_owned();
+    let fp_v2 = rotated.node["content_fp"].as_str().unwrap().to_owned();
+    let rev_v2 = crate::config::compute_route_revision_from_fps(&fp_v2, &[]);
     assert_ne!(rev_v1, rev_v2);
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -8507,16 +8610,16 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
         },
     );
     let listed_v2 = rx.blocking_recv().unwrap().unwrap();
-    let telem_v2 = listed_v2.nodes[0]
-        .telemetry
+    let metrics_v2 = listed_v2.nodes[0]
+        .metrics
         .as_ref()
-        .expect("cached telemetry remains visible until re-probed");
+        .expect("cached node metrics remain visible until re-probed");
     assert!(
-        telem_v2.revision_stale,
-        "rotating manual node password must mark cached telemetry as revision_stale=true"
+        metrics_v2.revision_stale,
+        "rotating manual node password must mark cached node metrics as revision_stale=true"
     );
 
-    // 6. Mid-flight ReadOnly switch MUST reject DaemonMcpCommit::RecordNodeProbeTelemetry!
+    // 6. Mid-flight ReadOnly switch MUST reject DaemonMcpCommit::RecordNodeProbeMetrics!
     backend
         .execute_profile(AppCommand::UpdateMcpSettings {
             settings: McpSettings {
@@ -8532,16 +8635,16 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
         &mut backend,
         &server,
         &mut tray_state,
-        super::mcp::DaemonMcpCommit::RecordNodeProbeTelemetry {
+        super::mcp::DaemonMcpCommit::RecordNodeProbeMetrics {
             auth: auth.clone(),
             timeout_secs: 15,
             provider: "ipinfo".into(),
             items: vec![super::mcp::CompletedNodeProbeItem {
                 node_ref: node_ref.clone(),
-                node_id: Some(node_id.clone()),
-                name: "US Residential".into(),
-                node_revision: rev_v2.clone(),
-                chain_fingerprint: "direct".into(),
+                node_id: node_id.clone(),
+                name: "US Residential Renamed".into(),
+                dialers: Vec::new(),
+                revision: rev_v2.clone(),
                 probe: crate::network_test::NodeIpProbeResult {
                     ipv4: Some(v4_obs.clone()),
                     ipv6: None,
@@ -8558,18 +8661,18 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
         rx.blocking_recv().unwrap().unwrap_err().code,
         ErrorCode::PermissionDenied
     );
-    // Telemetry entry on disk was NOT overwritten while in ReadOnly mode.
+    // Node metrics entry on disk was NOT overwritten while in ReadOnly mode.
     assert_eq!(
         backend
             .profiles
-            .telemetry()
-            .get(&node_ref, "direct")
+            .node_metrics()
+            .get(&node_id, &[])
             .unwrap()
             .probed_at,
         1_766_904_000
     );
 
-    // 7. Re-enable ReadWrite and delete manual node -> telemetry entry MUST be cleaned up!
+    // 7. Re-enable ReadWrite and delete manual node -> node metrics entry MUST be cleaned up!
     backend
         .execute_profile(AppCommand::UpdateMcpSettings {
             settings: McpSettings {
@@ -8599,15 +8702,14 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
     assert!(
         backend
             .profiles
-            .telemetry()
-            .latest_for_node(&node_ref)
+            .node_metrics()
+            .latest_for_node(&node_id)
             .is_none(),
-        "deleting manual node must remove its cached telemetry entry"
+        "deleting manual node must remove its cached node metrics entry"
     );
-    // Re-open telemetry store from disk to prove deletion was persisted.
-    let reloaded_telemetry =
-        crate::config::NodeTelemetryStore::open(&backend.config.paths()).unwrap();
-    assert!(reloaded_telemetry.latest_for_node(&node_ref).is_none());
+    // Re-open metrics store from disk to prove deletion was persisted.
+    let reloaded_metrics = crate::config::NodeMetricsStore::open(&backend.config.paths()).unwrap();
+    assert!(reloaded_metrics.latest_for_node(&node_id).is_none());
 
     let imported =
         crate::config::parse_proxy_uri("socks5://home:pw@203.0.113.8:1080#Other").unwrap();
@@ -8615,19 +8717,20 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
         .profiles
         .upsert_manual_node(imported.into(), None, 200)
         .unwrap();
-    let other_ref = format!("manual:{}", other.node_id);
+    let other_rev = crate::config::compute_route_revision_from_fps(&other.content_fp, &[]);
     backend
         .profiles
-        .record_observations_batch(vec![crate::config::NodeTelemetryEntry {
-            node_ref: other_ref.clone(),
-            node_revision: other.content_fp.clone(),
-            chain_fingerprint: "direct".into(),
+        .record_node_metrics_batch(vec![crate::config::NodeMetricsEntry {
+            node_id: other.node_id.clone(),
+            dialers: Vec::new(),
+            revision: other_rev,
             ipv4: Some(v4_obs.clone()),
             ipv6: None,
+            delay_ms: None,
             probed_at: v4_obs.probed_at,
         }])
         .unwrap();
-    let path = backend.config.paths().node_telemetry_file();
+    let path = backend.config.paths().node_metrics_file();
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -8650,8 +8753,8 @@ fn node_probe_ip_validation_telemetry_enrichment_stale_revision_and_delete_clean
     assert!(
         backend
             .profiles
-            .telemetry()
-            .latest_for_node(&other_ref)
+            .node_metrics()
+            .latest_for_node(&other.node_id)
             .is_some()
     );
 
@@ -8694,7 +8797,7 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
         .unwrap();
 
     let pipeline_yaml = format!(
-        "version: 1\nsteps:\n  - id: stp-chain-home\n    name: Chain Home via JP\n    enabled: true\n    op: proxy-node\n    with:\n      target:\n        node-id: {}\n      alias: Injected-Home\n      dialer: Entry-JP\n      groups:\n        - Proxy\n  - id: stp-clone\n    name: Alias source node\n    enabled: true\n    op: proxy-node\n    with:\n      target:\n        proxy: Entry-JP\n      alias: A-Clone\n      groups: [Proxy]\n",
+        "version: 1\nsteps:\n  - id: stp-chain-home\n    name: Chain Home via JP\n    enabled: true\n    op: proxy-node\n    with:\n      target:\n        node-id: '{}'\n      alias: Injected-Home\n      dialer: Entry-JP\n      groups:\n        - Proxy\n  - id: stp-clone\n    name: Alias source node\n    enabled: true\n    op: proxy-node\n    with:\n      target:\n        proxy: Entry-JP\n      alias: A-Clone\n      groups: [Proxy]\n",
         manual.node_id
     );
     backend
@@ -8702,49 +8805,6 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
         .set_profile_merge_yaml(&profile_id, &pipeline_yaml)
         .unwrap();
 
-    // 1. Without profile_id -> standalone direct target (`chain_fingerprint = "direct"`), timeout clamped to 5.
-    let direct_batch = super::mcp::prepare_node_probe_batch(
-        &backend.profiles,
-        &crate::mcp::backend::McpNodeProbeIpInput {
-            node_ids: Some(vec![manual.node_id.clone()]),
-            node_refs: None,
-            profile_id: None,
-            timeout_secs: Some(1),
-        },
-    )
-    .unwrap();
-    assert_eq!(direct_batch.timeout_secs, 5);
-    assert_eq!(direct_batch.targets.len(), 1);
-    assert_eq!(direct_batch.targets[0].chain_fingerprint, "direct");
-    assert_eq!(direct_batch.targets[0].spec.proxies.len(), 1);
-
-    // 2. With profile_id -> resolves 2-hop compiled dialer chain (`[US Home, Entry-JP]`)
-    //    with deterministic sha256 chain_fingerprint, timeout clamped to 30.
-    let chained_batch = super::mcp::prepare_node_probe_batch(
-        &backend.profiles,
-        &crate::mcp::backend::McpNodeProbeIpInput {
-            node_ids: Some(vec![manual.node_id.clone()]),
-            node_refs: None,
-            profile_id: Some(profile_id.as_str().to_owned()),
-            timeout_secs: Some(999),
-        },
-    )
-    .unwrap();
-    assert_eq!(chained_batch.timeout_secs, 30);
-    assert_eq!(chained_batch.targets.len(), 1);
-    assert!(
-        chained_batch.targets[0]
-            .chain_fingerprint
-            .starts_with("sha256:")
-    );
-    assert_eq!(chained_batch.targets[0].spec.proxies.len(), 2);
-    assert_eq!(
-        chained_batch.targets[0].spec.proxies[0]["dialer-proxy"].as_str(),
-        Some("Entry-JP")
-    );
-
-    // 3. Subscription refs accept BOTH `sub:<profile_id>:<name>` AND `sub:<profile_id>:<content_fp>`
-    //    and deduplicate to one canonical `sub:<profile_id>:<content_fp>` target.
     let sub_nodes = super::mcp::handle_nodes_list(
         &mut backend,
         "subscription",
@@ -8754,14 +8814,104 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
     .unwrap()
     .nodes;
     assert_eq!(sub_nodes.len(), 1);
-    let sub_fp_ref = sub_nodes[0].node_ref.clone();
-    let sub_name_ref = format!("sub:{}:Entry-JP", profile_id.as_str());
+    let sub_id = sub_nodes[0]
+        .node_id
+        .clone()
+        .expect("subscription node must expose 8-char node_id");
+    assert_eq!(sub_id.len(), crate::config::nodes::NODE_ID_LEN);
+    let sub_id_ref = sub_nodes[0].node_ref.clone();
+    assert_eq!(sub_id_ref, format!("sub:{}:{sub_id}", profile_id.as_str()));
 
+    // 1. Without profile_id -> standalone direct target (`dialers = []`), timeout clamped to 5.
+    let direct_batch = super::mcp::prepare_node_probe_batch(
+        &backend.profiles,
+        &crate::mcp::backend::McpNodeProbeIpInput {
+            node_ids: Some(vec![manual.node_id.clone()]),
+            node_refs: None,
+            dialers: None,
+            profile_id: None,
+            timeout_secs: Some(1),
+        },
+    )
+    .unwrap();
+    assert_eq!(direct_batch.timeout_secs, 5);
+    assert_eq!(direct_batch.targets.len(), 1);
+    assert!(direct_batch.targets[0].dialers.is_empty());
+    assert_eq!(direct_batch.targets[0].node_revision.len(), 16);
+    assert_eq!(direct_batch.targets[0].spec.proxies.len(), 1);
+
+    // 2. With profile_id (and dialers omitted) -> resolves 2-hop compiled dialer chain
+    //    (`[Injected-Home, Entry-JP]`) with ordered dialers=[sub_id], timeout clamped to 30.
+    let chained_batch = super::mcp::prepare_node_probe_batch(
+        &backend.profiles,
+        &crate::mcp::backend::McpNodeProbeIpInput {
+            node_ids: Some(vec![manual.node_id.clone()]),
+            node_refs: None,
+            dialers: None,
+            profile_id: Some(profile_id.as_str().to_owned()),
+            timeout_secs: Some(999),
+        },
+    )
+    .unwrap();
+    assert_eq!(chained_batch.timeout_secs, 30);
+    assert_eq!(chained_batch.targets.len(), 1);
+    assert_eq!(chained_batch.targets[0].dialers, vec![sub_id.clone()]);
+    assert_eq!(chained_batch.targets[0].node_revision.len(), 16);
+    assert_ne!(
+        chained_batch.targets[0].node_revision,
+        direct_batch.targets[0].node_revision
+    );
+    assert_eq!(chained_batch.targets[0].spec.proxies.len(), 2);
+    assert_eq!(
+        chained_batch.targets[0].spec.proxies[0]["dialer-proxy"].as_str(),
+        Some("Entry-JP")
+    );
+
+    // 2b. Explicit `dialers: Some(vec![])` overrides the compiled chain to probe direct.
+    let override_direct = super::mcp::prepare_node_probe_batch(
+        &backend.profiles,
+        &crate::mcp::backend::McpNodeProbeIpInput {
+            node_ids: Some(vec![manual.node_id.clone()]),
+            node_refs: None,
+            dialers: Some(Vec::new()),
+            profile_id: Some(profile_id.as_str().to_owned()),
+            timeout_secs: Some(10),
+        },
+    )
+    .unwrap();
+    assert!(override_direct.targets[0].dialers.is_empty());
+    assert_eq!(
+        override_direct.targets[0].node_revision,
+        direct_batch.targets[0].node_revision
+    );
+    assert_eq!(override_direct.targets[0].spec.proxies.len(), 1);
+
+    // 2c. Explicit `dialers: Some(vec![sub_id])` probes manual landing through Entry-JP
+    //     without requiring profile_id and produces the exact same route revision.
+    let override_relay = super::mcp::prepare_node_probe_batch(
+        &backend.profiles,
+        &crate::mcp::backend::McpNodeProbeIpInput {
+            node_ids: Some(vec![manual.node_id.clone()]),
+            node_refs: None,
+            dialers: Some(vec![sub_id.clone()]),
+            profile_id: None,
+            timeout_secs: Some(10),
+        },
+    )
+    .unwrap();
+    assert_eq!(override_relay.targets[0].dialers, vec![sub_id.clone()]);
+    assert_eq!(
+        override_relay.targets[0].node_revision,
+        chained_batch.targets[0].node_revision
+    );
+
+    // Repeated canonical IDs deduplicate to one target.
     let sub_batch = super::mcp::prepare_node_probe_batch(
         &backend.profiles,
         &crate::mcp::backend::McpNodeProbeIpInput {
             node_ids: None,
-            node_refs: Some(vec![sub_fp_ref.clone(), sub_name_ref]),
+            node_refs: Some(vec![sub_id_ref.clone(), sub_id_ref.clone()]),
+            dialers: None,
             profile_id: Some(profile_id.as_str().to_owned()),
             timeout_secs: None,
         },
@@ -8769,10 +8919,14 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
     .unwrap();
     assert_eq!(sub_batch.timeout_secs, 15);
     assert_eq!(sub_batch.targets.len(), 1);
-    assert_eq!(sub_batch.targets[0].node_ref, sub_fp_ref);
+    assert_eq!(sub_batch.targets[0].node_ref, sub_id_ref);
+    assert_eq!(sub_batch.targets[0].node_id, sub_id);
     assert_eq!(
-        Some(&sub_batch.targets[0].node_revision),
-        sub_nodes[0].content_fp.as_ref()
+        sub_batch.targets[0].node_revision,
+        crate::config::compute_route_revision_from_fps(
+            sub_nodes[0].content_fp.as_deref().unwrap(),
+            &[],
+        )
     );
     assert_eq!(
         sub_batch.targets[0].spec.proxies[0]["server"].as_str(),
@@ -8787,13 +8941,307 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
                 profile_id.as_str(),
                 chained_batch.targets[0].spec.target_proxy_name
             )]),
+            dialers: None,
             profile_id: Some(profile_id.as_str().to_owned()),
             timeout_secs: None,
         },
     );
     assert!(matches!(injected, Err(error) if error.code == ErrorCode::NotFound));
     assert_eq!(sub_batch.targets[0].name, "Entry-JP");
-    assert_eq!(sub_batch.targets[0].chain_fingerprint, "direct");
+    assert!(sub_batch.targets[0].dialers.is_empty());
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prepare_route_disambiguates_aliases_isolates_multi_relay_metrics_and_detects_stale_and_sub_id_change()
+ {
+    let (mut backend, dir) = super::tests::test_backend("p3-prepare-route");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+
+    let profile_id = ProfileId::parse("p3_routes").unwrap();
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Routes Sub".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            "mixed-port: 7897\nmode: rule\nproxies:\n  - name: SharedName\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n    password: sub-a\n  - name: DIRECT\n    type: socks5\n    server: 198.51.100.11\n    port: 1080\n    password: sub-b\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [SharedName, DIRECT]\nrules:\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+
+    let subs = backend
+        .profiles
+        .subscription_nodes(Some(&profile_id))
+        .unwrap();
+    let sub_a = subs
+        .iter()
+        .find(|n| n.name == "SharedName")
+        .unwrap()
+        .clone();
+    let sub_b = subs.iter().find(|n| n.name == "DIRECT").unwrap().clone();
+
+    // Manual landing node with colliding name `SharedName`.
+    let landing_req =
+        crate::config::parse_proxy_uri("socks5://home:pw1@104.28.41.91:1080#SharedName").unwrap();
+    let landing = backend
+        .profiles
+        .upsert_manual_node(landing_req.into(), None, 100)
+        .unwrap();
+
+    let pool = backend.profiles.pool_proxies().unwrap();
+    let prepare = |id: &str, dialers: &[String]| {
+        super::mcp::prepare_route_from_pool(&pool, id, id.to_owned(), dialers)
+    };
+    // 1. 2-hop prepare_route: sub_a ("SharedName") -> sub_b ("DIRECT") -> landing ("SharedName").
+    //    Must disambiguate colliding names and reserved Mihomo builtin name `"DIRECT"`.
+    let route = prepare(
+        &landing.node_id,
+        &[sub_a.node_id.clone(), sub_b.node_id.clone()],
+    )
+    .unwrap();
+    assert_eq!(route.node_id, landing.node_id);
+    assert_eq!(
+        route.dialers,
+        vec![sub_a.node_id.clone(), sub_b.node_id.clone()]
+    );
+    assert_eq!(route.node_revision.len(), 16);
+    assert_eq!(route.spec.proxies.len(), 3);
+    let proxy_names: Vec<&str> = route
+        .spec
+        .proxies
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    let unique_names: std::collections::HashSet<&str> = proxy_names.iter().copied().collect();
+    assert_eq!(unique_names.len(), 3, "every hop must have a unique alias");
+    assert!(
+        proxy_names
+            .iter()
+            .all(|name| !name.eq_ignore_ascii_case("DIRECT")),
+        "reserved builtin names must be aliased"
+    );
+    let indexed = crate::mihomo::probe::index_proxies_by_name(&route.spec.proxies).unwrap();
+    let closure = crate::mihomo::probe::extract_proxy_chain_closure_by_name(
+        &route.spec.target_proxy_name,
+        &indexed,
+    )
+    .unwrap();
+    assert_eq!(closure.len(), 3);
+
+    // 2. Reject self-dialer, duplicate dialers, provider dialer, and missing node.
+    assert_eq!(
+        prepare(&landing.node_id, std::slice::from_ref(&landing.node_id))
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        prepare(
+            &landing.node_id,
+            &[sub_a.node_id.clone(), sub_a.node_id.clone()],
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        prepare(&landing.node_id, &["provider:p3_routes:hk:HK".into()],)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        prepare("deadbeef", &[]).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+
+    // 3. Same landing node stores separate metrics for direct vs relay A vs relay B,
+    //    and merges delay + IP on the same `(node_id, dialers, revision)`.
+    let direct_route = prepare(&landing.node_id, &[]).unwrap();
+    let relay_a_route = prepare(&landing.node_id, std::slice::from_ref(&sub_a.node_id)).unwrap();
+    let relay_b_route = prepare(&landing.node_id, std::slice::from_ref(&sub_b.node_id)).unwrap();
+    let make_ip = |ip: &str, ts: i64| crate::config::IpFamilyObservation {
+        ip: ip.into(),
+        country: Some("Japan".into()),
+        country_code: Some("JP".into()),
+        region: None,
+        city: None,
+        asn: Some("AS2497".into()),
+        org: Some("IIJ".into()),
+        ip_type: Some("isp".into()),
+        probed_at: ts,
+        provider_id: "ipinfo".into(),
+    };
+    backend
+        .profiles
+        .record_node_metrics_batch(vec![
+            crate::config::NodeMetricsEntry {
+                node_id: landing.node_id.clone(),
+                dialers: Vec::new(),
+                revision: direct_route.node_revision.clone(),
+                ipv4: Some(make_ip("104.28.41.91", 1000)),
+                ipv6: None,
+                delay_ms: None,
+                probed_at: 1000,
+            },
+            crate::config::NodeMetricsEntry {
+                node_id: landing.node_id.clone(),
+                dialers: vec![sub_a.node_id.clone()],
+                revision: relay_a_route.node_revision.clone(),
+                ipv4: Some(make_ip("203.0.113.10", 1001)),
+                ipv6: None,
+                delay_ms: Some(42),
+                probed_at: 1001,
+            },
+            crate::config::NodeMetricsEntry {
+                node_id: landing.node_id.clone(),
+                dialers: vec![sub_b.node_id.clone()],
+                revision: relay_b_route.node_revision.clone(),
+                ipv4: Some(make_ip("203.0.113.11", 1002)),
+                ipv6: None,
+                delay_ms: Some(88),
+                probed_at: 1002,
+            },
+        ])
+        .unwrap();
+    backend
+        .profiles
+        .record_node_metrics_batch(vec![crate::config::NodeMetricsEntry {
+            node_id: landing.node_id.clone(),
+            dialers: Vec::new(),
+            revision: direct_route.node_revision.clone(),
+            ipv4: None,
+            ipv6: None,
+            delay_ms: Some(65),
+            probed_at: 1005,
+        }])
+        .unwrap();
+    let direct_stored = backend
+        .profiles
+        .node_metrics()
+        .get(&landing.node_id, &[])
+        .unwrap();
+    assert_eq!(direct_stored.ipv4.as_ref().unwrap().ip, "104.28.41.91");
+    assert_eq!(direct_stored.delay_ms, Some(65));
+    assert_eq!(
+        backend
+            .profiles
+            .node_metrics()
+            .get(&landing.node_id, std::slice::from_ref(&sub_a.node_id))
+            .unwrap()
+            .delay_ms,
+        Some(42)
+    );
+    assert_eq!(
+        backend
+            .profiles
+            .node_metrics()
+            .get(&landing.node_id, std::slice::from_ref(&sub_b.node_id))
+            .unwrap()
+            .delay_ms,
+        Some(88)
+    );
+
+    // A failed direct test must never fall back to the successful relayed measurement.
+    let mut direct = direct_stored.clone();
+    direct.probed_at += 1;
+    direct.delay_ms = None;
+    backend
+        .profiles
+        .save_route_comparison(vec![direct.clone()])
+        .unwrap();
+    assert!(
+        backend
+            .profiles
+            .node_metrics()
+            .get(&landing.node_id, &[])
+            .unwrap()
+            .delay_ms
+            .is_none()
+    );
+    direct.ipv4 = None;
+    direct.probed_at += 1;
+    backend
+        .profiles
+        .save_route_comparison(vec![direct])
+        .unwrap();
+    let manual = super::mcp::handle_nodes_list(&mut backend, "manual", None, true).unwrap();
+    let exit = manual
+        .nodes
+        .iter()
+        .find(|row| row.node_id.as_ref() == Some(&landing.node_id))
+        .unwrap();
+    assert!(exit.metrics.is_none());
+    assert!(exit.delay_ms.is_none());
+
+    // 4. Subscription node_id change in lock.json must NOT mix old cached metrics.
+    let sub_a_rev = crate::config::compute_route_revision_from_fps(&sub_a.content_fp, &[]);
+    backend
+        .profiles
+        .record_node_metrics_batch(vec![crate::config::NodeMetricsEntry {
+            node_id: sub_a.node_id.clone(),
+            dialers: Vec::new(),
+            revision: sub_a_rev,
+            ipv4: Some(make_ip("198.51.100.10", 1010)),
+            ipv6: None,
+            delay_ms: Some(33),
+            probed_at: 1010,
+        }])
+        .unwrap();
+    let listed_before = super::mcp::handle_nodes_list(
+        &mut backend,
+        "subscription",
+        Some(profile_id.as_str()),
+        false,
+    )
+    .unwrap();
+    let sub_a_before = listed_before
+        .nodes
+        .iter()
+        .find(|n| n.name == "SharedName")
+        .unwrap();
+    assert_eq!(sub_a_before.delay_ms, Some(33));
+    assert!(sub_a_before.metrics.is_some());
+
+    let lock_path = backend
+        .config
+        .paths()
+        .profile_lock_file(profile_id.as_str());
+    let mut lock = crate::config::lock::load_profile_lock(&lock_path)
+        .unwrap()
+        .unwrap();
+    lock.node_ids
+        .insert("SharedName".to_owned(), "99998888".to_owned());
+    fs::write(&lock_path, serde_json::to_vec(&lock).unwrap()).unwrap();
+
+    let listed_after = super::mcp::handle_nodes_list(
+        &mut backend,
+        "subscription",
+        Some(profile_id.as_str()),
+        false,
+    )
+    .unwrap();
+    let sub_a_after = listed_after
+        .nodes
+        .iter()
+        .find(|n| n.name == "SharedName")
+        .unwrap();
+    assert_eq!(sub_a_after.node_id.as_deref(), Some("99998888"));
+    assert!(
+        sub_a_after.metrics.is_none(),
+        "subscription node with rotated node_id must never inherit metrics from old ID"
+    );
+    assert!(sub_a_after.delay_ms.is_none());
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
@@ -8957,9 +9405,10 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
         panic!("expected ManualNodeUpserted");
     };
     let recipe_v1 = crate::domain::ComposedRecipe {
-        fixed_nodes: vec![crate::domain::ComposedFixedNode {
+        nodes: vec![crate::domain::ComposedNode {
             node_id: created.node_id.clone(),
             alias: Some("V1-Exit".into()),
+            dialer: None,
         }],
         ..Default::default()
     };
@@ -8989,9 +9438,10 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
     assert!(!prev_path.exists());
 
     let recipe_v2 = crate::domain::ComposedRecipe {
-        fixed_nodes: vec![crate::domain::ComposedFixedNode {
+        nodes: vec![crate::domain::ComposedNode {
             node_id: created.node_id.clone(),
             alias: Some("V2-Exit".into()),
+            dialer: None,
         }],
         ..Default::default()
     };
@@ -9047,7 +9497,7 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
     );
     let manifest_profile = backend.profiles.list().iter().find(|p| p.id == id).unwrap();
     assert_eq!(manifest_profile.name, "Composed V1");
-    assert_eq!(manifest_profile.composed_recipe(), Some(&recipe_v1));
+    assert_eq!(backend.profiles.composed_recipe(&id).unwrap(), recipe_v1);
 
     // 2) If core recovery itself fails, the error MUST explicitly report the recovery failure.
     let mut double_fail = FakeCore {
@@ -9488,8 +9938,9 @@ fn prepare_node_delay_batch_handles_manual_without_profile_sub_name_disambiguati
     assert_eq!(manual_only.ephemeral_targets.len(), 1);
     assert!(manual_only.provider_targets.is_empty());
     assert!(manual_only.immediate_errors.is_empty());
-    assert_eq!(manual_only.ephemeral_targets[0].id, manual_ref);
-    assert_eq!(manual_only.ephemeral_targets[0].proxies.len(), 1);
+    assert_eq!(manual_only.ephemeral_targets[0].spec.id, manual_ref);
+    assert_eq!(manual_only.ephemeral_targets[0].spec.proxies.len(), 1);
+    assert!(manual_only.ephemeral_targets[0].dialers.is_empty());
 
     // 2. Import a local profile (still NOT selected!) containing:
     //    - Dup-A & Dup-B with identical endpoint/credentials (identical content_fp),
@@ -9551,14 +10002,19 @@ rules:
         .profiles
         .subscription_nodes(Some(&profile_id))
         .unwrap();
+    let entry_jp = rows.iter().find(|node| node.name == "Entry-JP").unwrap();
     let a = rows.iter().find(|node| node.name == "Dup-A").unwrap();
     let b = rows.iter().find(|node| node.name == "Dup-B").unwrap();
     assert_eq!(a.content_fp, b.content_fp);
     assert_ne!(a.node_ref, b.node_ref);
     let sub_a_ref = a.node_ref.clone();
     let sub_b_ref = b.node_ref.clone();
-    let sub_group_ref =
-        crate::domain::format_subscription_delay_ref(profile_id.as_str(), "Group-Chain");
+    let sub_group_ref = rows
+        .iter()
+        .find(|node| node.name == "Group-Chain")
+        .unwrap()
+        .node_ref
+        .clone();
     let provider_ref = format!("provider:{}:hk-prov:HK:01", profile_id.as_str());
 
     // Offline mixed batch: manual + Dup-A + Dup-B succeed as ephemeral targets, while
@@ -9586,20 +10042,22 @@ rules:
     let target_a = mixed_offline
         .ephemeral_targets
         .iter()
-        .find(|t| t.id == sub_a_ref)
+        .find(|t| t.spec.id == sub_a_ref)
         .expect("Dup-A prepared");
-    assert_eq!(target_a.target_proxy_name, "Dup-A");
-    assert_eq!(target_a.proxies.len(), 1);
+    assert_eq!(target_a.spec.target_proxy_name, "Dup-A");
+    assert_eq!(target_a.spec.proxies.len(), 1);
+    assert!(target_a.dialers.is_empty());
 
     let target_b = mixed_offline
         .ephemeral_targets
         .iter()
-        .find(|t| t.id == sub_b_ref)
+        .find(|t| t.spec.id == sub_b_ref)
         .expect("Dup-B prepared");
-    assert_eq!(target_b.target_proxy_name, "Dup-B");
-    assert_eq!(target_b.proxies.len(), 2);
+    assert_eq!(target_b.spec.target_proxy_name, "Dup-B");
+    assert_eq!(target_b.spec.proxies.len(), 2);
+    assert_eq!(target_b.dialers, vec![entry_jp.node_id.clone()]);
     assert_eq!(
-        target_b.proxies[0]["dialer-proxy"].as_str(),
+        target_b.spec.proxies[0]["dialer-proxy"].as_str(),
         Some("Entry-JP")
     );
 
@@ -9778,7 +10236,7 @@ fn node_delay_concurrency_guard_provider_batch_bounds_and_offline_execute() {
         .recv_timeout(Duration::from_secs(2))
         .expect("NodeDelayCompleted event delivered");
     match event {
-        DaemonEvent::NodeDelayCompleted { items } => {
+        DaemonEvent::NodeDelayCompleted { items, .. } => {
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].node_ref, "provider:p1:hk:HK-01");
             assert_eq!(items[0].delay_ms, None);
@@ -9789,6 +10247,233 @@ fn node_delay_concurrency_guard_provider_batch_bounds_and_offline_execute() {
         }
         _ => panic!("expected NodeDelayCompleted"),
     }
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_pool_upsert_and_undo_skip_core_and_affected_profile_validation() {
+    let (mut backend, dir) = super::tests::test_backend("node-upsert-no-reload");
+    // Validator always fails: any core/offline validation call would reject the save or undo.
+    backend.config.binary = super::tests::test_validator_binary(&dir, false);
+    let socket = unique_sock("node-upsert-no-reload");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    let main_id = ProfileId::parse("main").unwrap();
+    let main_yaml = r#"mode: rule
+proxies:
+  - name: Static-JP
+    type: ss
+    server: 198.51.100.5
+    port: 8388
+    cipher: aes-128-gcm
+    password: static-secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Static-JP, DIRECT]
+rules:
+  - MATCH,Proxy
+"#;
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: main_id.clone(),
+                name: "Main".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            main_yaml,
+        )
+        .unwrap();
+    backend.profiles.select(&main_id).unwrap();
+
+    let broken_id = ProfileId::parse("broken").unwrap();
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: broken_id.clone(),
+                name: "Broken".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            main_yaml,
+        )
+        .unwrap();
+
+    let created = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Exit-A".into()),
+            tags: Some(vec!["home".into()]),
+            uri: Some("socks5://u:p@198.51.100.10:1080#Exit-A".into()),
+            yaml: None,
+            proxy: None,
+            expected_revision: None,
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(created) = created.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    let node_id = created.node_id.clone();
+
+    let ref_pipeline = format!(
+        "version: 1\nsteps:\n  - id: add-node\n    name: Add Node\n    op: proxy-node\n    with:\n      target:\n        node-id: '{node_id}'\n"
+    );
+    backend
+        .profiles
+        .set_profile_merge_yaml(&main_id, &ref_pipeline)
+        .unwrap();
+    backend
+        .profiles
+        .set_profile_merge_yaml(&broken_id, &ref_pipeline)
+        .unwrap();
+    // Corrupt the non-active referencing profile on disk so compiling it would fail.
+    fs::write(
+        dir.join("profiles").join("broken").join("source.yaml"),
+        "proxies: [invalid",
+    )
+    .unwrap();
+
+    // 1. In-place manual node update via UI command succeeds without invoking validator/core
+    //    or rejecting due to the broken referencing profile; next compilation reads new value.
+    let updated = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: Some(node_id.clone()),
+            display_name: Some("Exit-B".into()),
+            tags: Some(vec!["home".into(), "v2".into()]),
+            uri: None,
+            yaml: Some(
+                "name: Exit-B\ntype: socks5\nserver: 198.51.100.20\nport: 1080\nusername: u\npassword: p2\n"
+                    .into(),
+            ),
+            proxy: None,
+            expected_revision: Some(created.revision),
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(updated) = updated.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    assert_eq!(updated.node_id, node_id);
+    assert!(!updated.reloaded_core);
+    let compiled_v2 = backend.profiles.merged_yaml(&main_id).unwrap();
+    assert!(compiled_v2.contains("Exit-B"));
+    assert!(compiled_v2.contains("198.51.100.20"));
+    assert!(!compiled_v2.contains("198.51.100.10"));
+
+    // 2. MCP node upsert and Undo revert both skip core validation/reload consistently.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: Some(node_id.clone()),
+                display_name: Some("Exit-C".into()),
+                tags: None,
+                uri: None,
+                yaml: Some(
+                    "name: Exit-C\ntype: socks5\nserver: 198.51.100.30\nport: 1080\nusername: u\npassword: p3\n"
+                        .into(),
+                ),
+                proxy: None,
+                expected_revision: Some(updated.revision),
+            },
+            reply: tx,
+        },
+    );
+    let mcp_updated = rx.blocking_recv().unwrap().unwrap();
+    assert!(!mcp_updated.reloaded_core);
+    assert_eq!(mcp_updated.node_id, node_id);
+    assert!(
+        backend
+            .profiles
+            .merged_yaml(&main_id)
+            .unwrap()
+            .contains("198.51.100.30")
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: mcp_updated.undo_snapshot_id,
+            reply: tx,
+        },
+    );
+    let reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted.reverted);
+    assert!(!reverted.summary.contains("Mihomo reloaded"));
+    let compiled_reverted = backend.profiles.merged_yaml(&main_id).unwrap();
+    assert!(compiled_reverted.contains("Exit-B"));
+    assert!(compiled_reverted.contains("198.51.100.20"));
+    assert!(!compiled_reverted.contains("198.51.100.30"));
+
+    // 3. COW save (node_id: None) creates an independent manual copy without touching source.yaml.
+    let cow = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Static-JP Copy".into()),
+            tags: Some(vec!["cow".into()]),
+            uri: None,
+            yaml: Some(
+                "name: Static-JP Copy\ntype: ss\nserver: 198.51.100.5\nport: 8388\ncipher: aes-128-gcm\npassword: static-secret\n"
+                    .into(),
+            ),
+            proxy: None,
+            expected_revision: None,
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(cow) = cow.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    assert!(cow.created);
+    assert!(!cow.reloaded_core);
+    assert_ne!(cow.node_id, node_id);
+    assert_eq!(backend.profiles.yaml(&main_id).unwrap(), main_yaml);
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);

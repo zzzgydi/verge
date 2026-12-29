@@ -1784,7 +1784,14 @@ rules:
             Some(&b"runtime-v2\n"[..])
         );
 
-        store.regenerate_composed_profile(&id, 500).unwrap();
+        let replacement = recipe(
+            vec![node(&id_a, Some("Replacement"), None)],
+            Vec::new(),
+            "Proxy",
+        );
+        store
+            .compose_profile(id.clone(), "Replacement".into(), replacement, 500)
+            .unwrap();
         fs::write(&runtime_path, b"runtime-v3\n").unwrap();
         assert_ne!(fs::read(&recipe_path).unwrap(), v2_recipe);
 

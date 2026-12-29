@@ -199,8 +199,7 @@ impl NodeMetricsStore {
             Err(error) => return Err(storage_error(error)),
         };
 
-        let mut parsed: NodeMetricsFile =
-            serde_json::from_slice(&bytes).map_err(storage_error)?;
+        let mut parsed: NodeMetricsFile = serde_json::from_slice(&bytes).map_err(storage_error)?;
         validate_and_normalize_loaded_file(&mut parsed)?;
         let by_node_id = build_node_index(&parsed.entries);
         Ok(Self {
@@ -266,10 +265,8 @@ impl NodeMetricsStore {
         let Some(indices) = self.by_node_id.get(node_id) else {
             return Vec::new();
         };
-        let mut matches: Vec<&NodeMetricsEntry> = indices
-            .iter()
-            .map(|&idx| &self.file.entries[idx])
-            .collect();
+        let mut matches: Vec<&NodeMetricsEntry> =
+            indices.iter().map(|&idx| &self.file.entries[idx]).collect();
         matches.sort_by(|left, right| {
             right
                 .probed_at
@@ -326,6 +323,20 @@ impl NodeMetricsStore {
         &mut self,
         observations: Vec<NodeMetricsEntry>,
     ) -> Result<Vec<bool>, AppError> {
+        self.save_batch(observations, false)
+    }
+
+    /// A comparison actively measures both IP families and latency. Missing values
+    /// mean those tests failed, so they must not inherit earlier measurements.
+    pub(super) fn replace_routes(&mut self, rows: Vec<NodeMetricsEntry>) -> Result<(), AppError> {
+        self.save_batch(rows, true).map(|_| ())
+    }
+
+    fn save_batch(
+        &mut self,
+        observations: Vec<NodeMetricsEntry>,
+        replace: bool,
+    ) -> Result<Vec<bool>, AppError> {
         if observations.is_empty() {
             return Ok(Vec::new());
         }
@@ -349,7 +360,7 @@ impl NodeMetricsStore {
                     applied.push(None);
                     continue;
                 }
-                if old.probed_at == started_at {
+                if !replace && old.probed_at == started_at {
                     let complementary_merge = old.revision == entry.revision
                         && (entry.ipv4.is_none() || old.ipv4.is_none())
                         && (entry.ipv6.is_none() || old.ipv6.is_none())
@@ -362,7 +373,7 @@ impl NodeMetricsStore {
                         continue;
                     }
                 }
-                if old.revision == entry.revision {
+                if !replace && old.revision == entry.revision {
                     entry.ipv4 = entry.ipv4.or_else(|| old.ipv4.take());
                     entry.ipv6 = entry.ipv6.or_else(|| old.ipv6.take());
                     entry.delay_ms = entry.delay_ms.or(old.delay_ms);
@@ -384,6 +395,9 @@ impl NodeMetricsStore {
             }
         }
 
+        if replace {
+            next.entries.retain(NodeMetricsEntry::has_metrics);
+        }
         evict_oldest_entries(&mut next.entries, MAX_NODE_METRICS_ENTRIES);
         if next != self.file {
             self.persist_file(&next)?;
@@ -406,8 +420,9 @@ impl NodeMetricsStore {
     pub fn remove_node(&mut self, node_id: &str) -> Result<usize, AppError> {
         let mut next = self.file.clone();
         let before = next.entries.len();
-        next.entries
-            .retain(|entry| entry.node_id != node_id && !entry.dialers.iter().any(|d| d == node_id));
+        next.entries.retain(|entry| {
+            entry.node_id != node_id && !entry.dialers.iter().any(|d| d == node_id)
+        });
         let removed = before - next.entries.len();
         if removed == 0 {
             return Ok(0);
@@ -913,9 +928,7 @@ mod tests {
         assert_eq!(NodeMetricsStore::open(&paths).unwrap().len(), 1);
         assert_eq!(store.len(), 1);
         assert_eq!(
-            store
-                .record_batch(vec![late, tied, other.clone()])
-                .unwrap(),
+            store.record_batch(vec![late, tied, other.clone()]).unwrap(),
             [false, false, true]
         );
         let reopened = NodeMetricsStore::open(&paths).unwrap();
@@ -1036,7 +1049,10 @@ mod tests {
         let latest = store.latest_for_node("aaaa0001").unwrap();
         assert_eq!(latest.dialers, via_jp_sg);
         assert_eq!(latest.probed_at, 600);
-        assert_eq!(store.get("aaaa0001", &via_sg_jp).unwrap().delay_ms, Some(130));
+        assert_eq!(
+            store.get("aaaa0001", &via_sg_jp).unwrap().delay_ms,
+            Some(130)
+        );
 
         // Removing dialer 22222222 removes only routes that depended on it.
         assert_eq!(store.remove_node("22222222").unwrap(), 2);
@@ -1142,7 +1158,15 @@ mod tests {
         );
         assert!(
             store
-                .record_observation("a1b2c3d4", &["".into()], "0123456789abcdef", None, None, None, 100)
+                .record_observation(
+                    "a1b2c3d4",
+                    &["".into()],
+                    "0123456789abcdef",
+                    None,
+                    None,
+                    None,
+                    100
+                )
                 .is_err()
         );
         // Self-cycle in dialers must be rejected.

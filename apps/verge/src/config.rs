@@ -1197,6 +1197,10 @@ pub(super) struct SubscriptionNodeIndex {
 }
 
 impl SubscriptionNodeIndex {
+    pub(crate) fn profile_for_node(&self, node_id: &str) -> Option<ProfileId> {
+        self.by_id.get(node_id).map(|(id, _)| id.clone())
+    }
+
     pub(super) fn build(store: &FileProfileStore) -> Self {
         let mut by_id = std::collections::HashMap::new();
         let paths = store.paths();
@@ -1239,109 +1243,6 @@ impl SubscriptionNodeIndex {
         let proxy = proxies.get(&proxy_name)?.clone();
         Some((pid_str, proxy_name, proxy))
     }
-}
-
-fn ensure_profile_locks_populated(
-    paths: &DataPaths,
-    profiles: &[Profile],
-    nodes: &NodeStore,
-) -> Result<(), AppError> {
-    if profiles.is_empty() {
-        return Ok(());
-    }
-    let mut loaded_locks: Vec<Option<lock::ProfileLock>> = Vec::with_capacity(profiles.len());
-    for profile in profiles {
-        if profile.is_composed() {
-            loaded_locks.push(None);
-            continue;
-        }
-        let existing = lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))?;
-        loaded_locks.push(existing);
-    }
-
-    for (idx, profile) in profiles.iter().enumerate() {
-        if profile.is_composed() {
-            continue;
-        }
-        let source_path = paths.profile_source_file(profile.id.as_str());
-        let Ok(source_bytes) = fs::read(&source_path) else {
-            continue;
-        };
-        let Ok(source_str) = std::str::from_utf8(&source_bytes) else {
-            continue;
-        };
-        let source_sha = lock::sha256_hex(&source_bytes);
-        let needs_reconcile = match &loaded_locks[idx] {
-            None => true,
-            Some(lock_file) => {
-                lock_file.source_sha256 != source_sha
-                    || (lock_file.node_ids.is_empty() && source_str.contains("proxies:"))
-            }
-        };
-        if !needs_reconcile {
-            continue;
-        }
-
-        let mut external_used: HashSet<String> = nodes
-            .list()
-            .iter()
-            .map(|record| record.node_id.clone())
-            .collect();
-        for (other_idx, other_lock) in loaded_locks.iter().enumerate() {
-            if other_idx == idx {
-                continue;
-            }
-            if let Some(lock_file) = other_lock {
-                for id in lock_file.node_ids.values() {
-                    external_used.insert(id.clone());
-                }
-            }
-        }
-
-        let existing_lock = loaded_locks[idx].as_ref();
-        let prev_yaml_owned: Option<String>;
-        let (prev_yaml, prev_ids) = match existing_lock {
-            Some(lock_file) if lock_file.source_sha256 == source_sha => {
-                (Some(source_str), Some(&lock_file.node_ids))
-            }
-            Some(lock_file) => {
-                let previous_path = paths.profile_previous_file(profile.id.as_str());
-                prev_yaml_owned = fs::read(&previous_path)
-                    .ok()
-                    .filter(|bytes| lock::sha256_hex(bytes) == lock_file.source_sha256)
-                    .and_then(|bytes| String::from_utf8(bytes).ok());
-                match prev_yaml_owned.as_deref() {
-                    Some(prev_str) => (Some(prev_str), Some(&lock_file.node_ids)),
-                    None => (None, None),
-                }
-            }
-            None => (None, None),
-        };
-
-        let Ok(next_node_ids) = lock::reconcile_subscription_node_ids(
-            prev_yaml,
-            prev_ids,
-            source_str,
-            &nodes::compute_proxy_content_fingerprint,
-            &external_used,
-        ) else {
-            continue;
-        };
-
-        if let Some(lock_file) = existing_lock
-            && lock_file.source_sha256 == source_sha
-            && lock_file.node_ids == next_node_ids
-        {
-            continue;
-        }
-
-        let refreshed_at = existing_lock.map_or(profile.updated_at, |l| l.refreshed_at);
-        let next_lock =
-            lock::ProfileLock::for_source_with_node_ids(&source_bytes, refreshed_at, next_node_ids);
-        lock::save_profile_lock(&paths.profile_lock_file(profile.id.as_str()), &next_lock)?;
-        loaded_locks[idx] = Some(next_lock);
-    }
-    Ok(())
 }
 
 /// Static proxy node parsed from a profile's `source.yaml` (`proxies[]`).
@@ -1493,7 +1394,6 @@ impl FileProfileStore {
             }
         }
         let nodes = NodeStore::open(&paths)?;
-        ensure_profile_locks_populated(&paths, &manifest.profiles, &nodes)?;
         let metrics = NodeMetricsStore::open(&paths)?;
         let network = network::load(&root, keychain_service.as_deref())?;
         let mut profile_instances = BTreeMap::new();
@@ -1612,6 +1512,13 @@ impl FileProfileStore {
         self.metrics.record_batch(observations)
     }
 
+    pub(crate) fn save_route_comparison(
+        &mut self,
+        rows: Vec<NodeMetricsEntry>,
+    ) -> Result<(), AppError> {
+        self.metrics.replace_routes(rows)
+    }
+
     pub fn remove_node_metrics(&mut self, node_id: &str) -> Result<usize, AppError> {
         self.metrics.remove_node(node_id)
     }
@@ -1633,7 +1540,7 @@ impl FileProfileStore {
         now: i64,
     ) -> Result<Vec<ManualNodeRecord>, AppError> {
         let reserved = if inputs.iter().any(|item| item.node_id.is_none()) {
-            self.collect_pool_lock_node_ids(None)
+            self.collect_pool_lock_node_ids(None)?
         } else {
             HashSet::new()
         };
@@ -2023,7 +1930,15 @@ impl FileProfileStore {
                     serde_yaml::Value::String("name".to_owned()),
                     serde_yaml::Value::String(name.to_owned()),
                 );
-                out.entry(node_id).or_insert(proxy);
+                if out.insert(node_id.clone(), proxy).is_some() {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "Duplicate node ID '{node_id}' in profile '{}'",
+                            profile.name
+                        ),
+                    ));
+                }
             }
         }
 
@@ -3488,31 +3403,20 @@ impl FileProfileStore {
         self.replace_yaml_with_snapshot(candidate.id(), &yaml, now)
     }
 
-    fn collect_pool_lock_node_ids(&self, exclude_profile: Option<&ProfileId>) -> HashSet<String> {
+    fn collect_pool_lock_node_ids(
+        &self,
+        exclude_profile: Option<&ProfileId>,
+    ) -> Result<HashSet<String>, AppError> {
         let mut used = HashSet::new();
-        let paths = self.paths();
         for profile in &self.manifest.profiles {
             if profile.is_composed() || exclude_profile == Some(&profile.id) {
                 continue;
             }
-            if let Ok(Some(lock)) =
-                lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))
-            {
+            if let Some(lock) = self.profile_lock(&profile.id)? {
                 used.extend(lock.node_ids.into_values());
             }
         }
-        used
-    }
-
-    fn collect_external_used_node_ids(
-        &self,
-        exclude_profile: Option<&ProfileId>,
-    ) -> HashSet<String> {
-        let mut used = self.collect_pool_lock_node_ids(exclude_profile);
-        for record in self.nodes.list() {
-            used.insert(record.node_id.clone());
-        }
-        used
+        Ok(used)
     }
 
     fn build_profile_lock(
@@ -3528,8 +3432,11 @@ impl FileProfileStore {
             return Ok(lock::ProfileLock::for_source(new_yaml.as_bytes(), now));
         }
 
-        let old_lock = old_lock_bytes.and_then(|bytes| lock::parse_profile_lock_bytes(bytes).ok());
-        let external_used = self.collect_external_used_node_ids(Some(id));
+        let old_lock = old_lock_bytes
+            .map(lock::parse_profile_lock_bytes)
+            .transpose()?;
+        let mut external_used = self.collect_pool_lock_node_ids(Some(id))?;
+        external_used.extend(self.nodes.list().iter().map(|node| node.node_id.clone()));
 
         if old_source_bytes == Some(new_yaml.as_bytes())
             && let Some(prev_lock) = &old_lock

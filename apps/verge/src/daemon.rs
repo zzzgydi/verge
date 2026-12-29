@@ -5712,15 +5712,9 @@ fn run_daemon_backend(
                 mcp::handle_commit(&mut backend, &server, &mut tray_state, *commit);
             }
             DaemonEvent::NodeRoutesCompared(result) => {
-                if let Ok(rows) = &result {
-                    let valid = rows
-                        .iter()
-                        .filter(|row| row.has_metrics())
-                        .cloned()
-                        .collect();
-                    if let Err(error) = backend.profiles.record_node_metrics_batch(valid) {
-                        backend.log_app("error", format!("保存线路指标失败: {}", error.message));
-                    }
+                if let Ok(rows) = &result
+                    && let Err(error) = backend.profiles.save_route_comparison(rows.clone()) {
+                    backend.log_app("error", format!("保存线路指标失败: {}", error.message));
                 }
                 server.broadcast_gui_realtime(RealtimeEvent::NodeRoutesCompared(result));
             }

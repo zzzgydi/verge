@@ -9781,9 +9781,7 @@ pub(super) fn handle_nodes_list(
             let node_ref = format!("manual:{}", record.node_id);
             let native_dialer = record.proxy_mapping().and_then(extract_dialer_name);
             let observation = match native_dialer.as_deref() {
-                None => metrics_store
-                    .get(&record.node_id, &[])
-                    .or_else(|| metrics_store.latest_for_node(&record.node_id)),
+                None => metrics_store.get(&record.node_id, &[]),
                 Some(dialer_name) => metrics_store
                     .list_for_node(&record.node_id)
                     .into_iter()
@@ -9793,10 +9791,8 @@ pub(super) fn handle_nodes_list(
                             .last()
                             .and_then(|id| node_meta_by_id.get(id.as_str()))
                             .is_some_and(|(name, _)| name == dialer_name)
-                    })
-                    .or_else(|| metrics_store.latest_for_node(&record.node_id)),
+                    }),
             };
-            let delay_ms = observation.and_then(|entry| entry.delay_ms);
             let metrics = observation.map(|entry| {
                 let stale = is_metric_stale(
                     entry,
@@ -9807,6 +9803,10 @@ pub(super) fn handle_nodes_list(
                 );
                 to_mcp_node_metrics(entry, stale)
             });
+            let delay_ms = metrics
+                .as_ref()
+                .filter(|m| !m.revision_stale)
+                .and_then(|m| m.delay_ms);
             nodes.push(McpNodePoolEntry {
                 source: "manual".to_owned(),
                 source_label: "Manual".to_owned(),
@@ -9858,12 +9858,9 @@ pub(super) fn handle_nodes_list(
             let native_dialers =
                 resolve_subscription_native_dialers(entry, &sub_entries, &sub_by_profile_and_name);
             let observation = match native_dialers.as_deref() {
-                Some(dialers) => metrics_store
-                    .get(&entry.node_id, dialers)
-                    .or_else(|| metrics_store.latest_for_node(&entry.node_id)),
-                None => metrics_store.latest_for_node(&entry.node_id),
+                Some(dialers) => metrics_store.get(&entry.node_id, dialers),
+                None => None,
             };
-            let delay_ms = observation.and_then(|item| item.delay_ms);
             let metrics = observation.map(|item| {
                 let stale = match native_dialers.as_deref() {
                     Some(expected) => is_metric_stale(
@@ -9877,6 +9874,10 @@ pub(super) fn handle_nodes_list(
                 };
                 to_mcp_node_metrics(item, stale)
             });
+            let delay_ms = metrics
+                .as_ref()
+                .filter(|m| !m.revision_stale)
+                .and_then(|m| m.delay_ms);
             nodes.push(McpNodePoolEntry {
                 source: "subscription".to_owned(),
                 source_label: "Subscription".to_owned(),
@@ -10412,7 +10413,7 @@ fn is_metric_stale(
     node_meta_by_id: &std::collections::HashMap<String, (String, String)>,
 ) -> bool {
     if let Some(expected_dialers) = expected_sub_dialers {
-        if !expected_dialers.is_empty() && entry.dialers.as_slice() != expected_dialers {
+        if entry.dialers.as_slice() != expected_dialers {
             return true;
         }
     } else if let Some(dialer_name) = native_dialer {
@@ -10582,18 +10583,10 @@ fn extract_chain_with_group_hint(
     })
 }
 
-fn fallback_sub_node_id(profile_id: &str, name: &str) -> String {
-    let digest = hex::encode(Sha256::digest(
-        format!("verge-sub-fallback:{profile_id}:{name}").as_bytes(),
-    ));
-    digest[..crate::config::nodes::NODE_ID_LEN].to_owned()
-}
-
 struct CachedSourceProxies {
     indexed: BTreeMap<String, serde_yaml::Mapping>,
     name_by_id: std::collections::HashMap<String, String>,
-    id_by_name: std::collections::HashMap<String, String>,
-    by_fp: BTreeMap<String, Option<String>>,
+    id_by_name: BTreeMap<String, String>,
     groups: std::collections::HashSet<String>,
 }
 
@@ -10601,35 +10594,20 @@ impl CachedSourceProxies {
     fn load(profiles: &crate::config::FileProfileStore, id: &ProfileId) -> Result<Self, AppError> {
         let (mappings, groups) = profiles.source_proxies_for_probe(id)?;
         let indexed = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
-        let lock_ids = crate::config::lock::load_profile_lock(
-            &profiles.paths().profile_lock_file(id.as_str()),
-        )
-        .ok()
-        .flatten()
-        .map(|l| l.node_ids)
-        .unwrap_or_default();
-        let mut name_by_id = std::collections::HashMap::with_capacity(indexed.len());
-        let mut id_by_name = std::collections::HashMap::with_capacity(indexed.len());
-        let mut by_fp = BTreeMap::new();
-        for (name, proxy) in &indexed {
-            let node_id = lock_ids
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| fallback_sub_node_id(id.as_str(), name));
-            name_by_id
-                .entry(node_id.clone())
-                .or_insert_with(|| name.clone());
-            id_by_name.insert(name.clone(), node_id);
-            by_fp
-                .entry(crate::config::compute_proxy_content_fingerprint(proxy))
-                .and_modify(|unique| *unique = None)
-                .or_insert_with(|| Some(name.clone()));
-        }
+        let id_by_name = profiles
+            .profile_lock(id)?
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::StorageFailed, "Missing subscription node IDs")
+            })?
+            .node_ids;
+        let name_by_id = id_by_name
+            .iter()
+            .map(|(name, id)| (id.clone(), name.clone()))
+            .collect();
         Ok(Self {
             indexed,
             name_by_id,
             id_by_name,
-            by_fp,
             groups,
         })
     }
@@ -10639,49 +10617,27 @@ impl CachedSourceProxies {
         profile_id: &ProfileId,
         selector: &str,
     ) -> Result<(String, String), AppError> {
-        let target_proxy_name = if let Some(name) = self.name_by_id.get(selector) {
-            name.clone()
-        } else if self.indexed.contains_key(selector) {
-            selector.to_owned()
-        } else {
-            match self.by_fp.get(selector) {
-                Some(Some(name)) => name.clone(),
-                Some(None) => {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        "Multiple subscription nodes share this fingerprint. Select a node by ID or name.",
-                    ));
-                }
-                None => {
-                    return Err(AppError::new(
-                        ErrorCode::NotFound,
-                        format!(
-                            "subscription node '{selector}' not found in profile '{}'",
-                            profile_id.as_str()
-                        ),
-                    ));
-                }
-            }
-        };
-        let target_node_id = self
-            .id_by_name
-            .get(&target_proxy_name)
-            .cloned()
-            .unwrap_or_else(|| fallback_sub_node_id(profile_id.as_str(), &target_proxy_name));
-        Ok((target_node_id, target_proxy_name))
+        let name = self.name_by_id.get(selector).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "subscription node '{selector}' not found in profile '{}'",
+                    profile_id.as_str()
+                ),
+            )
+        })?;
+        Ok((selector.to_owned(), name.clone()))
     }
 }
 
-struct CompiledContext<'a> {
+struct CompiledContext {
     profile_id: ProfileId,
     compiled: crate::config::CompiledProbeProxies,
     runtime_name_to_id: std::collections::HashMap<String, String>,
-    manual_name_to_id: std::collections::HashMap<String, String>,
     unique_fp_to_id: std::collections::HashMap<String, Option<String>>,
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> CompiledContext<'a> {
+impl CompiledContext {
     fn build(
         profiles: &crate::config::FileProfileStore,
         profile_id: ProfileId,
@@ -10693,12 +10649,9 @@ impl<'a> CompiledContext<'a> {
         for (node_id, runtime_name) in &compiled.registry.node_ids {
             runtime_name_to_id.insert(runtime_name.clone(), node_id.clone());
         }
-        let mut manual_name_to_id =
-            std::collections::HashMap::with_capacity(profiles.nodes().list().len());
         let mut unique_fp_to_id: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         for record in profiles.nodes().list() {
-            manual_name_to_id.insert(record.effective_name(), record.node_id.clone());
             unique_fp_to_id
                 .entry(record.content_fp.clone())
                 .and_modify(|slot| *slot = None)
@@ -10726,37 +10679,37 @@ impl<'a> CompiledContext<'a> {
             profile_id,
             compiled,
             runtime_name_to_id,
-            manual_name_to_id,
             unique_fp_to_id,
-            _marker: std::marker::PhantomData,
         }
     }
 
-    fn resolve_ancestor_id(&self, ancestor: &serde_yaml::Mapping) -> String {
+    fn resolve_ancestor_id(&self, ancestor: &serde_yaml::Mapping) -> Result<String, AppError> {
         let name = ancestor
             .get(serde_yaml::Value::String("name".to_owned()))
             .and_then(serde_yaml::Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
         if let Some(id) = self.runtime_name_to_id.get(name) {
-            return id.clone();
-        }
-        if let Some(id) = self.manual_name_to_id.get(name) {
-            return id.clone();
+            return Ok(id.clone());
         }
         let fp = crate::config::compute_proxy_content_fingerprint(ancestor);
         if let Some(Some(id)) = self.unique_fp_to_id.get(&fp) {
-            return id.clone();
+            return Ok(id.clone());
         }
-        let _ = &self.profile_id;
-        name.to_owned()
+        Err(AppError::new(
+            ErrorCode::Conflict,
+            format!(
+                "Cannot identify relay '{name}' in profile '{}'. Choose relay IDs explicitly.",
+                self.profile_id.as_str()
+            ),
+        ))
     }
 }
 
 fn resolve_probe_target(
     profiles: &crate::config::FileProfileStore,
     raw_target: RawProbeTarget,
-    context_profile: Option<&CompiledContext<'_>>,
+    context_profile: Option<&CompiledContext>,
     source_cache: &mut BTreeMap<String, Result<CachedSourceProxies, AppError>>,
 ) -> Result<PreparedProbeTarget, AppError> {
     Ok(match raw_target {
@@ -10783,7 +10736,7 @@ fn resolve_probe_target(
                     .iter()
                     .rev()
                     .map(|ancestor| ctx.resolve_ancestor_id(ancestor))
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 (runtime_name.clone(), closure, dialers)
             } else {
                 let mut proxy_map = record.proxy_mapping().cloned().ok_or_else(|| {
@@ -10808,7 +10761,7 @@ fn resolve_probe_target(
                             .iter()
                             .rev()
                             .map(|ancestor| ctx.resolve_ancestor_id(ancestor))
-                            .collect();
+                            .collect::<Result<Vec<_>, _>>()?;
                         (closure, dialers)
                     }
                     (None, Some(dialer_name)) => {
@@ -10881,9 +10834,14 @@ fn resolve_probe_target(
                         .id_by_name
                         .get(ancestor_name)
                         .cloned()
-                        .unwrap_or_else(|| fallback_sub_node_id(profile_id.as_str(), ancestor_name))
+                        .ok_or_else(|| {
+                            AppError::new(
+                                ErrorCode::NotFound,
+                                format!("Missing ID for relay '{ancestor_name}'"),
+                            )
+                        })
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
             let revision = crate::config::compute_route_revision(&closure[0], &dialer_refs);
             let spec_id = if dialers.is_empty() {
                 node_ref.clone()
@@ -10911,27 +10869,34 @@ pub(super) fn prepare_node_probe_batch(
     profiles: &crate::config::FileProfileStore,
     input: &McpNodeProbeIpInput,
 ) -> Result<PreparedNodeProbeBatch, AppError> {
+    let count =
+        input.node_ids.as_ref().map_or(0, Vec::len) + input.node_refs.as_ref().map_or(0, Vec::len);
+    if count > MAX_NODE_PROBE_BATCH {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "batch size {count} exceeds the maximum of {MAX_NODE_PROBE_BATCH} targets per verge_node_probe_ip call"
+            ),
+        ));
+    }
     let mut raw_targets = Vec::new();
     if let Some(ids) = &input.node_ids {
+        let mut sources = None;
         for raw in ids {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "node_ids must not contain empty values",
-                ));
+            let id = normalize_pool_node_id(raw, "node_ids")?;
+            if profiles.nodes().get(&id).is_some() {
+                raw_targets.push(RawProbeTarget::ManualId(id));
+            } else {
+                let index = sources
+                    .get_or_insert_with(|| crate::config::SubscriptionNodeIndex::build(profiles));
+                let profile_id = index.profile_for_node(&id).ok_or_else(|| {
+                    AppError::new(ErrorCode::NotFound, format!("Node '{id}' not found"))
+                })?;
+                raw_targets.push(RawProbeTarget::Subscription {
+                    profile_id,
+                    selector: id,
+                });
             }
-            if trimmed.to_ascii_lowercase().starts_with("provider:") {
-                return Err(provider_probe_rejected_error(trimmed));
-            }
-            let id = trimmed.strip_prefix("manual:").unwrap_or(trimmed).trim();
-            if id.is_empty() {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "node_ids must not contain empty manual IDs",
-                ));
-            }
-            raw_targets.push(RawProbeTarget::ManualId(id.to_owned()));
         }
     }
     if let Some(refs) = &input.node_refs {
@@ -10995,16 +10960,6 @@ pub(super) fn prepare_node_probe_batch(
             "at least one target must be specified via 'node_ids' or 'node_refs'",
         ));
     }
-    if raw_targets.len() > MAX_NODE_PROBE_BATCH {
-        return Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!(
-                "batch size {} exceeds the maximum of {MAX_NODE_PROBE_BATCH} targets per verge_node_probe_ip call",
-                raw_targets.len()
-            ),
-        ));
-    }
-
     let timeout_secs = input
         .timeout_secs
         .unwrap_or(DEFAULT_NODE_PROBE_TIMEOUT_SECS)
