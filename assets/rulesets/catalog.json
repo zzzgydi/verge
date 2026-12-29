@@ -1,0 +1,122 @@
+[
+  {
+    "id": "private",
+    "name": "Private networks",
+    "category": "Network",
+    "source": "inline",
+    "behavior": "classical",
+    "format": "yaml",
+    "builtin": true,
+    "payload": [
+      "DOMAIN-SUFFIX,local",
+      "DOMAIN-SUFFIX,lan",
+      "IP-CIDR,127.0.0.0/8,no-resolve",
+      "IP-CIDR,10.0.0.0/8,no-resolve",
+      "IP-CIDR,172.16.0.0/12,no-resolve",
+      "IP-CIDR,192.168.0.0/16,no-resolve",
+      "IP-CIDR,169.254.0.0/16,no-resolve",
+      "IP-CIDR6,::1/128,no-resolve",
+      "IP-CIDR6,fc00::/7,no-resolve",
+      "IP-CIDR6,fe80::/10,no-resolve"
+    ]
+  },
+  {
+    "id": "cn-domain",
+    "name": "China domains",
+    "category": "Region",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "cn-ip",
+    "name": "China IP",
+    "category": "Region",
+    "source": "http",
+    "behavior": "ipcidr",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "category": "AI",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/openai.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "category": "AI",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/anthropic.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "github",
+    "name": "GitHub",
+    "category": "Development",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/github.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "google",
+    "name": "Google",
+    "category": "Search",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "telegram",
+    "name": "Telegram",
+    "category": "Messaging",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/telegram.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "netflix",
+    "name": "Netflix",
+    "category": "Streaming",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/netflix.mrs",
+    "interval": 86400,
+    "builtin": true
+  },
+  {
+    "id": "ads",
+    "name": "Advertising",
+    "category": "Privacy",
+    "source": "http",
+    "behavior": "domain",
+    "format": "mrs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs",
+    "interval": 86400,
+    "builtin": true
+  }
+]
