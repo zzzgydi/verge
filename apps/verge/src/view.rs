@@ -713,6 +713,15 @@ impl MainView {
     }
 
     pub fn dispatch_confirmed(&mut self, action: UiAction, cx: &mut Context<Self>) {
+        self.dispatch_confirmed_request(action, cx);
+    }
+
+    pub(crate) fn dispatch_confirmed_request(
+        &mut self,
+        action: UiAction,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let id = self.next_request_id;
         self.dispatch_with_context(
             action,
             CommandContext {
@@ -722,7 +731,8 @@ impl MainView {
                 }),
             },
             cx,
-        );
+        )
+        .then_some(id)
     }
 
     fn dispatch_with_context(

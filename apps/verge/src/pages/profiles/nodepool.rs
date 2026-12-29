@@ -219,6 +219,25 @@ impl MainView {
         });
     }
 
+    pub(super) fn confirm_composition(&mut self, action: UiAction, cx: &mut Context<Self>) {
+        if matches!(action, UiAction::RegenerateComposedProfile { .. }) {
+            self.dispatch_confirmed(action, cx);
+            return;
+        }
+        let Some((_, owner)) = self.profiles_page.node_pool.pending_dialog.take() else {
+            return;
+        };
+        if let Some(submit) = owner.upgrade()
+            && let Some(id) = self.dispatch_confirmed_request(action, cx)
+        {
+            submit.update(cx, |state, cx| {
+                state.pending = true;
+                cx.notify();
+            });
+            self.profiles_page.node_pool.pending_dialog = Some((id, owner));
+        }
+    }
+
     pub(super) fn finish_node_dialog(
         &mut self,
         envelope: &crate::ui::UiResponseEnvelope,
@@ -229,9 +248,18 @@ impl MainView {
         if let Some((id, _)) = pending
             && Some(*id) == envelope.request_id
             && let crate::ui::UiResponse::Profile { result, .. } = &envelope.response
-            && let Some((_, weak)) = pending.take()
+            && let Some((_, weak)) = pending.as_ref()
             && let Some(submit) = weak.upgrade()
         {
+            if matches!(result, Ok(reply) if matches!(reply.output, crate::domain::AppCommandOutput::CompositionReview { .. }))
+            {
+                submit.update(cx, |state, cx| {
+                    state.pending = false;
+                    cx.notify();
+                });
+                return;
+            }
+            *pending = None;
             match result {
                 Ok(_) => window.close_dialog(cx),
                 Err(error) => submit.update(cx, |state, cx| {

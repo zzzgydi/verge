@@ -363,10 +363,7 @@ impl MainView {
                     "profiles.compose.review",
                     &[("count", &node_count.to_string())],
                 );
-                let detail = warnings.join(
-                    "
-",
-                );
+                let detail = warnings.join("\n");
                 let view = cx.entity();
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let view = view.clone();
@@ -382,7 +379,9 @@ impl MainView {
                                 .show_cancel(true),
                         )
                         .on_ok(move |_, _, cx| {
-                            view.update(cx, |this, cx| this.dispatch_confirmed(action.clone(), cx));
+                            view.update(cx, |this, cx| {
+                                this.confirm_composition(action.clone(), cx)
+                            });
                             true
                         })
                 });
