@@ -1822,6 +1822,19 @@ impl Backend {
             | AppCommand::UpdateProfileDetails { .. } => {
                 return self.execute_script_command(command, now);
             }
+            AppCommand::GetNodeYaml { node_ref, name } => {
+                if command_context.actor != crate::domain::CommandActor::UserInterface {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        "Only the desktop app can reveal a node configuration",
+                    ));
+                }
+                let yaml = self.profiles.node_yaml(node_ref, name)?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::NodeYaml(yaml),
+                    summary: "Node configuration loaded".into(),
+                });
+            }
             AppCommand::ListNodes {
                 source,
                 include_hidden,

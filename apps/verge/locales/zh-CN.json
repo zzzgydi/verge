@@ -1887,6 +1887,7 @@
   "pipeline.tab.raw_yaml": "源码 YAML",
   "pipeline.tab.steps": "步骤",
   "profiles.action.regenerate": "重新生成",
+  "profiles.nodepool.full_yaml": "完整节点配置",
   "profiles.composed_badge": "自组装",
   "profiles.nodepool.batch_delay": "批量测速",
   "profiles.nodepool.batch_delay_empty": "当前没有可测速的手动或订阅节点。",

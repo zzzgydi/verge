@@ -1887,6 +1887,7 @@
   "pipeline.tab.raw_yaml": "Raw YAML",
   "pipeline.tab.steps": "Steps",
   "profiles.action.regenerate": "Regenerate",
+  "profiles.nodepool.full_yaml": "Full node configuration",
   "profiles.composed_badge": "Composed",
   "profiles.nodepool.batch_delay": "Batch Delay",
   "profiles.nodepool.batch_delay_empty": "No manual or subscription nodes available for delay test.",

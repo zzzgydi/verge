@@ -333,6 +333,10 @@ pub enum AppCommand {
         snapshot: Box<NetworkTestCacheSnapshot>,
     },
     DismissTunFailureAlert,
+    GetNodeYaml {
+        node_ref: String,
+        name: String,
+    },
     ListNodes {
         #[serde(default)]
         source: String,
@@ -640,6 +644,7 @@ pub enum AppCommandOutput {
     RecentLogs(Vec<LogEvent>),
     McpSnapshot(McpSnapshot),
     NetworkTestCache(Option<Box<NetworkTestCacheSnapshot>>),
+    NodeYaml(String),
     NodesList(crate::mcp::backend::McpNodesListOutput),
     ManualNodeUpserted(Box<crate::mcp::backend::McpNodeUpsertOutput>),
     NodeHiddenUpdated(crate::mcp::backend::McpNodeSetHiddenOutput),
@@ -1693,6 +1698,7 @@ impl AppCommand {
             | Self::CheckUpdate { .. }
             | Self::GetMcpSnapshot
             | Self::GetNetworkTestCache
+            | Self::GetNodeYaml { .. }
             | Self::ListNodes { .. }
             | Self::GetPipelineConfig { .. } => CommandRisk::ReadOnly,
             Self::MoveProfile { .. }

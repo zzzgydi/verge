@@ -67,6 +67,30 @@ pub(super) fn inline_back_button(lang: Lang, cx: &mut Context<MainView>) -> Butt
 }
 
 impl MainView {
+    pub(super) fn request_node_yaml(
+        &mut self,
+        node_ref: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request_id) = self.dispatch_sheet_request(UiAction::LoadNodeYaml { node_ref, name }, cx) else {
+            return;
+        };
+        let lang = self.lang();
+        let editor = cx.new(|cx| EditorState::new(window, cx)
+            .language("yaml")
+            .default_value(tr(lang, "sheet.yaml.loading")));
+        // The dialog owns the plaintext. Closing it also drops any late reply.
+        self.profiles_page.node_yaml_request = Some((request_id, editor.downgrade()));
+        window.open_dialog(cx, move |dialog, window, _| {
+            dialog
+                .title(tr(lang, "profiles.nodepool.full_yaml"))
+                .width(rems(36.).to_pixels(window.rem_size()))
+                .child(div().h(px(340.)).child(Editor::new(&editor).readonly(true).h_full()))
+        });
+    }
+
     fn begin_yaml_load(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_inline_editor_dirty_subscriptions(cx);
         self.profiles_page.yaml_dirty = false;
@@ -284,6 +308,22 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let UiResponse::Profile { request: AppCommand::GetNodeYaml { .. }, result } = &envelope.response {
+            if let Some((request_id, editor)) = &self.profiles_page.node_yaml_request
+                && Some(*request_id) == envelope.request_id
+            {
+                let text = match result {
+                    Ok(result) => match &result.output {
+                        AppCommandOutput::NodeYaml(yaml) => yaml.clone(),
+                        _ => return,
+                    },
+                    Err(error) => error.message.clone(),
+                };
+                let _ = editor.update(cx, |state, cx| state.set_value(text, window, cx));
+                self.profiles_page.node_yaml_request = None;
+            }
+            return;
+        }
         if let UiResponse::Profile {
             request,
             result: Ok(res),

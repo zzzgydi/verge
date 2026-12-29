@@ -410,6 +410,7 @@ pub enum UiAction {
     UndoLastPinnedRule,
     LoadMergedYaml(ProfileId),
     LoadRuntimeConfigYaml,
+    LoadNodeYaml { node_ref: String, name: String },
     RevealRuntimeConfig,
     PreviewMergeConfig {
         id: ProfileId,
@@ -791,6 +792,9 @@ impl UiAction {
             }
             Self::LoadMergedYaml(id) => {
                 vec![UiRequest::Profile(AppCommand::GetMergedProfileYaml { id })]
+            }
+            Self::LoadNodeYaml { node_ref, name } => {
+                vec![UiRequest::Profile(AppCommand::GetNodeYaml { node_ref, name })]
             }
             Self::LoadRuntimeConfigYaml => {
                 vec![UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)]
@@ -1731,7 +1735,7 @@ impl UiState {
             AppCommandOutput::MergedProfileYaml { id, yaml } => {
                 self.merged_yaml = Some((id, yaml));
             }
-            AppCommandOutput::RuntimeConfigYaml(_) => {}
+            AppCommandOutput::RuntimeConfigYaml(_) | AppCommandOutput::NodeYaml(_) => {}
             AppCommandOutput::PinnedRule {
                 rule,
                 profile_id,
@@ -2343,6 +2347,7 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::PreviewPinConnectionRule { .. }) => "pin_rule_preview",
         UiRequest::Profile(AppCommand::AuditRuntimeConfig) => "runtime_config_audit",
         UiRequest::Profile(AppCommand::GetRecentLogs { .. }) => "recent_logs",
+        UiRequest::Profile(AppCommand::GetNodeYaml { .. }) => "node_yaml",
         UiRequest::Profile(AppCommand::ListNodes { .. }) => "nodes",
         UiRequest::Profile(
             AppCommand::UpsertManualNode { .. }

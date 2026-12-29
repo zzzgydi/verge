@@ -3118,6 +3118,7 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::RestartApplication
             | AppCommand::QuitApplication
             | AppCommand::DismissTunFailureAlert
+            | AppCommand::GetNodeYaml { .. }
             | AppCommand::ListNodes { .. }
             | AppCommand::UpsertManualNode { .. }
             | AppCommand::SetNodeHidden { .. }

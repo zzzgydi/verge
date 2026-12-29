@@ -1604,6 +1604,27 @@ impl FileProfileStore {
         Ok(Some(diff))
     }
 
+    /// Only the desktop details dialog requests an unredacted mapping.
+    pub(crate) fn node_yaml(&self, node_ref: &str, name: &str) -> Result<String, AppError> {
+        let missing = || AppError::new(ErrorCode::NotFound, "Node changed or was removed");
+        let proxy = if let Some(id) = node_ref.strip_prefix("manual:") {
+            let record = self.nodes.get(id).ok_or_else(missing)?;
+            let mut proxy = record.proxy.clone();
+            proxy["name"] = serde_yaml::Value::String(record.effective_name());
+            proxy
+        } else if let Some((profile, _)) = node_ref.strip_prefix("sub:").and_then(|s| s.split_once(':')) {
+            let id = ProfileId::parse(profile)?;
+            self.subscription_nodes(Some(&id))?
+                .into_iter()
+                .find(|entry| entry.node_ref == node_ref && entry.name == name)
+                .ok_or_else(missing)?
+                .proxy
+        } else {
+            return Err(AppError::new(ErrorCode::InvalidInput, "No local proxy definition"));
+        };
+        serde_yaml::to_string(&proxy).map_err(storage_error)
+    }
+
     /// List static proxy nodes parsed from `profiles/<id>/source.yaml` across
     /// one or all profiles, computing `content_fp`, `endpoint_fp`, and checking
     /// `nodes.json`'s `hidden_refs`.

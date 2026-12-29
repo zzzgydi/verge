@@ -162,6 +162,7 @@ fn editor_differs_from_baseline(editor: &EditorState, baseline: &str) -> bool {
 pub struct ProfilesPageState {
     pub sub_tab: ProfilesSubTab,
     pub node_pool: nodepool::NodePoolState,
+    node_yaml_request: Option<(u64, WeakEntity<EditorState>)>,
     pub target: Option<ProfileInspectTarget>,
     pub subview: ProfileDetailSubview,
     pub script_enabled: HashMap<Option<ProfileId>, bool>,

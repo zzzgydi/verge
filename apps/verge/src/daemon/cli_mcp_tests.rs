@@ -7676,6 +7676,17 @@ fn phase4_node_pool_gui_commands_end_to_end() {
     assert_eq!(listed.nodes[0].source, "manual");
     assert_eq!(listed.nodes[0].source_label, "Manual");
     assert_eq!(listed.nodes[0].node_id.as_deref(), Some(node_id.as_str()));
+    let reveal = AppCommand::GetNodeYaml {
+        node_ref: listed.nodes[0].node_ref.clone(),
+        name: listed.nodes[0].name.clone(),
+    };
+    assert!(!is_agent_allowed(&UiRequest::Profile(reveal.clone())));
+    assert!(!serde_json::to_string(&listed).unwrap().contains("pass-secret"));
+    let AppCommandOutput::NodeYaml(yaml) = backend.execute_profile(reveal).unwrap().output else {
+        panic!("expected full node configuration");
+    };
+    assert!(yaml.contains("pass-secret"));
+    assert!(yaml.contains("Home Exit"));
 
     let hidden = backend
         .execute_profile(AppCommand::SetNodeHidden {
