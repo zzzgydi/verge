@@ -557,7 +557,10 @@ mod native {
 
     pub fn verify_tracking_refresh() {
         use objc2::MainThreadMarker;
-        use objc2_app_kit::{NSEventTrackingRunLoopMode, NSMenu};
+        use objc2_app_kit::{
+            NSApplication, NSApplicationActivationPolicy as Policy, NSEventTrackingRunLoopMode,
+            NSMenu,
+        };
         use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop, NSTimer};
         use std::{
             sync::mpsc,
@@ -565,8 +568,8 @@ mod native {
         };
 
         let marker = MainThreadMarker::new().unwrap();
-        let app = objc2_app_kit::NSApplication::sharedApplication(marker);
-        app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+        let app = NSApplication::sharedApplication(marker);
+        app.setActivationPolicy(Policy::Accessory);
         let (tx, rx) = mpsc::channel();
         let bound = TrayService::new()
             .unwrap()
@@ -611,6 +614,10 @@ mod native {
             let proxy = menu.itemAtIndex(proxy_index).unwrap();
             let mut observations = observed.lock().unwrap();
             observations.push((
+                "the first click restores the daemon's accessory policy during tracking",
+                NSApplication::sharedApplication(marker).activationPolicy() == Policy::Accessory,
+            ));
+            observations.push((
                 "menu survives structural refresh",
                 tray.proxy_item.borrow().as_ref().unwrap().id() == &old_id,
             ));
@@ -644,9 +651,10 @@ mod native {
         unsafe {
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
         }
-        unsafe {
-            status.button(marker).unwrap().performClick(None);
-        }
+        // Reproduce the packaged daemon being promoted after its status item was created.
+        app.setActivationPolicy(Policy::Regular);
+        assert_eq!(app.activationPolicy(), Policy::Regular);
+        unsafe { status.button(marker).unwrap().performClick(None) };
         assert!(std::ptr::eq(&*status.menu(marker).unwrap(), &*menu));
         let proxy_request = rx.try_recv();
         menu.itemAtIndex(2)

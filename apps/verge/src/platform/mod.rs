@@ -88,6 +88,8 @@ mod hotkey;
 pub use hotkey::{GlobalHotKeyBackend, HotkeyBackend, HotkeyRegistration, spawn_hotkey_listener};
 
 mod daemon;
+#[cfg(target_os = "macos")]
+pub use daemon::finish_gui_window_activation;
 pub use daemon::{
     StderrLog, daemon_socket_path, redirect_stderr, redirect_stderr_to_log, restore_gui_windows,
     run_accessory_appkit_loop, spawn_daemon,

@@ -549,6 +549,13 @@ pub fn run() {
             );
             let view = cx.new(|cx| MainView::new(request_tx, window, cx));
             view.update(cx, |view, cx| {
+                #[cfg(target_os = "macos")]
+                cx.observe_window_activation(window, |_, window, _| {
+                    if window.is_window_active() {
+                        crate::platform::finish_gui_window_activation();
+                    }
+                })
+                .detach();
                 // 启动时先按系统外观设置一次主题。
                 view.sync_theme(window, cx);
             });
@@ -951,6 +958,7 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
     cx.on_action(|_: &BringAllToFront, cx| {
         let handles = cx.windows();
         cx.defer(move |cx| {
+            #[cfg(not(target_os = "macos"))]
             cx.activate(true);
             for handle in handles {
                 let _ = handle.update(cx, |_, window, cx| foreground_window(window, cx));

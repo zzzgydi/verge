@@ -173,14 +173,63 @@ pub fn restore_gui_windows() {
     #[cfg(target_os = "macos")]
     {
         use objc2::MainThreadMarker;
-        use objc2_app_kit::NSApplication;
+        use objc2_app_kit::{
+            NSApplication, NSApplicationActivationPolicy as Policy,
+            NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
+        };
         let marker = MainThreadMarker::new().expect("GUI activation requires the main thread");
         let app = NSApplication::sharedApplication(marker);
-        app.unhide(None);
         for window in app.windows() {
+            // A hidden or minimized main window can report canBecomeMainWindow = NO.
+            let style = window.styleMask();
+            if !style.contains(NSWindowStyleMask::Titled | NSWindowStyleMask::Miniaturizable)
+                || style.contains(NSWindowStyleMask::FullScreen)
+            {
+                continue;
+            }
+
+            // GPUI creates a normal resizable main window. Allow native dragging
+            // into a Split View pair as well as moving to the foreground Space.
+            let behavior = Behavior::MoveToActiveSpace
+                | Behavior::CanJoinAllApplications
+                | Behavior::FullScreenAllowsTiling;
+            // AppKit checks the app policy when placing the window in another
+            // app's full-screen Space. Restore the Dock identity before activation.
+            let move_to_space = !window.isOnActiveSpace();
+            let policy = app.activationPolicy();
+            let switched = move_to_space
+                && policy == Policy::Regular
+                && app.setActivationPolicy(Policy::Accessory);
+            window.setCollectionBehavior(if move_to_space {
+                behavior | Behavior::FullScreenAuxiliary
+            } else {
+                behavior
+            });
             if window.isMiniaturized() {
                 window.deminiaturize(None);
             }
+            if move_to_space {
+                window.makeKeyAndOrderFront(None);
+            }
+            if switched && !app.setActivationPolicy(policy) {
+                eprintln!("[verge] failed to restore GUI activation policy");
+            }
+        }
+        // Activating before placement switches back to the window's previous Space.
+        app.unhideWithoutActivation();
+    }
+}
+
+/// Removing FullScreenAuxiliary before the window becomes key can send it back
+/// to the previous Space. Keeping it would disable the green full-screen button.
+#[cfg(target_os = "macos")]
+pub fn finish_gui_window_activation() {
+    use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior as Behavior};
+    let marker = objc2::MainThreadMarker::new().expect("GUI activation requires the main thread");
+    if let Some(window) = NSApplication::sharedApplication(marker).keyWindow() {
+        let behavior = window.collectionBehavior();
+        if window.canBecomeMainWindow() && behavior.contains(Behavior::FullScreenAuxiliary) {
+            window.setCollectionBehavior(behavior - Behavior::FullScreenAuxiliary);
         }
     }
 }
