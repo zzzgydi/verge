@@ -1120,19 +1120,59 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                     .map_or_else(|| candidate.path(), |candidate| candidate.path()),
             )
             .map_err(no_recovery)?;
+        let previous_runtime = self.snapshot_runtime().map_err(no_recovery)?;
         self.profiles
             .commit_candidate(candidate, now)
             .map_err(no_recovery)?;
 
-        let active_path = self.active_path(id).map_err(no_recovery)?;
+        let active_path = match runtime_candidate {
+            Some(runtime_candidate) => self.profiles.commit_runtime_candidate(runtime_candidate),
+            None => self.profiles.yaml_path(id),
+        };
+        let active_path = match active_path {
+            Ok(path) => path,
+            Err(cause) => {
+                let recovery = self
+                    .profiles
+                    .rollback_to_last_good(id, now)
+                    .and_then(|()| {
+                        if self.runtime_credentials.is_some() {
+                            self.profiles
+                                .restore_runtime_snapshot(previous_runtime.as_deref())?;
+                        }
+                        Ok(())
+                    })
+                    .map(|()| RecoveryStatus::Restored)
+                    .unwrap_or_else(|error| RecoveryStatus::Failed { error });
+                return Err(CommandFailure { cause, recovery });
+            }
+        };
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover(cause, id, previous_selected.as_ref(), now));
+            return Err(self.recover(
+                cause,
+                id,
+                previous_selected.as_ref(),
+                previous_runtime.as_deref(),
+                now,
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover(cause, id, previous_selected.as_ref(), now));
+            return Err(self.recover(
+                cause,
+                id,
+                previous_selected.as_ref(),
+                previous_runtime.as_deref(),
+                now,
+            ));
         }
         if let Err(cause) = self.profiles.select(id) {
-            return Err(self.recover(cause, id, previous_selected.as_ref(), now));
+            return Err(self.recover(
+                cause,
+                id,
+                previous_selected.as_ref(),
+                previous_runtime.as_deref(),
+                now,
+            ));
         }
 
         Ok(ApplyProfileResult {
@@ -1147,18 +1187,56 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         _now: i64,
     ) -> Result<ApplyProfileResult, CommandFailure> {
         let previous_selected = self.profiles.selected().cloned();
-        let active_path = self.active_path(id).map_err(no_recovery)?;
-        self.core
-            .validate_candidate(&active_path)
-            .map_err(no_recovery)?;
+        let (active_path, previous_runtime) = match &self.runtime_credentials {
+            Some(credentials) => {
+                let source = self.profiles.yaml(id).map_err(no_recovery)?;
+                let candidate = self
+                    .profiles
+                    .prepare_runtime_candidate(
+                        id,
+                        &source,
+                        credentials.controller,
+                        &credentials.secret,
+                    )
+                    .map_err(no_recovery)?;
+                self.core
+                    .validate_candidate(candidate.path())
+                    .map_err(no_recovery)?;
+                let previous_runtime = self.snapshot_runtime().map_err(no_recovery)?;
+                let active_path = self
+                    .profiles
+                    .commit_runtime_candidate(candidate)
+                    .map_err(no_recovery)?;
+                (active_path, previous_runtime)
+            }
+            None => {
+                let active_path = self.profiles.yaml_path(id).map_err(no_recovery)?;
+                self.core
+                    .validate_candidate(&active_path)
+                    .map_err(no_recovery)?;
+                (active_path, None)
+            }
+        };
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_runtime(cause, previous_selected.as_ref()));
+            return Err(self.recover_runtime(
+                cause,
+                previous_selected.as_ref(),
+                previous_runtime.as_deref(),
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_runtime(cause, previous_selected.as_ref()));
+            return Err(self.recover_runtime(
+                cause,
+                previous_selected.as_ref(),
+                previous_runtime.as_deref(),
+            ));
         }
         if let Err(cause) = self.profiles.select(id) {
-            return Err(self.recover_runtime(cause, previous_selected.as_ref()));
+            return Err(self.recover_runtime(
+                cause,
+                previous_selected.as_ref(),
+                previous_runtime.as_deref(),
+            ));
         }
         Ok(ApplyProfileResult {
             selected: id.clone(),
@@ -1229,11 +1307,14 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         {
             return Err(self.restore_merge(cause, &previous_yaml, previous_override, false));
         }
-        // 先对所有配置做纯函数合并,尽早暴露类型冲突,不依赖内核是否运行。
+        let selected = self.profiles.selected().cloned();
+        // 先对所有非激活配置做纯函数合并,尽早暴露类型冲突,不依赖内核是否运行；
+        // 激活配置由下方 candidate 路径单次编译并校验,避免 Pipeline op: js 重复执行。
         let merged = self
             .profiles
             .list()
             .iter()
+            .filter(|profile| selected.as_ref() != Some(&profile.id))
             .map(|profile| self.profiles.merged_yaml(&profile.id).map(|_| ()))
             .collect::<Result<Vec<_>, _>>();
         if let Err(cause) = merged {
@@ -1244,7 +1325,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                 override_changed,
             ));
         }
-        let Some(selected) = self.profiles.selected().cloned() else {
+        let Some(selected) = selected else {
             return Ok(());
         };
         let source = self.profiles.yaml(&selected).map_err(|cause| {
@@ -1270,9 +1351,14 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                 override_changed,
             ));
         }
-        let active_path = self.active_path(&selected).map_err(|cause| {
+        let previous_runtime = self.snapshot_runtime().map_err(|cause| {
             self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
         })?;
+        let active_path = self
+            .commit_validated_candidate(&selected, candidate)
+            .map_err(|cause| {
+                self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
+            })?;
         if let Err(cause) = self.core.apply_config(&active_path) {
             return Err(self.recover_merge(
                 cause,
@@ -1280,6 +1366,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                 &previous_yaml,
                 previous_override,
                 override_changed,
+                previous_runtime.as_deref(),
             ));
         }
         if let Err(cause) = self.core.health() {
@@ -1289,6 +1376,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                 &previous_yaml,
                 previous_override,
                 override_changed,
+                previous_runtime.as_deref(),
             ));
         }
         Ok(())
@@ -1412,7 +1500,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         if self.profiles.selected() != Some(id) {
             return Ok(());
         }
-        let active_path = self.active_path(id).map_err(|cause| {
+        let previous_runtime = self.snapshot_runtime().map_err(|cause| {
             self.restore_profile_merge(
                 cause,
                 id,
@@ -1421,6 +1509,17 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                 override_changed,
             )
         })?;
+        let active_path = self
+            .commit_validated_candidate(id, candidate)
+            .map_err(|cause| {
+                self.restore_profile_merge(
+                    cause,
+                    id,
+                    &previous_yaml,
+                    previous_override,
+                    override_changed,
+                )
+            })?;
         if let Err(cause) = self.core.apply_config(&active_path) {
             return Err(self.recover_profile_merge(
                 cause,
@@ -1428,6 +1527,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                 &previous_yaml,
                 previous_override,
                 override_changed,
+                previous_runtime.as_deref(),
             ));
         }
         if let Err(cause) = self.core.health() {
@@ -1437,6 +1537,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                 &previous_yaml,
                 previous_override,
                 override_changed,
+                previous_runtime.as_deref(),
             ));
         }
         Ok(())
@@ -1472,6 +1573,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         previous_yaml: &str,
         previous_override: Option<bool>,
         override_changed: bool,
+        previous_runtime: Option<&[u8]>,
     ) -> CommandFailure {
         let mut restore = self
             .profiles
@@ -1486,7 +1588,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         }
         let recovery = restore
             .and_then(|()| {
-                let path = self.active_path(selected)?;
+                let path = self.restore_runtime_path(selected, previous_runtime)?;
                 self.core.apply_config(&path)?;
                 self.core.health()
             })
@@ -1535,16 +1637,23 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             .upsert_manual_node(input, expected_revision, now)
             .map_err(no_recovery)?;
 
-        // Compile-check every profile whose enabled pipeline references this node so
-        // broken proxy parameters are caught before committing.
+        // Compile-check every non-active profile whose enabled pipeline references
+        // this node; the active profile is compiled once below via the candidate path.
+        let selected = self.profiles.selected().cloned();
+        let active_refs_node = self
+            .profiles
+            .active_profile_references_node(&record.node_id);
+        let refs_global = crate::config::pipeline::referenced_node_ids(self.profiles.merge())
+            .into_iter()
+            .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
         let profile_ids: Vec<ProfileId> =
             self.profiles.list().iter().map(|p| p.id.clone()).collect();
         for pid in &profile_ids {
-            let refs_global = crate::config::pipeline::referenced_node_ids(self.profiles.merge())
-                .into_iter()
-                .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
-            let refs_profile =
-                crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(pid))
+            if active_refs_node && selected.as_ref() == Some(pid) {
+                continue;
+            }
+            let refs_profile = !refs_global
+                && crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(pid))
                     .into_iter()
                     .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
             if (refs_global || refs_profile)
@@ -1554,14 +1663,11 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             }
         }
 
-        if !self
-            .profiles
-            .active_profile_references_node(&record.node_id)
-        {
+        if !active_refs_node {
             return Ok((record, false));
         }
 
-        let Some(selected) = self.profiles.selected().cloned() else {
+        let Some(selected) = selected else {
             return Ok((record, false));
         };
         let source = self
@@ -1581,14 +1687,27 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         if let Err(cause) = self.core.validate_candidate(candidate.path()) {
             return Err(self.restore_nodes_file_only(cause, previous_nodes));
         }
+        let previous_runtime = self
+            .snapshot_runtime()
+            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
         let active_path = self
-            .active_path(&selected)
+            .commit_validated_candidate(&selected, candidate)
             .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+            return Err(self.recover_nodes(
+                cause,
+                &selected,
+                previous_nodes,
+                previous_runtime.as_deref(),
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+            return Err(self.recover_nodes(
+                cause,
+                &selected,
+                previous_nodes,
+                previous_runtime.as_deref(),
+            ));
         }
         Ok((record, true))
     }
@@ -1602,9 +1721,30 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
     ) -> Result<(u64, bool), CommandFailure> {
         let previous_nodes = self.profiles.nodes().snapshot_file();
         let selected = self.profiles.selected().cloned();
-        let before_compiled = selected
-            .as_ref()
-            .and_then(|id| self.profiles.merged_yaml(id).ok());
+        let active_node_changed = selected.as_ref().is_some_and(|id| {
+            let mut referenced: BTreeSet<String> =
+                crate::config::pipeline::referenced_node_ids(self.profiles.merge())
+                    .into_iter()
+                    .filter_map(|(_, _, enabled, ref_id)| enabled.then_some(ref_id))
+                    .collect();
+            referenced.extend(
+                crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(id))
+                    .into_iter()
+                    .filter_map(|(_, _, enabled, ref_id)| enabled.then_some(ref_id)),
+            );
+            referenced.iter().any(|ref_id| {
+                let prev = previous_nodes
+                    .nodes
+                    .iter()
+                    .find(|item| &item.node_id == ref_id)
+                    .map(|item| (item.effective_name(), item.proxy_mapping()));
+                let next = nodes
+                    .iter()
+                    .find(|item| &item.node_id == ref_id)
+                    .map(|item| (item.effective_name(), item.proxy_mapping()));
+                prev != next
+            })
+        });
 
         let revision = self
             .profiles
@@ -1614,11 +1754,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         let Some(selected) = selected else {
             return Ok((revision, false));
         };
-        let after_compiled = match self.profiles.merged_yaml(&selected) {
-            Ok(yaml) => yaml,
-            Err(cause) => return Err(self.restore_nodes_file_only(cause, previous_nodes)),
-        };
-        if before_compiled.as_deref() == Some(after_compiled.as_str()) {
+        if !active_node_changed {
             return Ok((revision, false));
         }
 
@@ -1639,14 +1775,27 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         if let Err(cause) = self.core.validate_candidate(candidate.path()) {
             return Err(self.restore_nodes_file_only(cause, previous_nodes));
         }
+        let previous_runtime = self
+            .snapshot_runtime()
+            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
         let active_path = self
-            .active_path(&selected)
+            .commit_validated_candidate(&selected, candidate)
             .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+            return Err(self.recover_nodes(
+                cause,
+                &selected,
+                previous_nodes,
+                previous_runtime.as_deref(),
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+            return Err(self.recover_nodes(
+                cause,
+                &selected,
+                previous_nodes,
+                previous_runtime.as_deref(),
+            ));
         }
         Ok((revision, true))
     }
@@ -1668,12 +1817,13 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         cause: AppError,
         selected: &ProfileId,
         previous_nodes: crate::config::NodesFile,
+        previous_runtime: Option<&[u8]>,
     ) -> CommandFailure {
         let recovery = self
             .profiles
             .rollback_nodes_file(previous_nodes)
             .and_then(|()| {
-                let path = self.active_path(selected)?;
+                let path = self.restore_runtime_path(selected, previous_runtime)?;
                 self.core.apply_config(&path)?;
                 self.core.health()
             })
@@ -1689,6 +1839,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         previous_yaml: &str,
         previous_override: Option<bool>,
         override_changed: bool,
+        previous_runtime: Option<&[u8]>,
     ) -> CommandFailure {
         let mut restore = self.profiles.set_merge_yaml(previous_yaml);
         if override_changed {
@@ -1699,7 +1850,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         }
         let recovery = restore
             .and_then(|()| {
-                let path = self.active_path(selected)?;
+                let path = self.restore_runtime_path(selected, previous_runtime)?;
                 self.core.apply_config(&path)?;
                 self.core.health()
             })
@@ -1714,16 +1865,18 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         self.profiles
             .set_merge_enabled(enabled)
             .map_err(no_recovery)?;
+        let selected = self.profiles.selected().cloned();
         let merged = self
             .profiles
             .list()
             .iter()
+            .filter(|profile| selected.as_ref() != Some(&profile.id))
             .map(|profile| self.profiles.merged_yaml(&profile.id).map(|_| ()))
             .collect::<Result<Vec<_>, _>>();
         if let Err(cause) = merged {
             return Err(self.restore_merge_enabled(cause, previous));
         }
-        let Some(selected) = self.profiles.selected().cloned() else {
+        let Some(selected) = selected else {
             return Ok(());
         };
         let source = self
@@ -1743,14 +1896,27 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         if let Err(cause) = self.core.validate_candidate(candidate.path()) {
             return Err(self.restore_merge_enabled(cause, previous));
         }
+        let previous_runtime = self
+            .snapshot_runtime()
+            .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
         let active_path = self
-            .active_path(&selected)
+            .commit_validated_candidate(&selected, candidate)
             .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_merge_enabled(cause, &selected, previous));
+            return Err(self.recover_merge_enabled(
+                cause,
+                &selected,
+                previous,
+                previous_runtime.as_deref(),
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_merge_enabled(cause, &selected, previous));
+            return Err(self.recover_merge_enabled(
+                cause,
+                &selected,
+                previous,
+                previous_runtime.as_deref(),
+            ));
         }
         Ok(())
     }
@@ -1769,12 +1935,13 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         cause: AppError,
         selected: &ProfileId,
         previous: Option<bool>,
+        previous_runtime: Option<&[u8]>,
     ) -> CommandFailure {
         let recovery = self
             .profiles
             .set_merge_enabled_override(previous)
             .and_then(|()| {
-                let path = self.active_path(selected)?;
+                let path = self.restore_runtime_path(selected, previous_runtime)?;
                 self.core.apply_config(&path)?;
                 self.core.health()
             })
@@ -1814,14 +1981,27 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         if self.profiles.selected() != Some(id) {
             return Ok(());
         }
+        let previous_runtime = self
+            .snapshot_runtime()
+            .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
         let active_path = self
-            .active_path(id)
+            .commit_validated_candidate(id, candidate)
             .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_profile_merge_enabled(cause, id, previous));
+            return Err(self.recover_profile_merge_enabled(
+                cause,
+                id,
+                previous,
+                previous_runtime.as_deref(),
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_profile_merge_enabled(cause, id, previous));
+            return Err(self.recover_profile_merge_enabled(
+                cause,
+                id,
+                previous,
+                previous_runtime.as_deref(),
+            ));
         }
         Ok(())
     }
@@ -1845,18 +2025,55 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         cause: AppError,
         selected: &ProfileId,
         previous: Option<bool>,
+        previous_runtime: Option<&[u8]>,
     ) -> CommandFailure {
         let recovery = self
             .profiles
             .set_profile_merge_enabled_override(selected, previous)
             .and_then(|()| {
-                let path = self.active_path(selected)?;
+                let path = self.restore_runtime_path(selected, previous_runtime)?;
                 self.core.apply_config(&path)?;
                 self.core.health()
             })
             .map(|()| RecoveryStatus::Restored)
             .unwrap_or_else(|error| RecoveryStatus::Failed { error });
         CommandFailure { cause, recovery }
+    }
+
+    fn snapshot_runtime(&self) -> Result<Option<Vec<u8>>, AppError> {
+        if self.runtime_credentials.is_some() {
+            self.profiles.snapshot_runtime_artifact()
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn commit_validated_candidate(
+        &self,
+        id: &ProfileId,
+        candidate: crate::config::CandidateConfig,
+    ) -> Result<std::path::PathBuf, AppError> {
+        if self.runtime_credentials.is_some() {
+            self.profiles.commit_runtime_candidate(candidate)
+        } else {
+            drop(candidate);
+            self.profiles.yaml_path(id)
+        }
+    }
+
+    fn restore_runtime_path(
+        &self,
+        id: &ProfileId,
+        previous_runtime: Option<&[u8]>,
+    ) -> Result<std::path::PathBuf, AppError> {
+        if self.runtime_credentials.is_some() {
+            match self.profiles.restore_runtime_snapshot(previous_runtime)? {
+                Some(path) => Ok(path),
+                None => self.active_path(id),
+            }
+        } else {
+            self.profiles.yaml_path(id)
+        }
     }
 
     fn active_path(&self, id: &ProfileId) -> Result<std::path::PathBuf, AppError> {
@@ -1873,19 +2090,28 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         &mut self,
         cause: AppError,
         previous_selected: Option<&ProfileId>,
+        previous_runtime: Option<&[u8]>,
     ) -> CommandFailure {
         let recovery = match previous_selected {
             Some(previous) => self
-                .active_path(previous)
+                .restore_runtime_path(previous, previous_runtime)
                 .and_then(|path| self.core.apply_config(&path))
                 .and_then(|()| self.core.health())
                 .map(|()| RecoveryStatus::Restored)
                 .unwrap_or_else(|error| RecoveryStatus::Failed { error }),
-            None => self
-                .core
-                .stop()
-                .map(|()| RecoveryStatus::Restored)
-                .unwrap_or_else(|error| RecoveryStatus::Failed { error }),
+            None => {
+                let restored = if self.runtime_credentials.is_some() {
+                    self.profiles
+                        .restore_runtime_snapshot(previous_runtime)
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                restored
+                    .and_then(|()| self.core.stop())
+                    .map(|()| RecoveryStatus::Restored)
+                    .unwrap_or_else(|error| RecoveryStatus::Failed { error })
+            }
         };
         CommandFailure { cause, recovery }
     }
@@ -1895,10 +2121,11 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         cause: AppError,
         changed: &ProfileId,
         previous_selected: Option<&ProfileId>,
+        previous_runtime: Option<&[u8]>,
         now: i64,
     ) -> CommandFailure {
         let recovery = self
-            .restore_file_and_runtime(changed, previous_selected, now)
+            .restore_file_and_runtime(changed, previous_selected, previous_runtime, now)
             .map(|()| RecoveryStatus::Restored)
             .unwrap_or_else(|error| RecoveryStatus::Failed { error });
         CommandFailure { cause, recovery }
@@ -1908,17 +2135,23 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         &mut self,
         changed: &ProfileId,
         previous_selected: Option<&ProfileId>,
+        previous_runtime: Option<&[u8]>,
         now: i64,
     ) -> Result<(), AppError> {
         self.profiles.rollback_to_last_good(changed, now)?;
         match previous_selected {
             Some(previous) => {
-                let path = self.active_path(previous)?;
+                let path = self.restore_runtime_path(previous, previous_runtime)?;
                 self.core.apply_config(&path)?;
                 self.core.health()?;
                 self.profiles.select(previous)
             }
-            None => self.core.stop(),
+            None => {
+                if self.runtime_credentials.is_some() {
+                    self.profiles.restore_runtime_snapshot(previous_runtime)?;
+                }
+                self.core.stop()
+            }
         }
     }
 }
@@ -5712,5 +5945,301 @@ mod tests {
             .execute(SystemProxyCommand::RecoverPending)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
+    }
+
+    #[test]
+    fn pipeline_js_normal_paths_apply_exact_validated_bytes_and_restore_runtime_on_failure() {
+        let directory = TestDir::new("pipeline-js-atomic-commit");
+        let (mut store, first, second) = store_with_profiles(&directory.0);
+        let credentials = RuntimeCredentials {
+            controller: "127.0.0.1:19090".parse().unwrap(),
+            secret: "test-secret".into(),
+        };
+        let rand_pipeline = "version: 1\nsteps:\n  - id: rand\n    name: Random\n    op: js\n    with:\n      code: |\n        function main(c){c.nonce=Math.random();return c}\n";
+        store.set_merge_yaml(rand_pipeline).unwrap();
+        let runtime_path = store
+            .materialize_runtime(&first, credentials.controller, &credentials.secret)
+            .unwrap();
+        let initial_runtime = fs::read_to_string(&runtime_path).unwrap();
+
+        // 1. Active profile update: validated == applied, and health failure restores exact previous runtime.
+        let mut core = FakeCore::default();
+        ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials.clone())
+            .update_profile_yaml(&first, "mode: global\n", 10)
+            .unwrap();
+        assert_eq!(core.validated_yaml.len(), 1);
+        assert_eq!(core.applied_yaml.len(), 1);
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+        assert_ne!(core.applied_yaml[0], initial_runtime);
+
+        let before_failed_update = fs::read_to_string(&runtime_path).unwrap();
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("update unhealthy")));
+        let err = ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut core,
+            credentials.clone(),
+        )
+        .update_profile_yaml(&first, "mode: direct\n", 11)
+        .unwrap_err();
+        assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(core.applied_yaml[1], before_failed_update);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_failed_update);
+
+        // 2. Profile switch: validation failure leaves runtime untouched; success applies exact validated bytes;
+        //    health failure restores exact previous runtime bytes.
+        let mut core = FakeCore::default();
+        core.validation.push_back(Err(failure("bad switch")));
+        assert!(
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut store,
+                &mut core,
+                credentials.clone(),
+            )
+            .select_profile(&second, 12)
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_failed_update);
+        assert!(core.applied_yaml.is_empty());
+
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("switch unhealthy")));
+        let err = ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut core,
+            credentials.clone(),
+        )
+        .select_profile(&second, 13)
+        .unwrap_err();
+        assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(core.applied_yaml[1], before_failed_update);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_failed_update);
+
+        let mut core = FakeCore::default();
+        ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials.clone())
+            .select_profile(&second, 14)
+            .unwrap();
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+
+        // 3. Global pipeline update & enable toggle: validated == applied, rollback restores exact bytes.
+        let before_merge = fs::read_to_string(&runtime_path).unwrap();
+        let global_v2 = "version: 1\nsteps:\n  - id: rand\n    name: Random\n    op: js\n    with:\n      code: |\n        function main(c){c.tag='g2';c.nonce=Math.random();return c}\n";
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("merge unhealthy")));
+        assert!(
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut store,
+                &mut core,
+                credentials.clone(),
+            )
+            .update_merge_config(global_v2, 15)
+            .is_err()
+        );
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(core.applied_yaml[1], before_merge);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_merge);
+
+        let mut core = FakeCore::default();
+        ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials.clone())
+            .update_merge_config(global_v2, 16)
+            .unwrap();
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+
+        let before_toggle = fs::read_to_string(&runtime_path).unwrap();
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("toggle unhealthy")));
+        assert!(
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut store,
+                &mut core,
+                credentials.clone(),
+            )
+            .set_merge_enabled(false, 17)
+            .is_err()
+        );
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(core.applied_yaml[1], before_toggle);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_toggle);
+
+        // 4. Profile pipeline update & enable toggle: validated == applied, rollback restores exact bytes.
+        let profile_v1 = "version: 1\nsteps:\n  - id: p-rand\n    name: Profile Random\n    op: js\n    with:\n      code: |\n        function main(c){c.ptag='p1';c.pnonce=Math.random();return c}\n";
+        let mut core = FakeCore::default();
+        ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials.clone())
+            .update_profile_merge_config(&second, profile_v1, 18)
+            .unwrap();
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+
+        let before_profile_toggle = fs::read_to_string(&runtime_path).unwrap();
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("profile toggle unhealthy")));
+        assert!(
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut store,
+                &mut core,
+                credentials.clone(),
+            )
+            .set_profile_merge_enabled(&second, false, 19)
+            .is_err()
+        );
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(core.applied_yaml[1], before_profile_toggle);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            before_profile_toggle
+        );
+
+        // 5. Manual node upsert & restore_nodes_contents: validated == applied, unreferenced restore skips reload,
+        //    and health failure restores exact previous runtime bytes.
+        let proxy_a = serde_yaml::Value::Mapping(
+            crate::config::parse_proxy_uri("socks5://u:p@198.51.100.10:1080#Exit-A")
+                .unwrap()
+                .proxy,
+        );
+        let proxy_b = serde_yaml::Value::Mapping(
+            crate::config::parse_proxy_uri("socks5://u:p@198.51.100.20:1080#Exit-B")
+                .unwrap()
+                .proxy,
+        );
+        let (created_node, reloaded) = {
+            let mut core = FakeCore::default();
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut store,
+                &mut core,
+                credentials.clone(),
+            )
+            .upsert_manual_node(
+                crate::config::UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Exit-A".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: proxy_a,
+                },
+                None,
+                20,
+            )
+            .unwrap()
+        };
+        assert!(!reloaded);
+        let node_id = created_node.node_id.clone();
+        let node_pipeline = format!(
+            "version: 1\nsteps:\n  - id: add-node\n    name: Add Node\n    op: proxy-node\n    with:\n      target:\n        node-id: {node_id}\n  - id: p-rand\n    name: Profile Random\n    op: js\n    with:\n      code: |\n        function main(c){{c.pnonce=Math.random();return c}}\n"
+        );
+        let mut core = FakeCore::default();
+        ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials.clone())
+            .update_profile_merge_config(&second, &node_pipeline, 21)
+            .unwrap();
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+
+        let snapshot_before_node_edit = store.nodes().snapshot_file();
+        let runtime_before_node_edit = fs::read_to_string(&runtime_path).unwrap();
+
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("node upsert unhealthy")));
+        assert!(
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut store,
+                &mut core,
+                credentials.clone(),
+            )
+            .upsert_manual_node(
+                crate::config::UpsertManualNodeInput {
+                    node_id: Some(node_id.clone()),
+                    display_name: Some("Exit-B".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: proxy_b.clone(),
+                },
+                None,
+                22,
+            )
+            .is_err()
+        );
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(core.applied_yaml[1], runtime_before_node_edit);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            runtime_before_node_edit
+        );
+
+        let mut core = FakeCore::default();
+        let (_, reloaded) = ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut core,
+            credentials.clone(),
+        )
+        .upsert_manual_node(
+            crate::config::UpsertManualNodeInput {
+                node_id: Some(node_id.clone()),
+                display_name: Some("Exit-B".into()),
+                hidden: None,
+                tags: None,
+                proxy: proxy_b,
+            },
+            None,
+            23,
+        )
+        .unwrap();
+        assert!(reloaded);
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+
+        // Restoring only hidden_refs (no referenced node changed) must skip reload completely.
+        let current_nodes = store.nodes().snapshot_file().nodes;
+        let mut core = FakeCore::default();
+        let (_, reloaded) = ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut core,
+            credentials.clone(),
+        )
+        .restore_nodes_contents(current_nodes, vec!["sub:other:fp".into()])
+        .unwrap();
+        assert!(!reloaded);
+        assert!(core.validated_yaml.is_empty());
+        assert!(core.applied_yaml.is_empty());
+
+        // Restoring the referenced node applies exact validated bytes and rolls back on health failure.
+        let runtime_before_restore = fs::read_to_string(&runtime_path).unwrap();
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(failure("restore unhealthy")));
+        assert!(
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut store,
+                &mut core,
+                credentials.clone(),
+            )
+            .restore_nodes_contents(
+                snapshot_before_node_edit.nodes.clone(),
+                snapshot_before_node_edit.hidden_refs.clone(),
+            )
+            .is_err()
+        );
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(core.applied_yaml[1], runtime_before_restore);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            runtime_before_restore
+        );
+
+        let mut core = FakeCore::default();
+        let (_, reloaded) = ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut core,
+            credentials,
+        )
+        .restore_nodes_contents(
+            snapshot_before_node_edit.nodes,
+            snapshot_before_node_edit.hidden_refs,
+        )
+        .unwrap();
+        assert!(reloaded);
+        assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
     }
 }

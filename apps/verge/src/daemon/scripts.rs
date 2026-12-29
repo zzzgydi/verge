@@ -44,8 +44,17 @@ impl Drop for IsolatedValidationDir {
     }
 }
 
+struct ScriptRuntimeRollback {
+    selected: ProfileId,
+    previous_bytes: Option<Vec<u8>>,
+}
+
 impl Backend {
-    pub(super) fn validate_offline_yaml(&self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
+    fn validate_offline_yaml_candidate(
+        &self,
+        id: &ProfileId,
+        yaml: &str,
+    ) -> Result<crate::config::CandidateConfig, AppError> {
         let candidate = self.profiles.prepare_runtime_candidate(
             id,
             yaml,
@@ -55,7 +64,12 @@ impl Backend {
         let working_dir = self.config.paths().mihomo_work_dir();
         fs::create_dir_all(&working_dir)
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
-        crate::mihomo::validate_config_file(&self.config.binary, &working_dir, candidate.path())
+        crate::mihomo::validate_config_file(&self.config.binary, &working_dir, candidate.path())?;
+        Ok(candidate)
+    }
+
+    pub(super) fn validate_offline_yaml(&self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
+        self.validate_offline_yaml_candidate(id, yaml).map(|_| ())
     }
 
     pub(super) fn validate_compiled_offline(
@@ -340,56 +354,111 @@ impl Backend {
         })
     }
 
+    fn validate_scoped_profiles(
+        &self,
+        scope: Option<&ProfileId>,
+        capture_selected: Option<&ProfileId>,
+    ) -> Result<Option<(ProfileId, crate::config::CandidateConfig)>, AppError> {
+        let mut captured = None;
+        for profile in self.profiles.list() {
+            if scope.is_none_or(|id| &profile.id == id) {
+                let yaml = self.profiles.yaml(&profile.id)?;
+                let candidate = self.validate_offline_yaml_candidate(&profile.id, &yaml)?;
+                if capture_selected == Some(&profile.id) {
+                    captured = Some((profile.id.clone(), candidate));
+                }
+            }
+        }
+        Ok(captured)
+    }
+
+    fn commit_and_apply_script_candidate<C: CoreControl>(
+        profiles: &FileProfileStore,
+        core: &mut C,
+        selected: &ProfileId,
+        candidate: crate::config::CandidateConfig,
+        rollback_runtime: &mut Option<ScriptRuntimeRollback>,
+    ) -> Result<(), AppError> {
+        let previous_bytes = profiles.snapshot_runtime_artifact()?;
+        let path = profiles.commit_runtime_candidate(candidate)?;
+        // Validation and inactive-profile edits leave the running core untouched.
+        // Restore it only once committing the validated candidate has replaced its configuration.
+        *rollback_runtime = Some(ScriptRuntimeRollback {
+            selected: selected.clone(),
+            previous_bytes,
+        });
+        core.apply_config(&path)?;
+        core.health()
+    }
+
+    fn restore_script_runtime_with_core<C: CoreControl>(
+        profiles: &FileProfileStore,
+        core: &mut C,
+        controller: SocketAddr,
+        secret: &str,
+        rollback: ScriptRuntimeRollback,
+    ) -> Result<(), AppError> {
+        let path = match profiles.restore_runtime_snapshot(rollback.previous_bytes.as_deref())? {
+            Some(path) => path,
+            None => profiles.materialize_runtime(&rollback.selected, controller, secret)?,
+        };
+        core.apply_config(&path)?;
+        core.health()
+    }
+
     fn apply_profile_changes(
         &mut self,
         scope: Option<&ProfileId>,
-        rollback_runtime: &mut Option<Vec<u8>>,
+        rollback_runtime: &mut Option<ScriptRuntimeRollback>,
     ) -> Result<(), AppError> {
-        for profile in self.profiles.list() {
-            if scope.is_none_or(|id| &profile.id == id) {
-                self.validate_offline_yaml(&profile.id, &self.profiles.yaml(&profile.id)?)?;
-            }
-        }
-        if let Some(selected) = self.profiles.selected().cloned()
-            && scope.is_none_or(|id| id == &selected)
-            && self.engine.is_some()
+        let selected = self.profiles.selected().cloned();
+        let capture_selected = if self.engine.is_some()
+            && selected
+                .as_ref()
+                .is_some_and(|sel| scope.is_none_or(|id| id == sel))
         {
-            let previous = self.runtime_snapshot()?;
-            let path = self.profiles.materialize_runtime(
-                &selected,
-                self.config.controller,
-                &self.config.secret,
-            )?;
-            // Validation and inactive-profile edits leave the running core untouched.
-            // Restore it only once materialization has replaced its configuration.
-            *rollback_runtime = previous;
-            let engine = self.engine.as_mut().expect("engine was checked above");
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-            core.apply_config(&path)?;
-            core.health()?;
+            selected.as_ref()
+        } else {
+            None
+        };
+        let validated_selected = self.validate_scoped_profiles(scope, capture_selected)?;
+        if let Some((selected_id, candidate)) = validated_selected {
+            {
+                let engine = self.engine.as_mut().expect("engine was checked above");
+                let mut core =
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                Self::commit_and_apply_script_candidate(
+                    &self.profiles,
+                    &mut core,
+                    &selected_id,
+                    candidate,
+                    rollback_runtime,
+                )?;
+            }
             self.synchronize_owned_proxy()?;
         }
         Ok(())
     }
 
-    fn runtime_snapshot(&self) -> Result<Option<Vec<u8>>, AppError> {
-        if self.engine.is_none() {
-            return Ok(None);
-        }
-        fs::read(self.config.paths().runtime_config_yaml())
-            .map(Some)
-            .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))
-    }
-
-    fn restore_script_runtime(&mut self, previous: Option<Vec<u8>>) -> Result<(), AppError> {
-        if let Some(bytes) = previous
-            && let Some(engine) = self.engine.as_mut()
+    fn restore_script_runtime(
+        &mut self,
+        rollback: Option<ScriptRuntimeRollback>,
+    ) -> Result<(), AppError> {
+        if let Some(rollback) = rollback
+            && self.engine.is_some()
         {
-            let path = self.config.paths().runtime_config_yaml();
-            crate::config::restore_runtime_artifact(&path, &bytes)?;
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-            core.apply_config(&path)?;
-            core.health()?;
+            {
+                let engine = self.engine.as_mut().expect("engine was checked above");
+                let mut core =
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                Self::restore_script_runtime_with_core(
+                    &self.profiles,
+                    &mut core,
+                    self.config.controller,
+                    &self.config.secret,
+                    rollback,
+                )?;
+            }
             self.synchronize_owned_proxy()?;
         }
         Ok(())
@@ -565,5 +634,125 @@ mod tests {
         let merged = backend.profiles.merged_yaml(&id).unwrap();
         assert!(merged.contains("tag: v1"));
         assert!(!merged.contains("v2-draft"));
+    }
+
+    #[test]
+    fn script_apply_commits_exact_validated_pipeline_js_bytes_and_restores_on_failure() {
+        #[derive(Default)]
+        struct FakeScriptCore {
+            fail_health_once: bool,
+            applied_bytes: Vec<Vec<u8>>,
+        }
+
+        impl CoreControl for FakeScriptCore {
+            fn validate_candidate(&mut self, _path: &std::path::Path) -> Result<(), AppError> {
+                Ok(())
+            }
+
+            fn apply_config(&mut self, path: &std::path::Path) -> Result<(), AppError> {
+                self.applied_bytes.push(fs::read(path).unwrap());
+                Ok(())
+            }
+
+            fn start(&mut self) -> Result<(), AppError> {
+                Ok(())
+            }
+
+            fn health(&mut self) -> Result<(), AppError> {
+                if self.fail_health_once {
+                    self.fail_health_once = false;
+                    Err(AppError::new(ErrorCode::CoreUnavailable, "health failed"))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn stop(&mut self) -> Result<(), AppError> {
+                Ok(())
+            }
+        }
+
+        let directory = crate::config::tests::TestDir::new("daemon-script-pipeline-js");
+        let (mut backend, _) = super::super::tests::test_backend("daemon-script-pipeline-js");
+        backend.config.binary = super::super::tests::test_validator_binary(&directory.0, true);
+        let id = ProfileId::parse("main").unwrap();
+        backend
+            .execute_profile(AppCommand::ImportProfile {
+                id: id.clone(),
+                name: "Main".into(),
+                yaml: "mode: rule\n".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+            })
+            .unwrap();
+        backend.profiles.select(&id).unwrap();
+        backend
+            .profiles
+            .set_profile_merge_yaml(
+                &id,
+                "version: 1\nsteps:\n  - id: rand\n    name: Random\n    op: js\n    with:\n      code: |\n        function main(c){c.nonce=Math.random();return c}\n",
+            )
+            .unwrap();
+
+        let runtime_path = backend
+            .profiles
+            .materialize_runtime(&id, backend.config.controller, &backend.config.secret)
+            .unwrap();
+        let initial_bytes = fs::read(&runtime_path).unwrap();
+
+        // 1. Validated candidate bytes are committed atomically and passed verbatim to apply_config.
+        let (_, candidate) = backend
+            .validate_scoped_profiles(Some(&id), Some(&id))
+            .unwrap()
+            .expect("selected candidate should be captured");
+        let validated_bytes = fs::read(candidate.path()).unwrap();
+        let mut core = FakeScriptCore::default();
+        let mut rollback = None;
+        Backend::commit_and_apply_script_candidate(
+            &backend.profiles,
+            &mut core,
+            &id,
+            candidate,
+            &mut rollback,
+        )
+        .unwrap();
+        assert_eq!(core.applied_bytes.len(), 1);
+        assert_eq!(core.applied_bytes[0], validated_bytes);
+        assert_eq!(fs::read(&runtime_path).unwrap(), validated_bytes);
+        assert_eq!(
+            rollback.as_ref().and_then(|r| r.previous_bytes.as_deref()),
+            Some(initial_bytes.as_slice())
+        );
+
+        // 2. On health failure, rollback restores the exact prior runtime artifact without re-running JS.
+        let before_failed_apply = fs::read(&runtime_path).unwrap();
+        let (_, candidate2) = backend
+            .validate_scoped_profiles(Some(&id), Some(&id))
+            .unwrap()
+            .expect("selected candidate should be captured");
+        let validated_bytes2 = fs::read(candidate2.path()).unwrap();
+        assert_ne!(validated_bytes2, before_failed_apply);
+        core.fail_health_once = true;
+        let mut rollback2 = None;
+        let err = Backend::commit_and_apply_script_candidate(
+            &backend.profiles,
+            &mut core,
+            &id,
+            candidate2,
+            &mut rollback2,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CoreUnavailable);
+        assert_eq!(core.applied_bytes[1], validated_bytes2);
+        Backend::restore_script_runtime_with_core(
+            &backend.profiles,
+            &mut core,
+            backend.config.controller,
+            &backend.config.secret,
+            rollback2.expect("rollback snapshot must be recorded"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&runtime_path).unwrap(), before_failed_apply);
+        assert_eq!(core.applied_bytes[2], before_failed_apply);
     }
 }

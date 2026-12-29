@@ -2926,6 +2926,63 @@ impl FileProfileStore {
         })
     }
 
+    /// Reads the current `runtime/runtime-config.yaml` bytes if present, returning `Ok(None)`
+    /// when no runtime artifact has been materialized yet.
+    pub fn snapshot_runtime_artifact(&self) -> Result<Option<Vec<u8>>, AppError> {
+        match fs::read(self.runtime_config_path()) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(storage_error(error)),
+        }
+    }
+
+    /// Atomically promotes a validated runtime candidate to `runtime/runtime-config.yaml`
+    /// without re-running pipelines, scripts, or YAML serialization.
+    pub fn commit_runtime_candidate(
+        &self,
+        candidate: CandidateConfig,
+    ) -> Result<PathBuf, AppError> {
+        let paths = self.paths();
+        paths.ensure_private_runtime_dir().map_err(storage_error)?;
+        let runtime_path = paths.runtime_config_yaml();
+        // `prepare_runtime_candidate` already wrote the candidate via `atomic_write_private`
+        // (`0600` + `sync_all`) under `runtime/compiled/`, so an in-place rename is O(1)
+        // and atomic on Unix; fall back to `atomic_write_private` on platforms where
+        // replacing an existing target via `rename` fails (e.g. Windows / cross-device).
+        if fs::rename(candidate.path(), &runtime_path).is_ok() {
+            return Ok(runtime_path);
+        }
+        let bytes = fs::read(candidate.path()).map_err(storage_error)?;
+        atomic_write_private(&runtime_path, &bytes).map_err(storage_error)?;
+        Ok(runtime_path)
+    }
+
+    /// Restores a previously snapshotted `runtime/runtime-config.yaml` artifact.
+    /// Returns `Ok(Some(runtime_path))` when bytes were restored, or `Ok(None)`
+    /// after removing any newly created runtime file when no prior artifact existed.
+    pub fn restore_runtime_snapshot(
+        &self,
+        previous: Option<&[u8]>,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let paths = self.paths();
+        let runtime_path = paths.runtime_config_yaml();
+        match previous {
+            Some(bytes) => {
+                paths.ensure_private_runtime_dir().map_err(storage_error)?;
+                atomic_write_private(&runtime_path, bytes).map_err(storage_error)?;
+                Ok(Some(runtime_path))
+            }
+            None => {
+                match fs::remove_file(&runtime_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(storage_error(error)),
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Renders an already-effective (post-`apply_network`) configuration into Mihomo runtime YAML
     /// for offline validation without re-applying network overrides or double-injecting Tailscale.
     pub(crate) fn render_compiled_runtime_yaml(

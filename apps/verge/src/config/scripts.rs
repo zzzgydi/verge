@@ -37,6 +37,93 @@ pub(super) enum CompileMode<'a> {
     ScriptPreview(Option<&'a ProfileId>, Option<&'a str>),
 }
 
+const SCRIPT_CACHE_VERSION: &[u8] = b"boa-0.22-api-3\0";
+
+#[derive(Serialize, Deserialize)]
+struct CachedScriptCompilation {
+    yaml: String,
+    logs: Vec<String>,
+    #[serde(default)]
+    pipeline_logs: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<pipeline::PipelineWarning>,
+}
+
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    hasher.update(tag);
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_pipeline_js_files(
+    hasher: &mut Sha256,
+    stage: u8,
+    scripts_root: &Path,
+    pipeline_cfg: &PipelineConfig,
+) -> bool {
+    let mut canonical_base: Option<PathBuf> = None;
+    let mut file_cache: Vec<(&str, [u8; 32])> = Vec::new();
+    for step in &pipeline_cfg.steps {
+        if !step.enabled {
+            continue;
+        }
+        let PipelineOp::Js(js_op) = &step.op else {
+            continue;
+        };
+        let Some(rel_path) = js_op.file.as_deref() else {
+            continue;
+        };
+        if pipeline::validate_safe_relative_js_path(rel_path).is_err() {
+            return false;
+        }
+        let digest = if let Some((_, existing)) =
+            file_cache.iter().find(|(path, _)| *path == rel_path)
+        {
+            *existing
+        } else {
+            if canonical_base.is_none() {
+                match fs::canonicalize(scripts_root) {
+                    Ok(base) => canonical_base = Some(base),
+                    Err(_) => return false,
+                }
+            }
+            let base = canonical_base
+                .as_deref()
+                .expect("canonical base initialized above");
+            let canonical_target = match fs::canonicalize(base.join(rel_path)) {
+                Ok(target) if target.starts_with(base) => target,
+                _ => return false,
+            };
+            let bytes = match read_bounded(&canonical_target, pipeline::PIPELINE_JS_CODE_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(_) => return false,
+            };
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            file_cache.push((rel_path, digest));
+            digest
+        };
+        hasher.update(b"\0PF:");
+        hasher.update([stage]);
+        update_len_prefixed(hasher, b"I:", step.id.as_bytes());
+        update_len_prefixed(hasher, b"R:", rel_path.as_bytes());
+        hasher.update(digest);
+    }
+    true
+}
+
 fn compute_script_revision(published: Option<&str>, draft: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"verge-script-state:v1\0");
@@ -513,6 +600,52 @@ impl FileProfileStore {
         )
     }
 
+    /// Computes the content-addressed compilation cache key for independent script
+    /// runs, streaming large inputs directly into SHA-256 and including byte digests
+    /// of any enabled `op: js` `with.file` scripts referenced by Global or Profile
+    /// pipelines. Returns `Ok(None)` if a referenced file cannot be validated/read so
+    /// callers fall through to pipeline execution (or skip pinning) with canonical errors.
+    fn script_compilation_cache_hash(
+        &self,
+        id: &ProfileId,
+        profile_name: &str,
+        source: &str,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
+        scripts: &[String],
+    ) -> Result<Option<String>, AppError> {
+        let mut hasher = Sha256::new();
+        hasher.update(SCRIPT_CACHE_VERSION);
+        update_len_prefixed(&mut hasher, b"S:", source.as_bytes());
+        update_len_prefixed(&mut hasher, b"N:", profile_name.as_bytes());
+        hasher.update(b"\0SC:");
+        hasher.update((scripts.len() as u64).to_le_bytes());
+        for script in scripts {
+            update_len_prefixed(&mut hasher, b"J:", script.as_bytes());
+        }
+        hasher.update(b"\0ND:");
+        serde_json::to_writer(Sha256Writer(&mut hasher), self.nodes.list())
+            .map_err(storage_error)?;
+        hasher.update(b"\0GM:");
+        serde_json::to_writer(Sha256Writer(&mut hasher), global_merge).map_err(storage_error)?;
+        hasher.update(b"\0PM:");
+        serde_json::to_writer(Sha256Writer(&mut hasher), profile_merge).map_err(storage_error)?;
+
+        let paths = DataPaths::new(&self.root);
+        if !hash_pipeline_js_files(&mut hasher, 0, &paths.profiles_dir(), global_merge) {
+            return Ok(None);
+        }
+        if !hash_pipeline_js_files(
+            &mut hasher,
+            1,
+            &paths.profile_dir(id.as_str()),
+            profile_merge,
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(hex::encode(hasher.finalize())))
+    }
+
     pub(super) fn compile_ephemeral_with_warnings_inner(
         &self,
         id: &ProfileId,
@@ -530,15 +663,6 @@ impl FileProfileStore {
         AppError,
     > {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
-        let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
-        let (value, mut pipeline_logs, warnings) = self.apply_global_and_profile_pipelines(
-            id,
-            &profile.name,
-            &parsed,
-            global_merge,
-            profile_merge,
-            redact_js_input,
-        )?;
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match override_script {
@@ -549,47 +673,59 @@ impl FileProfileStore {
                 scripts.push(script_src);
             }
         }
-        if scripts.is_empty() {
-            return Ok((value, pipeline_logs, warnings));
-        }
-        let key = serde_json::to_vec(&(
-            "boa-0.22-api-2",
-            source,
-            self.nodes.list(),
-            global_merge,
-            profile_merge,
-            &scripts,
-            &profile.name,
-        ))
-        .map_err(storage_error)?;
-        let hash = hex::encode(Sha256::digest(key));
-        let directory = self.compiled_dir(id);
-        let cached = if redact_js_input {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "redacted preview bypasses cache",
-            ))
-        } else {
-            fs::read(directory.join(format!("{hash}.json"))).or_else(|e| {
+        if !scripts.is_empty()
+            && !redact_js_input
+            && let Some(hash) = self.script_compilation_cache_hash(
+                id,
+                &profile.name,
+                source,
+                global_merge,
+                profile_merge,
+                &scripts,
+            )?
+        {
+            let directory = self.compiled_dir(id);
+            let cached = fs::read(directory.join(format!("{hash}.json"))).or_else(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
                     fs::read(directory.join(format!("{hash}.preview")))
                 } else {
                     Err(e)
                 }
-            })
-        };
-        let result: ScriptPreview = match cached {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage_error)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let script_input = if redact_js_input {
-                    redact_yaml_value(&value)
-                } else {
-                    value
-                };
-                crate::script::transform(id, &profile.name, &script_input, scripts)?
+            });
+            match cached {
+                Ok(bytes) => {
+                    let cached: CachedScriptCompilation =
+                        serde_json::from_slice(&bytes).map_err(storage_error)?;
+                    let mut logs = cached.pipeline_logs;
+                    logs.extend(cached.logs);
+                    return Ok((
+                        serde_yaml::from_str(&cached.yaml).map_err(storage_error)?,
+                        logs,
+                        cached.warnings,
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(storage_error(e)),
             }
-            Err(e) => return Err(storage_error(e)),
+        }
+        let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
+        let (value, mut pipeline_logs, warnings) = self.apply_global_and_profile_pipelines(
+            id,
+            &profile.name,
+            &parsed,
+            global_merge,
+            profile_merge,
+            redact_js_input,
+        )?;
+        if scripts.is_empty() {
+            return Ok((value, pipeline_logs, warnings));
+        }
+        let script_input = if redact_js_input {
+            redact_yaml_value(&value)
+        } else {
+            value
         };
+        let result = crate::script::transform(id, &profile.name, &script_input, scripts)?;
         pipeline_logs.extend(result.logs);
         Ok((
             serde_yaml::from_str(&result.yaml).map_err(storage_error)?,
@@ -659,15 +795,6 @@ impl FileProfileStore {
         mode: CompileMode<'_>,
     ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
-        let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
-        let (value, mut pipeline_logs, _) = self.apply_global_and_profile_pipelines(
-            id,
-            &profile.name,
-            &parsed,
-            global_merge,
-            profile_merge,
-            false,
-        )?;
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match mode {
@@ -681,58 +808,100 @@ impl FileProfileStore {
             }
         }
         if scripts.is_empty() {
+            let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
+            let (value, pipeline_logs, _) = self.apply_global_and_profile_pipelines(
+                id,
+                &profile.name,
+                &parsed,
+                global_merge,
+                profile_merge,
+                false,
+            )?;
             return Ok((value, pipeline_logs));
         }
-        let key = serde_json::to_vec(&(
-            "boa-0.22-api-2",
+
+        let cache_hash = self.script_compilation_cache_hash(
+            id,
+            &profile.name,
             source,
-            self.nodes.list(),
             global_merge,
             profile_merge,
             &scripts,
-            &profile.name,
-        ))
-        .map_err(storage_error)?;
-        let hash = hex::encode(Sha256::digest(key));
+        )?;
         let directory = self.compiled_dir(id);
         let preview = !matches!(mode, CompileMode::Runtime);
         let extension = if preview { "preview" } else { "json" };
-        let path = directory.join(format!("{hash}.{extension}"));
-        // An enabled version reuses the preview artifact when inputs still match.
-        let cached = fs::read(&path).or_else(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                fs::read(directory.join(format!(
-                    "{hash}.{}",
-                    if preview { "json" } else { "preview" }
-                )))
-            } else {
-                Err(e)
+
+        // An enabled version reuses the preview artifact when inputs still match,
+        // skipping YAML parsing and both pipeline/script Boa executions on cache hit.
+        let (cached, path_and_write) = if let Some(hash) = &cache_hash {
+            let path = directory.join(format!("{hash}.{extension}"));
+            let other_path = directory.join(format!(
+                "{hash}.{}",
+                if preview { "json" } else { "preview" }
+            ));
+            match fs::read(&path) {
+                Ok(bytes) => (Some(bytes), Some((path, false))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::read(&other_path) {
+                    Ok(bytes) => (Some(bytes), Some((path, true))),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (None, Some((path, true))),
+                    Err(e) => return Err(storage_error(e)),
+                },
+                Err(e) => return Err(storage_error(e)),
             }
-        });
-        let result: ScriptPreview = match cached {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage_error)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::script::transform(
-                id,
-                &profile.name,
-                &value,
-                scripts,
-            )
-            .map_err(|error| {
-                if matches!(mode, CompileMode::ScriptPreview(..)) {
-                    error
-                } else {
-                    AppError::new(
-                        ErrorCode::ValidationFailed,
-                        "Profile script failed. Open the script editor and preview it for details.",
-                    )
-                }
-            })?,
-            Err(e) => return Err(storage_error(e)),
+        } else {
+            (None, None)
         };
-        if !path.exists() {
+
+        let (result, cached_raw_bytes) = match cached {
+            Some(bytes) => {
+                let parsed_cache: CachedScriptCompilation =
+                    serde_json::from_slice(&bytes).map_err(storage_error)?;
+                (parsed_cache, Some(bytes))
+            }
+            None => {
+                let parsed: serde_yaml::Value =
+                    serde_yaml::from_str(source).map_err(storage_error)?;
+                let (value, pipeline_logs, warnings) = self.apply_global_and_profile_pipelines(
+                    id,
+                    &profile.name,
+                    &parsed,
+                    global_merge,
+                    profile_merge,
+                    false,
+                )?;
+                let script_result =
+                    crate::script::transform(id, &profile.name, &value, scripts).map_err(
+                        |error| {
+                            if matches!(mode, CompileMode::ScriptPreview(..)) {
+                                error
+                            } else {
+                                AppError::new(
+                                    ErrorCode::ValidationFailed,
+                                    "Profile script failed. Open the script editor and preview it for details.",
+                                )
+                            }
+                        },
+                    )?;
+                let compiled = CachedScriptCompilation {
+                    yaml: script_result.yaml,
+                    logs: script_result.logs,
+                    pipeline_logs,
+                    warnings,
+                };
+                (compiled, None)
+            }
+        };
+
+        if let Some((path, needs_write)) = path_and_write
+            && needs_write
+        {
             DataPaths::ensure_private_dir(&directory).map_err(storage_error)?;
-            atomic_write_private(&path, &serde_json::to_vec(&result).map_err(storage_error)?)
-                .map_err(storage_error)?;
+            let serialized = match cached_raw_bytes {
+                Some(bytes) => bytes,
+                None => serde_json::to_vec(&result).map_err(storage_error)?,
+            };
+            atomic_write_private(&path, &serialized).map_err(storage_error)?;
             // Preview churn cannot evict enabled artifacts needed by getters or rollback.
             let protected = fs::read_to_string(directory.join("protected")).unwrap_or_default();
             let mut entries = fs::read_dir(&directory)
@@ -747,10 +916,11 @@ impl FileProfileStore {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        pipeline_logs.extend(result.logs);
+        let mut logs = result.pipeline_logs;
+        logs.extend(result.logs);
         Ok((
             serde_yaml::from_str(&result.yaml).map_err(storage_error)?,
-            pipeline_logs,
+            logs,
         ))
     }
 
@@ -770,17 +940,17 @@ impl FileProfileStore {
         }
         let source = self.yaml(id)?;
         let profile_merge = self.profile_merge(id);
-        let key = serde_json::to_vec(&(
-            "boa-0.22-api-2",
+        let Some(hash) = self.script_compilation_cache_hash(
+            id,
+            &profile.name,
             &source,
-            self.nodes.list(),
             &self.merge,
             &profile_merge,
             &scripts,
-            &profile.name,
-        ))
-        .map_err(storage_error)?;
-        let hash = hex::encode(Sha256::digest(key));
+        )?
+        else {
+            return Ok(());
+        };
         let directory = self.compiled_dir(id);
         // Do not replace a last-good pin with an uncompiled, failed version.
         if directory.join(format!("{hash}.json")).is_file() {
@@ -1121,5 +1291,82 @@ mod tests {
         assert!(!paths.profile_script_draft_file("daily").exists());
         assert!(!paths.compiled_profile_dir("daily").exists());
         assert!(paths.global_script_file().is_file());
+    }
+
+    #[test]
+    fn pipeline_js_file_change_invalidates_independent_script_cache() {
+        let directory = TestDir::new("pipeline-js-file-cache");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let paths = DataPaths::new(&directory.0);
+        let id = ProfileId::parse("main").unwrap();
+        store
+            .import(
+                Profile::new(
+                    id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\n",
+            )
+            .unwrap();
+
+        let global_js = paths.profiles_dir().join("global-hook.js");
+        let profile_js = paths.profile_dir("main").join("profile-hook.js");
+        fs::write(&global_js, "function main(c){c.global_ver='g1';return c}").unwrap();
+        fs::write(&profile_js, "function main(c){c.profile_ver='p1';return c}").unwrap();
+
+        store
+            .set_merge_yaml(
+                "version: 1\nsteps:\n  - id: g-js\n    name: Global JS\n    op: js\n    with:\n      file: global-hook.js\n",
+            )
+            .unwrap();
+        store
+            .set_profile_merge_yaml(
+                &id,
+                "version: 1\nsteps:\n  - id: p-js\n    name: Profile JS\n    op: js\n    with:\n      file: profile-hook.js\n",
+            )
+            .unwrap();
+
+        let independent =
+            "function main(c){c.from_script=true;c.script_rand=Math.random();return c}";
+        store
+            .set_script(
+                Some(&id),
+                &ProfileScript {
+                    draft: independent.into(),
+                    active: Some(independent.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let first_yaml = store.merged_yaml(&id).unwrap();
+        let first_doc: serde_yaml::Value = serde_yaml::from_str(&first_yaml).unwrap();
+        assert_eq!(first_doc["global_ver"].as_str(), Some("g1"));
+        assert_eq!(first_doc["profile_ver"].as_str(), Some("p1"));
+        assert_eq!(first_doc["from_script"].as_bool(), Some(true));
+        // Unchanged inputs hit the compilation cache and preserve the exact same random value.
+        assert_eq!(store.merged_yaml(&id).unwrap(), first_yaml);
+        assert_eq!(store.effective_value_ephemeral(&id).unwrap(), first_doc);
+
+        // Editing global pipeline `with.file` on disk MUST invalidate the cache.
+        fs::write(&global_js, "function main(c){c.global_ver='g2';return c}").unwrap();
+        let second_yaml = store.merged_yaml(&id).unwrap();
+        let second_doc: serde_yaml::Value = serde_yaml::from_str(&second_yaml).unwrap();
+        assert_eq!(second_doc["global_ver"].as_str(), Some("g2"));
+        assert_eq!(second_doc["profile_ver"].as_str(), Some("p1"));
+        assert_eq!(store.effective_value_ephemeral(&id).unwrap(), second_doc);
+
+        // Editing profile pipeline `with.file` on disk MUST invalidate the cache as well.
+        fs::write(&profile_js, "function main(c){c.profile_ver='p2';return c}").unwrap();
+        let third_yaml = store.merged_yaml(&id).unwrap();
+        let third_doc: serde_yaml::Value = serde_yaml::from_str(&third_yaml).unwrap();
+        assert_eq!(third_doc["global_ver"].as_str(), Some("g2"));
+        assert_eq!(third_doc["profile_ver"].as_str(), Some("p2"));
+        assert_eq!(store.effective_value_ephemeral(&id).unwrap(), third_doc);
     }
 }
