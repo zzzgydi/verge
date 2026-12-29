@@ -287,40 +287,6 @@ fn unmatched_provider_count(state: &UiState) -> usize {
         .count()
 }
 
-fn catalog_fingerprint(state: &UiState) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::mem::discriminant(&state.core_status).hash(&mut hasher);
-    state.rule_sets.len().hash(&mut hasher);
-    for rs in &state.rule_sets {
-        rs.id.hash(&mut hasher);
-        rs.name.hash(&mut hasher);
-        rs.category.hash(&mut hasher);
-        rs.source.hash(&mut hasher);
-        rs.behavior.hash(&mut hasher);
-        rs.format.hash(&mut hasher);
-        rs.url.hash(&mut hasher);
-        rs.path.hash(&mut hasher);
-        rs.payload.hash(&mut hasher);
-        rs.interval.hash(&mut hasher);
-        rs.builtin.hash(&mut hasher);
-    }
-    state.rule_set_references.len().hash(&mut hasher);
-    for (id, refs) in &state.rule_set_references {
-        id.hash(&mut hasher);
-        refs.hash(&mut hasher);
-    }
-    state.providers.len().hash(&mut hasher);
-    for provider in &state.providers {
-        provider.name.hash(&mut hasher);
-        provider.kind.hash(&mut hasher);
-        provider.vehicle.hash(&mut hasher);
-        provider.updated_at.hash(&mut hasher);
-        provider.item_count.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 #[derive(Clone, Copy)]
 enum RuleRow {
     Rule(usize),
@@ -382,15 +348,10 @@ impl RuleLayout {
             }
             self.choices_key = Some(choices_key);
         }
-        let catalog_fp = if self.active_tab == RulesTab::RuleSets {
-            catalog_fingerprint(state)
-        } else {
-            state.providers.len() as u64
-        };
         let key = (
             state.rules_revision,
             state.rules.len(),
-            catalog_fp,
+            state.rule_sets_revision,
             filter.clone(),
             self.active_tab,
             self.category_filter,

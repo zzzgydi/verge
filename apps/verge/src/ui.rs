@@ -1167,6 +1167,7 @@ pub struct UiState {
     pub proxy_revision: u64,
     pub rules: Vec<RuleEntry>,
     pub rule_sets: Vec<crate::domain::RuleSet>,
+    pub rule_sets_revision: u64,
     pub rule_set_references: std::collections::BTreeMap<String, Vec<String>>,
     pub providers: Vec<ProviderSummary>,
     pub profiles: Vec<Profile>,
@@ -1943,6 +1944,7 @@ impl UiState {
             AppCommandOutput::RuleSets {
                 rules, references, ..
             } => {
+                self.rule_sets_revision = self.rule_sets_revision.wrapping_add(1);
                 self.rule_sets = rules;
                 self.rule_set_references = references;
             }
