@@ -870,12 +870,12 @@ impl FileProfileStore {
         &self,
         id: &ProfileId,
     ) -> Result<ComposedProfileSnapshot, AppError> {
-        let files = self.snapshot_profile_files(id, true)?;
+        use super::read_optional_bytes;
         Ok(ComposedProfileSnapshot {
-            profile: files.profile,
-            source_bytes: files.source_bytes,
-            lock_bytes: files.lock_bytes,
-            previous_bytes: files.previous_bytes.flatten(),
+            profile: self.manifest.profiles[self.profile_index(id)?].clone(),
+            source_bytes: read_optional_bytes(&self.profile_path(id))?,
+            lock_bytes: read_optional_bytes(&self.paths().profile_lock_file(id.as_str()))?,
+            previous_bytes: read_optional_bytes(&self.snapshot_path(id))?,
             runtime_bytes: self.snapshot_runtime_artifact()?,
         })
     }
@@ -884,30 +884,16 @@ impl FileProfileStore {
         &mut self,
         snapshot: &ComposedProfileSnapshot,
     ) -> Result<(), AppError> {
-        self.require_profile(&snapshot.profile.id)?;
-        let mut first_error = self
-            .restore_profile_files_parts(
-                &snapshot.profile,
-                snapshot.source_bytes.as_deref(),
-                snapshot.lock_bytes.as_deref(),
-                Some(snapshot.previous_bytes.as_deref()),
-                false,
-            )
-            .err();
-        if let Err(err) = self.restore_runtime_snapshot(snapshot.runtime_bytes.as_deref())
-            && first_error.is_none()
-        {
-            first_error = Some(err);
-        }
-        if let Err(err) = self.save_manifest()
-            && first_error.is_none()
-        {
-            first_error = Some(err);
-        }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        use super::restore_optional_bytes;
+        let id = &snapshot.profile.id;
+        let index = self.profile_index(id)?;
+        self.manifest.profiles[index] = snapshot.profile.clone();
+        // Attempt all restores, retaining the first failure.
+        restore_optional_bytes(&self.profile_path(id), snapshot.source_bytes.as_deref())
+            .and(restore_optional_bytes(&self.paths().profile_lock_file(id.as_str()), snapshot.lock_bytes.as_deref()))
+            .and(restore_optional_bytes(&self.snapshot_path(id), snapshot.previous_bytes.as_deref()))
+            .and(self.restore_runtime_snapshot(snapshot.runtime_bytes.as_deref()))
+            .and(self.save_manifest())
     }
 
     pub fn compose_profile(

@@ -1590,26 +1590,11 @@ impl Backend {
         let candidate =
             profiles.prepare_runtime_candidate(id, candidate_yaml, controller, secret)?;
         core.validate_candidate(candidate.path())?;
-        let candidate_runtime_bytes = fs::read(candidate.path()).map_err(|error| {
-            AppError::new(
-                ErrorCode::StorageFailed,
-                format!("failed to read validated composed runtime candidate: {error}"),
-            )
-        })?;
-
         let snapshot = profiles.snapshot_composed_profile(id)?;
         let mut apply_attempted = false;
         let outcome = (|| -> Result<T, AppError> {
             let persisted = persist(profiles)?;
-            let paths = profiles.paths();
-            paths.ensure_private_runtime_dir().map_err(|error| {
-                AppError::new(
-                    ErrorCode::StorageFailed,
-                    format!("failed to prepare runtime directory: {error}"),
-                )
-            })?;
-            let runtime_path = paths.runtime_config_yaml();
-            crate::config::restore_runtime_artifact(&runtime_path, &candidate_runtime_bytes)?;
+            let runtime_path = profiles.commit_runtime_candidate(candidate)?;
             apply_attempted = true;
             core.apply_config(&runtime_path)?;
             core.health()?;
