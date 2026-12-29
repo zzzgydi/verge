@@ -3855,7 +3855,7 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
 }
 
 #[gpui_kit::test]
-fn nodepool_import_and_compose_drawers_validate_and_toggle(cx: &mut TestAppContext) {
+fn nodepool_import_and_compose_dialogs_validate_and_close(cx: &mut TestAppContext) {
     let (view, rx, cx) = setup(cx);
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
@@ -3869,37 +3869,267 @@ fn nodepool_import_and_compose_drawers_validate_and_toggle(cx: &mut TestAppConte
     cx.run_until_parked();
     while rx.try_recv().is_ok() {}
 
-    // Open Import Node drawer and verify empty submission shows inline validation error.
+    // Open Import Node dialog via GPUI Kit native dialog layer and verify empty submission validation.
     let import_toggle = cx.debug_bounds("nodepool-toggle-import").unwrap();
     cx.simulate_click(import_toggle.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("nodepool-import-drawer").is_some());
-    assert!(cx.debug_bounds("nodepool-compose-drawer").is_none());
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("nodepool-import-dialog").is_some());
+    assert!(cx.debug_bounds("nodepool-compose-dialog").is_none());
 
     let import_submit = cx.debug_bounds("nodepool-import-submit").unwrap();
     cx.simulate_click(import_submit.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("nodepool-drawer-error").is_some());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
     assert!(rx.try_recv().is_err());
 
-    // Opening Composed Wizard closes Import drawer and validates empty name.
+    let import_cancel = cx.debug_bounds("nodepool-import-cancel").unwrap();
+    cx.simulate_click(import_cancel.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("nodepool-import-dialog").is_none());
+
+    // Open Composed Profile dialog, validate empty name error, and close via Escape.
     let open_compose = cx.debug_bounds("nodepool-open-compose").unwrap();
     cx.simulate_click(open_compose.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("nodepool-compose-drawer").is_some());
-    assert!(cx.debug_bounds("nodepool-import-drawer").is_none());
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("nodepool-compose-dialog").is_some());
+    assert!(cx.debug_bounds("nodepool-import-dialog").is_none());
 
     let compose_submit = cx.debug_bounds("nodepool-compose-submit").unwrap();
     cx.simulate_click(compose_submit.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("nodepool-drawer-error").is_some());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
     assert!(rx.try_recv().is_err());
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("nodepool-compose-dialog").is_none());
+}
+
+#[gpui_kit::test]
+fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on_demand(
+    cx: &mut TestAppContext,
+) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+
+    let mut manual = sample_node_entry(
+        "manual",
+        Some("nd_us_home"),
+        "manual:nd_us_home",
+        "US Residential",
+        "socks5",
+    );
+    manual.proxy = Some(serde_json::json!({
+        "name": "US Residential",
+        "type": "socks5",
+        "server": "1.2.3.4",
+        "port": 1080,
+        "password": "***"
+    }));
+    manual.references = vec![crate::mcp::backend::McpNodeReference {
+        scope: "profile:main".into(),
+        profile_id: Some("main".into()),
+        profile_name: Some("Main".into()),
+        pipeline_enabled: true,
+        step_id: "stp-ai".into(),
+        step_name: "AI Route".into(),
+        step_enabled: true,
+    }];
+
+    let mut sub = sample_node_entry(
+        "subscription",
+        None,
+        "sub:sub_main:sha256:abcdef123456",
+        "Tokyo-SS",
+        "ss",
+    );
+    sub.content_fp = Some("sha256:abcdef123456".into());
+    sub.proxy = Some(serde_json::json!({
+        "name": "Tokyo-SS",
+        "type": "ss",
+        "server": "jp.example.com",
+        "port": 443,
+        "password": "***"
+    }));
+
+    let provider = sample_node_entry(
+        "provider",
+        None,
+        "provider:sub_main:hk-provider:HK-P1",
+        "HK-P1",
+        "trojan",
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.core_status = crate::ui::CoreStatus::Running;
+            v.state.nodes = vec![manual, sub, provider];
+            v.state.nodes_revision = 9;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Row metadata renders recognizable IDs and specific subscription/provider sources.
+    assert!(cx.debug_bounds("nodepool-id-0").is_some());
+    assert!(cx.debug_bounds("nodepool-id-1").is_some());
+    assert!(cx.debug_bounds("nodepool-source-1").is_some());
+    assert!(cx.debug_bounds("nodepool-id-2").is_some());
+    assert!(cx.debug_bounds("nodepool-source-2").is_some());
+
+    // Clicking checkbox, delay, disabled delete, or disabled provider checkbox must NOT open detail dialog.
+    for selector in [
+        "nodepool-check-0",
+        "nodepool-delay-0",
+        "nodepool-delete-0",
+        "nodepool-check-2",
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "clicking {selector} must not bubble to open detail dialog"
+        );
+    }
+    while rx.try_recv().is_ok() {}
+
+    // Clicking manual node name opens Detail Dialog with redacted YAML and Show Secrets button.
+    let manual_name = cx.debug_bounds("nodepool-name-0").unwrap();
+    cx.simulate_click(manual_name.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("nodepool-detail-dialog").is_some());
+    assert!(cx.debug_bounds("nodepool-detail-yaml").is_some());
+    let show_secrets = cx
+        .debug_bounds("nodepool-detail-show-secrets")
+        .expect("manual node detail must expose Show Secrets action");
+    cx.simulate_click(show_secrets.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let reveal_req = rx
+        .try_recv()
+        .expect("Show Secrets must invoke MainView::request_node_yaml");
+    assert!(matches!(
+        reveal_req.request,
+        UiRequest::Profile(AppCommand::GetNodeYaml { ref node_ref, ref name })
+            if node_ref == "manual:nd_us_home" && name == "US Residential"
+    ));
+
+    // Close stacked plaintext dialog, then close detail dialog via Close button.
+    cx.update(|window, cx| window.close_dialog(cx));
+    cx.run_until_parked();
+    let close_btn = cx.debug_bounds("nodepool-detail-close").unwrap();
+    cx.simulate_click(close_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    // Clicking subscription row opens Detail Dialog and requests plaintext YAML with exact node_ref & name.
+    let sub_name = cx.debug_bounds("nodepool-name-1").unwrap();
+    cx.simulate_click(sub_name.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-detail-dialog").is_some());
+    assert!(cx.debug_bounds("nodepool-detail-yaml").is_some());
+    let sub_secrets = cx.debug_bounds("nodepool-detail-show-secrets").unwrap();
+    cx.simulate_click(sub_secrets.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let sub_reveal_req = rx
+        .try_recv()
+        .expect("subscription Show Secrets must dispatch GetNodeYaml");
+    assert!(matches!(
+        sub_reveal_req.request,
+        UiRequest::Profile(AppCommand::GetNodeYaml { ref node_ref, ref name })
+            if node_ref == "sub:sub_main:sha256:abcdef123456" && name == "Tokyo-SS"
+    ));
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    // Clicking provider row opens Detail Dialog with metadata only (no YAML or Show Secrets button).
+    let provider_name = cx.debug_bounds("nodepool-name-2").unwrap();
+    cx.simulate_click(provider_name.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-detail-dialog").is_some());
+    assert!(cx.debug_bounds("nodepool-detail-provider-notice").is_some());
+    assert!(cx.debug_bounds("nodepool-detail-yaml").is_none());
+    assert!(cx.debug_bounds("nodepool-detail-show-secrets").is_none());
+    let close_btn = cx.debug_bounds("nodepool-detail-close").unwrap();
+    cx.simulate_click(close_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
+#[gpui_kit::test]
+fn nodepool_compact_960x640_layout_fits_without_clipping(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+
+    let manual = sample_node_entry(
+        "manual",
+        Some("nd_compact_1"),
+        "manual:nd_compact_1",
+        "Very Long Residential Manual Node Name For Narrow Window Test",
+        "vless",
+    );
+    let sub = sample_node_entry(
+        "subscription",
+        None,
+        "sub:sub_main:sha256:1234567890ab",
+        "HK-IEPL-Premium-01",
+        "ss",
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes = vec![manual, sub];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    let pool_bounds = cx.debug_bounds("profiles-nodepool-view").unwrap();
+    let row0 = cx.debug_bounds("nodepool-row-0").unwrap();
+    let delay0 = cx.debug_bounds("nodepool-delay-0").unwrap();
+    let hide0 = cx.debug_bounds("nodepool-hide-0").unwrap();
+    let delete0 = cx.debug_bounds("nodepool-delete-0").unwrap();
+
+    assert!(
+        (delay0.size.width - gpui_kit::px(super::nodepool::DELAY_COL_WIDTH)).abs()
+            <= gpui_kit::px(0.5),
+        "compact layout must keep delay column fixed at 66px"
+    );
+    assert!(
+        delay0.right() <= pool_bounds.right()
+            && hide0.right() <= pool_bounds.right()
+            && delete0.right() <= pool_bounds.right(),
+        "compact 960x640 layout must not clip right-hand columns: pool={pool_bounds:?}, delay={delay0:?}, hide={hide0:?}, delete={delete0:?}"
+    );
+    assert!(
+        (row0.right() - pool_bounds.right()).abs() <= gpui_kit::px(1.5),
+        "row width must stay bounded to Node Pool viewport"
+    );
 }
 
 #[test]
 fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
     use super::nodepool::{
-        NodeSourceFilter, effective_node_name, matches_search, matches_source_filter,
+        NodeSourceFilter, effective_node_name, extract_node_address, format_node_redacted_yaml,
+        format_node_short_id, format_node_source, matches_search, matches_source_filter,
         parse_tags_csv, split_import_input,
     };
 
@@ -3915,6 +4145,8 @@ fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
             Some("type: socks5\nserver: 1.2.3.4\nport: 1080".into())
         )
     );
+    let yaml_list = "- name: A\n  type: ss\n  server: 1.1.1.1\n  port: 443\n- name: B\n  type: vless\n  server: 2.2.2.2\n  port: 443";
+    assert_eq!(split_import_input(yaml_list), (None, Some(yaml_list.into())));
     assert_eq!(
         parse_tags_csv("residential, us， residential,  ai "),
         vec!["residential", "us", "ai"]
@@ -3931,12 +4163,61 @@ fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
     assert_eq!(effective_node_name(&entry), "SOCKS5 · 1.2.3.4:1080");
     entry.display_name = Some("US Home".into());
     assert_eq!(effective_node_name(&entry), "US Home");
+    assert_eq!(format_node_short_id(&entry), "nd_1");
+    assert_eq!(format_node_source(&entry), None);
+    assert_eq!(extract_node_address(&entry).as_deref(), Some("1.2.3.4:443"));
+    entry.proxy = Some(serde_json::json!({
+        "type": "vless",
+        "server": "2001:db8::1",
+        "port": 443
+    }));
+    assert_eq!(
+        extract_node_address(&entry).as_deref(),
+        Some("[2001:db8::1]:443")
+    );
+    assert!(
+        format_node_redacted_yaml(&entry)
+            .unwrap()
+            .contains("server: 2001:db8::1")
+    );
+
+    let mut sub = sample_node_entry(
+        "subscription",
+        None,
+        "sub:sub_main:sha256:abcdef123456",
+        "HK-01",
+        "ss",
+    );
+    sub.content_fp = Some("sha256:abcdef123456".into());
+    assert_eq!(format_node_short_id(&sub), "#abcdef12");
+    assert_eq!(format_node_source(&sub).as_deref(), Some("Airport Main"));
+
+    let provider = sample_node_entry(
+        "provider",
+        None,
+        "provider:sub_main:hk-provider:HK-P1",
+        "HK-P1",
+        "trojan",
+    );
+    assert_eq!(
+        format_node_short_id(&provider),
+        "provider:sub_main:hk-provider:HK-P1"
+    );
+    assert_eq!(
+        format_node_source(&provider).as_deref(),
+        Some("hk-provider · Airport Main")
+    );
+    assert_eq!(extract_node_address(&provider), None);
+    assert_eq!(format_node_redacted_yaml(&provider), None);
 
     assert!(matches_source_filter("manual", NodeSourceFilter::All));
     assert!(matches_source_filter("manual", NodeSourceFilter::Manual));
     assert!(!matches_source_filter("manual", NodeSourceFilter::Provider));
     assert!(matches_search(&entry, "socks5"));
     assert!(matches_search(&entry, "us home"));
+    assert!(matches_search(&entry, "nd_1"));
+    assert!(matches_search(&sub, "#abcdef12"));
+    assert!(matches_search(&sub, "sub_main"));
     assert!(!matches_search(&entry, "AS99999"));
 }
 

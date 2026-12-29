@@ -733,8 +733,8 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                             .text_size(px(12.))
                             .primary()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                nodepool::toggle_import_drawer(this, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                nodepool::open_import_node_dialog(this, window, cx);
                             })),
                         view.kubai_icons.clone(),
                         crate::kubai_icons::KubaiIconSlot::Toolbar(
@@ -755,6 +755,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .flex_1()
             .min_h_0()
             .w_full()
+            .overflow_hidden()
             .child(topbar)
             .child(nodepool::render_node_pool(view, window, hairline, cx))
             .into_any_element();
