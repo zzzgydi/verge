@@ -918,7 +918,7 @@ impl Backend {
         if let Err(error) = spawned {
             // A failed spawn drops the moved, stopped engine. Rebuild it
             // before completing this attempt so the daemon can still fallback.
-            let engine = self.build_engine(&retry_profile);
+            let engine = self.build_engine(&retry_profile, false);
             let message = match &engine {
                 Ok(_) => format!("Cannot start TUN recovery worker: {error}"),
                 Err(cause) => format!(

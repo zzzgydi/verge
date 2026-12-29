@@ -473,15 +473,21 @@ pub struct McpIpFamilyObservation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct McpNodeTelemetrySummary {
-    pub chain_fingerprint: String,
+pub struct McpNodeMetricsSummary {
+    /// Ordered dialer node IDs from entry hop to immediate relay before landing (`[]` for direct).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialers: Vec<String>,
+    /// 16-hex SHA-256 digest of target and dialer connection parameters (rename-invariant).
+    pub revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<McpIpFamilyObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<McpIpFamilyObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u32>,
     pub probed_at: i64,
-    /// True when the cached observation was probed against a different `content_fp`
-    /// than the node's current revision (for example after rotating credentials).
+    /// True when the cached metrics were recorded against a different route `revision`
+    /// or dialer chain than the node's current parameters (e.g. rotated credentials or changed dialer).
     pub revision_stale: bool,
 }
 
@@ -495,10 +501,10 @@ pub struct McpNodePoolEntry {
     pub source_label: String,
     /// Node source origin: `"manual"`, `"subscription"`, or `"provider"`.
     pub origin: String,
-    /// Stable opaque manual node ID (`nd_...`); only present for `"manual"` nodes.
+    /// 8-character node ID for `"manual"` and `"subscription"` nodes; `None` for read-only `"provider"` nodes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
-    /// Canonical node reference (`manual:<node_id>`, `sub:<profile_id>:<content_fp>`, or `provider:<profile_id>:<provider>:<name>`).
+    /// Canonical node reference (`manual:<id>`, `sub:<profile_id>:<id>`, or `provider:<profile_id>:<provider>:<name>`).
     pub node_ref: String,
     /// Effective display name (or runtime `PROTO · server:port` fallback for unnamed manual nodes).
     pub name: String,
@@ -526,10 +532,10 @@ pub struct McpNodePoolEntry {
     pub proxy: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
-    /// Permanent cached exit IP/ASN telemetry from `profiles/node-telemetry.json`, if probed.
+    /// Permanent cached node metrics (exit IPv4/IPv6, ASN, latency) from `profiles/node-metrics.json`, if probed.
     /// Never populated for read-only `provider` nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub telemetry: Option<McpNodeTelemetrySummary>,
+    pub metrics: Option<McpNodeMetricsSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<McpNodeReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -616,6 +622,10 @@ pub struct McpNodeDeleteOutput {
 pub struct McpNodeProbeIpInput {
     pub node_ids: Option<Vec<String>>,
     pub node_refs: Option<Vec<String>>,
+    /// Optional ordered dialer node IDs (`[entry, ..., immediate_dialer]`) explicitly overriding
+    /// each target's native dialer chain. Pass `Some(vec![])` to force direct probing; omit (`None`)
+    /// to respect existing composed / native dialer chains.
+    pub dialers: Option<Vec<String>>,
     pub profile_id: Option<String>,
     pub timeout_secs: Option<u64>,
 }
@@ -623,11 +633,11 @@ pub struct McpNodeProbeIpInput {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpNodeProbeResultItem {
     pub node_ref: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
+    pub node_id: String,
     pub name: String,
-    pub node_revision: String,
-    pub chain_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialers: Vec<String>,
+    pub revision: String,
     pub provider_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<McpIpFamilyObservation>,
@@ -638,7 +648,7 @@ pub struct McpNodeProbeResultItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6_error: Option<String>,
     pub probed_at: i64,
-    pub telemetry_saved: bool,
+    pub metrics_saved: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -659,8 +669,7 @@ pub struct McpComposeProfileOutput {
     pub dry_run: bool,
     pub saved: bool,
     pub yaml: String,
-    pub fixed_count: usize,
-    pub dynamic_count: usize,
+    pub node_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_node_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -965,8 +965,7 @@ impl McpBackend for MockBackend {
                 saved,
                 yaml: "mode: rule\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"
                     .into(),
-                fixed_count: recipe.fixed_nodes.len(),
-                dynamic_count: recipe.dynamic_sources.len(),
+                node_count: recipe.nodes.len(),
                 missing_node_ids: Vec::new(),
                 warnings: Vec::new(),
                 revision: if saved { 2 } else { 0 },

@@ -281,7 +281,7 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
         "mixed-port: 0\nmode: rule\nlog-level: warning\nrules: ['MATCH,DIRECT']\ndns:\n  enable: false\n",
     ).unwrap();
     backend.profiles.select(&id).unwrap();
-    let mut engine = backend.build_engine(&id).unwrap();
+    let mut engine = backend.build_engine(&id, false).unwrap();
     engine.supervisor.start().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while engine

@@ -353,7 +353,7 @@ struct NodesListArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeUpsertArgs {
-    /// Omit to create new manual node(s) (`nd_...`); provide an existing `node_id` to update a single node in place (preserving `node_id` across password/session rotations). Rejected when `yaml` defines multiple proxy entries.
+    /// Omit to create new manual node(s) (8 lowercase hex digits); provide an existing `node_id` to update a single node in place (preserving `node_id` across password/session rotations). Rejected when `yaml` defines multiple proxy entries.
     node_id: Option<String>,
     /// Optional human-readable display name for single-node upsert. Pass empty string "" to clear and use runtime `PROTO · server:port`. Rejected when `yaml` defines multiple proxy entries (set per-node `name` in YAML or omit `display_name`).
     display_name: Option<String>,
@@ -372,9 +372,9 @@ struct NodeUpsertArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeSetHiddenArgs {
-    /// Manual node ID (`nd_...`) to hide or unhide. Mutually exclusive with `node_ref`.
+    /// Manual node ID (8 lowercase hex digits) to hide or unhide. Mutually exclusive with `node_ref`.
     node_id: Option<String>,
-    /// Non-manual node reference (`sub:<profile_id>:<content_fp>` or `provider:<profile_id>:<provider>:<name>`) to hide or unhide. Mutually exclusive with `node_id`.
+    /// Non-manual node reference (`sub:<profile_id>:<node_id>` or `provider:<profile_id>:<provider>:<name>`) to hide or unhide. Mutually exclusive with `node_id`.
     node_ref: Option<String>,
     /// Target hidden state (`true` to hide, `false` to show).
     hidden: bool,
@@ -385,7 +385,7 @@ struct NodeSetHiddenArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeDeleteArgs {
-    /// Manual node ID (`nd_...`) to delete. Blocked with full reference list if referenced by any enabled or disabled pipeline.
+    /// Manual node ID (8 lowercase hex digits) to delete. Blocked with full reference list if referenced by any enabled or disabled pipeline.
     node_id: String,
     /// Optional optimistic-concurrency revision returned by `verge_nodes_list`.
     expected_revision: Option<u64>,
@@ -396,11 +396,13 @@ struct NodeDeleteArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeProbeIpArgs {
-    /// Manual node IDs (`nd_...`) to probe via an isolated ephemeral `verge-mihomo` process (combined batch limit: 24 targets per call).
+    /// Manual node IDs (8-char hex pool IDs) to probe via an isolated ephemeral `verge-mihomo` process (combined batch limit: 24 targets per call).
     node_ids: Option<Vec<String>>,
-    /// Node references (`manual:<node_id>`, `sub:<profile_id>:<content_fp>`, or `sub:<profile_id>:<name>`) to probe (combined batch limit: 24 targets per call). Read-only `provider:...` refs are rejected.
+    /// Node references (`manual:<id>` or `sub:<profile_id>:<id>`) to probe (combined batch limit: 24 targets per call). Read-only `provider:...` refs are rejected.
     node_refs: Option<Vec<String>>,
-    /// Optional profile ID for compiled manual-node `dialer-proxy` chains. Subscription nodes always use the original `source.yaml` proxies.
+    /// Optional ordered dialer pool node IDs `[entry, ..., immediate_dialer]` overriding the target's native/composed `dialer-proxy` chain (`[]` probes direct without dialers). Omit to respect the target's existing composed or native chain.
+    dialers: Option<Vec<String>>,
+    /// Optional profile ID for compiled manual-node `dialer-proxy` chains when `dialers` is omitted. Subscription nodes always use the original `source.yaml` proxies.
     profile_id: Option<String>,
     /// Optional per-node probe timeout in seconds (clamped to 5..=30, default 15).
     timeout_secs: Option<u64>,
@@ -955,21 +957,21 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("Preview Pipeline Config", false)),
         Tool::new(
             "verge_nodes_list",
-            "List nodes across Verge's unified 3-origin Node Pool (`manual`, `subscription`, and live read-only `provider` nodes from Mihomo `/providers/proxies`), with credential redaction, `hidden` state, `content_fp` (never fabricated for provider nodes), permanent cached exit IP/ASN telemetry (`ipv4`, `ipv6`, `probed_at`, `chain_fingerprint`, `revision_stale`), and pipeline references.",
+            "List nodes across Verge's unified 3-origin Node Pool (`manual`, `subscription`, and live read-only `provider` nodes from Mihomo `/providers/proxies`), with credential redaction, `hidden` state, 8-char pool `node_id` / `node_ref` (`manual:<id>`, `sub:<profile_id>:<id>`), `content_fp` (never fabricated for provider nodes), permanent cached node metrics (`dialers`, `revision`, `ipv4`, `ipv6`, `delay_ms`, `probed_at`, `revision_stale`), and pipeline references.",
             schema_for_type::<NodesListArgs>(),
         )
         .with_output_schema::<McpNodesListOutput>()
         .annotate(read_annotations("List Node Pool", false)),
         Tool::new(
             "verge_node_upsert",
-            "Create manual node(s) or update a single manual node in `profiles/nodes.json` via `uri` (`socks5://`, `vless://`, `ss://`), native Mihomo `yaml` (single mapping, bare list, or `proxies:` list), or structured `proxy` mapping. Multi-entry YAML validates upfront and imports atomically (single disk write, single revision bump, single UndoRing v2 snapshot; duplicate content keeps distinct nodes; `node_id` and non-empty `display_name` are rejected for multi-entry YAML). Updating an existing `node_id` (single node only) preserves its stable ID across password/session rotations, supports destination-bound `[REDACTED]` credential restoration, validates and reloads Mihomo if referenced by the active profile, and records an UndoRing v2 snapshot.",
+            "Create manual node(s) or update a single manual node in `profiles/nodes.json` via `uri` (`socks5://`, `vless://`, `ss://`), native Mihomo `yaml` (single mapping, bare list, or `proxies:` list), or structured `proxy` mapping. Multi-entry YAML validates upfront and imports atomically (single disk write, single revision bump, single UndoRing v2 snapshot; duplicate content keeps distinct nodes; `node_id` and non-empty `display_name` are rejected for multi-entry YAML). Updating an existing `node_id` (single node only) preserves its stable ID across password/session rotations, supports destination-bound `[REDACTED]` credential restoration, takes effect at the next normal compilation or explicit application, and records an UndoRing v2 snapshot.",
             schema_for_type::<NodeUpsertArgs>(),
         )
         .with_output_schema::<McpNodeUpsertOutput>()
         .annotate(write_annotations("Upsert Manual Node", false, true, false)),
         Tool::new(
             "verge_node_set_hidden",
-            "Toggle the `hidden` visibility flag on any node pool entry: a manual node (`node_id`) or a read-only subscription/provider node (`node_ref`: `sub:<profile_id>:<content_fp>` or `provider:<profile_id>:<provider>:<name>`). Records an UndoRing v2 snapshot.",
+            "Toggle the `hidden` visibility flag on any node pool entry: a manual node (`node_id`) or a read-only subscription/provider node (`node_ref`: `sub:<profile_id>:<node_id>` or `provider:<profile_id>:<provider>:<name>`). Records an UndoRing v2 snapshot.",
             schema_for_type::<NodeSetHiddenArgs>(),
         )
         .with_output_schema::<McpNodeSetHiddenOutput>()
@@ -983,21 +985,21 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("Delete Manual Node", true, false, false)),
         Tool::new(
             "verge_node_probe_ip",
-            "On-demand isolated exit IPv4/IPv6, ASN, and IP-type probe for `manual` and `subscription` nodes (up to 24 targets per call, <= 8 targets per ephemeral `verge-mihomo` process, <= 3 concurrent nodes, at most three HTTP requests per node, zero TUN/OS-proxy/controller side effects). Rejects read-only `provider:...` refs. Persists observations permanently (updated by strictly newer probes, max 1,000 entries) in `profiles/node-telemetry.json` keyed by `(node_ref, chain_fingerprint)`.",
+            "On-demand isolated exit IPv4/IPv6, ASN, and IP-type probe for `manual` and `subscription` nodes (up to 24 targets per call, <= 8 targets per ephemeral `verge-mihomo` process, <= 3 concurrent nodes, at most three HTTP requests per node, zero TUN/OS-proxy/controller side effects). Supports optional ordered `dialers` pool node IDs to explicitly override the target's dialer chain (`[]` for direct); omit `dialers` to respect existing composed or native chains. Rejects read-only `provider:...` refs. Persists node metrics permanently (updated by strictly newer probes, max 1,000 entries) in `profiles/node-metrics.json` keyed by `(node_id, dialers)` with a rename-invariant `revision`.",
             schema_for_type::<NodeProbeIpArgs>(),
         )
         .with_output_schema::<McpNodeProbeIpOutput>()
         .annotate(write_annotations("Probe Node Exit IP", false, true, true)),
         Tool::new(
             "verge_compose_profile",
-            "Generate a deterministic `composed` profile from a recipe: deep-copy fixed manual nodes from the Node Pool, deep-copy filtered static `source.yaml` proxies from `dynamic_sources` (never recursive Composed or providers), assemble proxy-groups with non-empty fallback members, and apply an offline-safe built-in rule suite (no external rule-providers and never emits a `dns:` key). Pass `dry_run: true` to preview without saving; otherwise creates or overwrites the full profile + recipe (`profiles/<id>/source.yaml`, rotating `previous.yaml`) and reloads Mihomo when active. Because it writes a complete profile and recipe, it is not reverted by `verge_revert_last_change`.",
+            "Generate a composed profile from a version 1 recipe in composed.yaml. Select explicit Node Pool IDs via verge-nodes. Each alias identifies a route, dialer references another alias. Define verge-groups with named members and verge-routing with ordered rules and a fallback. Pass `dry_run: true` to preview without saving; otherwise creates or overwrites the full profile + recipe (`profiles/<id>/source.yaml`, rotating `previous.yaml`) and reloads Mihomo when active. Because it writes a complete profile and recipe, it is not reverted by `verge_revert_last_change`.",
             schema_for_type::<ComposeProfileArgs>(),
         )
         .with_output_schema::<McpComposeProfileOutput>()
         .annotate(write_annotations("Compose Profile", false, false, false)),
         Tool::new(
             "verge_get_profile_detail",
-            "Read any Verge profile (active or inactive): metadata, source kind (local/remote), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
+            "Read any Verge profile (active or inactive): metadata, source kind (local/remote/composed), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
             schema_for_type::<ProfileDetailArgs>(),
         )
         .with_output_schema::<McpProfileDetailOutput>()
@@ -1352,7 +1354,7 @@ impl ServerHandler for VergeMcpHandler {
             .with_instructions(
                 "Verge local proxy diagnostics and configuration MCP server. Follow these operating rules:\n\
 1. Always inspect first (`verge_status`, `verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_get_app_settings`) to check redacted configuration and runtime state. When troubleshooting unavailable TUN mode, check `verge_status.helper_status` first. Before editing DNS overrides, read the existing persisted `dns_yaml` via `verge_get_global_layers`.\n\
-2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for independent residential/landing nodes use the Node Pool (`verge_nodes_list`, `verge_node_upsert`, `verge_node_set_hidden`, `verge_node_delete`, `verge_node_probe_ip`); for reproducible recipe-based profiles use `verge_compose_profile` (preview with `dry_run: true` first; never emits a `dns:` key and deep-copies fixed/dynamic nodes); for structured 9-op transforms (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`, `js` with `code` or existing scoped `file`) use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS; keep `[REDACTED JS: ...]` intact on unchanged inline JS when toggling/renaming), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
+2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for independent residential/landing nodes use the Node Pool (`verge_nodes_list`, `verge_node_upsert`, `verge_node_set_hidden`, `verge_node_delete`, `verge_node_probe_ip`); for reproducible recipe-based profiles use `verge_compose_profile` (preview with `dry_run: true` first; never emits a `dns:` key and deep-copies selected nodes); for structured 9-op transforms (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`, `js` with `code` or existing scoped `file`) use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS; keep `[REDACTED JS: ...]` intact on unchanged inline JS when toggling/renaming), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
 3. Prefer incremental, non-destructive tools when adjusting lists: for system proxy bypass edits, call `verge_get_system_proxy` then `verge_update_system_proxy` with `add_bypass`/`remove_bypass` so existing user entries are never accidentally cleared; for Wi-Fi network scenes and smart failover, use `verge_get_automation` + `verge_update_automation` (`upsert_scene` / `delete_scene_id`) and `verge_revert_failover`.\n\
 4. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
 5. For destructive or connectivity-affecting changes (`verge_delete_profile`, high-impact `verge_update_network_settings`, high-impact `verge_update_system_proxy`, high-impact `verge_update_tailscale_settings`, `verge_update_geodata`, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
@@ -2170,6 +2172,7 @@ impl VergeMcpHandler {
                 let input = McpNodeProbeIpInput {
                     node_ids: parsed.node_ids,
                     node_refs: parsed.node_refs,
+                    dialers: parsed.dialers,
                     profile_id: parsed
                         .profile_id
                         .map(|s| s.trim().to_owned())

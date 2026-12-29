@@ -542,7 +542,18 @@ impl Backend {
         Ok(backend)
     }
 
-    fn build_engine(&self, profile: &crate::domain::ProfileId) -> Result<Engine, AppError> {
+    fn is_composed(&self, id: &ProfileId) -> bool {
+        self.profiles
+            .list()
+            .iter()
+            .any(|profile| &profile.id == id && profile.is_composed())
+    }
+
+    fn build_engine(
+        &self,
+        profile: &crate::domain::ProfileId,
+        allow_pending_rules: bool,
+    ) -> Result<Engine, AppError> {
         let config = &self.config;
         let manifest = SidecarManifest::load(&config.manifest)?;
         let target = manifest.target(sidecar_target()?)?;
@@ -554,9 +565,18 @@ impl Backend {
         let working_dir = paths.mihomo_work_dir();
         fs::create_dir_all(&working_dir)
             .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
-        let runtime_config =
-            self.profiles
-                .materialize_runtime(profile, config.controller, &config.secret)?;
+        let source = self.profiles.yaml(profile)?;
+        let candidate = self.profiles.prepare_runtime_candidate(
+            profile,
+            &source,
+            config.controller,
+            &config.secret,
+        )?;
+        crate::mihomo::validate_config_file(&config.binary, &working_dir, candidate.path())?;
+        if !allow_pending_rules && self.is_composed(profile) {
+            crate::mihomo::ensure_rule_sets(&config.binary, &working_dir, candidate.path())?;
+        }
+        let runtime_config = self.profiles.commit_runtime_candidate(candidate)?;
         let mut supervisor = CoreSupervisor::new(
             MihomoConfig {
                 binary: config.binary.clone(),
@@ -576,8 +596,9 @@ impl Backend {
         runtime.set_sensitive_values(self.profiles.list().iter().filter_map(|profile| {
             match &profile.source {
                 crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
-                crate::domain::ProfileSource::Local
-                | crate::domain::ProfileSource::Composed { .. } => None,
+                crate::domain::ProfileSource::Local | crate::domain::ProfileSource::Composed => {
+                    None
+                }
             }
         }));
         Ok(Engine {
@@ -587,18 +608,15 @@ impl Backend {
     }
 
     fn start_selected(&mut self) -> Result<(), AppError> {
+        self.start_selected_with_rules(false)
+    }
+
+    fn start_selected_with_rules(&mut self, allow_pending_rules: bool) -> Result<(), AppError> {
         let selected = self.profiles.selected().cloned().ok_or_else(|| {
             AppError::new(ErrorCode::NotFound, "no selected profile to start Mihomo")
         })?;
         self.log_app("info", format!("启动内核 (profile={})", selected.as_str()));
-        let mut engine = self.build_engine(&selected)?;
-        engine
-            .supervisor
-            .validate_candidate(&self.profiles.materialize_runtime(
-                &selected,
-                self.config.controller,
-                &self.config.secret,
-            )?)?;
+        let mut engine = self.build_engine(&selected, allow_pending_rules)?;
         let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
         ApplicationLifecycle::new(&mut core, &mut engine.runtime, &mut self.system_proxy)
             .start()
@@ -1116,8 +1134,6 @@ impl Backend {
                     &saved_nodes,
                     self.profiles.nodes().revision(),
                     true,
-                    false,
-                    None,
                 ));
             }
             Some(parsed.remove(0))
@@ -1203,15 +1219,16 @@ impl Backend {
             tags,
             proxy: proxy_val,
         };
-        let (saved, reloaded_core) =
-            self.upsert_manual_node_and_reload(upsert_input, expected_revision, now)?;
+        let saved = self
+            .profiles
+            .upsert_manual_node(upsert_input, expected_revision, now)?;
+        self.optimization.invalidate();
+        self.refresh_sensitive_values();
         let revision = self.profiles.nodes().revision();
         Ok(build_node_upsert_output(
             std::slice::from_ref(&saved),
             revision,
             created,
-            reloaded_core,
-            None,
         ))
     }
 
@@ -1229,75 +1246,18 @@ impl Backend {
                 "set hidden requires exactly one of 'node_id' or 'node_ref'",
             ));
         }
-        let previous_revision = self.profiles.nodes().revision();
-        let (target, changed) = if let Some(id) = node_id {
-            let was_hidden = self
-                .profiles
-                .nodes()
-                .get(&id)
-                .ok_or_else(|| {
-                    AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
-                })?
-                .hidden;
-            if was_hidden == hidden {
-                if let Some(expected) = expected_revision
-                    && expected != previous_revision
-                {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        format!(
-                            "nodes.json revision mismatch: expected {expected}, actual {previous_revision}"
-                        ),
-                    ));
-                }
-                (format!("manual:{id}"), false)
-            } else {
-                self.profiles
-                    .set_manual_node_hidden(&id, hidden, expected_revision, now)?;
-                (format!("manual:{id}"), true)
-            }
-        } else if let Some(raw_ref) = node_ref {
-            if let Some(manual_id) = raw_ref.strip_prefix("manual:") {
-                let was_hidden = self
-                    .profiles
-                    .nodes()
-                    .get(manual_id)
-                    .ok_or_else(|| {
-                        AppError::new(
-                            ErrorCode::NotFound,
-                            format!("manual node '{manual_id}' not found"),
-                        )
-                    })?
-                    .hidden;
-                if was_hidden == hidden {
-                    if let Some(expected) = expected_revision
-                        && expected != previous_revision
-                    {
-                        return Err(AppError::new(
-                            ErrorCode::Conflict,
-                            format!(
-                                "nodes.json revision mismatch: expected {expected}, actual {previous_revision}"
-                            ),
-                        ));
-                    }
-                    (raw_ref.clone(), false)
-                } else {
-                    self.profiles.set_manual_node_hidden(
-                        manual_id,
-                        hidden,
-                        expected_revision,
-                        now,
-                    )?;
-                    (raw_ref.clone(), true)
-                }
-            } else {
-                let mutated =
-                    self.profiles
-                        .set_node_ref_hidden(&raw_ref, hidden, expected_revision)?;
-                (raw_ref, mutated)
-            }
+        let (target, changed) = if let Some(id) = node_id
+            .as_deref()
+            .or_else(|| node_ref.as_deref()?.strip_prefix("manual:"))
+        {
+            self.profiles
+                .set_pool_node_hidden(id, hidden, expected_revision, now)?
         } else {
-            unreachable!("checked xor above")
+            let raw_ref = node_ref.expect("checked exclusive node identifier");
+            let changed = self
+                .profiles
+                .set_node_ref_hidden(&raw_ref, hidden, expected_revision)?;
+            (raw_ref, changed)
         };
         let revision = self.profiles.nodes().revision();
         let summary = if changed {
@@ -1370,6 +1330,88 @@ impl Backend {
         Ok((node_id.to_owned(), new_revision, summary))
     }
 
+    fn compare_node_routes(
+        &self,
+        node_id: &str,
+        relays: &[String],
+    ) -> Result<AppCommandResult, AppError> {
+        if relays.is_empty() || relays.len() >= 24 || relays.iter().any(|relay| relay == node_id) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Select 1–23 relays distinct from the exit node",
+            ));
+        }
+        let event_tx = self.event_tx.clone().ok_or_else(|| {
+            AppError::new(ErrorCode::CoreUnavailable, "Node probe worker unavailable")
+        })?;
+        let guard = try_acquire_node_delay_slot(&self.active_node_delay_jobs)?;
+        let probed_at = unix_timestamp()?;
+        let pool = self.profiles.pool_proxies()?;
+        let mut rows = Vec::with_capacity(relays.len() + 1);
+        let mut specs = Vec::with_capacity(relays.len() + 1);
+        for dialers in std::iter::once(vec![]).chain(relays.iter().map(|relay| vec![relay.clone()]))
+        {
+            let target =
+                mcp::prepare_route_from_pool(&pool, node_id, node_id.to_owned(), &dialers)?;
+            specs.push(target.spec);
+            rows.push(crate::config::NodeMetricsEntry {
+                node_id: node_id.to_owned(),
+                dialers,
+                revision: target.node_revision,
+                probed_at,
+                ipv4: None,
+                ipv6: None,
+                delay_ms: None,
+            });
+        }
+        let worker = self.probes.worker.clone();
+        let binary = self.config.binary.clone();
+        let compiled_dir = self.config.paths().compiled_dir();
+        let provider = self.ip_provider_settings.clone();
+        let requested = rows.len();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let result = crate::mihomo::probe::run_probe_batch(
+                &worker,
+                &binary,
+                &compiled_dir,
+                &specs,
+                |endpoint| {
+                    let delay = crate::network_test::probe_delay_via_proxy(
+                        &endpoint.proxy_url,
+                        "https://www.gstatic.com/generate_204",
+                        5000,
+                    );
+                    let ip = crate::network_test::probe_exit_ip_via_proxy(
+                        &endpoint.proxy_url,
+                        &provider,
+                        Duration::from_secs(15),
+                    );
+                    (delay, ip)
+                },
+            )
+            .map(|samples| {
+                for (row, (delay, ip)) in rows.iter_mut().zip(samples) {
+                    row.delay_ms = delay.ok();
+                    if let Ok(ip) = ip {
+                        row.ipv4 = ip.ipv4;
+                        row.ipv6 = ip.ipv6;
+                    }
+                }
+                rows
+            });
+            let _ = event_tx.send(DaemonEvent::NodeRoutesCompared(result));
+        });
+        let summary = format!("Comparing {requested} routes");
+        Ok(AppCommandResult {
+            output: AppCommandOutput::NodeProbeStarted {
+                requested,
+                summary: summary.clone(),
+            },
+            summary,
+        })
+    }
+
     fn execute_probe_node_ip(
         &mut self,
         node_ids: Vec<String>,
@@ -1387,6 +1429,7 @@ impl Backend {
             } else {
                 Some(node_refs)
             },
+            dialers: None,
             profile_id: None,
             timeout_secs,
         };
@@ -1435,14 +1478,15 @@ impl Backend {
                         .zip(observations)
                         .map(|(target, probe)| crate::domain::NodeProbeCompletedItem {
                             node_ref: target.node_ref,
+                            node_id: target.node_id,
+                            dialers: target.dialers,
                             ipv4: probe.ipv4,
                             ipv6: probe.ipv6,
                             ipv4_error: probe.ipv4_error,
                             ipv6_error: probe.ipv6_error,
                             probed_at,
                             provider_id: probe.provider_id,
-                            node_revision: target.node_revision,
-                            chain_fingerprint: target.chain_fingerprint,
+                            revision: target.node_revision,
                         })
                         .collect(),
                     Err(error) => {
@@ -1451,14 +1495,15 @@ impl Backend {
                             .into_iter()
                             .map(|target| crate::domain::NodeProbeCompletedItem {
                                 node_ref: target.node_ref,
+                                node_id: target.node_id,
+                                dialers: target.dialers,
                                 ipv4: None,
                                 ipv6: None,
                                 ipv4_error: Some(message.clone()),
                                 ipv6_error: Some(message.clone()),
                                 probed_at,
                                 provider_id: provider_fallback.clone(),
-                                node_revision: target.node_revision,
-                                chain_fingerprint: target.chain_fingerprint,
+                                revision: target.node_revision,
                             })
                             .collect()
                     }
@@ -1493,6 +1538,7 @@ impl Backend {
             let config = self.config.clone();
             let test_url = prepared.url;
             let timeout_ms = prepared.timeout_ms;
+            let probed_at = unix_timestamp().unwrap_or(0);
             let immediate_errors = prepared.immediate_errors;
             let provider_targets = prepared.provider_targets;
             let ephemeral_targets = prepared.ephemeral_targets;
@@ -1501,6 +1547,7 @@ impl Backend {
                 if !immediate_errors.is_empty() {
                     let _ = event_tx.send(DaemonEvent::NodeDelayCompleted {
                         items: immediate_errors,
+                        metrics: Vec::new(),
                     });
                 }
                 if !provider_targets.is_empty() {
@@ -1528,16 +1575,21 @@ impl Backend {
                             },
                         },
                     );
-                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items });
+                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted {
+                        items,
+                        metrics: Vec::new(),
+                    });
                 }
                 for chunk in
                     ephemeral_targets.chunks(crate::mihomo::probe::MAX_TARGETS_PER_EPHEMERAL_CORE)
                 {
+                    let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
+                        chunk.iter().map(|target| target.spec.clone()).collect();
                     let batch_result = crate::mihomo::probe::run_probe_batch(
                         &worker,
                         &binary,
                         &compiled_dir,
-                        chunk,
+                        &specs,
                         |endpoint| match crate::network_test::probe_delay_via_proxy(
                             &endpoint.proxy_url,
                             &test_url,
@@ -1555,18 +1607,43 @@ impl Backend {
                             },
                         },
                     );
-                    let items = match batch_result {
-                        Ok(items) => items,
-                        Err(error) => chunk
-                            .iter()
-                            .map(|spec| crate::domain::NodeDelayCompletedItem {
-                                node_ref: spec.id.clone(),
-                                delay_ms: None,
-                                error: Some(error.clone()),
-                            })
-                            .collect(),
+                    let (items, metrics) = match batch_result {
+                        Ok(items) => {
+                            let metrics: Vec<(bool, crate::config::NodeMetricsEntry)> = chunk
+                                .iter()
+                                .zip(items.iter())
+                                .filter_map(|(target, item)| {
+                                    let delay_ms = item.delay_ms.filter(|&d| d > 0)?;
+                                    let is_manual = target.node_ref.starts_with("manual:");
+                                    Some((
+                                        is_manual,
+                                        crate::config::NodeMetricsEntry {
+                                            node_id: target.node_id.clone(),
+                                            dialers: target.dialers.clone(),
+                                            revision: target.node_revision.clone(),
+                                            ipv4: None,
+                                            ipv6: None,
+                                            delay_ms: Some(delay_ms),
+                                            probed_at,
+                                        },
+                                    ))
+                                })
+                                .collect();
+                            (items, metrics)
+                        }
+                        Err(error) => (
+                            chunk
+                                .iter()
+                                .map(|target| crate::domain::NodeDelayCompletedItem {
+                                    node_ref: target.node_ref.clone(),
+                                    delay_ms: None,
+                                    error: Some(error.clone()),
+                                })
+                                .collect(),
+                            Vec::new(),
+                        ),
                     };
-                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items });
+                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items, metrics });
                 }
             });
         }
@@ -1636,12 +1713,44 @@ impl Backend {
         }
     }
 
+    fn rule_set_references(
+        &self,
+    ) -> (std::collections::BTreeMap<String, Vec<String>>, Vec<String>) {
+        let mut unreadable = Vec::new();
+        let mut references = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for profile in self
+            .profiles
+            .list()
+            .iter()
+            .filter(|profile| profile.is_composed())
+        {
+            let recipe = match self.profiles.composed_recipe(&profile.id) {
+                Ok(recipe) => recipe,
+                Err(error) => {
+                    unreadable.push(format!("{}: {}", profile.name, error.message));
+                    continue;
+                }
+            };
+            let ids = recipe
+                .routing
+                .rules
+                .into_iter()
+                .filter_map(|route| route.ruleset)
+                .collect::<std::collections::BTreeSet<_>>();
+            for id in ids {
+                references.entry(id).or_default().push(profile.name.clone());
+            }
+        }
+        (references, unreadable)
+    }
+
     fn execute_compose_profile(
         &mut self,
         id: Option<ProfileId>,
         name: String,
-        mut recipe: crate::domain::ComposedRecipe,
+        recipe: crate::domain::ComposedRecipe,
         context: crate::domain::CommandContext,
+        allow_pending_rules: bool,
         now: i64,
     ) -> Result<AppCommandResult, AppError> {
         if name.trim().is_empty() {
@@ -1678,7 +1787,7 @@ impl Backend {
                 return Ok(AppCommandResult {
                     summary: "Review the composition before saving".into(),
                     output: AppCommandOutput::CompositionReview {
-                        node_count: output.fixed_count + output.dynamic_count,
+                        node_count: output.node_count,
                         warnings: output.warnings,
                     },
                 });
@@ -1689,15 +1798,13 @@ impl Backend {
                     "Composition has unresolved warnings. Preview the recipe and correct it before saving.",
                 ));
             }
-            recipe
-                .fixed_nodes
-                .retain(|node| !output.missing_node_ids.contains(&node.node_id));
         }
         let is_active_existing =
             existing.is_some() && self.engine.is_some() && self.profiles.selected() == Some(&id);
         let (profile, output) = if is_active_existing {
             let engine = self.engine.as_mut().expect("engine was checked above");
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5))
+                .check_rule_sets(!allow_pending_rules);
             let candidate_yaml = output.yaml.clone();
             let id_clone = id.clone();
             Self::commit_active_composed_transaction(
@@ -1715,6 +1822,9 @@ impl Backend {
             self.profiles
                 .persist_composed_profile(id, name, recipe, output, now)?
         };
+        if is_active_existing && let Err(error) = self.synchronize_owned_proxy() {
+            self.log_app("error", format!("同步系统代理失败: {}", error.message));
+        }
         self.refresh_sensitive_values();
         let summary = format!(
             "Composed profile '{}' ({}) saved",
@@ -1725,8 +1835,7 @@ impl Backend {
             id: profile.id,
             name: profile.name,
             yaml: output.yaml,
-            fixed_count: output.fixed_count,
-            dynamic_count: output.dynamic_count,
+            node_count: output.node_count,
             missing_node_ids: output.missing_node_ids,
             warnings: output.warnings,
             revision: self.profiles.nodes().revision(),
@@ -1913,6 +2022,26 @@ impl Backend {
         command: AppCommand,
         command_context: crate::domain::CommandContext,
     ) -> Result<AppCommandResult, AppError> {
+        let (command, allow_pending_rules) = match command {
+            AppCommand::ApplyWithPendingRules { request } => {
+                if command_context.actor != crate::domain::CommandActor::UserInterface
+                    || command_context.approval.is_none()
+                    || !matches!(
+                        *request,
+                        AppCommand::SelectProfile { .. }
+                            | AppCommand::ComposeProfile { .. }
+                            | AppCommand::RegenerateComposedProfile { .. }
+                    )
+                {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        "Explicit desktop confirmation is required to proceed without rule sets",
+                    ));
+                }
+                (*request, true)
+            }
+            other => (other, false),
+        };
         self.check_dev_request(&UiRequest::Profile(command.clone()))?;
         let now = unix_timestamp()?;
         let changes_runtime = matches!(
@@ -2032,6 +2161,9 @@ impl Backend {
                     summary,
                 });
             }
+            AppCommand::CompareNodeRoutes { node_id, relays } => {
+                return self.compare_node_routes(node_id, relays);
+            }
             AppCommand::ProbeNodeIp {
                 node_ids,
                 node_refs,
@@ -2056,12 +2188,91 @@ impl Backend {
                     summary: "Node delay test started".into(),
                 });
             }
+            AppCommand::ApplyWithPendingRules { .. } => {
+                unreachable!("confirmation was unwrapped above")
+            }
+            AppCommand::ListRuleSets
+            | AppCommand::SaveRuleSet { .. }
+            | AppCommand::DeleteRuleSet { .. } => {
+                let paths = self.profiles.paths();
+                let (references, unreadable) = self.rule_set_references();
+                match &command {
+                    AppCommand::SaveRuleSet { rule } => {
+                        crate::config::rulesets::upsert(&paths, (**rule).clone())?
+                    }
+                    AppCommand::DeleteRuleSet { id } => {
+                        if !unreadable.is_empty() {
+                            return Err(AppError::new(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "Cannot verify rule set references: {}",
+                                    unreadable.join(", ")
+                                ),
+                            ));
+                        }
+                        if let Some(names) = references.get(id) {
+                            return Err(AppError::new(
+                                ErrorCode::Conflict,
+                                format!("Rule set {id} is used by {}", names.join(", ")),
+                            ));
+                        }
+                        crate::config::rulesets::delete(&paths, id)?;
+                    }
+                    _ => {}
+                }
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::RuleSets {
+                        rules: crate::config::rulesets::load(&paths)?,
+                        references,
+                        unreadable,
+                    },
+                    summary: "Rule set catalog loaded".into(),
+                });
+            }
+            AppCommand::GetComposition { id } => {
+                let recipe = self.profiles.composed_recipe(id)?;
+                let profile = self
+                    .profiles
+                    .list()
+                    .iter()
+                    .find(|profile| &profile.id == id)
+                    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::Composition {
+                        id: id.clone(),
+                        name: profile.name.clone(),
+                        recipe: Box::new(recipe),
+                    },
+                    summary: "Composition loaded".into(),
+                });
+            }
+            AppCommand::PreviewComposition { recipe } => {
+                if command_context.actor != crate::domain::CommandActor::UserInterface {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        "Only the desktop app can preview unredacted YAML",
+                    ));
+                }
+                let preview = crate::config::compose_profile_yaml(
+                    recipe,
+                    self.profiles.nodes(),
+                    &self.profiles,
+                )?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::CompositionPreview {
+                        yaml: preview.yaml,
+                        warnings: preview.warnings,
+                    },
+                    summary: "Composition preview".into(),
+                });
+            }
             AppCommand::ComposeProfile { id, name, recipe } => {
                 return self.execute_compose_profile(
                     id.clone(),
                     name.clone(),
                     (**recipe).clone(),
                     command_context,
+                    allow_pending_rules,
                     now,
                 );
             }
@@ -2072,14 +2283,13 @@ impl Backend {
                     .iter()
                     .find(|profile| &profile.id == id)
                     .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
-                let recipe = existing.composed_recipe().ok_or_else(|| {
-                    AppError::new(ErrorCode::InvalidInput, "Profile is not composed")
-                })?;
+                let recipe = self.profiles.composed_recipe(id)?;
                 return self.execute_compose_profile(
                     Some(id.clone()),
                     existing.name.clone(),
-                    recipe.clone(),
+                    recipe,
                     command_context,
+                    allow_pending_rules,
                     now,
                 );
             }
@@ -2681,7 +2891,7 @@ impl Backend {
                 self.profiles.yaml(id)?;
                 let previous = self.profiles.selected().cloned();
                 self.profiles.select(id)?;
-                if let Err(error) = self.start_selected() {
+                if let Err(error) = self.start_selected_with_rules(allow_pending_rules) {
                     match previous {
                         Some(previous) => {
                             let _ = self.profiles.select(&previous);
@@ -2991,9 +3201,19 @@ impl Backend {
                 if self.tun_recovery_active() {
                     self.cancel_tun_recovery();
                 }
+                let check_rule_sets = match &command {
+                    AppCommand::SelectProfile { id } => {
+                        !allow_pending_rules && self.is_composed(id)
+                    }
+                    AppCommand::UpdateProfileYaml { id, .. } => {
+                        self.profiles.selected() == Some(id) && self.is_composed(id)
+                    }
+                    _ => false,
+                };
                 let engine = self.engine.as_mut().expect("engine was checked above");
                 let mut core =
-                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5))
+                        .check_rule_sets(check_rule_sets);
                 let credentials = RuntimeCredentials {
                     controller: self.config.controller,
                     secret: self.config.secret.clone(),
@@ -3771,7 +3991,7 @@ impl Backend {
                     "name": self.redact_text(&profile.name),
                     "source": match profile.source {
                         crate::domain::ProfileSource::Local => "local",
-                        crate::domain::ProfileSource::Composed { .. } => "composed",
+                        crate::domain::ProfileSource::Composed => "composed",
                         crate::domain::ProfileSource::Remote { .. } => "remote_redacted",
                     },
                     "updated_at": profile.updated_at,
@@ -4218,134 +4438,28 @@ impl Backend {
         crate::application::RuntimeControl::proxy_provider_nodes(&mut engine.runtime)
     }
 
-    /// Upsert a manual node in `NodeStore`, recompiling, validating with
-    /// `verge-mihomo -t`, and reloading Mihomo if the active profile's enabled
-    /// pipelines reference the node (rolling back `NodeStore` on failure).
-    pub(crate) fn upsert_manual_node_and_reload(
-        &mut self,
-        input: crate::config::UpsertManualNodeInput,
-        expected_revision: Option<u64>,
-        now: i64,
-    ) -> Result<(crate::config::ManualNodeRecord, bool), AppError> {
-        let previous_digest = self.profiles.preview_digest().ok();
-        let (record, reloaded) = if let Some(engine) = &mut self.engine {
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-            let credentials = RuntimeCredentials {
-                controller: self.config.controller,
-                secret: self.config.secret.clone(),
-            };
-            ConfigCommandHandler::with_runtime_credentials(
-                &mut self.profiles,
-                &mut core,
-                credentials,
-            )
-            .upsert_manual_node(input, expected_revision, now)
-            .map_err(|failure| failure.cause)?
-        } else {
-            let previous_nodes = self.profiles.nodes().snapshot_file();
-            let record = self
-                .profiles
-                .upsert_manual_node(input, expected_revision, now)?;
-            let profile_ids: Vec<ProfileId> =
-                self.profiles.list().iter().map(|p| p.id.clone()).collect();
-            for pid in &profile_ids {
-                let refs_global =
-                    crate::config::pipeline::referenced_node_ids(self.profiles.merge())
-                        .into_iter()
-                        .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
-                let refs_profile =
-                    crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(pid))
-                        .into_iter()
-                        .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
-                if refs_global || refs_profile {
-                    let source = self.profiles.yaml(pid);
-                    let validation = source.and_then(|yaml| self.validate_offline_yaml(pid, &yaml));
-                    if let Err(error) = validation {
-                        let _ = self.profiles.rollback_nodes_file(previous_nodes);
-                        return Err(error);
-                    }
-                }
-            }
-            (record, false)
-        };
-        if self.profiles.preview_digest().ok() != previous_digest {
-            self.optimization.invalidate();
-        }
-        if reloaded && let Err(error) = self.synchronize_owned_proxy() {
-            self.log_app(
-                "warning",
-                format!(
-                    "manual node '{}' committed and Mihomo reloaded, but system proxy sync failed: {}",
-                    record.node_id, error.message
-                ),
-            );
-        }
-        self.refresh_sensitive_values();
-        Ok((record, reloaded))
-    }
-
-    /// Restore manual node pool contents (for MCP UndoRing v2) and reload Mihomo
-    /// if the active profile's compiled configuration changed.
-    pub(crate) fn restore_nodes_and_reload(
+    fn restore_node_pool(
         &mut self,
         nodes: Vec<crate::config::ManualNodeRecord>,
         hidden_refs: Vec<String>,
-    ) -> Result<(u64, bool), AppError> {
-        let previous_digest = self.profiles.preview_digest().ok();
-        let (revision, reloaded) = if let Some(engine) = &mut self.engine {
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-            let credentials = RuntimeCredentials {
-                controller: self.config.controller,
-                secret: self.config.secret.clone(),
-            };
-            ConfigCommandHandler::with_runtime_credentials(
-                &mut self.profiles,
-                &mut core,
-                credentials,
-            )
-            .restore_nodes_contents(nodes, hidden_refs)
-            .map_err(|failure| failure.cause)?
-        } else {
-            let previous_nodes = self.profiles.nodes().snapshot_file();
-            let rev = self.profiles.restore_nodes_contents(nodes, hidden_refs)?;
-            if let Some(selected) = self.profiles.selected().cloned() {
-                let source = self.profiles.yaml(&selected);
-                let validation =
-                    source.and_then(|yaml| self.validate_offline_yaml(&selected, &yaml));
-                if let Err(error) = validation {
-                    let _ = self.profiles.rollback_nodes_file(previous_nodes);
-                    return Err(error);
-                }
-            }
-            (rev, false)
-        };
-        if self.profiles.preview_digest().ok() != previous_digest {
-            self.optimization.invalidate();
-        }
-        if reloaded && let Err(error) = self.synchronize_owned_proxy() {
-            self.log_app(
-                "warning",
-                format!(
-                    "manual node pool restored (revision {revision}) and Mihomo reloaded, but system proxy sync failed: {}",
-                    error.message
-                ),
-            );
-        }
+    ) -> Result<u64, AppError> {
+        let revision = self.profiles.restore_nodes_contents(nodes, hidden_refs)?;
+        self.optimization.invalidate();
         self.refresh_sensitive_values();
-        Ok((revision, reloaded))
+        Ok(revision)
     }
 
     fn refresh_sensitive_values(&mut self) {
-        let mut values = self
-            .profiles
-            .list()
-            .iter()
-            .filter_map(|profile| match &profile.source {
-                crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
-                crate::domain::ProfileSource::Local
-                | crate::domain::ProfileSource::Composed { .. } => None,
-            })
-            .collect::<Vec<_>>();
+        let mut values =
+            self.profiles
+                .list()
+                .iter()
+                .filter_map(|profile| match &profile.source {
+                    crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
+                    crate::domain::ProfileSource::Local
+                    | crate::domain::ProfileSource::Composed => None,
+                })
+                .collect::<Vec<_>>();
         if let Some(settings) = self.profiles.network_override() {
             values.push(settings.external_controller.secret);
         }
@@ -5597,27 +5711,55 @@ fn run_daemon_backend(
             DaemonEvent::McpCommit(commit) => {
                 mcp::handle_commit(&mut backend, &server, &mut tray_state, *commit);
             }
+            DaemonEvent::NodeRoutesCompared(result) => {
+                if let Ok(rows) = &result {
+                    let valid = rows
+                        .iter()
+                        .filter(|row| row.has_metrics())
+                        .cloned()
+                        .collect();
+                    if let Err(error) = backend.profiles.record_node_metrics_batch(valid) {
+                        backend.log_app("error", format!("保存线路指标失败: {}", error.message));
+                    }
+                }
+                server.broadcast_gui_realtime(RealtimeEvent::NodeRoutesCompared(result));
+            }
             DaemonEvent::NodeProbeCompleted { items } => {
-                let observations: Vec<crate::config::NodeTelemetryEntry> = items
+                let observations: Vec<crate::config::NodeMetricsEntry> = items
                     .iter()
                     .filter(|item| item.ipv4.is_some() || item.ipv6.is_some())
-                    .map(|item| crate::config::NodeTelemetryEntry {
-                        node_ref: item.node_ref.clone(),
-                        node_revision: item.node_revision.clone(),
-                        chain_fingerprint: item.chain_fingerprint.clone(),
+                    .filter(|item| {
+                        !item.node_ref.starts_with("manual:")
+                            || backend.profiles.nodes().get(&item.node_id).is_some()
+                    })
+                    .map(|item| crate::config::NodeMetricsEntry {
+                        node_id: item.node_id.clone(),
+                        dialers: item.dialers.clone(),
+                        revision: item.revision.clone(),
                         ipv4: item.ipv4.clone(),
                         ipv6: item.ipv6.clone(),
+                        delay_ms: None,
                         probed_at: item.probed_at,
                     })
                     .collect();
                 if !observations.is_empty() {
-                    let _ = backend.profiles.record_observations_batch(observations);
+                    let _ = backend.profiles.record_node_metrics_batch(observations);
                 }
                 let revision = backend.profiles.nodes().revision();
                 server
                     .broadcast_gui_realtime(RealtimeEvent::NodeProbeCompleted { revision, items });
             }
-            DaemonEvent::NodeDelayCompleted { items } => {
+            DaemonEvent::NodeDelayCompleted { items, metrics } => {
+                let observations: Vec<crate::config::NodeMetricsEntry> = metrics
+                    .into_iter()
+                    .filter(|(is_manual, entry)| {
+                        !is_manual || backend.profiles.nodes().get(&entry.node_id).is_some()
+                    })
+                    .map(|(_, entry)| entry)
+                    .collect();
+                if !observations.is_empty() {
+                    let _ = backend.profiles.record_node_metrics_batch(observations);
+                }
                 server.broadcast_gui_realtime(RealtimeEvent::NodeDelayCompleted { items });
             }
             DaemonEvent::McpActivity(entry) => {
@@ -6898,8 +7040,6 @@ fn build_node_upsert_output(
     saved_nodes: &[crate::config::ManualNodeRecord],
     revision: u64,
     created: bool,
-    reloaded_core: bool,
-    undo_snapshot_id: Option<String>,
 ) -> crate::mcp::backend::McpNodeUpsertOutput {
     debug_assert!(!saved_nodes.is_empty());
     let first = &saved_nodes[0];
@@ -6917,30 +7057,22 @@ fn build_node_upsert_output(
         format!("Created {count} manual nodes")
     } else {
         let action_label = if created { "Created" } else { "Updated" };
-        if reloaded_core {
-            format!(
-                "{action_label} manual node '{}' ({}) and reloaded Mihomo",
-                first.effective_name(),
-                first.node_id
-            )
-        } else {
-            format!(
-                "{action_label} manual node '{}' ({})",
-                first.effective_name(),
-                first.node_id
-            )
-        }
+        format!(
+            "{action_label} manual node '{}' ({})",
+            first.effective_name(),
+            first.node_id
+        )
     };
     crate::mcp::backend::McpNodeUpsertOutput {
         node_id: first.node_id.clone(),
         node_ids,
         revision,
         created,
-        reloaded_core,
+        reloaded_core: false,
         count,
         node,
         nodes,
-        undo_snapshot_id,
+        undo_snapshot_id: None,
         summary,
     }
 }
@@ -7011,11 +7143,13 @@ enum DaemonEvent {
     TrayRefreshed(Box<tray::RefreshResult>),
     McpTask(Box<mcp::DaemonMcpTask>),
     McpCommit(Box<mcp::DaemonMcpCommit>),
+    NodeRoutesCompared(Result<Vec<crate::config::NodeMetricsEntry>, AppError>),
     NodeProbeCompleted {
         items: Vec<crate::domain::NodeProbeCompletedItem>,
     },
     NodeDelayCompleted {
         items: Vec<crate::domain::NodeDelayCompletedItem>,
+        metrics: Vec<(bool, crate::config::NodeMetricsEntry)>,
     },
     McpActivity(crate::domain::McpAuditEntry),
     McpAuthPending(crate::domain::PendingMcpAuthRequest),

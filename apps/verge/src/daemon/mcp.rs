@@ -35,9 +35,9 @@ use crate::{
         McpIpFamilyObservation, McpLogItem, McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange,
         McpMergePreviewOutput, McpMergedProfilePreviewOutput, McpNetworkScene,
         McpNetworkSceneAction, McpNetworkSceneMatcher, McpNetworkSceneStatus,
-        McpNetworkSettingsSummary, McpNodeDeleteOutput, McpNodePoolEntry, McpNodeProbeIpInput,
-        McpNodeProbeIpOutput, McpNodeProbeResultItem, McpNodeReference, McpNodeSetHiddenOutput,
-        McpNodeTelemetrySummary, McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput,
+        McpNetworkSettingsSummary, McpNodeDeleteOutput, McpNodeMetricsSummary, McpNodePoolEntry,
+        McpNodeProbeIpInput, McpNodeProbeIpOutput, McpNodeProbeResultItem, McpNodeReference,
+        McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput,
         McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
         McpPipelineWarning, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary,
         McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary,
@@ -448,7 +448,7 @@ pub(super) enum DaemonMcpCommit {
         result: Result<(), AppError>,
         reply: oneshot::Sender<Result<McpRevertChangeOutput, AppError>>,
     },
-    RecordNodeProbeTelemetry {
+    RecordNodeProbeMetrics {
         auth: AuthContext,
         timeout_secs: u64,
         provider: String,
@@ -459,10 +459,10 @@ pub(super) enum DaemonMcpCommit {
 
 pub(super) struct CompletedNodeProbeItem {
     pub(super) node_ref: String,
-    pub(super) node_id: Option<String>,
+    pub(super) node_id: String,
     pub(super) name: String,
-    pub(super) node_revision: String,
-    pub(super) chain_fingerprint: String,
+    pub(super) dialers: Vec<String>,
+    pub(super) revision: String,
     pub(super) probe: crate::network_test::NodeIpProbeResult,
     pub(super) probed_at: i64,
 }
@@ -2475,14 +2475,14 @@ pub(super) fn handle_task(
                                 node_ref: target.node_ref,
                                 node_id: target.node_id,
                                 name: target.name,
-                                node_revision: target.node_revision,
-                                chain_fingerprint: target.chain_fingerprint,
+                                dialers: target.dialers,
+                                revision: target.node_revision,
                                 probe,
                                 probed_at,
                             })
                             .collect();
                         let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
-                            DaemonMcpCommit::RecordNodeProbeTelemetry {
+                            DaemonMcpCommit::RecordNodeProbeMetrics {
                                 auth,
                                 timeout_secs,
                                 provider: provider_label,
@@ -2545,15 +2545,14 @@ pub(super) fn handle_task(
                         name: trimmed_name.clone(),
                         dry_run: true,
                         saved: false,
-                        fixed_count: output.fixed_count,
-                        dynamic_count: output.dynamic_count,
+                        node_count: output.node_count,
                         yaml,
                         missing_node_ids: output.missing_node_ids,
                         warnings: output.warnings,
                         revision,
                         summary: format!(
-                            "Previewed composed profile '{trimmed_name}' (fixed={}, dynamic={}); not saved",
-                            output.fixed_count, output.dynamic_count
+                            "Previewed composed profile '{trimmed_name}' ({} nodes); not saved",
+                            output.node_count
                         ),
                     });
                 }
@@ -2575,8 +2574,7 @@ pub(super) fn handle_task(
                         "unexpected response for composed profile write",
                     ));
                 };
-                let fixed_count = composed.fixed_count;
-                let dynamic_count = composed.dynamic_count;
+                let node_count = composed.node_count;
                 let sensitive = backend.sensitive_values();
                 let sensitive_refs: Vec<&str> = sensitive
                     .iter()
@@ -2597,14 +2595,13 @@ pub(super) fn handle_task(
                     name: composed.name.clone(),
                     dry_run: false,
                     saved: true,
-                    fixed_count,
-                    dynamic_count,
+                    node_count,
                     yaml,
                     missing_node_ids: composed.missing_node_ids,
                     warnings: composed.warnings,
                     revision: composed.revision,
                     summary: format!(
-                        "Saved composed profile '{}' ({}) (fixed={fixed_count}, dynamic={dynamic_count})",
+                        "Saved composed profile '{}' ({}) ({node_count} nodes)",
                         composed.name,
                         composed.id.as_str()
                     ),
@@ -4878,7 +4875,7 @@ pub(super) fn handle_commit(
             })();
             let _ = reply.send(outcome);
         }
-        DaemonMcpCommit::RecordNodeProbeTelemetry {
+        DaemonMcpCommit::RecordNodeProbeMetrics {
             auth,
             timeout_secs,
             provider,
@@ -4889,18 +4886,18 @@ pub(super) fn handle_commit(
                 .iter()
                 .map(|item| crate::domain::NodeProbeCompletedItem {
                     node_ref: item.node_ref.clone(),
+                    node_id: item.node_id.clone(),
+                    dialers: item.dialers.clone(),
                     ipv4: item.probe.ipv4.clone(),
                     ipv6: item.probe.ipv6.clone(),
                     ipv4_error: item.probe.ipv4_error.clone(),
                     ipv6_error: item.probe.ipv6_error.clone(),
                     probed_at: item.probed_at,
                     provider_id: item.probe.provider_id.clone(),
-                    node_revision: item.node_revision.clone(),
-                    chain_fingerprint: item.chain_fingerprint.clone(),
+                    revision: item.revision.clone(),
                 })
                 .collect();
-            let outcome =
-                commit_node_probe_telemetry(backend, &auth, timeout_secs, provider, items);
+            let outcome = commit_node_probe_metrics(backend, &auth, timeout_secs, provider, items);
             if outcome.is_ok() {
                 let revision = backend.profiles.nodes().revision();
                 server.broadcast_gui_realtime(crate::domain::RealtimeEvent::NodeProbeCompleted {
@@ -5613,15 +5610,9 @@ fn handle_revert_last_change(
             previous_nodes,
             previous_hidden_refs,
         } => {
-            let (revision, reloaded) = backend
-                .restore_nodes_and_reload(previous_nodes.clone(), previous_hidden_refs.clone())?;
-            if reloaded {
-                format!(
-                    "Reverted manual node pool to previous snapshot (revision {revision}, Mihomo reloaded)"
-                )
-            } else {
-                format!("Reverted manual node pool to previous snapshot (revision {revision})")
-            }
+            let revision =
+                backend.restore_node_pool(previous_nodes.clone(), previous_hidden_refs.clone())?;
+            format!("Reverted manual node pool to previous snapshot (revision {revision})")
         }
     };
 
@@ -9703,7 +9694,73 @@ pub(super) fn handle_nodes_list(
     let mut hidden_filtered_count = 0usize;
     let mut warnings = Vec::new();
 
-    if matches!(normalized.as_str(), "all" | "manual") {
+    let mut references_by_id = backend.profiles.node_references_by_id();
+    let want_manual = matches!(normalized.as_str(), "all" | "manual");
+    let want_subscription = matches!(normalized.as_str(), "all" | "subscription");
+
+    // Pre-build owned metadata (node_id -> (effective_name, content_fp)) once so
+    // node listing performs zero O(n²) scans and never re-parses source.yaml per node.
+    let mut node_meta_by_id: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::with_capacity(backend.profiles.nodes().list().len());
+    for record in backend.profiles.nodes().list() {
+        node_meta_by_id.insert(
+            record.node_id.clone(),
+            (record.effective_name(), record.content_fp.clone()),
+        );
+    }
+
+    let sub_entries = if want_subscription {
+        backend
+            .profiles
+            .subscription_nodes(filter_profile.as_ref())?
+    } else {
+        Vec::new()
+    };
+    for entry in &sub_entries {
+        node_meta_by_id
+            .entry(entry.node_id.clone())
+            .or_insert_with(|| (entry.name.clone(), entry.content_fp.clone()));
+    }
+
+    // If any visible manual/subscription metric references a dialer ID outside the
+    // already-loaded set (e.g. `source=manual` or `profile_id` filter with a
+    // cross-profile subscription relay), load all subscription nodes once.
+    let metrics_store = backend.profiles.node_metrics();
+    let needs_extra_sub_meta = (want_manual
+        && backend.profiles.nodes().list().iter().any(|record| {
+            metrics_store
+                .list_for_node(&record.node_id)
+                .into_iter()
+                .any(|entry| {
+                    entry
+                        .dialers
+                        .iter()
+                        .any(|dialer_id| !node_meta_by_id.contains_key(dialer_id))
+                })
+        }))
+        || (want_subscription
+            && filter_profile.is_some()
+            && sub_entries.iter().any(|entry| {
+                metrics_store
+                    .list_for_node(&entry.node_id)
+                    .into_iter()
+                    .any(|metric| {
+                        metric
+                            .dialers
+                            .iter()
+                            .any(|dialer_id| !node_meta_by_id.contains_key(dialer_id))
+                    })
+            }));
+    if needs_extra_sub_meta && let Ok(all_subs) = backend.profiles.subscription_nodes(None) {
+        for entry in all_subs {
+            node_meta_by_id
+                .entry(entry.node_id)
+                .or_insert((entry.name, entry.content_fp));
+        }
+    }
+
+    if want_manual {
+        let metrics_store = backend.profiles.node_metrics();
         for record in backend.profiles.nodes().list() {
             if record.hidden && !include_hidden {
                 hidden_filtered_count += 1;
@@ -9719,16 +9776,37 @@ pub(super) fn handle_nodes_list(
             let redacted_proxy = crate::config::redact_yaml_value(&record.proxy);
             let proxy_json = serde_json::to_value(redacted_proxy).ok();
             let references = to_mcp_node_references(
-                backend
-                    .profiles
-                    .find_detailed_node_references(&record.node_id),
+                references_by_id.remove(&record.node_id).unwrap_or_default(),
             );
             let node_ref = format!("manual:{}", record.node_id);
-            let telemetry = backend
-                .profiles
-                .telemetry()
-                .get(&node_ref, "direct")
-                .map(|entry| to_mcp_node_telemetry(entry, &record.content_fp));
+            let native_dialer = record.proxy_mapping().and_then(extract_dialer_name);
+            let observation = match native_dialer.as_deref() {
+                None => metrics_store
+                    .get(&record.node_id, &[])
+                    .or_else(|| metrics_store.latest_for_node(&record.node_id)),
+                Some(dialer_name) => metrics_store
+                    .list_for_node(&record.node_id)
+                    .into_iter()
+                    .find(|entry| {
+                        entry
+                            .dialers
+                            .last()
+                            .and_then(|id| node_meta_by_id.get(id.as_str()))
+                            .is_some_and(|(name, _)| name == dialer_name)
+                    })
+                    .or_else(|| metrics_store.latest_for_node(&record.node_id)),
+            };
+            let delay_ms = observation.and_then(|entry| entry.delay_ms);
+            let metrics = observation.map(|entry| {
+                let stale = is_metric_stale(
+                    entry,
+                    &record.content_fp,
+                    native_dialer.as_deref(),
+                    None,
+                    &node_meta_by_id,
+                );
+                to_mcp_node_metrics(entry, stale)
+            });
             nodes.push(McpNodePoolEntry {
                 source: "manual".to_owned(),
                 source_label: "Manual".to_owned(),
@@ -9747,8 +9825,8 @@ pub(super) fn handle_nodes_list(
                 content_fp: Some(record.content_fp.clone()),
                 endpoint_fp: record.endpoint_fp(),
                 proxy: proxy_json,
-                delay_ms: None,
-                telemetry,
+                delay_ms,
+                metrics,
                 references,
                 created_at: Some(record.created_at),
                 updated_at: Some(record.updated_at),
@@ -9756,58 +9834,72 @@ pub(super) fn handle_nodes_list(
         }
     }
 
-    if matches!(normalized.as_str(), "all" | "subscription") {
-        let entries = backend
-            .profiles
-            .subscription_nodes(filter_profile.as_ref())?;
-        let telemetry = backend.profiles.telemetry();
-        let mut chains = BTreeMap::new();
-        for entry in entries {
+    if want_subscription {
+        let metrics_store = backend.profiles.node_metrics();
+        let mut sub_by_profile_and_name: std::collections::HashMap<
+            &str,
+            std::collections::HashMap<&str, usize>,
+        > = std::collections::HashMap::new();
+        for (idx, entry) in sub_entries.iter().enumerate() {
+            sub_by_profile_and_name
+                .entry(entry.profile_id.as_str())
+                .or_default()
+                .entry(entry.name.as_str())
+                .or_insert(idx);
+        }
+
+        for entry in &sub_entries {
             if entry.hidden && !include_hidden {
                 hidden_filtered_count += 1;
                 continue;
             }
             let redacted_proxy = crate::config::redact_yaml_value(&entry.proxy);
             let proxy_json = serde_json::to_value(redacted_proxy).ok();
-            let observation = if !entry.proxy.as_mapping().is_some_and(|m| {
-                m.keys()
-                    .filter_map(serde_yaml::Value::as_str)
-                    .any(crate::config::nodes::is_dialer_key)
-            }) {
-                telemetry.get(&entry.node_ref, "direct")
-            } else if telemetry.latest_for_node(&entry.node_ref).is_some() {
-                let target = RawProbeTarget::Subscription {
-                    profile_id: ProfileId::parse(&entry.profile_id)?,
-                    selector: entry.name.clone(),
-                };
-                resolve_probe_target(&backend.profiles, target, None, &mut chains)
-                    .ok()
-                    .and_then(|target| telemetry.get(&entry.node_ref, &target.chain_fingerprint))
-            } else {
-                None
+            let native_dialers =
+                resolve_subscription_native_dialers(entry, &sub_entries, &sub_by_profile_and_name);
+            let observation = match native_dialers.as_deref() {
+                Some(dialers) => metrics_store
+                    .get(&entry.node_id, dialers)
+                    .or_else(|| metrics_store.latest_for_node(&entry.node_id)),
+                None => metrics_store.latest_for_node(&entry.node_id),
             };
-            let telemetry = observation.map(|item| to_mcp_node_telemetry(item, &entry.content_fp));
+            let delay_ms = observation.and_then(|item| item.delay_ms);
+            let metrics = observation.map(|item| {
+                let stale = match native_dialers.as_deref() {
+                    Some(expected) => is_metric_stale(
+                        item,
+                        &entry.content_fp,
+                        None,
+                        Some(expected),
+                        &node_meta_by_id,
+                    ),
+                    None => true,
+                };
+                to_mcp_node_metrics(item, stale)
+            });
             nodes.push(McpNodePoolEntry {
                 source: "subscription".to_owned(),
                 source_label: "Subscription".to_owned(),
                 origin: "subscription".to_owned(),
-                node_id: None,
-                node_ref: entry.node_ref,
-                name: entry.name,
+                node_id: Some(entry.node_id.clone()),
+                node_ref: entry.node_ref.clone(),
+                name: entry.name.clone(),
                 display_name: None,
-                protocol: entry.protocol,
+                protocol: entry.protocol.clone(),
                 hidden: entry.hidden,
                 read_only: true,
                 tags: Vec::new(),
-                profile_id: Some(entry.profile_id),
-                profile_name: Some(entry.profile_name),
+                profile_id: Some(entry.profile_id.clone()),
+                profile_name: Some(entry.profile_name.clone()),
                 provider: None,
-                content_fp: Some(entry.content_fp),
-                endpoint_fp: entry.endpoint_fp,
+                content_fp: Some(entry.content_fp.clone()),
+                endpoint_fp: entry.endpoint_fp.clone(),
                 proxy: proxy_json,
-                delay_ms: None,
-                telemetry,
-                references: Vec::new(),
+                delay_ms,
+                metrics,
+                references: to_mcp_node_references(
+                    references_by_id.remove(&entry.node_id).unwrap_or_default(),
+                ),
                 created_at: None,
                 updated_at: None,
             });
@@ -9863,7 +9955,7 @@ pub(super) fn handle_nodes_list(
                             endpoint_fp: None,
                             proxy: None,
                             delay_ms: item.delay,
-                            telemetry: None,
+                            metrics: None,
                             references: Vec::new(),
                             created_at: None,
                             updated_at: None,
@@ -9958,127 +10050,28 @@ fn handle_node_set_hidden(
     expected_revision: Option<u64>,
 ) -> Result<McpNodeSetHiddenOutput, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
-    if node_id.is_some() == node_ref.is_some() {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "verge_node_set_hidden requires exactly one of 'node_id' or 'node_ref'",
-        ));
-    }
-
     let previous_snapshot = backend.profiles.nodes().snapshot_file();
-    let now = super::unix_timestamp()?;
-
-    let (target, changed) = if let Some(id) = node_id {
-        let was_hidden = backend
-            .profiles
-            .nodes()
-            .get(id)
-            .ok_or_else(|| {
-                AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
-            })?
-            .hidden;
-        if was_hidden == hidden {
-            if let Some(expected) = expected_revision
-                && expected != previous_snapshot.revision
-            {
-                return Err(AppError::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "nodes.json revision mismatch: expected {expected}, actual {}",
-                        previous_snapshot.revision
-                    ),
-                ));
-            }
-            (format!("manual:{id}"), false)
-        } else {
-            backend
-                .profiles
-                .set_manual_node_hidden(id, hidden, expected_revision, now)?;
-            (format!("manual:{id}"), true)
-        }
-    } else if let Some(raw_ref) = node_ref {
-        if let Some(manual_id) = raw_ref.strip_prefix("manual:") {
-            let was_hidden = backend
-                .profiles
-                .nodes()
-                .get(manual_id)
-                .ok_or_else(|| {
-                    AppError::new(
-                        ErrorCode::NotFound,
-                        format!("manual node '{manual_id}' not found"),
-                    )
-                })?
-                .hidden;
-            if was_hidden == hidden {
-                if let Some(expected) = expected_revision
-                    && expected != previous_snapshot.revision
-                {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        format!(
-                            "nodes.json revision mismatch: expected {expected}, actual {}",
-                            previous_snapshot.revision
-                        ),
-                    ));
-                }
-                (raw_ref.to_owned(), false)
-            } else {
-                backend.profiles.set_manual_node_hidden(
-                    manual_id,
-                    hidden,
-                    expected_revision,
-                    now,
-                )?;
-                (raw_ref.to_owned(), true)
-            }
-        } else {
-            let mutated =
-                backend
-                    .profiles
-                    .set_node_ref_hidden(raw_ref, hidden, expected_revision)?;
-            (raw_ref.to_owned(), mutated)
-        }
-    } else {
-        unreachable!("checked xor above")
-    };
-
-    let revision = backend.profiles.nodes().revision();
-    let undo_snapshot_id = if changed {
-        let after_fingerprint = compute_node_pool_fingerprint(backend);
-        backend.mcp.shared_state().push_undo_snapshot(
+    let mut output = backend.execute_node_set_hidden(
+        node_id.map(str::to_owned),
+        node_ref.map(str::to_owned),
+        hidden,
+        expected_revision,
+        super::unix_timestamp()?,
+    )?;
+    if output.changed {
+        let target = &output.target;
+        output.undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
             "node_pool",
             target.clone(),
             format!("{} node '{target}'", if hidden { "Hid" } else { "Unhid" }),
-            after_fingerprint,
+            compute_node_pool_fingerprint(backend),
             McpUndoPayload::NodePool {
                 previous_nodes: previous_snapshot.nodes,
                 previous_hidden_refs: previous_snapshot.hidden_refs,
             },
-        )
-    } else {
-        None
-    };
-
-    let summary = if changed {
-        format!(
-            "{} node '{target}' (revision {revision})",
-            if hidden { "Hid" } else { "Unhid" }
-        )
-    } else {
-        format!(
-            "Node '{target}' was already {} (revision {revision})",
-            if hidden { "hidden" } else { "visible" }
-        )
-    };
-
-    Ok(McpNodeSetHiddenOutput {
-        target,
-        hidden,
-        changed,
-        revision,
-        undo_snapshot_id,
-        summary,
-    })
+        );
+    }
+    Ok(output)
 }
 
 fn handle_node_delete(
@@ -10190,16 +10183,20 @@ fn handle_node_delete(
 }
 
 const MAX_NODE_PROBE_BATCH: usize = 24;
+const MAX_ROUTE_CHAIN_DEPTH: usize = 64;
 const MIN_NODE_PROBE_TIMEOUT_SECS: u64 = 5;
 const MAX_NODE_PROBE_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_NODE_PROBE_TIMEOUT_SECS: u64 = 15;
 
+#[derive(Clone, Debug)]
 pub(super) struct PreparedProbeTarget {
     pub(super) node_ref: String,
-    pub(super) node_id: Option<String>,
+    pub(super) node_id: String,
     pub(super) name: String,
+    pub(super) dialers: Vec<String>,
+    /// 16 lowercase hex SHA-256 route revision over target + ordered dialers
+    /// connection parameters (rename-invariant).
     pub(super) node_revision: String,
-    pub(super) chain_fingerprint: String,
     pub(super) spec: crate::mihomo::probe::ProbeTargetSpec,
 }
 
@@ -10252,31 +10249,316 @@ fn to_mcp_ip_observation(obs: &crate::config::IpFamilyObservation) -> McpIpFamil
     }
 }
 
-fn to_mcp_node_telemetry(
-    entry: &crate::config::NodeTelemetryEntry,
-    current_content_fp: &str,
-) -> McpNodeTelemetrySummary {
-    McpNodeTelemetrySummary {
-        chain_fingerprint: entry.chain_fingerprint.clone(),
+fn to_mcp_node_metrics(
+    entry: &crate::config::NodeMetricsEntry,
+    revision_stale: bool,
+) -> McpNodeMetricsSummary {
+    McpNodeMetricsSummary {
+        dialers: entry.dialers.clone(),
+        revision: entry.revision.clone(),
         ipv4: entry.ipv4.as_ref().map(to_mcp_ip_observation),
         ipv6: entry.ipv6.as_ref().map(to_mcp_ip_observation),
+        delay_ms: entry.delay_ms,
         probed_at: entry.probed_at,
-        revision_stale: entry.is_revision_stale(current_content_fp),
+        revision_stale,
     }
 }
 
-fn compute_chain_fingerprint(chain: &[serde_yaml::Mapping]) -> String {
-    if chain.len() <= 1 {
-        return "direct".to_owned();
+fn extract_dialer_name(map: &serde_yaml::Mapping) -> Option<String> {
+    map.get(serde_yaml::Value::String("dialer-proxy".to_owned()))
+        .or_else(|| map.get(serde_yaml::Value::String("dialer_proxy".to_owned())))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn remove_dialer_keys(map: &mut serde_yaml::Mapping) {
+    map.remove(serde_yaml::Value::String("dialer-proxy".to_owned()));
+    map.remove(serde_yaml::Value::String("dialer_proxy".to_owned()));
+}
+
+fn is_reserved_probe_proxy_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+    )
+}
+
+fn validate_probeable_proxy_type(map: &serde_yaml::Mapping, label: &str) -> Result<(), AppError> {
+    if let Some(kind) = map
+        .get(serde_yaml::Value::String("type".to_owned()))
+        .and_then(serde_yaml::Value::as_str)
+        && matches!(
+            kind.trim().to_ascii_lowercase().as_str(),
+            "direct" | "reject" | "reject-drop"
+        )
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("cannot probe non-proxy adapter '{label}' of type '{kind}'"),
+        ));
     }
-    let mut hasher = Sha256::new();
-    hasher.update(b"verge-chain:v1\0");
-    for ancestor in &chain[1..] {
-        let fp = crate::config::compute_proxy_content_fingerprint(ancestor);
-        hasher.update((fp.len() as u64).to_le_bytes());
-        hasher.update(fp.as_bytes());
+    Ok(())
+}
+
+fn allocate_route_hop_name(
+    raw_name: &str,
+    hop_id: &str,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
+    let short_id: String = hop_id
+        .chars()
+        .take(crate::config::nodes::NODE_ID_LEN)
+        .collect();
+    let trimmed = raw_name.trim();
+    let base = if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || is_reserved_probe_proxy_name(trimmed)
+    {
+        format!("node#{short_id}")
+    } else {
+        trimmed.to_owned()
+    };
+    if used.insert(base.clone()) {
+        return base;
     }
-    format!("sha256:{}", hex::encode(hasher.finalize()))
+    let aliased = format!("{base}#{short_id}");
+    if used.insert(aliased.clone()) {
+        return aliased;
+    }
+    for suffix in 2usize.. {
+        let candidate = format!("{base}#{short_id}#{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded suffix iterator always yields a unique proxy name")
+}
+
+fn normalize_pool_node_id(raw: &str, label: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{label} must be non-empty and free of control characters"),
+        ));
+    }
+    if trimmed.to_ascii_lowercase().starts_with("provider:") {
+        return Err(provider_probe_rejected_error(trimmed));
+    }
+    if let Some(id) = trimmed.strip_prefix("manual:") {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("{label} must include a non-empty manual node ID"),
+            ));
+        }
+        return Ok(id.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("sub:") {
+        let Some((pid, id)) = rest.split_once(':') else {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid subscription reference '{trimmed}' in {label}"),
+            ));
+        };
+        let id = id.trim();
+        if pid.trim().is_empty() || id.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid subscription reference '{trimmed}' in {label}"),
+            ));
+        }
+        return Ok(id.to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_subscription_native_dialers(
+    entry: &crate::config::SubscriptionNodeEntry,
+    sub_entries: &[crate::config::SubscriptionNodeEntry],
+    by_profile_and_name: &std::collections::HashMap<&str, std::collections::HashMap<&str, usize>>,
+) -> Option<Vec<String>> {
+    let mut current_map = entry.proxy.as_mapping()?;
+    let mut next_dialer = extract_dialer_name(current_map);
+    if next_dialer.is_none() {
+        return Some(Vec::new());
+    }
+    let profile_map = by_profile_and_name.get(entry.profile_id.as_str())?;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(entry.name.clone());
+    let mut reversed_ids = Vec::new();
+    while let Some(dialer_name) = next_dialer {
+        if reversed_ids.len() + 1 >= MAX_ROUTE_CHAIN_DEPTH || !visited.insert(dialer_name.clone()) {
+            return None;
+        }
+        let &ancestor_idx = profile_map.get(dialer_name.as_str())?;
+        let ancestor = &sub_entries[ancestor_idx];
+        reversed_ids.push(ancestor.node_id.clone());
+        current_map = ancestor.proxy.as_mapping()?;
+        next_dialer = extract_dialer_name(current_map);
+    }
+    reversed_ids.reverse();
+    Some(reversed_ids)
+}
+
+fn is_metric_stale(
+    entry: &crate::config::NodeMetricsEntry,
+    target_fp: &str,
+    native_dialer: Option<&str>,
+    expected_sub_dialers: Option<&[String]>,
+    node_meta_by_id: &std::collections::HashMap<String, (String, String)>,
+) -> bool {
+    if let Some(expected_dialers) = expected_sub_dialers {
+        if !expected_dialers.is_empty() && entry.dialers.as_slice() != expected_dialers {
+            return true;
+        }
+    } else if let Some(dialer_name) = native_dialer {
+        let last_matches = entry
+            .dialers
+            .last()
+            .and_then(|id| node_meta_by_id.get(id.as_str()))
+            .is_some_and(|(name, _)| name == dialer_name);
+        if !last_matches {
+            return true;
+        }
+    }
+    let mut dialer_fps = Vec::with_capacity(entry.dialers.len());
+    for dialer_id in &entry.dialers {
+        let Some((_, fp)) = node_meta_by_id.get(dialer_id.as_str()) else {
+            return true;
+        };
+        dialer_fps.push(fp.as_str());
+    }
+    let expected_rev = crate::config::compute_route_revision_from_fps(target_fp, &dialer_fps);
+    entry.is_revision_stale(&expected_rev)
+}
+
+pub(super) fn prepare_route_from_pool(
+    pool: &std::collections::HashMap<String, serde_yaml::Mapping>,
+    node_id: &str,
+    node_ref: String,
+    dialers: &[String],
+) -> Result<PreparedProbeTarget, AppError> {
+    let target_id = normalize_pool_node_id(node_id, "node_id")?;
+    let mut normalized_dialers = Vec::with_capacity(dialers.len());
+    for raw_dialer in dialers {
+        normalized_dialers.push(normalize_pool_node_id(raw_dialer, "dialers")?);
+    }
+    if normalized_dialers.len() + 1 > MAX_ROUTE_CHAIN_DEPTH {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("dialer chain exceeds maximum depth of {MAX_ROUTE_CHAIN_DEPTH}"),
+        ));
+    }
+
+    let mut seen_ids = std::collections::HashSet::with_capacity(normalized_dialers.len() + 1);
+    seen_ids.insert(target_id.clone());
+    for dialer_id in &normalized_dialers {
+        if dialer_id == &target_id {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("dialer chain cannot reference target node '{target_id}'"),
+            ));
+        }
+        if !seen_ids.insert(dialer_id.clone()) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("duplicate dialer node '{dialer_id}' in dialer chain"),
+            ));
+        }
+    }
+
+    let target_raw = pool.get(&target_id).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::NotFound,
+            format!("node '{target_id}' not found in node pool"),
+        )
+    })?;
+    let mut dialer_raws = Vec::with_capacity(normalized_dialers.len());
+    for dialer_id in &normalized_dialers {
+        let dialer_map = pool.get(dialer_id).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!("dialer node '{dialer_id}' not found in node pool"),
+            )
+        })?;
+        validate_probeable_proxy_type(dialer_map, dialer_id)?;
+        dialer_raws.push(dialer_map);
+    }
+    validate_probeable_proxy_type(target_raw, &target_id)?;
+
+    let revision = crate::config::compute_route_revision(target_raw, &dialer_raws);
+
+    let mut used_names = std::collections::HashSet::with_capacity(normalized_dialers.len() + 1);
+    let mut hops_entry_first = Vec::with_capacity(normalized_dialers.len() + 1);
+    let mut prev_hop_name: Option<String> = None;
+
+    for (dialer_id, dialer_raw) in normalized_dialers.iter().zip(dialer_raws.iter()) {
+        let mut hop_map = (*dialer_raw).clone();
+        remove_dialer_keys(&mut hop_map);
+        let raw_name = hop_map
+            .get(serde_yaml::Value::String("name".to_owned()))
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or(dialer_id.as_str());
+        let hop_name = allocate_route_hop_name(raw_name, dialer_id, &mut used_names);
+        hop_map.insert(
+            serde_yaml::Value::String("name".to_owned()),
+            serde_yaml::Value::String(hop_name.clone()),
+        );
+        if let Some(prev) = &prev_hop_name {
+            hop_map.insert(
+                serde_yaml::Value::String("dialer-proxy".to_owned()),
+                serde_yaml::Value::String(prev.clone()),
+            );
+        }
+        prev_hop_name = Some(hop_name);
+        hops_entry_first.push(hop_map);
+    }
+
+    let mut target_map = target_raw.clone();
+    remove_dialer_keys(&mut target_map);
+    let display_name = target_map
+        .get(serde_yaml::Value::String("name".to_owned()))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(target_id.as_str())
+        .to_owned();
+    let target_proxy_name = allocate_route_hop_name(&display_name, &target_id, &mut used_names);
+    target_map.insert(
+        serde_yaml::Value::String("name".to_owned()),
+        serde_yaml::Value::String(target_proxy_name.clone()),
+    );
+    if let Some(prev) = &prev_hop_name {
+        target_map.insert(
+            serde_yaml::Value::String("dialer-proxy".to_owned()),
+            serde_yaml::Value::String(prev.clone()),
+        );
+    }
+    hops_entry_first.push(target_map);
+    hops_entry_first.reverse();
+
+    let spec_id = if normalized_dialers.is_empty() {
+        node_ref.clone()
+    } else {
+        format!("{node_ref}@{}", normalized_dialers.join(">"))
+    };
+
+    Ok(PreparedProbeTarget {
+        spec: crate::mihomo::probe::ProbeTargetSpec {
+            id: spec_id,
+            target_proxy_name,
+            proxies: hops_entry_first,
+        },
+        node_ref,
+        node_id: target_id,
+        name: display_name,
+        dialers: normalized_dialers,
+        node_revision: revision,
+    })
 }
 
 fn extract_chain_with_group_hint(
@@ -10286,11 +10568,8 @@ fn extract_chain_with_group_hint(
 ) -> Result<Vec<serde_yaml::Mapping>, AppError> {
     crate::mihomo::probe::extract_proxy_chain_closure(target_proxy, source_proxies).map_err(|err| {
         if err.code == ErrorCode::ValidationFailed
-            && let Some(dialer) = target_proxy
-                .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
-                .and_then(serde_yaml::Value::as_str)
-                .map(str::trim)
-            && proxy_groups.contains(dialer)
+            && let Some(dialer) = extract_dialer_name(target_proxy)
+            && proxy_groups.contains(&dialer)
         {
             return AppError::new(
                 ErrorCode::ValidationFailed,
@@ -10303,8 +10582,17 @@ fn extract_chain_with_group_hint(
     })
 }
 
+fn fallback_sub_node_id(profile_id: &str, name: &str) -> String {
+    let digest = hex::encode(Sha256::digest(
+        format!("verge-sub-fallback:{profile_id}:{name}").as_bytes(),
+    ));
+    digest[..crate::config::nodes::NODE_ID_LEN].to_owned()
+}
+
 struct CachedSourceProxies {
     indexed: BTreeMap<String, serde_yaml::Mapping>,
+    name_by_id: std::collections::HashMap<String, String>,
+    id_by_name: std::collections::HashMap<String, String>,
     by_fp: BTreeMap<String, Option<String>>,
     groups: std::collections::HashSet<String>,
 }
@@ -10313,8 +10601,25 @@ impl CachedSourceProxies {
     fn load(profiles: &crate::config::FileProfileStore, id: &ProfileId) -> Result<Self, AppError> {
         let (mappings, groups) = profiles.source_proxies_for_probe(id)?;
         let indexed = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
+        let lock_ids = crate::config::lock::load_profile_lock(
+            &profiles.paths().profile_lock_file(id.as_str()),
+        )
+        .ok()
+        .flatten()
+        .map(|l| l.node_ids)
+        .unwrap_or_default();
+        let mut name_by_id = std::collections::HashMap::with_capacity(indexed.len());
+        let mut id_by_name = std::collections::HashMap::with_capacity(indexed.len());
         let mut by_fp = BTreeMap::new();
         for (name, proxy) in &indexed {
+            let node_id = lock_ids
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| fallback_sub_node_id(id.as_str(), name));
+            name_by_id
+                .entry(node_id.clone())
+                .or_insert_with(|| name.clone());
+            id_by_name.insert(name.clone(), node_id);
             by_fp
                 .entry(crate::config::compute_proxy_content_fingerprint(proxy))
                 .and_modify(|unique| *unique = None)
@@ -10322,16 +10627,136 @@ impl CachedSourceProxies {
         }
         Ok(Self {
             indexed,
+            name_by_id,
+            id_by_name,
             by_fp,
             groups,
         })
+    }
+
+    fn resolve_selector(
+        &self,
+        profile_id: &ProfileId,
+        selector: &str,
+    ) -> Result<(String, String), AppError> {
+        let target_proxy_name = if let Some(name) = self.name_by_id.get(selector) {
+            name.clone()
+        } else if self.indexed.contains_key(selector) {
+            selector.to_owned()
+        } else {
+            match self.by_fp.get(selector) {
+                Some(Some(name)) => name.clone(),
+                Some(None) => {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Multiple subscription nodes share this fingerprint. Select a node by ID or name.",
+                    ));
+                }
+                None => {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "subscription node '{selector}' not found in profile '{}'",
+                            profile_id.as_str()
+                        ),
+                    ));
+                }
+            }
+        };
+        let target_node_id = self
+            .id_by_name
+            .get(&target_proxy_name)
+            .cloned()
+            .unwrap_or_else(|| fallback_sub_node_id(profile_id.as_str(), &target_proxy_name));
+        Ok((target_node_id, target_proxy_name))
+    }
+}
+
+struct CompiledContext<'a> {
+    profile_id: ProfileId,
+    compiled: crate::config::CompiledProbeProxies,
+    runtime_name_to_id: std::collections::HashMap<String, String>,
+    manual_name_to_id: std::collections::HashMap<String, String>,
+    unique_fp_to_id: std::collections::HashMap<String, Option<String>>,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> CompiledContext<'a> {
+    fn build(
+        profiles: &crate::config::FileProfileStore,
+        profile_id: ProfileId,
+        compiled: crate::config::CompiledProbeProxies,
+        source_cache: &mut BTreeMap<String, Result<CachedSourceProxies, AppError>>,
+    ) -> Self {
+        let mut runtime_name_to_id =
+            std::collections::HashMap::with_capacity(compiled.registry.node_ids.len());
+        for (node_id, runtime_name) in &compiled.registry.node_ids {
+            runtime_name_to_id.insert(runtime_name.clone(), node_id.clone());
+        }
+        let mut manual_name_to_id =
+            std::collections::HashMap::with_capacity(profiles.nodes().list().len());
+        let mut unique_fp_to_id: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        for record in profiles.nodes().list() {
+            manual_name_to_id.insert(record.effective_name(), record.node_id.clone());
+            unique_fp_to_id
+                .entry(record.content_fp.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some(record.node_id.clone()));
+        }
+        if let Ok(cached) = source_cache
+            .entry(profile_id.as_str().to_owned())
+            .or_insert_with(|| CachedSourceProxies::load(profiles, &profile_id))
+            .as_ref()
+        {
+            for (name, node_id) in &cached.id_by_name {
+                runtime_name_to_id
+                    .entry(name.clone())
+                    .or_insert_with(|| node_id.clone());
+                if let Some(proxy) = cached.indexed.get(name) {
+                    let fp = crate::config::compute_proxy_content_fingerprint(proxy);
+                    unique_fp_to_id
+                        .entry(fp)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert_with(|| Some(node_id.clone()));
+                }
+            }
+        }
+        Self {
+            profile_id,
+            compiled,
+            runtime_name_to_id,
+            manual_name_to_id,
+            unique_fp_to_id,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn resolve_ancestor_id(&self, ancestor: &serde_yaml::Mapping) -> String {
+        let name = ancestor
+            .get(serde_yaml::Value::String("name".to_owned()))
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if let Some(id) = self.runtime_name_to_id.get(name) {
+            return id.clone();
+        }
+        if let Some(id) = self.manual_name_to_id.get(name) {
+            return id.clone();
+        }
+        let fp = crate::config::compute_proxy_content_fingerprint(ancestor);
+        if let Some(Some(id)) = self.unique_fp_to_id.get(&fp) {
+            return id.clone();
+        }
+        let _ = &self.profile_id;
+        name.to_owned()
     }
 }
 
 fn resolve_probe_target(
     profiles: &crate::config::FileProfileStore,
     raw_target: RawProbeTarget,
-    context_profile: Option<&crate::config::CompiledProbeProxies>,
+    context_profile: Option<&CompiledContext<'_>>,
     source_cache: &mut BTreeMap<String, Result<CachedSourceProxies, AppError>>,
 ) -> Result<PreparedProbeTarget, AppError> {
     Ok(match raw_target {
@@ -10343,19 +10768,23 @@ fn resolve_probe_target(
                 )
             })?;
             let node_ref = format!("manual:{}", record.node_id);
-            let node_revision = record.content_fp.clone();
             let display_name = record.effective_name();
 
-            let (target_proxy_name, closure) = if let Some(compiled) = context_profile
-                && let Some(runtime_name) = compiled.registry.node_ids.get(&record.node_id)
-                && let Some(compiled_proxy) = compiled.proxies.get(runtime_name)
+            let (target_proxy_name, closure, dialers) = if let Some(ctx) = context_profile
+                && let Some(runtime_name) = ctx.compiled.registry.node_ids.get(&record.node_id)
+                && let Some(compiled_proxy) = ctx.compiled.proxies.get(runtime_name)
             {
                 let closure = extract_chain_with_group_hint(
                     compiled_proxy,
-                    &compiled.proxies,
-                    &compiled.groups,
+                    &ctx.compiled.proxies,
+                    &ctx.compiled.groups,
                 )?;
-                (runtime_name.clone(), closure)
+                let dialers = closure[1..]
+                    .iter()
+                    .rev()
+                    .map(|ancestor| ctx.resolve_ancestor_id(ancestor))
+                    .collect();
+                (runtime_name.clone(), closure, dialers)
             } else {
                 let mut proxy_map = record.proxy_mapping().cloned().ok_or_else(|| {
                     AppError::new(
@@ -10367,43 +10796,52 @@ fn resolve_probe_target(
                     serde_yaml::Value::String("name".to_owned()),
                     serde_yaml::Value::String(display_name.clone()),
                 );
-                let dialer = proxy_map
-                    .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
-                    .and_then(serde_yaml::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let closure = match (context_profile, dialer) {
-                    (Some(compiled), Some(_)) => extract_chain_with_group_hint(
-                        &proxy_map,
-                        &compiled.proxies,
-                        &compiled.groups,
-                    )?,
+                let dialer = extract_dialer_name(&proxy_map);
+                let (closure, dialers) = match (context_profile, dialer) {
+                    (Some(ctx), Some(_)) => {
+                        let closure = extract_chain_with_group_hint(
+                            &proxy_map,
+                            &ctx.compiled.proxies,
+                            &ctx.compiled.groups,
+                        )?;
+                        let dialers = closure[1..]
+                            .iter()
+                            .rev()
+                            .map(|ancestor| ctx.resolve_ancestor_id(ancestor))
+                            .collect();
+                        (closure, dialers)
+                    }
                     (None, Some(dialer_name)) => {
                         return Err(AppError::new(
                             ErrorCode::ValidationFailed,
                             format!(
-                                "manual node '{node_id}' specifies dialer-proxy '{dialer_name}'; pass 'profile_id' to resolve its dialer chain"
+                                "manual node '{node_id}' specifies dialer-proxy '{dialer_name}'; pass 'profile_id' or explicit 'dialers' to resolve its dialer chain"
                             ),
                         ));
                     }
-                    (_, None) => vec![proxy_map],
+                    (_, None) => (vec![proxy_map], Vec::new()),
                 };
-                (display_name.clone(), closure)
+                (display_name.clone(), closure, dialers)
             };
 
-            let chain_fingerprint = compute_chain_fingerprint(&closure);
+            let dialer_refs: Vec<&serde_yaml::Mapping> = closure[1..].iter().rev().collect();
+            let revision = crate::config::compute_route_revision(&closure[0], &dialer_refs);
+            let spec_id = if dialers.is_empty() {
+                node_ref.clone()
+            } else {
+                format!("{node_ref}@{}", dialers.join(">"))
+            };
             PreparedProbeTarget {
                 spec: crate::mihomo::probe::ProbeTargetSpec {
-                    id: node_ref.clone(),
+                    id: spec_id,
                     target_proxy_name,
                     proxies: closure,
                 },
                 node_ref,
-                node_id: Some(record.node_id.clone()),
+                node_id: record.node_id.clone(),
                 name: display_name,
-                node_revision,
-                chain_fingerprint,
+                dialers,
+                node_revision: revision,
             }
         }
         RawProbeTarget::Subscription {
@@ -10415,16 +10853,8 @@ fn resolve_probe_target(
                 .or_insert_with(|| CachedSourceProxies::load(profiles, &profile_id))
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let target_proxy_name = match cached.by_fp.get(&selector) {
-                Some(Some(name)) => name.clone(),
-                Some(None) => {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        "Multiple subscription nodes share this fingerprint. Select a node by name.",
-                    ));
-                }
-                None => selector,
-            };
+            let (target_node_id, target_proxy_name) =
+                cached.resolve_selector(&profile_id, &selector)?;
             let target_map = cached.indexed.get(&target_proxy_name).ok_or_else(|| {
                 AppError::new(
                     ErrorCode::NotFound,
@@ -10434,29 +10864,44 @@ fn resolve_probe_target(
                     ),
                 )
             })?;
-            let content_fp = crate::config::compute_proxy_content_fingerprint(target_map);
-            let unique = cached.by_fp[&content_fp].is_some();
-            let node_ref = crate::config::subscription_ref(
-                profile_id.as_str(),
-                &target_proxy_name,
-                &content_fp,
-                unique,
-            );
+            let node_ref =
+                crate::config::subscription_node_ref(profile_id.as_str(), &target_node_id);
             let closure =
                 extract_chain_with_group_hint(target_map, &cached.indexed, &cached.groups)?;
-            let chain_fingerprint = compute_chain_fingerprint(&closure);
+            let dialer_refs: Vec<&serde_yaml::Mapping> = closure[1..].iter().rev().collect();
+            let dialers: Vec<String> = dialer_refs
+                .iter()
+                .map(|ancestor| {
+                    let ancestor_name = ancestor
+                        .get(serde_yaml::Value::String("name".to_owned()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    cached
+                        .id_by_name
+                        .get(ancestor_name)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_sub_node_id(profile_id.as_str(), ancestor_name))
+                })
+                .collect();
+            let revision = crate::config::compute_route_revision(&closure[0], &dialer_refs);
+            let spec_id = if dialers.is_empty() {
+                node_ref.clone()
+            } else {
+                format!("{node_ref}@{}", dialers.join(">"))
+            };
 
             PreparedProbeTarget {
                 spec: crate::mihomo::probe::ProbeTargetSpec {
-                    id: node_ref.clone(),
+                    id: spec_id,
                     target_proxy_name: target_proxy_name.clone(),
                     proxies: closure,
                 },
                 node_ref,
-                node_id: None,
+                node_id: target_node_id,
                 name: target_proxy_name.trim().to_owned(),
-                node_revision: content_fp,
-                chain_fingerprint,
+                dialers,
+                node_revision: revision,
             }
         }
     })
@@ -10515,7 +10960,7 @@ pub(super) fn prepare_node_probe_batch(
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
                         format!(
-                            "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<content_fp>' or 'sub:<profile_id>:<name>'"
+                            "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<id>'"
                         ),
                     ));
                 };
@@ -10524,7 +10969,7 @@ pub(super) fn prepare_node_probe_batch(
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
                         format!(
-                            "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<content_fp>' or 'sub:<profile_id>:<name>'"
+                            "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<id>'"
                         ),
                     ));
                 }
@@ -10537,7 +10982,7 @@ pub(super) fn prepare_node_probe_batch(
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     format!(
-                        "unsupported node_ref '{trimmed}'; expected 'manual:<node_id>' or 'sub:<profile_id>:<content_fp|name>'"
+                        "unsupported node_ref '{trimmed}'; expected 'manual:<id>' or 'sub:<profile_id>:<id>'"
                     ),
                 ));
             }
@@ -10565,40 +11010,79 @@ pub(super) fn prepare_node_probe_batch(
         .unwrap_or(DEFAULT_NODE_PROBE_TIMEOUT_SECS)
         .clamp(MIN_NODE_PROBE_TIMEOUT_SECS, MAX_NODE_PROBE_TIMEOUT_SECS);
 
-    let context_profile = match input
-        .profile_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw)
-            if raw_targets
-                .iter()
-                .any(|target| matches!(target, RawProbeTarget::ManualId(_))) =>
-        {
-            let pid = ProfileId::parse(raw)?;
-            Some(profiles.compiled_proxies_for_probe(&pid)?)
-        }
-        _ => None,
-    };
-
     let mut source_cache = BTreeMap::new();
-    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_keys: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
     let mut prepared_targets = Vec::with_capacity(raw_targets.len());
 
-    for raw_target in raw_targets {
-        let prepared = resolve_probe_target(
-            profiles,
-            raw_target,
-            context_profile.as_ref(),
-            &mut source_cache,
-        )?;
-        let dedup_key = (
-            prepared.node_ref.clone(),
-            prepared.chain_fingerprint.clone(),
-        );
-        if seen_keys.insert(dedup_key) {
-            prepared_targets.push(prepared);
+    if let Some(explicit_dialers) = input.dialers.as_deref() {
+        let pool = profiles.pool_proxies()?;
+        for raw_target in raw_targets {
+            let (target_id, node_ref) = match raw_target {
+                RawProbeTarget::ManualId(node_id) => {
+                    let record = profiles.nodes().get(&node_id).ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::NotFound,
+                            format!("manual node '{node_id}' not found"),
+                        )
+                    })?;
+                    (record.node_id.clone(), format!("manual:{}", record.node_id))
+                }
+                RawProbeTarget::Subscription {
+                    profile_id,
+                    selector,
+                } => {
+                    let cached = source_cache
+                        .entry(profile_id.as_str().to_owned())
+                        .or_insert_with(|| CachedSourceProxies::load(profiles, &profile_id))
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    let (target_node_id, _) = cached.resolve_selector(&profile_id, &selector)?;
+                    let node_ref =
+                        crate::config::subscription_node_ref(profile_id.as_str(), &target_node_id);
+                    (target_node_id, node_ref)
+                }
+            };
+            let prepared = prepare_route_from_pool(&pool, &target_id, node_ref, explicit_dialers)?;
+            let dedup_key = (prepared.node_id.clone(), prepared.dialers.clone());
+            if seen_keys.insert(dedup_key) {
+                prepared_targets.push(prepared);
+            }
+        }
+    } else {
+        let context_profile = match input
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw)
+                if raw_targets
+                    .iter()
+                    .any(|target| matches!(target, RawProbeTarget::ManualId(_))) =>
+            {
+                let pid = ProfileId::parse(raw)?;
+                let compiled = profiles.compiled_proxies_for_probe(&pid)?;
+                Some(CompiledContext::build(
+                    profiles,
+                    pid,
+                    compiled,
+                    &mut source_cache,
+                ))
+            }
+            _ => None,
+        };
+
+        for raw_target in raw_targets {
+            let prepared = resolve_probe_target(
+                profiles,
+                raw_target,
+                context_profile.as_ref(),
+                &mut source_cache,
+            )?;
+            let dedup_key = (prepared.node_id.clone(), prepared.dialers.clone());
+            if seen_keys.insert(dedup_key) {
+                prepared_targets.push(prepared);
+            }
         }
     }
 
@@ -10608,7 +11092,7 @@ pub(super) fn prepare_node_probe_batch(
     })
 }
 
-fn commit_node_probe_telemetry(
+fn commit_node_probe_metrics(
     backend: &mut Backend,
     auth: &AuthContext,
     timeout_secs: u64,
@@ -10627,18 +11111,20 @@ fn commit_node_probe_telemetry(
         if has_observation {
             succeeded_count += 1;
         }
-        let still_exists = match item.node_id.as_deref() {
-            Some(node_id) => backend.profiles.nodes().get(node_id).is_some(),
-            None => true,
+        let still_exists = if item.node_ref.starts_with("manual:") {
+            backend.profiles.nodes().get(&item.node_id).is_some()
+        } else {
+            true
         };
         if has_observation && still_exists {
             result_indices.push(results.len());
-            observations.push(crate::config::NodeTelemetryEntry {
-                node_ref: item.node_ref.clone(),
-                node_revision: item.node_revision.clone(),
-                chain_fingerprint: item.chain_fingerprint.clone(),
+            observations.push(crate::config::NodeMetricsEntry {
+                node_id: item.node_id.clone(),
+                dialers: item.dialers.clone(),
+                revision: item.revision.clone(),
                 ipv4: item.probe.ipv4.clone(),
                 ipv6: item.probe.ipv6.clone(),
+                delay_ms: None,
                 probed_at: item.probed_at,
             });
         }
@@ -10647,20 +11133,20 @@ fn commit_node_probe_telemetry(
             node_ref: item.node_ref,
             node_id: item.node_id,
             name: item.name,
-            node_revision: item.node_revision,
-            chain_fingerprint: item.chain_fingerprint,
+            dialers: item.dialers,
+            revision: item.revision,
             provider_id: item.probe.provider_id,
             ipv4: item.probe.ipv4.as_ref().map(to_mcp_ip_observation),
             ipv6: item.probe.ipv6.as_ref().map(to_mcp_ip_observation),
             ipv4_error: item.probe.ipv4_error,
             ipv6_error: item.probe.ipv6_error,
             probed_at: item.probed_at,
-            telemetry_saved: false,
+            metrics_saved: false,
         });
     }
-    let saved = backend.profiles.record_observations_batch(observations)?;
+    let saved = backend.profiles.record_node_metrics_batch(observations)?;
     for (index, applied) in result_indices.into_iter().zip(saved) {
-        results[index].telemetry_saved = applied;
+        results[index].metrics_saved = applied;
     }
 
     let probed_count = results.len();
@@ -10690,7 +11176,7 @@ pub(super) struct PreparedProviderDelayTarget {
 pub(super) struct PreparedNodeDelayBatch {
     pub url: String,
     pub timeout_ms: u32,
-    pub ephemeral_targets: Vec<crate::mihomo::probe::ProbeTargetSpec>,
+    pub ephemeral_targets: Vec<PreparedProbeTarget>,
     pub provider_targets: Vec<PreparedProviderDelayTarget>,
     pub immediate_errors: Vec<crate::domain::NodeDelayCompletedItem>,
     pub requested_count: usize,
@@ -10808,10 +11294,11 @@ pub(super) fn prepare_node_delay_batch(
             }
         };
         match resolve_probe_target(profiles, target, None, &mut source_cache) {
-            Ok(prepared) => ephemeral_targets.push(crate::mihomo::probe::ProbeTargetSpec {
-                id: raw_ref,
-                ..prepared.spec
-            }),
+            Ok(mut prepared) => {
+                prepared.node_ref = raw_ref.clone();
+                prepared.spec.id = raw_ref;
+                ephemeral_targets.push(prepared);
+            }
             Err(error) => immediate_errors.push(crate::domain::NodeDelayCompletedItem {
                 node_ref: raw_ref,
                 delay_ms: None,
