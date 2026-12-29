@@ -695,6 +695,9 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
             .debug_bounds(topbar_sel)
             .expect("every full-bleed page renders a flush topbar");
         assert_eq!(topbar.top(), page_content.top(), "{page:?}");
+        if page == crate::ui::Page::Home {
+            assert_eq!(topbar.top(), pane.top() + gpui_kit::px(1.));
+        }
         let dev_tag = cx.debug_bounds("home-dev-tag");
         assert_eq!(
             dev_tag.is_some(),
@@ -1344,7 +1347,7 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
     });
     cx.run_until_parked();
 
-    // Verify coexistence with a top global Alert banner without overlapping the fixed PageHeader.
+    // A connection warning must leave the Overview title in place.
     cx.simulate_resize(size(px(1160.), px(700.)));
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
@@ -1354,10 +1357,12 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
     });
     cx.run_until_parked();
     let pane = cx.debug_bounds("content-pane").unwrap();
-    let header = cx.debug_bounds("page-header").unwrap();
+    let topbar = cx.debug_bounds("home-topbar").unwrap();
+    let notice = cx.debug_bounds("daemon-connection-notice").unwrap();
     let body = cx.debug_bounds("home-body").unwrap();
-    assert!(header.top() > pane.top() + px(40.));
-    assert!(body.top() >= header.bottom());
+    assert_eq!(topbar.top(), pane.top() + px(1.));
+    assert!(notice.top() >= topbar.bottom());
+    assert!(body.top() >= notice.bottom());
     assert!(body.bottom() <= pane.bottom());
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
@@ -9552,14 +9557,32 @@ fn tun_failure_banner_persists_across_pages_copies_redacted_diagnostics_and_dism
     let banner = cx
         .debug_bounds("tun-failure-banner")
         .expect("persistent TUN failure banner must be visible on Home");
-    let header = cx.debug_bounds("page-header").unwrap();
+    let topbar = cx.debug_bounds("home-topbar").unwrap();
     let body = cx.debug_bounds("home-body").unwrap();
-    assert!(banner.top() >= pane.top());
-    assert!(
-        header.top() >= banner.bottom(),
-        "TUN failure banner must sit above PageHeader without overlapping it"
-    );
-    assert!(body.top() >= header.bottom());
+    assert_eq!(topbar.top(), pane.top() + gpui_kit::px(1.));
+    assert!(banner.top() >= topbar.bottom());
+    assert!(body.top() >= banner.bottom());
+
+    // Reconnecting while a persistent TUN failure is present must not stack above the title.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connection_notice = Some(tr(Lang::ZhCn, "connection.reconnecting").into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("home-topbar").unwrap(), topbar);
+    let notice = cx.debug_bounds("daemon-connection-notice").unwrap();
+    let banner = cx.debug_bounds("tun-failure-banner").unwrap();
+    assert!(notice.top() >= topbar.bottom());
+    assert!(banner.top() >= notice.bottom());
+    assert!(cx.debug_bounds("home-body").unwrap().top() >= banner.bottom());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connection_notice = None;
+            cx.notify();
+        });
+    });
 
     // Banner persists across page navigation (Home -> Proxies -> Settings).
     for page in [Page::Proxies, Page::Settings, Page::Home] {

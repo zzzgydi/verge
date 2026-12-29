@@ -904,6 +904,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                     )),
             ),
         )
+        .children(view.render_runtime_notices(cx))
         .child(
             v_flex()
                 .flex_1()

@@ -1852,14 +1852,33 @@ pub(crate) fn format_tun_alert_summary(
 }
 
 impl MainView {
+    pub(crate) fn render_runtime_notices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut notices = Vec::new();
+        if let Some(message) = &self.state.connection_notice {
+            notices.push(
+                div()
+                    .debug_selector(|| "daemon-connection-notice".into())
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(Alert::warning("daemon-connection", message.clone()))
+                    .into_any_element(),
+            );
+        }
+        if let Some(alert) = &self.state.tun_failure_alert {
+            notices.push(self.render_tun_failure_banner(alert, cx).into_any_element());
+        }
+        notices
+    }
+
     fn render_tun_failure_banner(
         &self,
-        alert: crate::domain::TunFailureAlert,
-        _window: &mut Window,
+        alert: &crate::domain::TunFailureAlert,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.lang();
-        let summary = format_tun_alert_summary(lang, &alert);
+        let summary = format_tun_alert_summary(lang, alert);
         let suggestion = tr(lang, alert.reason.suggestion_key()).to_owned();
         let detail = (!alert.last_error.trim().is_empty())
             .then(|| i18n::fmt(lang, "tun.alert.detail", &[("error", &alert.last_error)]));
@@ -2175,18 +2194,9 @@ impl Render for MainView {
                     .rounded(px(crate::appearance::metrics::CONTENT_RADIUS))
                     .shadow(crate::appearance::content_pane_shadows(cx))
                     .overflow_hidden()
-                    .when_some(self.state.connection_notice.clone(), |this, message| {
-                        this.child(
-                            div()
-                                .px(px(16.))
-                                .py(px(8.))
-                                .border_b_1()
-                                .border_color(cx.theme().border)
-                                .child(Alert::warning("daemon-connection", message)),
-                        )
-                    })
-                    .when_some(self.state.tun_failure_alert.clone(), |this, alert| {
-                        this.child(self.render_tun_failure_banner(alert, window, cx))
+                    // Overview places shared notices below its fixed title bar.
+                    .when(!is_home, |pane| {
+                        pane.children(self.render_runtime_notices(cx))
                     })
                     .child(content_area)
                     .when_some(error, |this, error| {
