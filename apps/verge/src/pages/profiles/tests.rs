@@ -3545,7 +3545,7 @@ fn sample_node_entry(
         node_id: node_id.map(str::to_owned),
         node_ref: node_ref.to_owned(),
         name: name.to_owned(),
-        display_name: node_id.map(|_| name.to_owned()),
+        display_name: (origin == "manual").then(|| name.to_owned()),
         protocol: protocol.to_owned(),
         hidden: false,
         read_only: origin != "manual",
@@ -3557,7 +3557,7 @@ fn sample_node_entry(
         endpoint_fp: (origin != "provider").then(|| format!("{protocol}:1.2.3.4:443")),
         proxy: None,
         delay_ms: None,
-        telemetry: None,
+        metrics: None,
         references: Vec::new(),
         created_at: None,
         updated_at: None,
@@ -3664,8 +3664,9 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     );
     manual_ref.delay_ms = Some(123);
     manual_ref.tags = vec!["residential".into()];
-    manual_ref.telemetry = Some(crate::mcp::backend::McpNodeTelemetrySummary {
-        chain_fingerprint: "direct".into(),
+    manual_ref.metrics = Some(crate::mcp::backend::McpNodeMetricsSummary {
+        dialers: Vec::new(),
+        revision: "0123456789abcdef".into(),
         ipv4: Some(crate::mcp::backend::McpIpFamilyObservation {
             ip: "104.28.41.91".into(),
             country: Some("United States".into()),
@@ -3679,6 +3680,7 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
             provider_id: "ipinfo".into(),
         }),
         ipv6: None,
+        delay_ms: Some(123),
         probed_at: 1_766_904_000,
         revision_stale: false,
     });
@@ -3702,14 +3704,15 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
 
     let mut sub_stale = sample_node_entry(
         "subscription",
-        None,
-        "sub:main:sha256:1111",
+        Some("1111aaaa"),
+        "sub:main:1111aaaa",
         "HK-IEPL-01",
         "ss",
     );
     sub_stale.delay_ms = Some(240);
-    sub_stale.telemetry = Some(crate::mcp::backend::McpNodeTelemetrySummary {
-        chain_fingerprint: "direct".into(),
+    sub_stale.metrics = Some(crate::mcp::backend::McpNodeMetricsSummary {
+        dialers: Vec::new(),
+        revision: "fedcba9876543210".into(),
         ipv4: Some(crate::mcp::backend::McpIpFamilyObservation {
             ip: "203.0.113.10".into(),
             country: Some("Hong Kong".into()),
@@ -3723,6 +3726,7 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
             provider_id: "ipinfo".into(),
         }),
         ipv6: None,
+        delay_ms: Some(240),
         probed_at: 1_766_900_000,
         revision_stale: true,
     });
@@ -4102,6 +4106,253 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
 }
 
 #[gpui_kit::test]
+fn nodepool_full_yaml_dialog_edits_manual_in_place_and_subscription_as_cow_copy(
+    cx: &mut TestAppContext,
+) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+
+    let mut manual = sample_node_entry(
+        "manual",
+        Some("nd_us_home"),
+        "manual:nd_us_home",
+        "US Residential",
+        "socks5",
+    );
+    manual.proxy = Some(serde_json::json!({
+        "name": "US Residential",
+        "type": "socks5",
+        "server": "1.2.3.4",
+        "port": 1080,
+        "password": "***"
+    }));
+
+    // Subscription nodes may also carry a deterministic node_id; COW behavior must key off `origin`.
+    let mut sub = sample_node_entry(
+        "subscription",
+        Some("nd_sub1234"),
+        "sub:sub_main:sha256:abcdef123456",
+        "Tokyo-SS",
+        "ss",
+    );
+    sub.display_name = None;
+    sub.content_fp = Some("sha256:abcdef123456".into());
+    sub.proxy = Some(serde_json::json!({
+        "name": "Tokyo-SS",
+        "type": "ss",
+        "server": "jp.example.com",
+        "port": 443,
+        "password": "***"
+    }));
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes = vec![manual, sub];
+            v.state.nodes_revision = 9;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // 1. Manual node: opens editable full YAML dialog without COW banner, reuses node_id in place,
+    //    surfaces validation errors inline, and closes stacked dialogs on success.
+    let manual_name = cx.debug_bounds("nodepool-name-0").unwrap();
+    cx.simulate_click(manual_name.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let show_secrets = cx.debug_bounds("nodepool-detail-show-secrets").unwrap();
+    cx.simulate_click(show_secrets.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let reveal_req = rx.try_recv().unwrap();
+    assert!(cx.debug_bounds("nodepool-yaml-dialog").is_some());
+    assert!(cx.debug_bounds("nodepool-yaml-cow-notice").is_none());
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &reveal_req,
+                    Ok(AppCommandOutput::NodeYaml(
+                        "name: US Residential\ntype: socks5\nserver: 1.2.3.4\nport: 1080\npassword: real-manual-secret\n"
+                            .into(),
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let tags_bounds = cx.debug_bounds("nodepool-yaml-tags").unwrap();
+    cx.simulate_click(tags_bounds.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("residential, us");
+    cx.run_until_parked();
+
+    let save_bounds = cx.debug_bounds("nodepool-yaml-save").unwrap();
+    cx.simulate_click(save_bounds.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let save_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        &save_req.request,
+        UiRequest::Profile(AppCommand::UpsertManualNode {
+            node_id: Some(id),
+            display_name: Some(name),
+            tags: Some(tags),
+            yaml: Some(yaml),
+            expected_revision: Some(9),
+            ..
+        }) if id == "nd_us_home"
+            && name == "US Residential"
+            && tags == &["residential", "us"]
+            && yaml.contains("real-manual-secret")
+    ));
+    while rx.try_recv().is_ok() {}
+
+    // Error keeps dialog open and renders inline error alert.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &save_req,
+                    Err(AppError::new(ErrorCode::ValidationFailed, "invalid port")),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-yaml-error").is_some());
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    // Retry succeeds and closes both full-YAML and underlying detail dialogs.
+    let save_bounds = cx.debug_bounds("nodepool-yaml-save").unwrap();
+    cx.simulate_click(save_bounds.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let retry_req = rx.try_recv().unwrap();
+    while rx.try_recv().is_ok() {}
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &retry_req,
+                    Ok(AppCommandOutput::ManualNodeUpserted(Box::new(
+                        crate::mcp::backend::McpNodeUpsertOutput {
+                            node_id: "nd_us_home".into(),
+                            node_ids: vec!["nd_us_home".into()],
+                            revision: 10,
+                            created: false,
+                            reloaded_core: false,
+                            count: 1,
+                            node: serde_json::json!({"node_id": "nd_us_home"}),
+                            nodes: vec![serde_json::json!({"node_id": "nd_us_home"})],
+                            undo_snapshot_id: None,
+                            summary: "Updated manual node".into(),
+                        },
+                    ))),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    // 2. Subscription node (even with node_id populated): shows COW notice and saves with node_id: None.
+    let sub_name = cx.debug_bounds("nodepool-name-1").unwrap();
+    cx.simulate_click(sub_name.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let show_secrets = cx.debug_bounds("nodepool-detail-show-secrets").unwrap();
+    cx.simulate_click(show_secrets.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let sub_reveal_req = rx.try_recv().unwrap();
+    assert!(cx.debug_bounds("nodepool-yaml-dialog").is_some());
+    assert!(
+        cx.debug_bounds("nodepool-yaml-cow-notice").is_some(),
+        "subscription node full-YAML dialog must show COW copy notice"
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &sub_reveal_req,
+                    Ok(AppCommandOutput::NodeYaml(
+                        "name: Tokyo-SS\ntype: ss\nserver: jp.example.com\nport: 443\npassword: real-sub-secret\n"
+                            .into(),
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let tags_bounds = cx.debug_bounds("nodepool-yaml-tags").unwrap();
+    cx.simulate_click(tags_bounds.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("jp, copy");
+    cx.run_until_parked();
+
+    let save_bounds = cx.debug_bounds("nodepool-yaml-save").unwrap();
+    cx.simulate_click(save_bounds.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let cow_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        &cow_req.request,
+        UiRequest::Profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some(name),
+            tags: Some(tags),
+            yaml: Some(yaml),
+            expected_revision: None,
+            ..
+        }) if name == "Tokyo-SS"
+            && tags == &["jp", "copy"]
+            && yaml.contains("real-sub-secret")
+    ));
+    while rx.try_recv().is_ok() {}
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &cow_req,
+                    Ok(AppCommandOutput::ManualNodeUpserted(Box::new(
+                        crate::mcp::backend::McpNodeUpsertOutput {
+                            node_id: "nd_newcopy1".into(),
+                            node_ids: vec!["nd_newcopy1".into()],
+                            revision: 11,
+                            created: true,
+                            reloaded_core: false,
+                            count: 1,
+                            node: serde_json::json!({"node_id": "nd_newcopy1"}),
+                            nodes: vec![serde_json::json!({"node_id": "nd_newcopy1"})],
+                            undo_snapshot_id: None,
+                            summary: "Created manual node".into(),
+                        },
+                    ))),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
+#[gpui_kit::test]
 fn nodepool_compact_960x640_layout_fits_without_clipping(cx: &mut TestAppContext) {
     let (view, rx, cx) = setup(cx);
     cx.update(|_, cx| cx.set_reduce_motion(true));
@@ -4216,13 +4467,13 @@ fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
 
     let mut sub = sample_node_entry(
         "subscription",
-        None,
-        "sub:sub_main:sha256:abcdef123456",
+        Some("abcdef12"),
+        "sub:sub_main:abcdef12",
         "HK-01",
         "ss",
     );
     sub.content_fp = Some("sha256:abcdef123456".into());
-    assert_eq!(format_node_short_id(&sub), "#abcdef12");
+    assert_eq!(format_node_short_id(&sub), "abcdef12");
     assert_eq!(format_node_source(&sub).as_deref(), Some("Airport Main"));
 
     let provider = sample_node_entry(
@@ -4249,9 +4500,29 @@ fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
     assert!(matches_search(&entry, "socks5"));
     assert!(matches_search(&entry, "us home"));
     assert!(matches_search(&entry, "nd_1"));
-    assert!(matches_search(&sub, "#abcdef12"));
+    assert!(matches_search(&sub, "abcdef12"));
     assert!(matches_search(&sub, "sub_main"));
     assert!(!matches_search(&entry, "AS99999"));
+
+    use super::sheets::resolve_edited_display_name;
+    assert_eq!(
+        resolve_edited_display_name("New Name", "Old Name", "name: Old Name\ntype: ss\n")
+            .as_deref(),
+        Some("New Name")
+    );
+    assert_eq!(
+        resolve_edited_display_name("Old Name", "Old Name", "name: YAML Renamed\ntype: ss\n"),
+        None
+    );
+    assert_eq!(
+        resolve_edited_display_name("Old Name", "Old Name", "type: ss\nserver: 1.1.1.1\n")
+            .as_deref(),
+        Some("Old Name")
+    );
+    assert_eq!(
+        resolve_edited_display_name("   ", "Old Name", "name: FromYAML\ntype: ss\n"),
+        None
+    );
 }
 
 #[gpui_kit::test]
@@ -4264,8 +4535,8 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
 
     let sub_node = sample_node_entry(
         "subscription",
-        None,
-        "sub:airport:sha256:sub1",
+        Some("a1b2c3d4"),
+        "sub:airport:a1b2c3d4",
         "Tokyo-SS",
         "ss",
     );
@@ -4307,7 +4578,7 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
                 .profiles_page
                 .node_pool
                 .selected_refs
-                .contains("sub:airport:sha256:sub1"),
+                .contains("sub:airport:a1b2c3d4"),
             "subscription node must be selectable despite daemon read_only=true"
         );
     });
@@ -4323,7 +4594,7 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
     assert!(matches!(
         probe_req.request,
         UiRequest::Profile(AppCommand::ProbeNodeIp { ref node_refs, .. })
-            if node_refs == &["sub:airport:sha256:sub1"]
+            if node_refs == &["sub:airport:a1b2c3d4"]
     ));
 
     let sub_delay = cx
@@ -4337,7 +4608,7 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
     assert!(matches!(
         delay_req.request,
         UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
-            if node_refs == &["sub:sub_main:Tokyo-SS"]
+            if node_refs == &["sub:airport:a1b2c3d4"]
     ));
 
     // Provider node (row 1) allows native provider delay testing when core is online,
@@ -4498,14 +4769,15 @@ fn nodepool_hidden_preference_hidden_count_and_loading_probe_error_states(cx: &m
                     revision: 5,
                     items: vec![crate::domain::NodeProbeCompletedItem {
                         node_ref: "manual:nd_vis".into(),
+                        node_id: "nd_vis".into(),
+                        dialers: Vec::new(),
                         ipv4: None,
                         ipv6: None,
                         ipv4_error: Some("raw internal timeout".into()),
                         ipv6_error: Some("raw internal timeout".into()),
                         probed_at: 100,
                         provider_id: "default".into(),
-                        node_revision: "sha256:abc".into(),
-                        chain_fingerprint: "direct".into(),
+                        revision: "0123456789abcdef".into(),
                     }],
                 });
             assert_eq!(v.state.node_probe_failed_batch_count, Some(1));
@@ -4906,6 +5178,112 @@ fn pipeline_editor_rebuilds_expanded_step_form_after_raw_yaml_edit(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn missing_rules_offer_retry_and_require_explicit_continue(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    let id = ProfileId::parse("composed-test").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.dispatch(crate::ui::UiAction::SelectProfile(id.clone()), cx)
+        })
+    });
+    for action in ["pending-retry", "pending-continue"] {
+        let request = rx.try_recv().unwrap();
+        assert_eq!(
+            request.request,
+            UiRequest::Profile(AppCommand::SelectProfile { id: id.clone() })
+        );
+        assert!(request.context.approval.is_none());
+        while rx.try_recv().is_ok() {}
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                deliver(
+                    view,
+                    response(
+                        &request,
+                        Err(AppError::new(
+                            ErrorCode::RuleSetsUnavailable,
+                            "Missing rules",
+                        )),
+                    ),
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pending-edit").is_some());
+        let button = cx.debug_bounds(action).unwrap();
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    }
+    let confirmed = rx.try_recv().unwrap();
+    assert!(confirmed.context.approval.is_some());
+    assert_eq!(
+        confirmed.request,
+        UiRequest::Profile(AppCommand::ApplyWithPendingRules {
+            request: Box::new(AppCommand::SelectProfile { id })
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn compare_routes_selects_one_exit_and_preserves_distinct_relay_ids(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.page = crate::ui::Page::Profiles;
+            view.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            view.state.nodes = vec![
+                sample_node_entry(
+                    "manual",
+                    Some("12345678"),
+                    "manual:12345678",
+                    "Exit",
+                    "socks5",
+                ),
+                sample_node_entry(
+                    "subscription",
+                    Some("aabbccdd"),
+                    "sub:one:aabbccdd",
+                    "Relay",
+                    "ss",
+                ),
+                sample_node_entry(
+                    "subscription",
+                    Some("aabbcc11"),
+                    "sub:two:aabbcc11",
+                    "Relay",
+                    "ss",
+                ),
+            ];
+            view.profiles_page.node_pool.selected_refs = view
+                .state
+                .nodes
+                .iter()
+                .map(|n| n.node_ref.clone())
+                .collect();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    for selector in ["compare-node-routes", "compare-exit-0"] {
+        let button = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    }
+    let req = rx.try_recv().unwrap();
+    assert!(
+        matches!(req.request, UiRequest::Profile(AppCommand::CompareNodeRoutes { node_id, relays })
+        if node_id == "12345678" && relays == ["aabbccdd","aabbcc11"])
+    );
+}
+
+#[gpui_kit::test]
 fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_and_isolates_same_names(
     cx: &mut TestAppContext,
 ) {
@@ -4915,7 +5293,13 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
 
     // Three nodes from different origins sharing the exact same display name "HK-01".
     let manual_hk = sample_node_entry("manual", Some("nd_hk"), "manual:nd_hk", "HK-01", "socks5");
-    let mut sub_hk = sample_node_entry("subscription", None, "sub:p1:sha256:dup", "HK-01", "ss");
+    let mut sub_hk = sample_node_entry(
+        "subscription",
+        Some("1234abcd"),
+        "sub:p1:1234abcd",
+        "HK-01",
+        "ss",
+    );
     sub_hk.profile_id = Some("p1".into());
     let mut prov_hk =
         sample_node_entry("provider", None, "provider:p1:hk:HK-01", "HK-01", "trojan");
@@ -4959,7 +5343,7 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
     assert!(matches!(
         req1.request,
         UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
-            if node_refs == &["sub:p1:HK-01"]
+            if node_refs == &["sub:p1:1234abcd"]
     ));
 
     let prov_btn = cx.debug_bounds("nodepool-delay-2").unwrap();
@@ -4978,7 +5362,7 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
     assert!(matches!(
         batch_offline.request,
         UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
-            if node_refs == &["manual:nd_hk", "sub:p1:HK-01"]
+            if node_refs == &["manual:nd_hk", "sub:p1:1234abcd"]
     ));
     assert!(
         rx.try_recv().is_err(),
@@ -4998,7 +5382,7 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
                             error: None,
                         },
                         crate::domain::NodeDelayCompletedItem {
-                            node_ref: "sub:p1:HK-01".into(),
+                            node_ref: "sub:p1:1234abcd".into(),
                             delay_ms: None,
                             error: Some(crate::domain::AppError::new(
                                 crate::domain::ErrorCode::RequestTimeout,
@@ -5008,8 +5392,8 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
                     ],
                 });
             assert_eq!(v.state.node_delays.get("manual:nd_hk"), Some(&38));
-            assert!(!v.state.node_delays.contains_key("sub:p1:HK-01"));
-            assert!(v.state.node_delay_errors.contains_key("sub:p1:HK-01"));
+            assert!(!v.state.node_delays.contains_key("sub:p1:1234abcd"));
+            assert!(v.state.node_delay_errors.contains_key("sub:p1:1234abcd"));
             assert!(!v.state.node_delays.contains_key("provider:p1:hk:HK-01"));
             assert_eq!(v.state.delays.get("HK-01"), Some(&999));
             // Turn core online for step 4.
@@ -5028,6 +5412,718 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
     assert!(matches!(
         batch_online.request,
         UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
-            if node_refs == &["manual:nd_hk", "sub:p1:HK-01", "provider:p1:hk:HK-01"]
+            if node_refs == &["manual:nd_hk", "sub:p1:1234abcd", "provider:p1:hk:HK-01"]
     ));
+}
+
+#[test]
+fn composer_pool_filtering_search_unique_names_and_cycle_detection() {
+    use std::collections::{HashMap, HashSet};
+
+    let manual = sample_node_entry(
+        "manual",
+        Some("nd_us_home"),
+        "manual:nd_us_home",
+        "US Residential",
+        "socks5",
+    );
+    let sub = sample_node_entry(
+        "subscription",
+        Some("nd_sub_jp"),
+        "sub:sub_main:sha256:jp1",
+        "Tokyo-SS",
+        "ss",
+    );
+    let sub_without_id = sample_node_entry(
+        "subscription",
+        None,
+        "sub:sub_main:sha256:noid",
+        "NoId-Sub",
+        "ss",
+    );
+    let provider = sample_node_entry(
+        "provider",
+        Some("nd_prov_ignored"),
+        "provider:sub_main:hk:HK-01",
+        "HK-Provider",
+        "trojan",
+    );
+
+    let pool = super::composer::collect_pool_nodes(
+        &[manual, sub, sub_without_id, provider],
+        crate::i18n::Lang::En,
+    );
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool[0].node_id, "nd_us_home");
+    assert_eq!(pool[1].node_id, "nd_sub_jp");
+
+    // Search matches ID, name, and source.
+    assert!(super::composer::matches_pool_search(&pool[0], "nd_us_home"));
+    assert!(super::composer::matches_pool_search(
+        &pool[0],
+        "residential"
+    ));
+    assert!(super::composer::matches_pool_search(
+        &pool[1],
+        "airport main"
+    ));
+    assert!(super::composer::matches_pool_search(&pool[1], "tokyo"));
+    assert!(!super::composer::matches_pool_search(
+        &pool[1],
+        "nonexistent"
+    ));
+
+    // Unique name generation avoids collisions and reserved Mihomo names.
+    let mut used = HashSet::new();
+    let first = super::composer::next_unique_name("US-Home", "nd_1", &used);
+    assert_eq!(first, "US-Home");
+    used.insert(first);
+    let second = super::composer::next_unique_name("US-Home", "nd_1", &used);
+    assert_eq!(second, "US-Home-2");
+    used.insert(second);
+    let third = super::composer::next_unique_name("US-Home", "nd_1", &used);
+    assert_eq!(third, "US-Home-3");
+    let reserved = super::composer::next_unique_name("DIRECT", "nd_fallback", &used);
+    assert_eq!(reserved, "nd_fallback");
+
+    // Cycle detection catches cycles and passes DAGs.
+    let mut dag = HashMap::new();
+    dag.insert("Main".to_owned(), vec!["Auto".to_owned()]);
+    dag.insert("Auto".to_owned(), vec!["HK".to_owned()]);
+    assert!(super::composer::find_graph_cycle(&dag).is_none());
+
+    let mut cyclic = HashMap::new();
+    cyclic.insert("A".to_owned(), vec!["B".to_owned()]);
+    cyclic.insert("B".to_owned(), vec!["C".to_owned()]);
+    cyclic.insert("C".to_owned(), vec!["A".to_owned()]);
+    let cycle = super::composer::find_graph_cycle(&cyclic).expect("must detect cycle");
+    assert_eq!(cycle.first(), cycle.last());
+    assert!(cycle.len() >= 4);
+}
+
+#[gpui_kit::test]
+fn composer_wizard_create_prefill_multi_instance_and_three_step_flow(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+
+    let landing = sample_node_entry(
+        "manual",
+        Some("nd_landing"),
+        "manual:nd_landing",
+        "US-Landing",
+        "socks5",
+    );
+    let sub_hk = sample_node_entry(
+        "subscription",
+        Some("nd_hk"),
+        "sub:sub_main:sha256:hk1",
+        "HK-Entry",
+        "ss",
+    );
+    let provider = sample_node_entry(
+        "provider",
+        Some("nd_prov"),
+        "provider:sub_main:hk:HK-P",
+        "HK-Provider",
+        "trojan",
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes = vec![landing, sub_hk, provider];
+            v.profiles_page
+                .node_pool
+                .selected_refs
+                .insert("sub:sub_main:sha256:hk1".into());
+            super::nodepool::open_compose_profile_dialog(v, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Step 1: only manual + subscription appear in pool (provider excluded); checked node is prefilled.
+    assert!(cx.debug_bounds("nodepool-compose-dialog").is_some());
+    assert!(cx.debug_bounds("composer-pool-add-0").is_some());
+    assert!(cx.debug_bounds("composer-pool-add-1").is_some());
+    assert!(
+        cx.debug_bounds("composer-pool-add-2").is_none(),
+        "provider nodes must be excluded from composer pool"
+    );
+    assert!(cx.debug_bounds("composer-line-alias-0").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-1").is_none());
+
+    // Add the same landing node twice for multi-instance relay lines.
+    // Duplicate aliases must NOT be auto-renamed with "-2": conflict is shown and Preview is blocked.
+    for _ in 0..2 {
+        let add0 = cx.debug_bounds("composer-pool-add-0").unwrap();
+        cx.simulate_click(add0.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("composer-line-alias-1").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-2").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-error-0").is_none());
+    assert!(cx.debug_bounds("composer-line-alias-error-1").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-error-2").is_some());
+
+    let preview_blocked = cx.debug_bounds("composer-preview-btn").unwrap();
+    cx.simulate_click(preview_blocked.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        rx.try_recv().is_err(),
+        "PreviewComposition must be blocked while duplicate aliases exist"
+    );
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+
+    // User manually renames the second instance to resolve the conflict.
+    let alias2 = cx.debug_bounds("composer-line-alias-2").unwrap();
+    cx.simulate_click(alias2.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    cx.simulate_input("US-Landing-Relay");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-line-alias-error-1").is_none());
+    assert!(cx.debug_bounds("composer-line-alias-error-2").is_none());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_none());
+
+    // Navigate to Step 2: switch primary Proxy group to url-test and verify health-check inputs.
+    let next1 = cx.debug_bounds("composer-next-btn").unwrap();
+    cx.simulate_click(next1.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let url_test = cx.debug_bounds("composer-group-type-url-test").unwrap();
+    cx.simulate_click(url_test.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-group-url").is_some());
+    assert!(cx.debug_bounds("composer-group-interval").is_some());
+
+    // Create and delete an extra group.
+    let add_group = cx.debug_bounds("composer-group-add").unwrap();
+    cx.simulate_click(add_group.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-group-row-1").is_some());
+    let del_group = cx.debug_bounds("composer-group-delete-1").unwrap();
+    cx.simulate_click(del_group.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-group-row-1").is_none());
+
+    // Navigate to Step 3: verify all four routing templates render and switch templates cleanly.
+    let next2 = cx.debug_bounds("composer-next-btn").unwrap();
+    cx.simulate_click(next2.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    for key in [
+        "composer-template-basic",
+        "composer-template-domestic",
+        "composer-template-on_demand",
+        "composer-template-custom",
+    ] {
+        assert!(
+            cx.debug_bounds(key).is_some(),
+            "routing template '{key}' must render"
+        );
+    }
+    let custom_tpl = cx.debug_bounds("composer-template-custom").unwrap();
+    cx.simulate_click(custom_tpl.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+
+    // Add a custom rule and fill in its expression.
+    let add_custom = cx.debug_bounds("composer-route-add-custom").unwrap();
+    cx.simulate_click(add_custom.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let rule_input = cx.debug_bounds("composer-route-rule-0").unwrap();
+    cx.simulate_click(rule_input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("DOMAIN-SUFFIX,openai.com");
+    cx.run_until_parked();
+
+    // Preview YAML works without closing the wizard dialog (even before filling profile name).
+    let preview_btn = cx.debug_bounds("composer-preview-btn").unwrap();
+    cx.simulate_click(preview_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let preview_req = rx
+        .try_recv()
+        .expect("PreviewComposition must be dispatched");
+    assert!(matches!(
+        preview_req.request,
+        UiRequest::Profile(AppCommand::PreviewComposition { ref recipe })
+            if recipe.nodes.len() == 3
+    ));
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    // Fill profile name and submit ComposeProfile.
+    let name_box = cx.debug_bounds("nodepool-compose-name").unwrap();
+    cx.simulate_click(name_box.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("Relay Workflow");
+    cx.run_until_parked();
+
+    let submit_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req = rx.try_recv().expect("ComposeProfile must be dispatched");
+    let UiRequest::Profile(AppCommand::ComposeProfile { id, name, recipe }) = &req.request else {
+        panic!("expected ComposeProfile, got {:?}", req.request);
+    };
+    assert!(id.is_none());
+    assert_eq!(name, "Relay Workflow");
+    assert_eq!(recipe.nodes.len(), 3);
+    assert_eq!(recipe.nodes[0].node_id, "nd_hk");
+    assert_eq!(recipe.nodes[0].alias.as_deref(), Some("HK-Entry"));
+    assert_eq!(recipe.nodes[1].node_id, "nd_landing");
+    assert_eq!(recipe.nodes[1].alias.as_deref(), Some("US-Landing"));
+    assert_eq!(recipe.nodes[2].node_id, "nd_landing");
+    assert_eq!(recipe.nodes[2].alias.as_deref(), Some("US-Landing-Relay"));
+    assert_eq!(recipe.groups.len(), 1);
+    assert_eq!(
+        recipe.groups[0].proxies,
+        vec!["HK-Entry", "US-Landing", "US-Landing-Relay"]
+    );
+    assert_eq!(recipe.groups[0].group_type, "url-test");
+    assert_eq!(recipe.groups[0].interval, Some(300));
+    assert_eq!(recipe.routing.rules.len(), 1);
+    assert_eq!(
+        recipe.routing.rules[0].rule.as_deref(),
+        Some("DOMAIN-SUFFIX,openai.com")
+    );
+}
+
+#[gpui_kit::test]
+fn composer_wizard_edit_mode_alias_rename_sync_and_error_preserves_form(cx: &mut TestAppContext) {
+    use crate::domain::{
+        ComposedGroupSpec, ComposedNode, ComposedRecipe, ComposedRoute, ComposedRouting,
+    };
+
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
+
+    let existing_id = ProfileId::parse("workflow-1").unwrap();
+    let existing_recipe = ComposedRecipe {
+        version: 1,
+        nodes: vec![
+            ComposedNode {
+                node_id: "nd_hk".into(),
+                alias: Some("HK-Entry".into()),
+                dialer: None,
+            },
+            ComposedNode {
+                node_id: "nd_us".into(),
+                alias: Some("US-Exit".into()),
+                dialer: Some("HK-Entry".into()),
+            },
+        ],
+        groups: vec![
+            ComposedGroupSpec {
+                name: "Auto".into(),
+                group_type: "url-test".into(),
+                proxies: vec!["HK-Entry".into(), "US-Exit".into()],
+                url: Some("https://example.com/204".into()),
+                interval: Some(120),
+            },
+            ComposedGroupSpec {
+                name: "Main".into(),
+                group_type: "select".into(),
+                proxies: vec!["Auto".into(), "HK-Entry".into(), "DIRECT".into()],
+                url: None,
+                interval: None,
+            },
+        ],
+        routing: ComposedRouting {
+            download_proxy: Some("HK-Entry".into()),
+            rules: vec![
+                ComposedRoute {
+                    ruleset: None,
+                    rule: Some("DOMAIN-SUFFIX,example.org".into()),
+                    target: "HK-Entry".into(),
+                    download_proxy: None,
+                },
+                ComposedRoute {
+                    ruleset: Some("private".into()),
+                    rule: None,
+                    target: "Auto".into(),
+                    download_proxy: Some("HK-Entry".into()),
+                },
+            ],
+            fallback: "Main".into(),
+        },
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.nodes = vec![
+                sample_node_entry("subscription", Some("nd_hk"), "sub:s:hk", "HK", "ss"),
+                sample_node_entry("manual", Some("nd_us"), "manual:nd_us", "US", "socks5"),
+            ];
+            super::composer::open(
+                v,
+                Some((existing_id.clone(), "Existing Flow".into(), existing_recipe)),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Clear and retype alias of line 0 ("HK-Entry" -> "" -> "HK-Relay"):
+    // all references in dialers, groups, and routing must synchronize seamlessly.
+    let alias0 = cx.debug_bounds("composer-line-alias-0").unwrap();
+    cx.simulate_click(alias0.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    cx.simulate_input("HK-Relay");
+    cx.run_until_parked();
+
+    let submit_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req = rx.try_recv().expect("edit ComposeProfile dispatched");
+    while rx.try_recv().is_ok() {}
+
+    let UiRequest::Profile(AppCommand::ComposeProfile { id, name, recipe }) = &req.request else {
+        panic!("expected ComposeProfile, got {:?}", req.request);
+    };
+    assert_eq!(id.as_ref(), Some(&existing_id));
+    assert_eq!(name, "Existing Flow");
+    assert_eq!(recipe.nodes[0].alias.as_deref(), Some("HK-Relay"));
+    assert_eq!(recipe.nodes[1].dialer.as_deref(), Some("HK-Relay"));
+    assert_eq!(recipe.groups[0].proxies, vec!["HK-Relay", "US-Exit"]);
+    assert_eq!(recipe.groups[1].proxies, vec!["Auto", "HK-Relay", "DIRECT"]);
+    assert_eq!(recipe.routing.download_proxy.as_deref(), Some("HK-Relay"));
+    assert_eq!(recipe.routing.rules[0].target, "HK-Relay");
+    assert_eq!(
+        recipe.routing.rules[1].download_proxy.as_deref(),
+        Some("HK-Relay")
+    );
+    assert_eq!(recipe.routing.fallback, "Main");
+
+    // Backend failure must keep the dialog open with error banner and preserve the form for retry.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &req,
+                    Err(AppError::new(ErrorCode::ValidationFailed, "invalid recipe")),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+
+    // Retry submits the exact same preserved recipe, and Ok closes the dialog.
+    let retry_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(retry_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let retry = rx.try_recv().expect("retry ComposeProfile dispatched");
+    assert_eq!(retry.request, req.request);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(v, response(&retry, Ok(AppCommandOutput::None)), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
+#[gpui_kit::test]
+fn composer_wizard_no_auto_rename_for_preselect_reserved_and_duplicate_instance(
+    cx: &mut TestAppContext,
+) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
+
+    let dup_a = sample_node_entry(
+        "subscription",
+        Some("nd_dup_a"),
+        "sub:sub_main:sha256:dup_a",
+        "SameName",
+        "ss",
+    );
+    let dup_b = sample_node_entry(
+        "subscription",
+        Some("nd_dup_b"),
+        "sub:sub_main:sha256:dup_b",
+        "SameName",
+        "ss",
+    );
+    let reserved = sample_node_entry(
+        "manual",
+        Some("nd_reserved"),
+        "manual:nd_reserved",
+        "DIRECT",
+        "socks5",
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes = vec![dup_a, dup_b, reserved];
+            v.profiles_page
+                .node_pool
+                .selected_refs
+                .insert("sub:sub_main:sha256:dup_a".into());
+            v.profiles_page
+                .node_pool
+                .selected_refs
+                .insert("sub:sub_main:sha256:dup_b".into());
+            v.profiles_page
+                .node_pool
+                .selected_refs
+                .insert("manual:nd_reserved".into());
+            super::nodepool::open_compose_profile_dialog(v, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // All three preselected lines must keep their raw names and report conflicts/reserved errors.
+    assert!(cx.debug_bounds("composer-line-alias-0").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-1").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-2").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-error-0").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-error-1").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-error-2").is_some());
+
+    let name_box = cx.debug_bounds("nodepool-compose-name").unwrap();
+    cx.simulate_click(name_box.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("Manual Alias Flow");
+    cx.run_until_parked();
+
+    // Both Preview and Submit must be blocked until conflicts and reserved names are fixed.
+    let preview_btn = cx.debug_bounds("composer-preview-btn").unwrap();
+    cx.simulate_click(preview_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+
+    let submit_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+
+    // Resolve duplicate alias on line 1; line 2 ("DIRECT") must still block submission.
+    let alias1 = cx.debug_bounds("composer-line-alias-1").unwrap();
+    cx.simulate_click(alias1.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    cx.simulate_input("SameName-Relay");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-line-alias-error-0").is_none());
+    assert!(cx.debug_bounds("composer-line-alias-error-1").is_none());
+    assert!(cx.debug_bounds("composer-line-alias-error-2").is_some());
+
+    let submit_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+
+    // Resolve reserved name on line 2; submission must succeed without rewriting built-in DIRECT.
+    let alias2 = cx.debug_bounds("composer-line-alias-2").unwrap();
+    cx.simulate_click(alias2.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    cx.simulate_input("Direct-Exit");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-line-alias-error-2").is_none());
+
+    let submit_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req = rx
+        .try_recv()
+        .expect("ComposeProfile must dispatch once aliases are valid");
+    let UiRequest::Profile(AppCommand::ComposeProfile { name, recipe, .. }) = &req.request else {
+        panic!("expected ComposeProfile, got {:?}", req.request);
+    };
+    assert_eq!(name, "Manual Alias Flow");
+    assert_eq!(recipe.nodes.len(), 3);
+    assert_eq!(recipe.nodes[0].alias.as_deref(), Some("SameName"));
+    assert_eq!(recipe.nodes[1].alias.as_deref(), Some("SameName-Relay"));
+    assert_eq!(recipe.nodes[2].alias.as_deref(), Some("Direct-Exit"));
+    assert_eq!(
+        recipe.groups[0].proxies,
+        vec!["SameName", "SameName-Relay", "Direct-Exit"]
+    );
+    assert_eq!(recipe.routing.rules[0].target, "DIRECT");
+}
+
+#[gpui_kit::test]
+fn composer_wizard_missing_node_replace_and_shared_alias_edit_preserves_refs(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        ComposedGroupSpec, ComposedNode, ComposedRecipe, ComposedRoute, ComposedRouting,
+    };
+
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
+
+    let existing_id = ProfileId::parse("workflow-missing").unwrap();
+    let existing_recipe = ComposedRecipe {
+        version: 1,
+        nodes: vec![
+            ComposedNode {
+                node_id: "nd_deleted".into(),
+                alias: Some("HK-Entry".into()),
+                dialer: Some("Relay-Base".into()),
+            },
+            ComposedNode {
+                node_id: "nd_relay".into(),
+                alias: Some("Relay-Base".into()),
+                dialer: None,
+            },
+            ComposedNode {
+                node_id: "nd_exit".into(),
+                alias: Some("US-Exit".into()),
+                dialer: Some("HK-Entry".into()),
+            },
+        ],
+        groups: vec![ComposedGroupSpec {
+            name: "Auto".into(),
+            group_type: "select".into(),
+            proxies: vec!["HK-Entry".into(), "Relay-Base".into(), "US-Exit".into()],
+            url: None,
+            interval: None,
+        }],
+        routing: ComposedRouting {
+            download_proxy: Some("HK-Entry".into()),
+            rules: vec![
+                ComposedRoute {
+                    ruleset: None,
+                    rule: Some("DOMAIN-SUFFIX,example.com".into()),
+                    target: "HK-Entry".into(),
+                    download_proxy: None,
+                },
+                ComposedRoute {
+                    ruleset: Some("private".into()),
+                    rule: None,
+                    target: "Auto".into(),
+                    download_proxy: Some("HK-Entry".into()),
+                },
+            ],
+            fallback: "Auto".into(),
+        },
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.nodes = vec![
+                sample_node_entry(
+                    "subscription",
+                    Some("nd_hk_v2"),
+                    "sub:s:hk_v2",
+                    "HK-Entry",
+                    "ss",
+                ),
+                sample_node_entry(
+                    "manual",
+                    Some("nd_relay"),
+                    "manual:nd_relay",
+                    "Relay-Base",
+                    "socks5",
+                ),
+                sample_node_entry(
+                    "manual",
+                    Some("nd_exit"),
+                    "manual:nd_exit",
+                    "US-Exit",
+                    "socks5",
+                ),
+            ];
+            super::composer::open(
+                v,
+                Some((
+                    existing_id.clone(),
+                    "Recoverable Flow".into(),
+                    existing_recipe,
+                )),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Only missing node line 0 shows the in-place Replace dropdown button.
+    assert!(cx.debug_bounds("composer-line-replace-0").is_some());
+    assert!(cx.debug_bounds("composer-line-replace-1").is_none());
+    assert!(cx.debug_bounds("composer-line-replace-2").is_none());
+
+    // Replace missing node_id in-place with the first pool node ("nd_hk_v2").
+    let replace_btn = cx.debug_bounds("composer-line-replace-0").unwrap();
+    cx.simulate_click(replace_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-line-replace-0").is_none(),
+        "replace button must disappear after replacing missing node"
+    );
+
+    // Duplicate line 0: must keep same alias ("HK-Entry"), report conflict, and block Submit.
+    let dup_btn = cx.debug_bounds("composer-line-dup-0").unwrap();
+    cx.simulate_click(dup_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-line-alias-3").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-error-0").is_some());
+    assert!(cx.debug_bounds("composer-line-alias-error-3").is_some());
+
+    let submit_blocked = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_blocked.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+
+    // Rename the duplicated line 3 from shared "HK-Entry" to "HK-Backup":
+    // existing references pointing to line 0's "HK-Entry" must remain untouched.
+    let alias3 = cx.debug_bounds("composer-line-alias-3").unwrap();
+    cx.simulate_click(alias3.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    cx.simulate_input("HK-Backup");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-line-alias-error-0").is_none());
+    assert!(cx.debug_bounds("composer-line-alias-error-3").is_none());
+
+    let submit_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req = rx.try_recv().expect("edit ComposeProfile dispatched");
+    let UiRequest::Profile(AppCommand::ComposeProfile { id, name, recipe }) = &req.request else {
+        panic!("expected ComposeProfile, got {:?}", req.request);
+    };
+    assert_eq!(id.as_ref(), Some(&existing_id));
+    assert_eq!(name, "Recoverable Flow");
+    assert_eq!(recipe.nodes.len(), 4);
+    assert_eq!(recipe.nodes[0].node_id, "nd_hk_v2");
+    assert_eq!(recipe.nodes[0].alias.as_deref(), Some("HK-Entry"));
+    assert_eq!(recipe.nodes[0].dialer.as_deref(), Some("Relay-Base"));
+    assert_eq!(recipe.nodes[2].dialer.as_deref(), Some("HK-Entry"));
+    assert_eq!(recipe.nodes[3].node_id, "nd_hk_v2");
+    assert_eq!(recipe.nodes[3].alias.as_deref(), Some("HK-Backup"));
+    assert_eq!(
+        recipe.groups[0].proxies,
+        vec!["HK-Entry", "Relay-Base", "US-Exit"]
+    );
+    assert_eq!(recipe.routing.download_proxy.as_deref(), Some("HK-Entry"));
+    assert_eq!(recipe.routing.rules[0].target, "HK-Entry");
+    assert_eq!(
+        recipe.routing.rules[1].download_proxy.as_deref(),
+        Some("HK-Entry")
+    );
 }

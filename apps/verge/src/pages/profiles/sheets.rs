@@ -693,6 +693,7 @@ impl MainView {
                         .justify_end()
                         .child(
                             Button::new("pending-edit")
+                                .debug_selector(|| "pending-edit".into())
                                 .label(tr(lang, "profiles.rules_change_proxy"))
                                 .on_click({
                                     let view = view.clone();
@@ -709,6 +710,7 @@ impl MainView {
                         )
                         .child(
                             Button::new("pending-continue")
+                                .debug_selector(|| "pending-continue".into())
                                 .label(tr(lang, "profiles.rules_continue"))
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
@@ -719,6 +721,7 @@ impl MainView {
                         )
                         .child(
                             Button::new("pending-retry")
+                                .debug_selector(|| "pending-retry".into())
                                 .label(tr(lang, "profiles.rules_retry"))
                                 .primary()
                                 .on_click(move |_, window, cx| {
