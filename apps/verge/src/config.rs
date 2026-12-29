@@ -72,7 +72,7 @@ pub struct ProxySnapshotMetadata {
     pub tailscale_exit_nodes: std::collections::HashMap<String, bool>,
 }
 
-const MANIFEST_VERSION: u32 = 1;
+pub(crate) const MANIFEST_VERSION: u32 = 2;
 const SETTINGS_VERSION: u32 = 1;
 // Includes JSON escaping of the permitted 64 KiB PAC script.
 const SETTINGS_FILE_LIMIT: usize = 1024 * 1024;
@@ -1107,21 +1107,14 @@ impl FileSettingsStore {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
     selected: Option<ProfileId>,
     profiles: Vec<Profile>,
-    #[serde(
-        default,
-        alias = "global_merge_enabled",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     global_pipeline_enabled: Option<bool>,
-    #[serde(
-        default,
-        alias = "profile_merge_enabled",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     profile_pipeline_enabled: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     global_script_enabled: Option<bool>,
@@ -1222,13 +1215,10 @@ impl FileProfileStore {
         DataPaths::ensure_private_dir(&paths.profiles_dir()).map_err(storage_error)?;
         DataPaths::ensure_private_dir(&paths.compiled_dir()).map_err(storage_error)?;
         let path = paths.profiles_manifest_file();
-        let manifest = if path.exists() {
-            let bytes = fs::read(&path).map_err(storage_error)?;
-            let manifest: Manifest = serde_json::from_slice(&bytes).map_err(storage_error)?;
-            validate_manifest(&manifest)?;
-            manifest
-        } else {
-            Manifest::default()
+        let manifest = match fs::read(&path) {
+            Ok(bytes) => parse_manifest(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Manifest::default(),
+            Err(error) => return Err(storage_error(error)),
         };
         pipeline::ensure_pipeline_schema_file(&paths.profiles_dir())?;
         let global_pipeline_path = paths.global_pipeline_file();
@@ -3031,6 +3021,144 @@ impl FileProfileStore {
         lock::save_profile_lock(&self.paths().profile_lock_file(id.as_str()), &lock)
     }
 
+    /// Capture a profile's persisted files (`source.yaml`, `lock.json`, and optionally
+    /// `previous.yaml`) plus its manifest record, without reading unrelated large files
+    /// such as `runtime/runtime-config.yaml`.
+    pub(crate) fn snapshot_profile_files(
+        &self,
+        id: &ProfileId,
+        include_previous: bool,
+    ) -> Result<ProfileFilesSnapshot, AppError> {
+        let index = self.profile_index(id)?;
+        let profile = self.manifest.profiles[index].clone();
+        let previous_bytes = if include_previous {
+            Some(read_optional_bytes(&self.snapshot_path(id))?)
+        } else {
+            None
+        };
+        Ok(ProfileFilesSnapshot {
+            profile,
+            source_bytes: read_optional_bytes(&self.profile_path(id))?,
+            lock_bytes: read_optional_bytes(&self.paths().profile_lock_file(id.as_str()))?,
+            previous_bytes,
+        })
+    }
+
+    /// Best-effort restore of a profile's persisted files and in-memory manifest record.
+    /// Attempts every requested restore even if an earlier one fails, returning the first error.
+    pub(crate) fn restore_profile_files_parts(
+        &mut self,
+        profile: &Profile,
+        source_bytes: Option<&[u8]>,
+        lock_bytes: Option<&[u8]>,
+        previous_bytes: Option<Option<&[u8]>>,
+        persist_manifest: bool,
+    ) -> Result<(), AppError> {
+        let id = &profile.id;
+        let index = self.profile_index(id)?;
+        let mut first_error: Option<AppError> = None;
+        let mut record_err = |res: Result<(), AppError>| {
+            if let Err(err) = res
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        };
+        record_err(restore_optional_bytes(&self.profile_path(id), source_bytes));
+        record_err(restore_optional_bytes(
+            &self.paths().profile_lock_file(id.as_str()),
+            lock_bytes,
+        ));
+        if let Some(prev) = previous_bytes {
+            record_err(restore_optional_bytes(&self.snapshot_path(id), prev));
+        }
+        self.manifest.profiles[index] = profile.clone();
+        if persist_manifest {
+            record_err(self.save_manifest());
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Unified transactional update for an existing profile's `source.yaml`, `lock.json`,
+    /// optional `previous.yaml` rotation, and `profiles.json` manifest entry.
+    ///
+    /// - Reads `source.yaml` at most once (reusing its bytes as both `previous.yaml` content
+    ///   and rollback backup when `rotate_previous` is `true`).
+    /// - Never reads unrelated large files such as `runtime/runtime-config.yaml`.
+    /// - Only snapshots `previous.yaml` when `rotate_previous` is `true`.
+    /// - On failure at any step, restores only files actually mutated plus the in-memory
+    ///   manifest record (without rewriting an untouched `profiles.json`).
+    pub(crate) fn commit_profile_source_update(
+        &mut self,
+        id: &ProfileId,
+        new_yaml: &str,
+        now: i64,
+        rotate_previous: bool,
+        mutate_profile: impl FnOnce(&mut Profile),
+    ) -> Result<usize, AppError> {
+        let index = self.profile_index(id)?;
+        let paths = self.paths();
+        let profile_dir = paths.profile_dir(id.as_str());
+        let source_path = self.profile_path(id);
+        let previous_path = self.snapshot_path(id);
+        let lock_path = paths.profile_lock_file(id.as_str());
+
+        let old_source_bytes = read_optional_bytes(&source_path)?;
+        let should_rotate_previous = rotate_previous && old_source_bytes.is_some();
+        let old_previous_bytes = if should_rotate_previous {
+            Some(read_optional_bytes(&previous_path)?)
+        } else {
+            None
+        };
+        let old_lock_bytes = read_optional_bytes(&lock_path)?;
+        let old_profile = self.manifest.profiles[index].clone();
+
+        let mut wrote_previous = false;
+        let mut wrote_source = false;
+        let mut wrote_lock = false;
+        let mut manifest_mutated = false;
+
+        let result = (|| -> Result<(), AppError> {
+            DataPaths::ensure_private_dir(&profile_dir).map_err(storage_error)?;
+            if should_rotate_previous
+                && let Some(prev_content) = old_source_bytes.as_deref()
+            {
+                atomic_write_private(&previous_path, prev_content).map_err(storage_error)?;
+                wrote_previous = true;
+            }
+            atomic_write_private(&source_path, new_yaml.as_bytes()).map_err(storage_error)?;
+            wrote_source = true;
+            self.write_profile_lock(id, new_yaml, now)?;
+            wrote_lock = true;
+            mutate_profile(&mut self.manifest.profiles[index]);
+            manifest_mutated = true;
+            self.save_manifest()
+        })();
+
+        if let Err(error) = result {
+            if wrote_lock {
+                let _ = restore_optional_bytes(&lock_path, old_lock_bytes.as_deref());
+            }
+            if wrote_source {
+                let _ = restore_optional_bytes(&source_path, old_source_bytes.as_deref());
+            }
+            if wrote_previous
+                && let Some(prev) = old_previous_bytes
+            {
+                let _ = restore_optional_bytes(&previous_path, prev.as_deref());
+            }
+            if manifest_mutated {
+                self.manifest.profiles[index] = old_profile;
+            }
+            return Err(error);
+        }
+
+        Ok(index)
+    }
+
     pub fn import(&mut self, profile: Profile, yaml: &str) -> Result<(), AppError> {
         validate_yaml(yaml)?;
         if self
@@ -3041,95 +3169,91 @@ impl FileProfileStore {
         {
             return Err(AppError::new(ErrorCode::Conflict, "profile already exists"));
         }
+        next_run(&profile.update_policy, profile.updated_at)?;
 
         let paths = self.paths();
-        let profile_dir = paths.profile_dir(profile.id.as_str());
-        DataPaths::ensure_private_dir(&profile_dir).map_err(storage_error)?;
-
-        pipeline::ensure_pipeline_schema_file(&profile_dir)?;
+        let key = profile.id.as_str().to_owned();
+        let profile_dir = paths.profile_dir(&key);
+        let dir_existed = profile_dir.exists();
+        let source_path = self.profile_path(&profile.id);
+        let lock_path = paths.profile_lock_file(&key);
         let snapshot_path = self.snapshot_path(&profile.id);
-        match fs::remove_file(snapshot_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(storage_error(error)),
-        }
-        match fs::remove_file(self.profile_merge_path(&profile.id)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(storage_error(error)),
-        }
-        self.profile_merges.remove(profile.id.as_str());
-        self.profile_merge_drafts.remove(profile.id.as_str());
-        self.profile_merge_raws.remove(profile.id.as_str());
-        let previous_merge_flag = self
-            .manifest
-            .profile_pipeline_enabled
-            .remove(profile.id.as_str());
-        let previous_script_flag = self
-            .manifest
-            .profile_script_enabled
-            .remove(profile.id.as_str());
-        atomic_write_private(&self.profile_path(&profile.id), yaml.as_bytes())
-            .map_err(storage_error)?;
-        self.write_profile_lock(&profile.id, yaml, profile.updated_at)?;
-        let profile_id = profile.id.clone();
+        let merge_path = self.profile_merge_path(&profile.id);
         let created_at = profile.updated_at;
-        self.manifest.profiles.push(profile);
-        if let Err(error) = self.save_manifest() {
-            let profile = self
-                .manifest
-                .profiles
-                .pop()
-                .expect("profile was just pushed");
-            if let Some(prev) = previous_merge_flag {
-                self.manifest
-                    .profile_pipeline_enabled
-                    .insert(profile.id.as_str().to_owned(), prev);
+
+        let mut wrote_source = false;
+        let mut wrote_lock = false;
+        let mut previous_merge_flag = None;
+        let mut previous_script_flag = None;
+        let mut manifest_mutated = false;
+
+        let result = (|| -> Result<(), AppError> {
+            DataPaths::ensure_private_dir(&profile_dir).map_err(storage_error)?;
+            pipeline::ensure_pipeline_schema_file(&profile_dir)?;
+            restore_optional_bytes(&snapshot_path, None)?;
+            restore_optional_bytes(&merge_path, None)?;
+            atomic_write_private(&source_path, yaml.as_bytes()).map_err(storage_error)?;
+            wrote_source = true;
+            self.write_profile_lock(&profile.id, yaml, created_at)?;
+            wrote_lock = true;
+
+            previous_merge_flag = self.manifest.profile_pipeline_enabled.remove(&key);
+            previous_script_flag = self.manifest.profile_script_enabled.remove(&key);
+            self.manifest.profiles.push(profile);
+            manifest_mutated = true;
+            self.save_manifest()
+        })();
+
+        if let Err(error) = result {
+            if manifest_mutated {
+                self.manifest.profiles.pop();
+                if let Some(prev) = previous_merge_flag {
+                    self.manifest
+                        .profile_pipeline_enabled
+                        .insert(key.clone(), prev);
+                }
+                if let Some(prev) = previous_script_flag {
+                    self.manifest
+                        .profile_script_enabled
+                        .insert(key.clone(), prev);
+                }
             }
-            if let Some(prev) = previous_script_flag {
-                self.manifest
-                    .profile_script_enabled
-                    .insert(profile.id.as_str().to_owned(), prev);
+            if wrote_lock {
+                let _ = fs::remove_file(&lock_path);
             }
-            let _ = fs::remove_dir_all(paths.profile_dir(profile.id.as_str()));
+            if wrote_source {
+                let _ = fs::remove_file(&source_path);
+            }
+            if !dir_existed {
+                let _ = fs::remove_dir_all(&profile_dir);
+            }
             return Err(error);
         }
+
+        self.profile_merges.remove(&key);
+        self.profile_merge_drafts.remove(&key);
+        self.profile_merge_raws.remove(&key);
         self.next_profile_instance = self.next_profile_instance.saturating_add(1);
-        self.profile_instances.insert(
-            profile_id.as_str().to_owned(),
-            (self.next_profile_instance, created_at),
-        );
+        self.profile_instances
+            .insert(key, (self.next_profile_instance, created_at));
         Ok(())
     }
 
     pub fn replace_yaml(&mut self, id: &ProfileId, yaml: &str, now: i64) -> Result<(), AppError> {
         validate_yaml(yaml)?;
         let index = self.profile_index(id)?;
-        let old_yaml = self.yaml(id)?;
-        DataPaths::ensure_private_dir(&self.paths().profile_dir(id.as_str()))
-            .map_err(storage_error)?;
-        atomic_write_private(&self.snapshot_path(id), old_yaml.as_bytes())
-            .map_err(storage_error)?;
-        atomic_write_private(&self.profile_path(id), yaml.as_bytes()).map_err(storage_error)?;
-
-        let old_profile = self.manifest.profiles[index].clone();
-        self.write_profile_lock(id, yaml, now)?;
-        self.manifest.profiles[index].updated_at = now;
-        self.manifest.profiles[index].next_update_at =
-            next_run(&self.manifest.profiles[index].update_policy, now)?;
-        self.manifest.profiles[index].consecutive_failures = 0;
-        self.manifest.profiles[index].last_error = None;
-        if let Err(error) = self.save_manifest() {
-            self.manifest.profiles[index] = old_profile.clone();
-            let _ = atomic_write_private(&self.profile_path(id), old_yaml.as_bytes());
-            let _ = self.write_profile_lock(id, &old_yaml, old_profile.updated_at);
-            return Err(error);
-        }
+        let next_update_at = next_run(&self.manifest.profiles[index].update_policy, now)?;
+        self.commit_profile_source_update(id, yaml, now, true, |profile| {
+            profile.updated_at = now;
+            profile.next_update_at = next_update_at;
+            profile.consecutive_failures = 0;
+            profile.last_error = None;
+        })?;
         Ok(())
     }
 
     pub fn rollback_to_last_good(&mut self, id: &ProfileId, now: i64) -> Result<(), AppError> {
-        self.require_profile(id)?;
+        let index = self.profile_index(id)?;
         let snapshot = fs::read_to_string(self.snapshot_path(id)).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 AppError::new(ErrorCode::NotFound, "last good profile snapshot not found")
@@ -3138,18 +3262,11 @@ impl FileProfileStore {
             }
         })?;
         validate_yaml(&snapshot)?;
-        atomic_write_private(&self.profile_path(id), snapshot.as_bytes()).map_err(storage_error)?;
-        self.write_profile_lock(id, &snapshot, now)?;
-
-        let index = self.profile_index(id)?;
-        let previous = self.manifest.profiles[index].clone();
-        self.manifest.profiles[index].updated_at = now;
-        self.manifest.profiles[index].next_update_at =
-            next_run(&self.manifest.profiles[index].update_policy, now)?;
-        if let Err(error) = self.save_manifest() {
-            self.manifest.profiles[index] = previous;
-            return Err(error);
-        }
+        let next_update_at = next_run(&self.manifest.profiles[index].update_policy, now)?;
+        self.commit_profile_source_update(id, &snapshot, now, false, |profile| {
+            profile.updated_at = now;
+            profile.next_update_at = next_update_at;
+        })?;
         Ok(())
     }
 
@@ -3489,14 +3606,73 @@ fn next_run(policy: &UpdatePolicy, now: i64) -> Result<Option<i64>, AppError> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ProfileFilesSnapshot {
+    pub(crate) profile: Profile,
+    pub(crate) source_bytes: Option<Vec<u8>>,
+    pub(crate) lock_bytes: Option<Vec<u8>>,
+    pub(crate) previous_bytes: Option<Option<Vec<u8>>>,
+}
+
+pub(crate) fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error(error)),
+    }
+}
+
+pub(crate) fn restore_optional_bytes(path: &Path, bytes: Option<&[u8]>) -> Result<(), AppError> {
+    match bytes {
+        Some(data) => {
+            if let Some(parent) = path.parent() {
+                DataPaths::ensure_private_dir(parent).map_err(storage_error)?;
+            }
+            atomic_write_private(path, data).map_err(storage_error)
+        }
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(storage_error(error)),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct ManifestVersionHeader {
+    version: u32,
+}
+
+fn unsupported_manifest_version_error(version: u32) -> AppError {
+    AppError::new(
+        ErrorCode::StorageFailed,
+        format!(
+            "unsupported profile manifest version: {version} (expected {MANIFEST_VERSION}); older manifests are not migrated automatically"
+        ),
+    )
+}
+
+fn parse_manifest(bytes: &[u8]) -> Result<Manifest, AppError> {
+    let header: ManifestVersionHeader = serde_json::from_slice(bytes).map_err(storage_error)?;
+    if header.version != MANIFEST_VERSION {
+        return Err(unsupported_manifest_version_error(header.version));
+    }
+    let manifest: Manifest = serde_json::from_slice(bytes).map_err(storage_error)?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
 fn validate_manifest(manifest: &Manifest) -> Result<(), AppError> {
     if manifest.version != MANIFEST_VERSION {
-        return Err(AppError::new(
-            ErrorCode::StorageFailed,
-            format!("unsupported profile manifest version: {}", manifest.version),
-        ));
+        return Err(unsupported_manifest_version_error(manifest.version));
     }
     for (index, profile) in manifest.profiles.iter().enumerate() {
+        if profile.name.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                "invalid profile manifest: profile name is empty",
+            ));
+        }
         next_run(&profile.update_policy, profile.updated_at).map_err(|error| {
             AppError::new(
                 ErrorCode::StorageFailed,
@@ -4108,7 +4284,7 @@ pub(crate) mod tests {
                 p
             },
             r#"{
-                "version": 1,
+                "version": 2,
                 "selected": null,
                 "profiles": [{
                     "id": "../escape",
@@ -4137,7 +4313,7 @@ pub(crate) mod tests {
                 p
             },
             r#"{
-                "version": 1,
+                "version": 2,
                 "selected": "missing",
                 "profiles": []
             }"#,
@@ -5631,5 +5807,254 @@ proxy-groups:
         let restored = reopened.merged_yaml(&id).unwrap();
         assert!(restored.contains("DOMAIN,global.example,DIRECT"));
         assert!(restored.contains("DOMAIN,profile.example,DIRECT"));
+    }
+
+    #[test]
+    fn manifest_v2_clean_break_rejects_v1_removed_aliases_and_ignores_legacy_layout() {
+        // Fresh store persists MANIFEST_VERSION (v2).
+        let fresh = TestDir::new("manifest-v2-write");
+        let mut store = FileProfileStore::open(&fresh.0).unwrap();
+        store
+            .import(profile("daily", UpdatePolicy::Manual), "mode: rule\n")
+            .unwrap();
+        let manifest_path = DataPaths::new(&fresh.0).profiles_manifest_file();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(saved["version"], MANIFEST_VERSION);
+
+        // Old v1 manifest (even with v1-only aliases and legacy profile fields) fails
+        // with an explicit version mismatch error instead of a serde schema error.
+        let v1_dir = TestDir::new("manifest-v1-reject");
+        let v1_path = DataPaths::new(&v1_dir.0).profiles_manifest_file();
+        fs::create_dir_all(v1_path.parent().unwrap()).unwrap();
+        fs::write(
+            &v1_path,
+            r#"{
+                "version": 1,
+                "selected": null,
+                "global_merge_enabled": true,
+                "profile_merge_enabled": { "legacy": true },
+                "profiles": [{
+                    "id": "legacy",
+                    "name": "Legacy",
+                    "source": { "type": "local" },
+                    "composed": { "fixed_nodes": [] },
+                    "update_policy": { "type": "manual" },
+                    "updated_at": 1000,
+                    "next_update_at": null
+                }]
+            }"#,
+        )
+        .unwrap();
+        let v1_err = FileProfileStore::open(&v1_dir.0).unwrap_err();
+        assert_eq!(v1_err.code, ErrorCode::StorageFailed);
+        assert!(
+            v1_err
+                .message
+                .contains("unsupported profile manifest version: 1"),
+            "unexpected error: {}",
+            v1_err.message
+        );
+        assert!(v1_err.message.contains("expected 2"));
+
+        // Unknown future version fails with an explicit version error.
+        fs::write(&v1_path, r#"{ "version": 99, "selected": null, "profiles": [] }"#).unwrap();
+        let future_err = FileProfileStore::open(&v1_dir.0).unwrap_err();
+        assert_eq!(future_err.code, ErrorCode::StorageFailed);
+        assert!(
+            future_err
+                .message
+                .contains("unsupported profile manifest version: 99")
+        );
+
+        // v2 manifest must reject removed legacy aliases (`global_merge_enabled` / `profile_merge_enabled`).
+        for legacy_alias_json in [
+            r#"{ "version": 2, "selected": null, "profiles": [], "global_merge_enabled": true }"#,
+            r#"{ "version": 2, "selected": null, "profiles": [], "profile_merge_enabled": { "daily": false } }"#,
+        ] {
+            fs::write(&v1_path, legacy_alias_json).unwrap();
+            let err = FileProfileStore::open(&v1_dir.0).unwrap_err();
+            assert_eq!(err.code, ErrorCode::StorageFailed);
+        }
+
+        // Legacy root-level files/directories are NOT scanned or migrated when profiles/profiles.json is absent.
+        let legacy_layout = TestDir::new("manifest-no-legacy-scan");
+        fs::write(
+            legacy_layout.0.join("profiles.json"),
+            r#"{ "version": 1, "selected": "old", "profiles": [] }"#,
+        )
+        .unwrap();
+        fs::write(legacy_layout.0.join("merge.yaml"), "mode: global\n").unwrap();
+        fs::create_dir_all(legacy_layout.0.join("profile-merges")).unwrap();
+        fs::write(
+            legacy_layout.0.join("profile-merges").join("old.yaml"),
+            "mode: direct\n",
+        )
+        .unwrap();
+        fs::create_dir_all(legacy_layout.0.join("profiles")).unwrap();
+        fs::write(
+            legacy_layout.0.join("profiles").join("flat.yaml"),
+            "mode: rule\n",
+        )
+        .unwrap();
+        let opened = FileProfileStore::open(&legacy_layout.0).unwrap();
+        assert!(opened.list().is_empty());
+        assert!(opened.selected().is_none());
+        assert_eq!(opened.merge(), &PipelineConfig::default());
+        assert!(!DataPaths::new(&legacy_layout.0).profiles_manifest_file().exists());
+    }
+
+    #[test]
+    fn import_rolls_back_disk_and_manifest_on_lock_or_manifest_failure() {
+        let dir = TestDir::new("import-rollback");
+        let paths = DataPaths::new(&dir.0);
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+
+        // 1) Failure while writing lock.json cleans up source.yaml and leaves manifest untouched.
+        let lock_fail_id = ProfileId::parse("lock-fail").unwrap();
+        fs::create_dir_all(paths.profile_lock_file(lock_fail_id.as_str())).unwrap();
+        let err = store
+            .import(profile("lock-fail", UpdatePolicy::Manual), "mode: rule\n")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+        assert!(!paths.profile_source_file(lock_fail_id.as_str()).exists());
+        assert!(store.list().is_empty());
+        assert!(store.profile_instance_meta(&lock_fail_id).is_none());
+
+        // 2) Failure while saving profiles.json removes newly created profile dir and restores manifest.
+        let manifest_path = paths.profiles_manifest_file();
+        fs::create_dir_all(&manifest_path).unwrap();
+        let manifest_fail_id = ProfileId::parse("manifest-fail").unwrap();
+        let err = store
+            .import(
+                profile("manifest-fail", UpdatePolicy::Manual),
+                "mode: rule\n",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+        assert!(!paths.profile_dir(manifest_fail_id.as_str()).exists());
+        assert!(store.list().is_empty());
+        assert!(store.profile_instance_meta(&manifest_fail_id).is_none());
+    }
+
+    #[test]
+    fn replace_yaml_rolls_back_previous_source_lock_and_manifest_on_failure() {
+        let dir = TestDir::new("replace-yaml-rollback");
+        let paths = DataPaths::new(&dir.0);
+        let id = ProfileId::parse("daily").unwrap();
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+        store
+            .import(
+                profile("daily", UpdatePolicy::Interval { seconds: 60 }),
+                "mode: rule\n",
+            )
+            .unwrap();
+
+        let source_path = paths.profile_source_file(id.as_str());
+        let previous_path = paths.profile_previous_file(id.as_str());
+        let lock_path = paths.profile_lock_file(id.as_str());
+        let manifest_path = paths.profiles_manifest_file();
+        let orig_lock = fs::read(&lock_path).unwrap();
+        let orig_profile = store.list()[0].clone();
+
+        // 1) next_run overflow must fail before touching any file on disk.
+        let overflow_err = store
+            .replace_yaml(&id, "mode: global\n", i64::MAX)
+            .unwrap_err();
+        assert_eq!(overflow_err.code, ErrorCode::InvalidInput);
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), "mode: rule\n");
+        assert!(!previous_path.exists());
+        assert_eq!(fs::read(&lock_path).unwrap(), orig_lock);
+        assert_eq!(store.list()[0], orig_profile);
+
+        // 2) First-update manifest save failure must remove newly written previous.yaml and restore source/lock/manifest.
+        let saved_manifest = fs::read(&manifest_path).unwrap();
+        fs::remove_file(&manifest_path).unwrap();
+        fs::create_dir(&manifest_path).unwrap();
+        let err = store
+            .replace_yaml(&id, "mode: global\n", 2_000)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), "mode: rule\n");
+        assert!(!previous_path.exists());
+        assert_eq!(fs::read(&lock_path).unwrap(), orig_lock);
+        assert_eq!(store.list()[0], orig_profile);
+
+        // 3) Second-update manifest save failure must restore prior previous.yaml (not leave it overwritten).
+        fs::remove_dir(&manifest_path).unwrap();
+        fs::write(&manifest_path, &saved_manifest).unwrap();
+        store.replace_yaml(&id, "mode: global\n", 2_000).unwrap();
+        let v2_lock = fs::read(&lock_path).unwrap();
+        let v2_profile = store.list()[0].clone();
+        assert_eq!(fs::read_to_string(&previous_path).unwrap(), "mode: rule\n");
+
+        fs::remove_file(&manifest_path).unwrap();
+        fs::create_dir(&manifest_path).unwrap();
+        let err = store
+            .replace_yaml(&id, "mode: direct\n", 3_000)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+        assert_eq!(fs::read_to_string(&previous_path).unwrap(), "mode: rule\n");
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), "mode: global\n");
+        assert_eq!(fs::read(&lock_path).unwrap(), v2_lock);
+        assert_eq!(store.list()[0], v2_profile);
+    }
+
+    #[test]
+    fn rollback_to_last_good_restores_source_lock_and_manifest_on_failure() {
+        let dir = TestDir::new("rollback-last-good-failure");
+        let paths = DataPaths::new(&dir.0);
+        let id = ProfileId::parse("daily").unwrap();
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+        store
+            .import(
+                profile("daily", UpdatePolicy::Interval { seconds: 60 }),
+                "mode: rule\n",
+            )
+            .unwrap();
+        store.replace_yaml(&id, "mode: global\n", 2_000).unwrap();
+
+        let source_path = paths.profile_source_file(id.as_str());
+        let previous_path = paths.profile_previous_file(id.as_str());
+        let lock_path = paths.profile_lock_file(id.as_str());
+        let manifest_path = paths.profiles_manifest_file();
+        let v2_lock = fs::read(&lock_path).unwrap();
+        let v2_profile = store.list()[0].clone();
+
+        // 1) next_run overflow fails before modifying source.yaml, lock.json, or manifest.
+        let overflow_err = store.rollback_to_last_good(&id, i64::MAX).unwrap_err();
+        assert_eq!(overflow_err.code, ErrorCode::InvalidInput);
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), "mode: global\n");
+        assert_eq!(fs::read(&lock_path).unwrap(), v2_lock);
+        assert_eq!(store.list()[0], v2_profile);
+
+        // 2) Manifest save failure restores source.yaml, lock.json, and in-memory manifest, leaving previous.yaml intact.
+        fs::remove_file(&manifest_path).unwrap();
+        fs::create_dir(&manifest_path).unwrap();
+        let err = store.rollback_to_last_good(&id, 3_000).unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), "mode: global\n");
+        assert_eq!(fs::read(&lock_path).unwrap(), v2_lock);
+        assert_eq!(fs::read_to_string(&previous_path).unwrap(), "mode: rule\n");
+        assert_eq!(store.list()[0], v2_profile);
+    }
+
+    #[test]
+    fn normal_profile_persistence_does_not_read_unrelated_runtime_artifact() {
+        let dir = TestDir::new("skip-runtime-read");
+        let paths = DataPaths::new(&dir.0);
+        let id = ProfileId::parse("daily").unwrap();
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+
+        // Placing a directory at runtime-config.yaml guarantees any accidental fs::read fails with EISDIR.
+        fs::create_dir_all(paths.runtime_config_yaml()).unwrap();
+
+        store
+            .import(profile("daily", UpdatePolicy::Manual), "mode: rule\n")
+            .unwrap();
+        store.replace_yaml(&id, "mode: global\n", 2_000).unwrap();
+        store.rollback_to_last_good(&id, 2_001).unwrap();
+        assert_eq!(store.yaml(&id).unwrap(), "mode: rule\n");
+        assert!(paths.runtime_config_yaml().is_dir());
     }
 }

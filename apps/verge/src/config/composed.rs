@@ -1,17 +1,11 @@
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs, io,
-    path::Path,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
 use crate::config::{
-    DataPaths, FileProfileStore, NodeStore, Profile, ProfileSource, UpdatePolicy,
-    atomic_write_private,
+    FileProfileStore, NodeStore, Profile, ProfileSource, UpdatePolicy,
     pipeline::{compile::compile_regex, is_reserved_proxy_name},
-    storage_error,
 };
 use crate::domain::{AppError, ErrorCode, ProfileId};
 
@@ -847,32 +841,8 @@ pub fn compose_profile_yaml(
     })
 }
 
-fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(storage_error(error)),
-    }
-}
-
-fn restore_optional_bytes(path: &Path, bytes: Option<&[u8]>) -> Result<(), AppError> {
-    match bytes {
-        Some(data) => {
-            if let Some(parent) = path.parent() {
-                DataPaths::ensure_private_dir(parent).map_err(storage_error)?;
-            }
-            atomic_write_private(path, data).map_err(storage_error)
-        }
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(storage_error(error)),
-        },
-    }
-}
-
-/// Complete pre-mutation snapshot for transactional rollback of an existing
-/// Composed profile overwrite or regenerate.
+/// Complete pre-mutation snapshot for transactional rollback of an active
+/// Composed profile overwrite or regenerate (including `runtime/runtime-config.yaml`).
 #[derive(Clone, Debug)]
 pub struct ComposedProfileSnapshot {
     pub profile: Profile,
@@ -887,14 +857,13 @@ impl FileProfileStore {
         &self,
         id: &ProfileId,
     ) -> Result<ComposedProfileSnapshot, AppError> {
-        let index = self.profile_index(id)?;
-        let profile = self.manifest.profiles[index].clone();
+        let files = self.snapshot_profile_files(id, true)?;
         Ok(ComposedProfileSnapshot {
-            profile,
-            source_bytes: read_optional_bytes(&self.profile_path(id))?,
-            lock_bytes: read_optional_bytes(&self.paths().profile_lock_file(id.as_str()))?,
-            previous_bytes: read_optional_bytes(&self.snapshot_path(id))?,
-            runtime_bytes: read_optional_bytes(&self.runtime_config_path())?,
+            profile: files.profile,
+            source_bytes: files.source_bytes,
+            lock_bytes: files.lock_bytes,
+            previous_bytes: files.previous_bytes.flatten(),
+            runtime_bytes: self.snapshot_runtime_artifact()?,
         })
     }
 
@@ -902,20 +871,30 @@ impl FileProfileStore {
         &mut self,
         snapshot: &ComposedProfileSnapshot,
     ) -> Result<(), AppError> {
-        let id = &snapshot.profile.id;
-        let index = self.profile_index(id)?;
-        restore_optional_bytes(&self.profile_path(id), snapshot.source_bytes.as_deref())?;
-        restore_optional_bytes(
-            &self.paths().profile_lock_file(id.as_str()),
-            snapshot.lock_bytes.as_deref(),
-        )?;
-        restore_optional_bytes(&self.snapshot_path(id), snapshot.previous_bytes.as_deref())?;
-        restore_optional_bytes(
-            &self.runtime_config_path(),
-            snapshot.runtime_bytes.as_deref(),
-        )?;
-        self.manifest.profiles[index] = snapshot.profile.clone();
-        self.save_manifest()
+        self.require_profile(&snapshot.profile.id)?;
+        let mut first_error = self
+            .restore_profile_files_parts(
+                &snapshot.profile,
+                snapshot.source_bytes.as_deref(),
+                snapshot.lock_bytes.as_deref(),
+                Some(snapshot.previous_bytes.as_deref()),
+                false,
+            )
+            .err();
+        if let Err(err) = self.restore_runtime_snapshot(snapshot.runtime_bytes.as_deref())
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+        if let Err(err) = self.save_manifest()
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn compose_profile(
@@ -972,37 +951,19 @@ impl FileProfileStore {
                 "profile already exists and is not composed",
             ));
         }
-        let snapshot = self.snapshot_composed_profile(&id)?;
-        let old_yaml = self.yaml(&id)?;
-        let persist_result = (|| -> Result<Profile, AppError> {
-            DataPaths::ensure_private_dir(&self.paths().profile_dir(id.as_str()))
-                .map_err(storage_error)?;
-            atomic_write_private(&self.snapshot_path(&id), old_yaml.as_bytes())
-                .map_err(storage_error)?;
-            atomic_write_private(&self.profile_path(&id), output.yaml.as_bytes())
-                .map_err(storage_error)?;
-            self.write_profile_lock(&id, &output.yaml, now)?;
-            let updated = &mut self.manifest.profiles[index];
-            updated.name = name;
-            updated.source = ProfileSource::Composed {
-                recipe: Box::new(recipe),
-            };
-            updated.updated_at = now;
-            updated.next_update_at = None;
-            updated.consecutive_failures = 0;
-            updated.last_error = None;
-            updated.user_agent = None;
-            let persisted = updated.clone();
-            self.save_manifest()?;
-            Ok(persisted)
-        })();
-        match persist_result {
-            Ok(persisted) => Ok((persisted, output)),
-            Err(error) => {
-                let _ = self.restore_composed_profile_snapshot(&snapshot);
-                Err(error)
-            }
-        }
+        let updated_index =
+            self.commit_profile_source_update(&id, &output.yaml, now, true, |updated| {
+                updated.name = name;
+                updated.source = ProfileSource::Composed {
+                    recipe: Box::new(recipe),
+                };
+                updated.updated_at = now;
+                updated.next_update_at = None;
+                updated.consecutive_failures = 0;
+                updated.last_error = None;
+                updated.user_agent = None;
+            })?;
+        Ok((self.manifest.profiles[updated_index].clone(), output))
     }
 
     pub fn regenerate_composed_profile(
@@ -1045,17 +1006,7 @@ impl FileProfileStore {
                 .any(|missing| missing == &node.node_id)
         });
 
-        let snapshot = self.snapshot_composed_profile(id)?;
-        let old_yaml = self.yaml(id)?;
-        let persist_result = (|| -> Result<(), AppError> {
-            DataPaths::ensure_private_dir(&self.paths().profile_dir(id.as_str()))
-                .map_err(storage_error)?;
-            atomic_write_private(&self.snapshot_path(id), old_yaml.as_bytes())
-                .map_err(storage_error)?;
-            atomic_write_private(&self.profile_path(id), output.yaml.as_bytes())
-                .map_err(storage_error)?;
-            self.write_profile_lock(id, &output.yaml, now)?;
-            let updated = &mut self.manifest.profiles[index];
+        self.commit_profile_source_update(id, &output.yaml, now, true, |updated| {
             updated.source = ProfileSource::Composed {
                 recipe: Box::new(recipe),
             };
@@ -1063,15 +1014,8 @@ impl FileProfileStore {
             updated.next_update_at = None;
             updated.consecutive_failures = 0;
             updated.last_error = None;
-            self.save_manifest()
-        })();
-        match persist_result {
-            Ok(()) => Ok(output),
-            Err(error) => {
-                let _ = self.restore_composed_profile_snapshot(&snapshot);
-                Err(error)
-            }
-        }
+        })?;
+        Ok(output)
     }
 }
 
@@ -2157,5 +2101,118 @@ rules:
         let value = parsed_composed(&out.yaml);
         assert_eq!(proxy_names(&value), vec!["Surviving-Node"]);
         assert_eq!(group_names(&value), vec!["Proxy"]);
+    }
+
+    #[test]
+    fn composed_persist_and_regenerate_skip_runtime_read_and_roll_back_on_manifest_failure() {
+        let (dir, mut store) = store("composed-tx-rollback");
+        let paths = crate::config::DataPaths::new(&dir.0);
+        let node_a = add_manual(&mut store, "Node-A", 1080);
+        let node_b = add_manual(&mut store, "Node-B", 1081);
+        let id = ProfileId::parse("comp-tx").unwrap();
+
+        let recipe_v1 = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: node_a.node_id.clone(),
+                alias: None,
+            }],
+            ..Default::default()
+        };
+        store
+            .compose_profile(id.clone(), "Comp V1".into(), recipe_v1, 100)
+            .unwrap();
+
+        // Placing a directory at runtime-config.yaml ensures compose_profile / regenerate_composed_profile
+        // never read unrelated runtime artifacts during normal persistence.
+        let runtime_path = paths.runtime_config_yaml();
+        fs::create_dir_all(&runtime_path).unwrap();
+
+        let recipe_v2 = ComposedRecipe {
+            fixed_nodes: vec![
+                ComposedFixedNode {
+                    node_id: node_a.node_id.clone(),
+                    alias: None,
+                },
+                ComposedFixedNode {
+                    node_id: node_b.node_id.clone(),
+                    alias: None,
+                },
+            ],
+            ..Default::default()
+        };
+        store
+            .compose_profile(id.clone(), "Comp V2".into(), recipe_v2.clone(), 200)
+            .unwrap();
+        assert!(runtime_path.is_dir());
+
+        let source_path = paths.profile_source_file(id.as_str());
+        let previous_path = paths.profile_previous_file(id.as_str());
+        let lock_path = paths.profile_lock_file(id.as_str());
+        let manifest_path = paths.profiles_manifest_file();
+
+        let v2_source = fs::read(&source_path).unwrap();
+        let v2_previous = fs::read(&previous_path).unwrap();
+        let v2_lock = fs::read(&lock_path).unwrap();
+        let v2_manifest = fs::read(&manifest_path).unwrap();
+        let v2_profile = store.list().iter().find(|p| p.id == id).unwrap().clone();
+
+        // 1) Manifest failure during compose_profile overwrite restores previous, source, lock, and manifest.
+        fs::remove_file(&manifest_path).unwrap();
+        fs::create_dir(&manifest_path).unwrap();
+        let recipe_v3 = ComposedRecipe {
+            fixed_nodes: vec![ComposedFixedNode {
+                node_id: node_a.node_id.clone(),
+                alias: Some("Node-A-V3".into()),
+            }],
+            ..Default::default()
+        };
+        let err = store
+            .compose_profile(id.clone(), "Comp V3".into(), recipe_v3, 300)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+        assert_eq!(fs::read(&source_path).unwrap(), v2_source);
+        assert_eq!(fs::read(&previous_path).unwrap(), v2_previous);
+        assert_eq!(fs::read(&lock_path).unwrap(), v2_lock);
+        assert_eq!(
+            store.list().iter().find(|p| p.id == id).unwrap(),
+            &v2_profile
+        );
+
+        // 2) Manifest failure during regenerate_composed_profile restores previous, source, lock, and recipe.
+        store.delete_manual_node(&node_b.node_id, None).unwrap();
+        let err = store.regenerate_composed_profile(&id, 400).unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailed);
+        assert_eq!(fs::read(&source_path).unwrap(), v2_source);
+        assert_eq!(fs::read(&previous_path).unwrap(), v2_previous);
+        assert_eq!(fs::read(&lock_path).unwrap(), v2_lock);
+        assert_eq!(
+            store.list().iter().find(|p| p.id == id).unwrap(),
+            &v2_profile
+        );
+
+        // 3) Restoring manifest & runtime allows explicit active snapshot/restore to round-trip all 4 files.
+        fs::remove_dir(&manifest_path).unwrap();
+        fs::write(&manifest_path, &v2_manifest).unwrap();
+        fs::remove_dir(&runtime_path).unwrap();
+        fs::write(&runtime_path, b"runtime-v2\n").unwrap();
+        let active_snapshot = store.snapshot_composed_profile(&id).unwrap();
+        assert_eq!(
+            active_snapshot.runtime_bytes.as_deref(),
+            Some(&b"runtime-v2\n"[..])
+        );
+
+        store.regenerate_composed_profile(&id, 500).unwrap();
+        fs::write(&runtime_path, b"runtime-v3\n").unwrap();
+        store
+            .restore_composed_profile_snapshot(&active_snapshot)
+            .unwrap();
+        assert_eq!(fs::read(&source_path).unwrap(), v2_source);
+        assert_eq!(fs::read(&previous_path).unwrap(), v2_previous);
+        assert_eq!(fs::read(&lock_path).unwrap(), v2_lock);
+        assert_eq!(fs::read(&runtime_path).unwrap(), b"runtime-v2\n");
+        assert_eq!(
+            store.list().iter().find(|p| p.id == id).unwrap(),
+            &v2_profile
+        );
     }
 }
