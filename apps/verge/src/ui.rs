@@ -1788,6 +1788,7 @@ impl UiState {
                 self.node_probe_pending = true;
                 self.node_probe_failed_batch_count = None;
             }
+            AppCommandOutput::CompositionReview { .. } => {}
             AppCommandOutput::ComposedProfile(result) => {
                 self.nodes_revision = self.nodes_revision.max(result.revision);
             }

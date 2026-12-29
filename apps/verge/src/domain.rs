@@ -657,6 +657,10 @@ pub enum AppCommandOutput {
         requested: usize,
         summary: String,
     },
+    CompositionReview {
+        node_count: usize,
+        warnings: Vec<String>,
+    },
     ComposedProfile(Box<ComposedProfileResult>),
     PipelineConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]

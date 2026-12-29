@@ -7909,11 +7909,17 @@ rules:
     assert_eq!(fs::read_to_string(&composed_path).unwrap(), first_yaml);
 
     // Explicit regenerate reports the missing node, prunes it from the recipe, and rotates previous.yaml.
-    let regenerated = backend
-        .execute_profile(AppCommand::RegenerateComposedProfile {
-            id: composed_id.clone(),
-        })
-        .unwrap();
+    let regenerate = AppCommand::RegenerateComposedProfile { id: composed_id.clone() };
+    let review = backend.execute_profile(regenerate.clone()).unwrap();
+    assert!(matches!(review.output, AppCommandOutput::CompositionReview { node_count: 1, .. }));
+    assert_eq!(fs::read_to_string(&composed_path).unwrap(), first_yaml);
+    let regenerated = backend.execute_profile_with_context(
+        regenerate,
+        CommandContext {
+            actor: CommandActor::UserInterface,
+            approval: Some(CommandApproval { max_risk: crate::domain::CommandRisk::Destructive }),
+        },
+        ).unwrap();
     let AppCommandOutput::ComposedProfile(regenerated) = regenerated.output else {
         panic!("expected composed profile output");
     };

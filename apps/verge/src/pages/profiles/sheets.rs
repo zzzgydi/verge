@@ -329,6 +329,37 @@ impl MainView {
             result: Ok(res),
         } = &envelope.response
         {
+            if let AppCommandOutput::CompositionReview { node_count, warnings } = &res.output {
+                let action = match request {
+                    AppCommand::RegenerateComposedProfile { id } => UiAction::RegenerateComposedProfile { id: id.clone() },
+                    AppCommand::ComposeProfile { name, recipe, .. } => UiAction::ComposeProfile {
+                        name: name.clone(),
+                        recipe: (**recipe).clone(),
+                    },
+                    _ => return,
+                };
+                let lang = self.lang();
+                let title = i18n::fmt(lang, "profiles.compose.review", &[("count", &node_count.to_string())]);
+                let detail = warnings.join("
+");
+                let view = cx.entity();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let view = view.clone();
+                    let action = action.clone();
+                    alert.confirm()
+                        .title(title.clone())
+                        .description(detail.clone())
+                        .button_props(DialogButtonProps::default()
+                            .ok_text(tr(lang, "profiles.compose.continue"))
+                            .cancel_text(tr(lang, "common.cancel"))
+                            .show_cancel(true))
+                        .on_ok(move |_, _, cx| {
+                            view.update(cx, |this, cx| this.dispatch_confirmed(action.clone(), cx));
+                            true
+                        })
+                });
+                return;
+            }
             match request {
                 AppCommand::UpdateProfileYaml { id, yaml } => {
                     self.profiles_page

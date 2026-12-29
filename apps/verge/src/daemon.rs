@@ -1496,9 +1496,10 @@ impl Backend {
         &mut self,
         id: Option<ProfileId>,
         name: String,
-        recipe: crate::domain::ComposedRecipe,
+        mut recipe: crate::domain::ComposedRecipe,
+        context: crate::domain::CommandContext,
         now: i64,
-    ) -> Result<crate::domain::ComposedProfileResult, AppError> {
+    ) -> Result<AppCommandResult, AppError> {
         if name.trim().is_empty() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -1526,6 +1527,24 @@ impl Backend {
         let output =
             crate::config::compose_profile_yaml(&recipe, self.profiles.nodes(), &self.profiles)?;
 
+        if !output.warnings.is_empty() {
+            if context.actor == crate::domain::CommandActor::UserInterface && context.approval.is_none() {
+                return Ok(AppCommandResult {
+                    summary: "Review the composition before saving".into(),
+                    output: AppCommandOutput::CompositionReview {
+                        node_count: output.fixed_count + output.dynamic_count,
+                        warnings: output.warnings,
+                    },
+                });
+            }
+            if context.actor == crate::domain::CommandActor::Agent && !output.missing_node_ids.is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Missing fixed nodes. Preview the recipe and remove missing references before saving.",
+                ));
+            }
+            recipe.fixed_nodes.retain(|node| !output.missing_node_ids.contains(&node.node_id));
+        }
         let is_active_existing =
             existing.is_some() && self.engine.is_some() && self.profiles.selected() == Some(&id);
         let (profile, output) = if is_active_existing {
@@ -1549,7 +1568,8 @@ impl Backend {
                 .persist_composed_profile(id, name, recipe, output, now)?
         };
         self.refresh_sensitive_values();
-        Ok(crate::domain::ComposedProfileResult {
+        let summary = format!("Composed profile '{}' ({}) saved", profile.name, profile.id.as_str());
+        let result = crate::domain::ComposedProfileResult {
             id: profile.id,
             name: profile.name,
             yaml: output.yaml,
@@ -1558,67 +1578,10 @@ impl Backend {
             missing_node_ids: output.missing_node_ids,
             warnings: output.warnings,
             revision: self.profiles.nodes().revision(),
-        })
-    }
-
-    fn execute_regenerate_composed_profile(
-        &mut self,
-        id: &ProfileId,
-        now: i64,
-    ) -> Result<crate::domain::ComposedProfileResult, AppError> {
-        let existing = self
-            .profiles
-            .list()
-            .iter()
-            .find(|profile| &profile.id == id)
-            .cloned()
-            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
-        let recipe = existing.composed_recipe().cloned().ok_or_else(|| {
-            AppError::new(
-                ErrorCode::InvalidInput,
-                "profile is not composed and cannot be regenerated",
-            )
-        })?;
-        let output =
-            crate::config::compose_profile_yaml(&recipe, self.profiles.nodes(), &self.profiles)?;
-        let is_active = self.engine.is_some() && self.profiles.selected() == Some(id);
-        let output = if is_active {
-            let engine = self.engine.as_mut().expect("engine was checked above");
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-            let candidate_yaml = output.yaml.clone();
-            let id_clone = id.clone();
-            Self::commit_active_composed_transaction(
-                &mut self.profiles,
-                &mut core,
-                id,
-                &candidate_yaml,
-                self.config.controller,
-                &self.config.secret,
-                move |profiles| {
-                    profiles.persist_regenerated_composed_profile(&id_clone, recipe, output, now)
-                },
-            )?
-        } else {
-            self.profiles
-                .persist_regenerated_composed_profile(id, recipe, output, now)?
         };
-        let profile_name = self
-            .profiles
-            .list()
-            .iter()
-            .find(|profile| &profile.id == id)
-            .map(|profile| profile.name.clone())
-            .unwrap_or(existing.name);
-        self.refresh_sensitive_values();
-        Ok(crate::domain::ComposedProfileResult {
-            id: id.clone(),
-            name: profile_name,
-            yaml: output.yaml,
-            fixed_count: output.fixed_count,
-            dynamic_count: output.dynamic_count,
-            missing_node_ids: output.missing_node_ids,
-            warnings: output.warnings,
-            revision: self.profiles.nodes().revision(),
+        Ok(AppCommandResult {
+            output: AppCommandOutput::ComposedProfile(Box::new(result)),
+            summary,
         })
     }
 
@@ -1924,33 +1887,19 @@ impl Backend {
                 });
             }
             AppCommand::ComposeProfile { id, name, recipe } => {
-                let result = self.execute_compose_profile(
-                    id.clone(),
-                    name.clone(),
-                    (**recipe).clone(),
-                    now,
-                )?;
-                let summary = format!(
-                    "Composed profile '{}' ({}) saved",
-                    result.name,
-                    result.id.as_str()
+                return self.execute_compose_profile(
+                    id.clone(), name.clone(), (**recipe).clone(), command_context, now,
                 );
-                return Ok(AppCommandResult {
-                    output: AppCommandOutput::ComposedProfile(Box::new(result)),
-                    summary,
-                });
             }
             AppCommand::RegenerateComposedProfile { id } => {
-                let result = self.execute_regenerate_composed_profile(id, now)?;
-                let summary = format!(
-                    "Regenerated composed profile '{}' ({})",
-                    result.name,
-                    result.id.as_str()
+                let existing = self.profiles.list().iter().find(|profile| &profile.id == id)
+                    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+                let recipe = existing.composed_recipe().ok_or_else(|| {
+                    AppError::new(ErrorCode::InvalidInput, "Profile is not composed")
+                })?;
+                return self.execute_compose_profile(
+                    Some(id.clone()), existing.name.clone(), recipe.clone(), command_context, now,
                 );
-                return Ok(AppCommandResult {
-                    output: AppCommandOutput::ComposedProfile(Box::new(result)),
-                    summary,
-                });
             }
             AppCommand::GetPipelineConfig { id } => {
                 let output = self.execute_get_pipeline_config(id.clone(), command_context.actor)?;
