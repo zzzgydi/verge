@@ -1074,6 +1074,29 @@ fn slow_rule_download_keeps_old_runtime_and_ipc_available() {
     let mut stream = pending_download();
     let query = request(3, 3, AppCommand::ListProfiles);
     let pending = backend.rule_job.as_ref().unwrap();
+    // A second operation can be waiting to start. Its dependent reads must
+    // remain behind that write, while unrelated queries remain dispatchable.
+    let ipc_event = |envelope| {
+        DaemonEvent::Ipc(IpcServerEvent::Request {
+            conn_id,
+            envelope: Box::new(envelope),
+        })
+    };
+    let mut write = request(6, 6, AppCommand::SelectProfile { id: active.clone() });
+    write.operation_len = 2;
+    let mut follow = request(7, 6, AppCommand::ListProfiles);
+    follow.operation_len = 2;
+    let queue = std::collections::VecDeque::from([ipc_event(write)]);
+    assert!(pending.deferred(queue.front().unwrap()));
+    assert!(follows_queued_write(&ipc_event(follow), &queue));
+    assert!(!follows_queued_write(&ipc_event(query.clone()), &queue));
+    assert!(pending.deferred(&ipc_event(request(
+        8,
+        8,
+        AppCommand::CheckUpdate {
+            target: crate::domain::UpdateTarget::Tap
+        }
+    ))));
     assert!(!pending.deferred(&DaemonEvent::RealtimeTick));
     assert!(
         !pending.deferred(&DaemonEvent::Ipc(IpcServerEvent::Request {

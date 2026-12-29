@@ -49,7 +49,7 @@ enum Plan {
 enum Action {
     Select,
     Edit(CandidateConfig),
-    RecoverNetwork(Box<crate::domain::CoreNetworkSettings>),
+    RecoverNetwork(NetworkChange),
     Upgrade(updates::Candidate, String),
     Compose {
         name: String,
@@ -58,20 +58,32 @@ enum Action {
     },
 }
 
+enum NetworkChange {
+    Update(Box<crate::domain::CoreNetworkSettings>),
+    Import(Box<crate::config::PortableSettingsBundle>, CommandContext),
+    Reset,
+}
+
+pub(super) fn recovering_port(backend: &Backend) -> bool {
+    backend.engine.is_none()
+        && backend
+            .runtime_error
+            .as_ref()
+            .is_some_and(|err| err.code == ErrorCode::Conflict)
+        && backend
+            .profiles
+            .selected()
+            .is_some_and(|id| backend.is_composed(id))
+}
+
 pub(super) fn required(backend: &Backend, command: &AppCommand) -> bool {
     match command {
         AppCommand::SelectProfile { id } => backend.is_composed(id),
-        AppCommand::UpdateCoreNetworkSettings { .. } => {
-            backend.engine.is_none()
-                && backend
-                    .runtime_error
-                    .as_ref()
-                    .is_some_and(|err| err.code == ErrorCode::Conflict)
-                && backend
-                    .profiles
-                    .selected()
-                    .is_some_and(|id| backend.is_composed(id))
-        }
+        AppCommand::UpdateCoreNetworkSettings { .. }
+        | AppCommand::ImportApplicationSettings { .. }
+        | AppCommand::ResetApplicationSettingsScope {
+            scope: crate::domain::SettingsScope::Network,
+        } => recovering_port(backend),
         AppCommand::ComposeProfile { id: Some(id), .. }
         | AppCommand::RegenerateComposedProfile { id }
         | AppCommand::UpdateProfileYaml { id, .. } => {
@@ -114,18 +126,41 @@ fn prepare(
                 action: Action::Select,
             });
         }
-        AppCommand::UpdateCoreNetworkSettings { settings } => {
+        AppCommand::UpdateCoreNetworkSettings { .. }
+        | AppCommand::ImportApplicationSettings { .. }
+        | AppCommand::ResetApplicationSettingsScope {
+            scope: crate::domain::SettingsScope::Network,
+        } => {
             let id = profiles
                 .selected()
                 .ok_or_else(|| AppError::new(ErrorCode::NotFound, "No selected profile"))?;
+            let (network, action) = match command {
+                AppCommand::UpdateCoreNetworkSettings { settings } => (
+                    settings.clone(),
+                    NetworkChange::Update(Box::new(settings.clone())),
+                ),
+                AppCommand::ImportApplicationSettings { source } => {
+                    let bundle = crate::config::parse_portable_settings(
+                        &backend.read_settings_import(source)?,
+                    )?;
+                    (
+                        bundle.network.apply_to(&profiles.network_settings()?),
+                        NetworkChange::Import(Box::new(bundle), context),
+                    )
+                }
+                _ => (
+                    crate::domain::CoreNetworkSettings::default(),
+                    NetworkChange::Reset,
+                ),
+            };
             return Ok(Plan::Apply {
                 runtime: profiles.prepare_network_restart(
                     id,
-                    settings.clone(),
+                    network,
                     backend.config.controller,
                     &backend.config.secret,
                 )?,
-                action: Action::RecoverNetwork(Box::new(settings.clone())),
+                action: Action::RecoverNetwork(action),
             });
         }
         AppCommand::UpdateProfileYaml { id, yaml } => {
@@ -191,9 +226,13 @@ pub(super) fn start_upgrade(
         SidecarManifest::load(&candidate.manifest)?
             .target(sidecar_target()?)?
             .verify_executable(&binary)?;
-        let runtime = backend.profiles.prepare_runtime_candidate(
+        // Installing a binary releases the current TUN lease. Compile for the
+        // post-stop state so the new process never receives a stale descriptor.
+        let mut profiles = backend.profiles.clone();
+        profiles.set_tun_device(None);
+        let runtime = profiles.prepare_runtime_candidate(
             &id,
-            &backend.profiles.yaml(&id)?,
+            &profiles.yaml(&id)?,
             backend.config.controller,
             &backend.config.secret,
         )?;
@@ -323,11 +362,39 @@ fn commit(backend: &mut Backend, plan: Plan) -> Result<AppCommandResult, AppErro
                 .map_err(|e| e.cause)?;
             }
         }
-    } else if let Action::RecoverNetwork(settings) = action {
-        backend.update_network_with_candidate(*settings, Some(runtime))?;
+    } else if let Action::RecoverNetwork(change) = action {
+        let (output, summary) = match change {
+            NetworkChange::Update(settings) => {
+                backend.update_network_with_candidate(*settings, Some(runtime))?;
+                (
+                    AppCommandOutput::CoreNetworkSettings(backend.profiles.network_settings()?),
+                    "Network overrides saved and applied",
+                )
+            }
+            NetworkChange::Import(bundle, context) => {
+                backend.apply_settings_bundle(*bundle, context, Some(runtime))?;
+                (
+                    AppCommandOutput::ApplicationSettings(backend.settings_snapshot()),
+                    "Application settings imported",
+                )
+            }
+            NetworkChange::Reset => {
+                let mut settings = backend.settings.get().clone();
+                settings.reset_scope(crate::domain::SettingsScope::Network);
+                backend.persist_settings_with_network(
+                    &settings,
+                    Some(crate::domain::CoreNetworkSettings::default()),
+                    Some(runtime),
+                )?;
+                (
+                    AppCommandOutput::ApplicationSettings(backend.settings_snapshot()),
+                    "Application settings scope reset to defaults",
+                )
+            }
+        };
         return Ok(AppCommandResult {
-            output: AppCommandOutput::CoreNetworkSettings(backend.profiles.network_settings()?),
-            summary: "Network overrides saved and applied".into(),
+            output,
+            summary: summary.into(),
         });
     } else if matches!(action, Action::Select) {
         backend.select_and_start(&id, Some(runtime))?;
@@ -414,13 +481,26 @@ impl Pending {
     pub(super) fn deferred(&self, event: &DaemonEvent) -> bool {
         match event {
             DaemonEvent::RulesChecked(_) => false,
-            DaemonEvent::ProviderUpdateDone { .. } => true,
             DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => {
                 if matches!(
                     envelope.request,
-                    UiRequest::Profile(AppCommand::QuitApplication)
+                    UiRequest::Profile(
+                        AppCommand::QuitApplication
+                            | AppCommand::RevokeMcpClient { .. }
+                            | AppCommand::RotateMcpStaticToken
+                    )
                 ) {
                     return false;
+                }
+                // Tap reads can reap an expired capture and rewrite the runtime candidate.
+                if matches!(
+                    &envelope.request,
+                    UiRequest::Tap(_)
+                        | UiRequest::Profile(AppCommand::CheckUpdate {
+                            target: crate::domain::UpdateTarget::Tap
+                        })
+                ) {
+                    return true;
                 }
                 if matches!(self.origin, Origin::Startup)
                     && matches!(&envelope.request, UiRequest::Runtime(_))

@@ -3416,7 +3416,7 @@ pub(super) fn handle_task(
         }
         DaemonMcpTask::UpdateNetworkSettings { auth, input, reply } => {
             let result = handle_update_network_settings(backend, tray_state, &auth, input);
-            let _ = reply.send(result);
+            dispatch_profile_write(backend, server, tray_state, event_tx, auth, reply, result);
         }
         DaemonMcpTask::RevertLastChange {
             auth,
@@ -3515,6 +3515,26 @@ pub(super) fn handle_task(
                 return;
             }
             let command = match &entry.payload {
+                McpUndoPayload::NetworkSettings { previous_core, .. }
+                    if super::rule_job::recovering_port(backend) =>
+                {
+                    Some(AppCommand::UpdateCoreNetworkSettings {
+                        settings: previous_core.clone(),
+                    })
+                }
+                McpUndoPayload::TailscaleSettings { previous_tailscale }
+                    if super::rule_job::recovering_port(backend) =>
+                {
+                    let mut settings = match backend.profiles.network_settings() {
+                        Ok(current) => current,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                    };
+                    *settings.tailscale = previous_tailscale.clone();
+                    Some(AppCommand::UpdateCoreNetworkSettings { settings })
+                }
                 McpUndoPayload::ProfileYaml {
                     profile_id,
                     previous_yaml,
@@ -3542,6 +3562,22 @@ pub(super) fn handle_task(
                         Box::new(command),
                         Box::new(move |backend, _| {
                             let summary = match &entry.payload {
+                                McpUndoPayload::NetworkSettings {
+                                    previous_core,
+                                    previous_system_proxy_enabled,
+                                    previous_tun_enabled,
+                                } => {
+                                    apply_network_settings_transactional(
+                                        backend,
+                                        previous_core,
+                                        *previous_system_proxy_enabled,
+                                        *previous_tun_enabled,
+                                    )?;
+                                    "Reverted network settings to previous snapshot".into()
+                                }
+                                McpUndoPayload::TailscaleSettings { .. } => {
+                                    "Reverted Tailscale settings to previous snapshot".into()
+                                }
                                 McpUndoPayload::ProfileYaml { profile_name, .. } => {
                                     format!("Reverted YAML of profile '{profile_name}'")
                                 }
@@ -3591,7 +3627,7 @@ pub(super) fn handle_task(
         }
         DaemonMcpTask::UpdateTailscaleSettings { auth, input, reply } => {
             let result = handle_update_tailscale_settings(backend, tray_state, &auth, input);
-            let _ = reply.send(result);
+            dispatch_profile_write(backend, server, tray_state, event_tx, auth, reply, result);
         }
         DaemonMcpTask::GetAppSettings(reply) => {
             let snapshot = backend.settings_snapshot();
@@ -5328,7 +5364,7 @@ fn handle_update_network_settings(
     tray_state: &mut tray::TrayState,
     auth: &AuthContext,
     input: McpUpdateNetworkSettingsInput,
-) -> Result<McpUpdateNetworkSettingsOutput, AppError> {
+) -> Result<ProfileWrite<McpUpdateNetworkSettingsOutput>, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
     let any_field = input.mixed_port.is_some()
         || input.allow_lan.is_some()
@@ -5450,7 +5486,7 @@ fn handle_update_network_settings(
     });
 
     if is_high_impact && !confirmed {
-        return Ok(McpUpdateNetworkSettingsOutput {
+        return Ok(ProfileWrite::Immediate(McpUpdateNetworkSettingsOutput {
             applied: false,
             needs_confirmation: true,
             risk: "high".into(),
@@ -5459,11 +5495,11 @@ fn handle_update_network_settings(
             current_settings: current_summary,
             snapshot_id: None,
             summary: "High-impact network setting change requires user confirmation".into(),
-        });
+        }));
     }
 
     if changes_summary.is_empty() {
-        return Ok(McpUpdateNetworkSettingsOutput {
+        return Ok(ProfileWrite::Immediate(McpUpdateNetworkSettingsOutput {
             applied: true,
             needs_confirmation: false,
             risk: "low".into(),
@@ -5472,38 +5508,67 @@ fn handle_update_network_settings(
             current_settings: current_summary,
             snapshot_id: None,
             summary: "No network settings changed".into(),
-        });
+        }));
     }
 
-    apply_network_settings_transactional(backend, &next_core, next_system_proxy, next_tun)?;
-
-    let after_fingerprint = compute_network_settings_fingerprint(backend)?;
-    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
-        "network_settings",
-        "network",
-        format!("Updated network settings ({})", changes_summary.join(", ")),
-        after_fingerprint,
-        McpUndoPayload::NetworkSettings {
-            previous_core: current_core,
-            previous_system_proxy_enabled: current_system_proxy,
-            previous_tun_enabled: current_tun,
-        },
-    );
+    let recover = super::rule_job::recovering_port(backend) && next_core != current_core;
+    if recover && next_tun && !current_tun {
+        return Err(AppError::new(
+            ErrorCode::CoreUnavailable,
+            "Mihomo core is not running; cannot enable TUN mode",
+        ));
+    }
+    let command = AppCommand::UpdateCoreNetworkSettings {
+        settings: next_core.clone(),
+    };
+    let finish = move |backend: &mut Backend| {
+        if let Err(mut error) =
+            apply_network_settings_transactional(backend, &next_core, next_system_proxy, next_tun)
+        {
+            if recover && let Err(rollback) = backend.update_core_network(current_core) {
+                error.message.push_str(&format!(
+                    "; rollback of network settings failed: {}",
+                    rollback.message
+                ));
+            }
+            return Err(error);
+        }
+        let after_fingerprint = compute_network_settings_fingerprint(backend)?;
+        let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+            "network_settings",
+            "network",
+            format!("Updated network settings ({})", changes_summary.join(", ")),
+            after_fingerprint,
+            McpUndoPayload::NetworkSettings {
+                previous_core: current_core,
+                previous_system_proxy_enabled: current_system_proxy,
+                previous_tun_enabled: current_tun,
+            },
+        );
+        let updated_summary = current_network_settings_summary(backend)?;
+        Ok(McpUpdateNetworkSettingsOutput {
+            applied: true,
+            needs_confirmation: false,
+            risk: if is_high_impact { "high" } else { "low" }.into(),
+            impact_warning: is_high_impact.then(|| {
+                "已应用高风险网络设置变更；如出现连通性问题可调用 verge_revert_last_change 还原。"
+                    .into()
+            }),
+            summary: format!("Updated network settings: {}", changes_summary.join(", ")),
+            changes_summary,
+            current_settings: updated_summary,
+            snapshot_id,
+        })
+    };
+    if recover {
+        return Ok(ProfileWrite::Apply(
+            Box::new(command),
+            Box::new(move |backend, _| finish(backend)),
+        ));
+    }
+    let output = finish(backend)?;
     tray_state.invalidate();
-    let updated_summary = current_network_settings_summary(backend)?;
-    Ok(McpUpdateNetworkSettingsOutput {
-        applied: true,
-        needs_confirmation: false,
-        risk: if is_high_impact { "high" } else { "low" }.into(),
-        impact_warning: is_high_impact.then(|| {
-            "已应用高风险网络设置变更；如出现连通性问题可调用 verge_revert_last_change 还原。"
-                .into()
-        }),
-        summary: format!("Updated network settings: {}", changes_summary.join(", ")),
-        changes_summary,
-        current_settings: updated_summary,
-        snapshot_id,
-    })
+    Ok(ProfileWrite::Immediate(output))
 }
 
 fn check_undo_target(
@@ -7826,7 +7891,7 @@ fn handle_update_tailscale_settings(
     tray_state: &mut tray::TrayState,
     auth: &AuthContext,
     input: McpUpdateTailscaleSettingsInput,
-) -> Result<McpUpdateTailscaleSettingsOutput, AppError> {
+) -> Result<ProfileWrite<McpUpdateTailscaleSettingsOutput>, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
     let any_field = input.enabled.is_some()
         || input.hostname.is_some()
@@ -7966,7 +8031,7 @@ fn handle_update_tailscale_settings(
     });
 
     if is_high_impact && !confirmed {
-        return Ok(McpUpdateTailscaleSettingsOutput {
+        return Ok(ProfileWrite::Immediate(McpUpdateTailscaleSettingsOutput {
             applied: false,
             needs_confirmation: true,
             risk: "high".into(),
@@ -7975,11 +8040,11 @@ fn handle_update_tailscale_settings(
             settings: tailscale_settings_summary(&current_ts),
             snapshot_id: None,
             summary: "High-impact Tailscale change requires user confirmation".into(),
-        });
+        }));
     }
 
     if changes_summary.is_empty() {
-        return Ok(McpUpdateTailscaleSettingsOutput {
+        return Ok(ProfileWrite::Immediate(McpUpdateTailscaleSettingsOutput {
             applied: true,
             needs_confirmation: false,
             risk: "low".into(),
@@ -7988,31 +8053,30 @@ fn handle_update_tailscale_settings(
             settings: tailscale_settings_summary(&current_ts),
             snapshot_id: None,
             summary: "No Tailscale settings changed".into(),
-        });
+        }));
     }
 
     backend.mcp.shared_state().revalidate_write(auth)?;
-    backend.update_core_network(next_core)?;
-    let after_fingerprint = compute_tailscale_settings_fingerprint(backend)?;
-    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
-        "tailscale_settings",
-        "tailscale",
-        format!(
-            "Updated Tailscale settings ({})",
-            changes_summary.join(", ")
-        ),
-        after_fingerprint,
-        McpUndoPayload::TailscaleSettings {
-            previous_tailscale: current_ts,
-        },
-    );
-    tray_state.invalidate();
-    let saved_ts = backend
-        .profiles
-        .network_settings()
-        .map(|net| *net.tailscale)
-        .unwrap_or(next_ts);
-    Ok(McpUpdateTailscaleSettingsOutput {
+    let finish = move |backend: &mut Backend| {
+        let after_fingerprint = compute_tailscale_settings_fingerprint(backend)?;
+        let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+            "tailscale_settings",
+            "tailscale",
+            format!(
+                "Updated Tailscale settings ({})",
+                changes_summary.join(", ")
+            ),
+            after_fingerprint,
+            McpUndoPayload::TailscaleSettings {
+                previous_tailscale: current_ts,
+            },
+        );
+        let saved_ts = backend
+            .profiles
+            .network_settings()
+            .map(|net| *net.tailscale)
+            .unwrap_or(next_ts);
+        Ok(McpUpdateTailscaleSettingsOutput {
         applied: true,
         needs_confirmation: false,
         risk: if is_high_impact { "high" } else { "low" }.into(),
@@ -8025,6 +8089,18 @@ fn handle_update_tailscale_settings(
         settings: tailscale_settings_summary(&saved_ts),
         snapshot_id,
     })
+    };
+    if super::rule_job::recovering_port(backend) {
+        return Ok(ProfileWrite::Apply(
+            Box::new(AppCommand::UpdateCoreNetworkSettings {
+                settings: next_core,
+            }),
+            Box::new(move |backend, _| finish(backend)),
+        ));
+    }
+    backend.update_core_network(next_core)?;
+    tray_state.invalidate();
+    finish(backend).map(ProfileWrite::Immediate)
 }
 
 fn format_theme(theme: ThemePreference) -> String {

@@ -3906,6 +3906,15 @@ impl Backend {
     ) -> Result<crate::domain::ApplicationSettings, AppError> {
         let bytes = self.read_settings_import(source)?;
         let bundle = crate::config::parse_portable_settings(&bytes)?;
+        self.apply_settings_bundle(bundle, command_context, None)
+    }
+
+    fn apply_settings_bundle(
+        &mut self,
+        bundle: crate::config::PortableSettingsBundle,
+        command_context: crate::domain::CommandContext,
+        validated: Option<crate::config::CandidateConfig>,
+    ) -> Result<ApplicationSettings, AppError> {
         let mut settings = bundle.settings;
         let effective_scenes = if bundle.automation.network_scenes != settings.network_scenes
             && !bundle.automation.network_scenes.is_empty()
@@ -3930,7 +3939,11 @@ impl Backend {
         let previous_providers = self.ip_provider_settings.clone();
         let previous_policy = self.optimization.automation_policy();
 
-        self.persist_imported_settings(&settings, Some(bundle.network.apply_to(&current)))?;
+        self.persist_settings_with_network(
+            &settings,
+            Some(bundle.network.apply_to(&current)),
+            validated,
+        )?;
 
         let paths = self.config.paths();
         let mut apply_rest = || -> Result<(), AppError> {
@@ -3984,6 +3997,15 @@ impl Backend {
         settings: &ApplicationSettings,
         network: Option<crate::domain::CoreNetworkSettings>,
     ) -> Result<(), AppError> {
+        self.persist_settings_with_network(settings, network, None)
+    }
+
+    fn persist_settings_with_network(
+        &mut self,
+        settings: &ApplicationSettings,
+        network: Option<crate::domain::CoreNetworkSettings>,
+        validated: Option<crate::config::CandidateConfig>,
+    ) -> Result<(), AppError> {
         settings.validate()?;
         let Some(network) = network else {
             return self.persist_settings(settings);
@@ -3991,7 +4013,7 @@ impl Backend {
         network.validate()?;
         let previous_override = self.profiles.network_override();
         let previous = self.profiles.network_settings()?;
-        self.update_core_network(network)?;
+        self.update_network_with_candidate(network, validated)?;
         if let Err(mut error) = self.persist_settings(settings) {
             if let Err(restore) = self
                 .update_core_network(previous)
@@ -4198,7 +4220,7 @@ impl Backend {
         let old_binary = self.config.binary.clone();
 
         // Recovery must use the last running bytes, even for non-deterministic scripts.
-        let previous = if validated.is_some() {
+        let previous = if validated.is_some() && self.tun_lease.is_none() {
             self.profiles.snapshot_runtime_artifact()?
         } else {
             None
@@ -5123,6 +5145,36 @@ fn initialize_daemon_appkit(
     delegate
 }
 
+// A queued operation's reads must observe its write even if another transaction is active.
+fn follows_queued_write(
+    event: &DaemonEvent,
+    deferred: &std::collections::VecDeque<DaemonEvent>,
+) -> bool {
+    let DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) = event else {
+        return false;
+    };
+    if envelope.operation_index == 0
+        || matches!(
+            envelope.request,
+            UiRequest::Profile(AppCommand::QuitApplication)
+        )
+    {
+        return false;
+    }
+    deferred.iter().any(|queued| {
+        let DaemonEvent::Ipc(IpcServerEvent::Request {
+            conn_id: owner,
+            envelope: earlier,
+        }) = queued
+        else {
+            return false;
+        };
+        owner == conn_id
+            && earlier.operation_id == envelope.operation_id
+            && earlier.operation_index < envelope.operation_index
+    })
+}
+
 /// backend 事件循环：所有事件源投递到统一队列，单线程阻塞消费。
 #[cfg_attr(target_os = "windows", allow(clippy::too_many_arguments))]
 fn run_daemon_backend(
@@ -5267,13 +5319,12 @@ fn run_daemon_backend(
             Ok(event) => event,
             Err(_) => break,
         };
-        // Preserve operation order even when the first write is queued behind an unrelated one.
-        let follows_deferred = matches!(&event, DaemonEvent::Ipc(IpcServerEvent::Request {conn_id,envelope})
-        if envelope.operation_index > 0 && deferred.iter().any(|queued| {
-            matches!(queued,DaemonEvent::Ipc(IpcServerEvent::Request {conn_id:owner,envelope:earlier})
-                if owner==conn_id && earlier.operation_id==envelope.operation_id && earlier.operation_index < envelope.operation_index)
-        }));
-        if follows_deferred
+        let serialized = backend.proxy_job_running
+            || backend.tun_recovery_in_flight()
+            || backend.rule_job.is_some();
+        if (serialized
+            && (matches!(event, DaemonEvent::ProviderUpdateDone { .. })
+                || follows_queued_write(&event, &deferred)))
             || (backend.proxy_job_running
                 && proxy_job::deferred(&event, backend.proxy_job_operation))
             || backend
