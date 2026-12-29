@@ -1109,9 +1109,13 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::write(path.join("local.yaml"), "rules:\n  - '+.local.test'\n").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let port = listener.local_addr().unwrap().port();
         let yaml = format!(
             r#"mode: rule
+proxies:
+  - {{ name: Relay, type: http, server: 127.0.0.1, port: {port} }}
+proxy-groups:
+  - {{ name: Download, type: select, proxies: [Relay] }}
 rule-providers:
   local:
     type: file
@@ -1125,8 +1129,8 @@ rule-providers:
     type: http
     behavior: domain
     format: yaml
-    url: http://{addr}/rules.yaml
-    proxy: DIRECT
+    url: http://catalog.invalid/rules.yaml
+    proxy: Download
     path: rulesets/sample.yaml
     interval: 86400
 rules:
@@ -1141,9 +1145,24 @@ rules:
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            let mut request = [0u8; 4096];
-            let n = stream.read(&mut request).unwrap();
-            assert!(request[..n].starts_with(b"GET /rules.yaml "));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut read_request = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                line
+            };
+            assert!(read_request().starts_with("CONNECT catalog.invalid:80 "));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            assert!(read_request().starts_with("GET /rules.yaml "));
             let body = "payload:\n  - '+.sample.test'\n";
             write!(
                 stream,
