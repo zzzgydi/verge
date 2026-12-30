@@ -480,10 +480,10 @@ mod tests {
             }
             fn activate(&mut self, _: &str, _: bool) -> Result<(), verge_helper::HelperFailure> {
                 self.calls.lock().unwrap().push("activate".into());
-                Err(verge_helper::HelperFailure::new(
-                    TUN_ROUTE_CONFLICT_HELPER_CODE,
-                    format!("{TUN_ROUTE_CONFLICT_PREFIX}utun4:0.0.0.0/1"),
-                ))
+                Err(verge_helper::HelperFailure {
+                    code: TUN_ROUTE_CONFLICT_HELPER_CODE,
+                    message: format!("{TUN_ROUTE_CONFLICT_PREFIX}utun4:0.0.0.0/1"),
+                })
             }
             fn disable_tun(&mut self, _: Option<&str>) -> Result<(), verge_helper::HelperFailure> {
                 self.calls.lock().unwrap().push("release".into());
