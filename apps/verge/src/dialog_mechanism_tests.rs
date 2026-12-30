@@ -1347,8 +1347,11 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
     });
     cx.run_until_parked();
 
-    // A connection warning must leave the Overview title in place.
+    // A connection warning floats in the bottom-right overlay with zero layout shift.
     cx.simulate_resize(size(px(1160.), px(700.)));
+    cx.run_until_parked();
+    let baseline_topbar = cx.debug_bounds("home-topbar").unwrap();
+    let baseline_body = cx.debug_bounds("home-body").unwrap();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.connection_notice = Some("Reconnecting to daemon…".into());
@@ -1360,9 +1363,11 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
     let topbar = cx.debug_bounds("home-topbar").unwrap();
     let notice = cx.debug_bounds("daemon-connection-notice").unwrap();
     let body = cx.debug_bounds("home-body").unwrap();
+    assert_eq!(topbar, baseline_topbar);
+    assert_eq!(body, baseline_body);
     assert_eq!(topbar.top(), pane.top() + px(1.));
-    assert!(notice.top() >= topbar.bottom());
-    assert!(body.top() >= notice.bottom());
+    assert!((pane.right() - notice.right() - px(16.)).abs() <= px(2.));
+    assert!((pane.bottom() - notice.bottom() - px(16.)).abs() <= px(2.));
     assert!(body.bottom() <= pane.bottom());
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
@@ -9671,6 +9676,17 @@ fn tun_failure_banner_persists_across_pages_copies_redacted_diagnostics_and_dism
     assert!(!tr(Lang::ZhCn, alert.reason.suggestion_key()).is_empty());
     assert!(!tr(Lang::En, alert.reason.suggestion_key()).is_empty());
 
+    // Establish baseline Home bounds before hydrating TUN failure alert.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let baseline_topbar = cx.debug_bounds("home-topbar").unwrap();
+    let baseline_body = cx.debug_bounds("home-body").unwrap();
+
     // Hydrate via InitialSnapshot (simulating opening the GUI after recovery already failed).
     let initial = InitialSnapshot {
         application_settings: ApplicationSettingsSnapshot {
@@ -9705,11 +9721,15 @@ fn tun_failure_banner_persists_across_pages_copies_redacted_diagnostics_and_dism
         .expect("persistent TUN failure banner must be visible on Home");
     let topbar = cx.debug_bounds("home-topbar").unwrap();
     let body = cx.debug_bounds("home-body").unwrap();
+    // Zero layout shift: Home topbar and body keep exact same bounds.
+    assert_eq!(topbar, baseline_topbar);
+    assert_eq!(body, baseline_body);
     assert_eq!(topbar.top(), pane.top() + gpui_kit::px(1.));
-    assert!(banner.top() >= topbar.bottom());
-    assert!(body.top() >= banner.bottom());
+    assert!((pane.right() - banner.right() - gpui_kit::px(16.)).abs() <= gpui_kit::px(2.));
+    assert!((pane.bottom() - banner.bottom() - gpui_kit::px(16.)).abs() <= gpui_kit::px(2.));
 
-    // Reconnecting while a persistent TUN failure is present must not stack above the title.
+    // Reconnecting while a persistent TUN failure is present stacks inside the floating overlay
+    // with zero layout shift on Home topbar or body.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.connection_notice = Some(tr(Lang::ZhCn, "connection.reconnecting").into());
@@ -9717,12 +9737,14 @@ fn tun_failure_banner_persists_across_pages_copies_redacted_diagnostics_and_dism
         });
     });
     cx.run_until_parked();
-    assert_eq!(cx.debug_bounds("home-topbar").unwrap(), topbar);
+    assert_eq!(cx.debug_bounds("home-topbar").unwrap(), baseline_topbar);
+    assert_eq!(cx.debug_bounds("home-body").unwrap(), baseline_body);
     let notice = cx.debug_bounds("daemon-connection-notice").unwrap();
     let banner = cx.debug_bounds("tun-failure-banner").unwrap();
-    assert!(notice.top() >= topbar.bottom());
+    assert!(notice.top() >= pane.top());
     assert!(banner.top() >= notice.bottom());
-    assert!(cx.debug_bounds("home-body").unwrap().top() >= banner.bottom());
+    assert!((pane.right() - notice.right() - gpui_kit::px(16.)).abs() <= gpui_kit::px(2.));
+    assert!((pane.bottom() - banner.bottom() - gpui_kit::px(16.)).abs() <= gpui_kit::px(2.));
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.connection_notice = None;

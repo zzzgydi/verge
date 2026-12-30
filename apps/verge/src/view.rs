@@ -2040,16 +2040,39 @@ pub(crate) fn format_tun_alert_summary(
     )
 }
 
+const MAX_TUN_ALERT_DETAIL_CHARS: usize = 180;
+
+fn compact_tun_alert_detail(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(MAX_TUN_ALERT_DETAIL_CHARS).collect();
+    if chars.next().is_some() {
+        let shortened: String = prefix
+            .chars()
+            .take(MAX_TUN_ALERT_DETAIL_CHARS.saturating_sub(1))
+            .collect();
+        Some(format!("{shortened}…"))
+    } else {
+        Some(prefix)
+    }
+}
+
 impl MainView {
-    pub(crate) fn render_runtime_notices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Floating bottom-right runtime notices (Linux Helper auth, Daemon disconnected, TUN failure)
+    /// rendered inside `floating-bottom-right-overlays` with zero layout shift.
+    fn render_runtime_notices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut notices = Vec::new();
         #[cfg(target_os = "linux")]
         if self.is_pending(&["helper_write"]) {
             notices.push(
                 div()
                     .debug_selector(|| "helper-authorization-notice".into())
-                    .px(px(16.))
-                    .py(px(8.))
+                    .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
+                    .bg(cx.theme().background)
+                    .shadow(crate::appearance::panel_shadows(cx))
                     .child(Alert::info(
                         "helper-authorization",
                         tr(self.lang(), "settings.system.helper.wait_linux"),
@@ -2061,10 +2084,9 @@ impl MainView {
             notices.push(
                 div()
                     .debug_selector(|| "daemon-connection-notice".into())
-                    .px(px(16.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                    .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
+                    .bg(cx.theme().background)
+                    .shadow(crate::appearance::panel_shadows(cx))
                     .child(Alert::warning("daemon-connection", message.clone()))
                     .into_any_element(),
             );
@@ -2201,6 +2223,7 @@ impl MainView {
             )
     }
 
+    /// Floating bottom-right card for persistent TUN failure (zero layout shift).
     fn render_tun_failure_banner(
         &self,
         alert: &crate::domain::TunFailureAlert,
@@ -2209,8 +2232,8 @@ impl MainView {
         let lang = self.lang();
         let summary = format_tun_alert_summary(lang, alert);
         let suggestion = tr(lang, alert.reason.suggestion_key()).to_owned();
-        let detail = (!alert.last_error.trim().is_empty())
-            .then(|| i18n::fmt(lang, "tun.alert.detail", &[("error", &alert.last_error)]));
+        let detail = compact_tun_alert_detail(&alert.last_error)
+            .map(|error| i18n::fmt(lang, "tun.alert.detail", &[("error", &error)]));
         let diagnostics = alert.diagnostics.clone();
         let tun_busy = self.is_pending(&["network_settings_write"]);
         let can_retry_directly = !crate::identity::AppChannel::current().is_dev()
@@ -2223,159 +2246,154 @@ impl MainView {
                 )
             );
         let danger = cx.theme().danger;
-        let banner_bg = danger.opacity(0.08);
-        let banner_border = danger.opacity(0.32);
 
         div()
             .id("tun-failure-banner")
             .debug_selector(|| "tun-failure-banner".into())
-            .px(px(16.))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(banner_border)
-            .bg(banner_bg)
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
+            .border_1()
+            .border_color(danger.opacity(0.4))
+            .bg(cx.theme().background)
+            .shadow(crate::appearance::panel_shadows(cx))
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(px(8.))
                     .child(
                         h_flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap(px(8.))
                             .child(
                                 h_flex()
-                                    .items_center()
+                                    .items_start()
                                     .gap(px(8.))
                                     .min_w_0()
                                     .flex_1()
                                     .child(
                                         Icon::new(IconName::TriangleAlert)
                                             .size(px(15.))
+                                            .mt(px(2.))
                                             .text_color(danger)
                                             .flex_shrink_0(),
                                     )
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(danger)
-                                            .truncate()
-                                            .child(tr(lang, "tun.alert.title")),
+                                        v_flex()
+                                            .gap(px(4.))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(danger)
+                                                    .child(tr(lang, "tun.alert.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(summary),
+                                            )
+                                            .when_some(detail, |col, detail| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(detail),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(suggestion),
+                                            ),
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.))
+                                Button::new("tun-alert-dismiss")
+                                    .debug_selector(|| "tun-alert-dismiss".into())
+                                    .accessibility_label(tr(lang, "tun.alert.action.dismiss"))
+                                    .tooltip(tr(lang, "tun.alert.action.dismiss"))
+                                    .icon(IconName::Close)
+                                    .xsmall()
+                                    .ghost()
                                     .flex_shrink_0()
-                                    .child(
-                                        Button::new("tun-alert-copy-diagnostics")
-                                            .debug_selector(|| {
-                                                "tun-alert-copy-diagnostics".into()
-                                            })
-                                            .icon(IconName::Copy)
-                                            .label(tr(lang, "tun.alert.action.copy_diagnostics"))
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    diagnostics.clone(),
-                                                ));
-                                                gpui_kit::component::WindowExt::push_notification(
-                                                    window,
-                                                    gpui_kit::component::notification::Notification::info(
-                                                        tr(
-                                                            this.lang(),
-                                                            "tun.alert.diagnostics_copied",
-                                                        ),
-                                                    ),
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .when(can_retry_directly, |row| {
-                                        row.child(
-                                            Button::new("tun-alert-retry")
-                                                .debug_selector(|| "tun-alert-retry".into())
-                                                .icon(IconName::RotateCw)
-                                                .label(tr(lang, "tun.alert.action.retry"))
-                                                .xsmall()
-                                                .outline()
-                                                .loading(tun_busy)
-                                                .disabled(tun_busy)
-                                                .when(!tun_busy, |b| b.cursor_pointer())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(mut settings) =
-                                                        this.state.network_settings.clone()
-                                                    {
-                                                        settings.tun_enabled = true;
-                                                        this.dispatch(
-                                                            UiAction::UpdateNetworkSettings(
-                                                                settings,
-                                                            ),
-                                                            cx,
-                                                        );
-                                                    }
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("tun-alert-open-settings")
-                                            .debug_selector(|| "tun-alert-open-settings".into())
-                                            .label(tr(lang, "tun.alert.action.open_settings"))
-                                            .xsmall()
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.navigate_to_settings_category(
-                                                    pages::settings::SettingsCategory::Network,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("tun-alert-dismiss")
-                                            .debug_selector(|| "tun-alert-dismiss".into())
-                                            .accessibility_label(tr(
-                                                lang,
-                                                "tun.alert.action.dismiss",
-                                            ))
-                                            .tooltip(tr(lang, "tun.alert.action.dismiss"))
-                                            .icon(IconName::Close)
-                                            .xsmall()
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.tun_failure_alert = None;
-                                                this.dispatch(
-                                                    UiAction::DismissTunFailureAlert,
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.tun_failure_alert = None;
+                                        this.dispatch(UiAction::DismissTunFailureAlert, cx);
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(summary),
-                    )
-                    .when_some(detail, |col, detail| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(detail),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(suggestion),
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("tun-alert-copy-diagnostics")
+                                    .debug_selector(|| "tun-alert-copy-diagnostics".into())
+                                    .icon(IconName::Copy)
+                                    .label(tr(lang, "tun.alert.action.copy_diagnostics"))
+                                    .xsmall()
+                                    .outline()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            diagnostics.clone(),
+                                        ));
+                                        gpui_kit::component::WindowExt::push_notification(
+                                            window,
+                                            gpui_kit::component::notification::Notification::info(
+                                                tr(this.lang(), "tun.alert.diagnostics_copied"),
+                                            ),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(can_retry_directly, |row| {
+                                row.child(
+                                    Button::new("tun-alert-retry")
+                                        .debug_selector(|| "tun-alert-retry".into())
+                                        .icon(IconName::RotateCw)
+                                        .label(tr(lang, "tun.alert.action.retry"))
+                                        .xsmall()
+                                        .outline()
+                                        .loading(tun_busy)
+                                        .disabled(tun_busy)
+                                        .when(!tun_busy, |b| b.cursor_pointer())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(mut settings) =
+                                                this.state.network_settings.clone()
+                                            {
+                                                settings.tun_enabled = true;
+                                                this.dispatch(
+                                                    UiAction::UpdateNetworkSettings(settings),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("tun-alert-open-settings")
+                                    .debug_selector(|| "tun-alert-open-settings".into())
+                                    .label(tr(lang, "tun.alert.action.open_settings"))
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_to_settings_category(
+                                            pages::settings::SettingsCategory::Network,
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     ),
             )
     }
@@ -2507,6 +2525,7 @@ impl Render for MainView {
         #[cfg(target_os = "linux")]
         let corner_radii = gpui_kit::component::window_corner_radii(window, cx);
         let sidebar = self.sidebar(window, cx);
+        let runtime_notices = self.render_runtime_notices(cx);
         let top_drag = (!desktop_titlebar).then(|| {
             pages::components::window_drag_region("window-top-drag", window, cx)
                 .debug_selector(|| "window-top-drag".into())
@@ -2534,13 +2553,11 @@ impl Render for MainView {
                     .rounded(px(crate::appearance::metrics::CONTENT_RADIUS))
                     .shadow(crate::appearance::content_pane_shadows(cx))
                     .overflow_hidden()
-                    // Overview places shared notices below its fixed title bar.
-                    .when(!is_home, |pane| {
-                        pane.children(self.render_runtime_notices(cx))
-                    })
                     .child(content_area)
                     .when(
-                        self.state.startup_config_quarantine.is_some() || error.is_some(),
+                        !runtime_notices.is_empty()
+                            || self.state.startup_config_quarantine.is_some()
+                            || error.is_some(),
                         |this| {
                             this.child(
                                 v_flex()
@@ -2551,6 +2568,7 @@ impl Render for MainView {
                                     .w(px(420.))
                                     .max_w(px(420.))
                                     .gap(px(8.))
+                                    .children(runtime_notices)
                                     .when_some(
                                         self.state.startup_config_quarantine.as_ref(),
                                         |stack, notice| {

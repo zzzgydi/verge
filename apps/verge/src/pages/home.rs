@@ -4,7 +4,9 @@ pub mod optimization;
 pub mod pipeline_beam;
 pub mod telemetry;
 
-use super::components::{mode_selector_full_width, PageHeader, full_bleed_topbar, status_pill, tag_pill};
+use super::components::{
+    PageHeader, full_bleed_topbar, mode_selector_full_width, status_pill, tag_pill,
+};
 use crate::appearance::{self, metrics};
 use crate::domain::{ProfileSource, ProxyGroup, RunMode};
 use crate::pages::settings::SettingsCategory;
@@ -14,8 +16,8 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     notification::Notification,
@@ -41,11 +43,15 @@ const PILLAR_HIGHLIGHT_ENTER_MS: f64 = 160.0;
 const PILLAR_HIGHLIGHT_EXIT_MS: f64 = 130.0;
 const OVERVIEW_ROUTE_CARD_HEIGHT: f32 = 50.;
 const OVERVIEW_ROUTE_CARD_GAP: f32 = 6.;
-const OVERVIEW_ROUTES_LIST_HEIGHT: f32 =
-    OVERVIEW_ROUTE_CARD_HEIGHT * 2. + OVERVIEW_ROUTE_CARD_GAP;
+const OVERVIEW_ROUTES_LIST_HEIGHT: f32 = OVERVIEW_ROUTE_CARD_HEIGHT * 2. + OVERVIEW_ROUTE_CARD_GAP;
 // Column padding (18 * 2) + header (20) + header gap (8) + 2 route cards (106) = 170px,
 // matching the 2-card Rule layout so switching to Global or Direct keeps height constant.
-const OVERVIEW_PIPELINE_HEIGHT: f32 = if 18. * 2. + 20. + 8. + OVERVIEW_ROUTES_LIST_HEIGHT > metrics::OVERVIEW_PIPELINE_MIN_HEIGHT { 18. * 2. + 20. + 8. + OVERVIEW_ROUTES_LIST_HEIGHT } else { metrics::OVERVIEW_PIPELINE_MIN_HEIGHT };
+const OVERVIEW_PIPELINE_HEIGHT: f32 =
+    if 18. * 2. + 20. + 8. + OVERVIEW_ROUTES_LIST_HEIGHT > metrics::OVERVIEW_PIPELINE_MIN_HEIGHT {
+        18. * 2. + 20. + 8. + OVERVIEW_ROUTES_LIST_HEIGHT
+    } else {
+        metrics::OVERVIEW_PIPELINE_MIN_HEIGHT
+    };
 
 fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
@@ -904,7 +910,6 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                     )),
             ),
         )
-        .children(view.render_runtime_notices(cx))
         .child(
             v_flex()
                 .flex_1()
@@ -1273,13 +1278,17 @@ fn resolve_network_interface<'a>(
 }
 
 fn active_network_interface(view: &MainView, cx: &App) -> Option<String> {
-    let scene = view.state.application_settings.as_ref().and_then(|settings| {
-        settings
-            .network_scene_status
-            .context
-            .primary_interface
-            .as_deref()
-    });
+    let scene = view
+        .state
+        .application_settings
+        .as_ref()
+        .and_then(|settings| {
+            settings
+                .network_scene_status
+                .context
+                .primary_interface
+                .as_deref()
+        });
     if let Some(iface) = resolve_network_interface(scene, None) {
         return Some(iface.to_owned());
     }
@@ -2005,9 +2014,7 @@ fn test_all_rail_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        OVERVIEW_PIPELINE_HEIGHT, resolve_network_interface, routes_column_dimmed,
-    };
+    use super::{OVERVIEW_PIPELINE_HEIGHT, resolve_network_interface, routes_column_dimmed};
     use crate::domain::{
         AutoProxyState, NetworkSettings, ProxyEndpoint, ProxyProtocolState, RunMode,
         RuntimeSettings, SystemProxyServiceState, SystemProxyState,
@@ -2218,7 +2225,10 @@ mod tests {
     #[test]
     fn resolve_network_interface_prefers_scene_then_local_and_ignores_blank() {
         const {
-            assert!(OVERVIEW_PIPELINE_HEIGHT >= crate::appearance::metrics::OVERVIEW_PIPELINE_MIN_HEIGHT);
+            assert!(
+                OVERVIEW_PIPELINE_HEIGHT
+                    >= crate::appearance::metrics::OVERVIEW_PIPELINE_MIN_HEIGHT
+            );
         }
         assert_eq!(
             resolve_network_interface(Some(" en0 "), Some("en1")),
@@ -2228,7 +2238,10 @@ mod tests {
             resolve_network_interface(Some("   "), Some("en1")),
             Some("en1")
         );
-        assert_eq!(resolve_network_interface(None, Some("utun4")), Some("utun4"));
+        assert_eq!(
+            resolve_network_interface(None, Some("utun4")),
+            Some("utun4")
+        );
         assert_eq!(resolve_network_interface(None, Some("  ")), None);
         assert_eq!(resolve_network_interface(None, None), None);
     }
