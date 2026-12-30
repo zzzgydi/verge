@@ -465,9 +465,9 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
     let baseline_filters = cx
         .debug_bounds("connections-filters")
         .expect("filters before pin");
-    let baseline_table = cx
-        .debug_bounds("connections-table-view")
-        .expect("table before pin");
+    let baseline_list = cx
+        .debug_bounds("connections-card-list")
+        .expect("card list before pin");
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             let rule = "DOMAIN-SUFFIX,github.com,DIRECT".to_owned();
@@ -512,8 +512,8 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
         baseline_filters
     );
     assert_eq!(
-        cx.debug_bounds("connections-table-view").unwrap(),
-        baseline_table
+        cx.debug_bounds("connections-card-list").unwrap(),
+        baseline_list
     );
 
     let undo_btn = cx
