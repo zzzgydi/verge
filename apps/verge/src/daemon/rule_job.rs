@@ -465,6 +465,12 @@ pub(super) fn finish(
             if let Err(error) = result {
                 backend.log_app("error", format!("选中配置启动内核失败: {}", error.message));
                 backend.runtime_error = Some(error);
+                backend.clear_update_resume();
+            } else {
+                backend.resume_after_update();
+                if let Some(alert) = backend.tun_failure_alert.clone() {
+                    server.broadcast_gui_realtime(RealtimeEvent::TunFailureAlert(Some(alert)));
+                }
             }
             for request in [AppCommand::ListProfiles, AppCommand::GetRuntimeSettings] {
                 tray::send_response(server, backend.execute(UiRequest::Profile(request)));

@@ -62,8 +62,13 @@ fn app_fetcher(proxy: Option<String>, download: bool) -> Result<ReqwestArtifactF
     ReqwestArtifactFetcher::with_local_proxy(
         Duration::from_secs(if download { 300 } else { 15 }),
         (if download { 512 } else { 8 }) * 1024 * 1024,
-        ["api.github.com", "github.com", "release-assets.githubusercontent.com",
-         "objects.githubusercontent.com"].map(str::to_owned),
+        [
+            "api.github.com",
+            "github.com",
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+        ]
+        .map(str::to_owned),
         proxy,
     )
 }
@@ -271,6 +276,7 @@ mod tap;
 pub use dev::stop_dev_daemon;
 mod tray;
 mod tun;
+mod update_resume;
 mod updates;
 
 struct Engine {
@@ -533,10 +539,17 @@ impl Backend {
             .profiles
             .selected()
             .is_some_and(|id| !backend.is_composed(id))
-            && let Err(error) = backend.start_selected()
         {
-            backend.log_app("error", format!("选中配置启动内核失败: {}", error.message));
-            backend.runtime_error = Some(error);
+            match backend.start_selected() {
+                Ok(_) => backend.resume_after_update(),
+                Err(error) => {
+                    backend.clear_update_resume();
+                    backend.log_app("error", format!("选中配置启动内核失败: {}", error.message));
+                    backend.runtime_error = Some(error);
+                }
+            }
+        } else if backend.profiles.selected().is_none() {
+            backend.clear_update_resume();
         }
         backend.log_app("info", "守护进程后端就绪");
         Ok(backend)
@@ -2539,8 +2552,10 @@ impl Backend {
             }
             AppCommand::UpdateApplication { .. } => {
                 // Installs are allowed only through the reviewed asynchronous IPC path.
-                return Err(AppError::new(ErrorCode::PlatformFailed,
-                    "application update requires a packaged Verge.app or a supported desktop installation"));
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    "application update requires a packaged Verge.app or a supported desktop installation",
+                ));
             }
             AppCommand::RestartApplication => {
                 self.request_restart()?;
@@ -5128,7 +5143,13 @@ pub fn run_daemon() {
     #[cfg(target_os = "linux")]
     run_daemon_appkit(tray, hotkey_sync_rx, linux_hotkey_tx, shutdown_rx);
     #[cfg(not(target_os = "linux"))]
-    run_daemon_appkit(tray, hotkey_sync_rx, shutdown_rx, #[cfg(target_os = "macos")] released);
+    run_daemon_appkit(
+        tray,
+        hotkey_sync_rx,
+        shutdown_rx,
+        #[cfg(target_os = "macos")]
+        released,
+    );
     // 主线程返回只发生在 AppKit 终止之后；backend 已完成清理。
     let _ = backend_thread.join();
 }
@@ -5662,14 +5683,25 @@ fn run_daemon_backend(
                     &mut isolated_jobs,
                 );
             }
-            DaemonEvent::AppUpdateStaged {version, conn_id, envelope, result} => {
+            DaemonEvent::AppUpdateStaged {
+                version,
+                conn_id,
+                envelope,
+                result,
+            } => {
                 backend.geo_job_running = false;
-                let Some(command_bus) = command_buses.get_mut(&conn_id) else {continue};
+                let Some(command_bus) = command_buses.get_mut(&conn_id) else {
+                    continue;
+                };
                 let result = result.and_then(|staged| {
                     if backend.settings.get().update_channel != staged.channel {
-                        return Err(AppError::new(ErrorCode::Conflict, "Update channel changed. Check for updates again."));
+                        return Err(AppError::new(
+                            ErrorCode::Conflict,
+                            "Update channel changed. Check for updates again.",
+                        ));
                     }
                     backend.optimization.invalidate();
+                    backend.record_update_resume(&version)?;
                     backend.pending_install = Some(staged);
                     backend.quit_requested = true;
                     Ok(AppCommandResult {
@@ -5898,16 +5930,16 @@ fn run_daemon_backend(
                             let msg = crate::i18n::tr(lang, "settings.global_hotkey.status.denied");
                             backend.log_app("warning", msg);
                             let mut notifier = crate::platform::MacNotifier::new(ProcessRunner);
-                            let _ = notifier
-                                .notify(crate::identity::AppChannel::current().name(), msg);
+                            let _ =
+                                notifier.notify(crate::identity::AppChannel::current().name(), msg);
                         }
                         crate::domain::GlobalHotkeyState::Unsupported => {
                             let msg =
                                 crate::i18n::tr(lang, "settings.global_hotkey.status.unsupported");
                             backend.log_app("warning", msg);
                             let mut notifier = crate::platform::MacNotifier::new(ProcessRunner);
-                            let _ = notifier
-                                .notify(crate::identity::AppChannel::current().name(), msg);
+                            let _ =
+                                notifier.notify(crate::identity::AppChannel::current().name(), msg);
                         }
                         crate::domain::GlobalHotkeyState::Failed => {
                             let sanitized_detail = status.detail.as_deref().map(|err| {
@@ -5921,8 +5953,11 @@ fn run_daemon_backend(
                                 .filter(|s| !s.is_empty())
                                 .map_or_else(
                                     || {
-                                        crate::i18n::tr(lang, "settings.global_hotkey.status.failed")
-                                            .to_owned()
+                                        crate::i18n::tr(
+                                            lang,
+                                            "settings.global_hotkey.status.failed",
+                                        )
+                                        .to_owned()
                                     },
                                     |err| {
                                         crate::i18n::fmt(
@@ -6259,6 +6294,9 @@ fn run_daemon_backend(
     backend.optimization.cancel();
     // 立刻通知已连接的 GUI 关闭窗口退出，再执行后台代理恢复与内核停机。
     server.disconnect_clients();
+    if backend.pending_install.is_none() {
+        backend.clear_update_resume();
+    }
     backend.shutdown();
     let ipc_started = Instant::now();
     server.shutdown();
@@ -6270,18 +6308,20 @@ fn run_daemon_backend(
         ),
     );
     backend.hotkey_sync.take();
-    let installed = backend.pending_install.take().and_then(|pending| {
-        match pending.apply() {
+    let installed = backend
+        .pending_install
+        .take()
+        .and_then(|pending| match pending.apply() {
             Ok(install) => Some(install),
             Err(error) => {
+                backend.clear_update_resume();
                 eprintln!("Verge update failed: {}", error.message);
                 let _ = crate::platform::MacNotifier::new(ProcessRunner)
                     .notify("Verge", &error.message);
                 backend.restart_requested = true;
                 None
             }
-        }
-    });
+        });
     finish_shutdown(backend.restart_requested, installed);
 }
 
@@ -6886,7 +6926,10 @@ fn handle_daemon_request(
                 std::thread::spawn(move || {
                     let result = updates::stage(channel, proxy, &version, &staging);
                     let _ = tx.send(DaemonEvent::AppUpdateStaged {
-                        version, conn_id, envelope, result,
+                        version,
+                        conn_id,
+                        envelope,
+                        result,
                     });
                 });
             }
@@ -7208,7 +7251,10 @@ fn run_daemon_appkit(
                     }
                 }
                 registration.get_on_main(|state| {
-                    let _ = state.lock().expect("hotkey registration mutex poisoned").sync(None);
+                    let _ = state
+                        .lock()
+                        .expect("hotkey registration mutex poisoned")
+                        .sync(None);
                 });
                 let _ = released.send(());
             });
@@ -9000,8 +9046,10 @@ mod tests {
         };
 
         let (mut backend, data_dir) = test_backend("helper-v3-older-upgrade");
-        let socket =
-            PathBuf::from(format!("/tmp/verge-helper-v3-old-{}.sock", std::process::id()));
+        let socket = PathBuf::from(format!(
+            "/tmp/verge-helper-v3-old-{}.sock",
+            std::process::id()
+        ));
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
