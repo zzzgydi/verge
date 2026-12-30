@@ -888,6 +888,10 @@ pub fn run() {
                                         crate::pages::connections::pin::clear_pinned_rule_notification(
                                             window, cx,
                                         );
+                                    } else if view.state.last_pinned_rule.is_some() {
+                                        crate::pages::connections::pin::refresh_pinned_rule_notification(
+                                            window, cx,
+                                        );
                                     }
                                     if is_optimization_response {
                                         if let Some(err_code) =

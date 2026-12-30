@@ -522,12 +522,70 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
     cx.simulate_click(undo_btn.center(), Modifiers::default());
     cx.run_until_parked();
 
-    let undo_req = rx.try_recv().expect("undo request dispatched").request;
+    let undo_env = rx.try_recv().expect("undo request dispatched");
     assert!(matches!(
-        undo_req,
+        undo_env.request,
         crate::ui::UiRequest::Profile(crate::domain::AppCommand::UndoLastPinnedRule)
     ));
     while rx.try_recv().is_ok() {}
+
+    // Undo toast stays open while in-flight and remains retryable if backend rejects transiently.
+    assert!(
+        cx.debug_bounds("connections-undo-pin-rule").is_some(),
+        "undo notification must remain visible until UndoLastPinnedRule succeeds"
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.state.last_pinned_rule.is_some());
+            v.state
+                .apply_response_envelope(crate::ui::UiResponseEnvelope::for_request(
+                    &undo_env,
+                    crate::ui::UiResponse::Profile {
+                        request: crate::domain::AppCommand::UndoLastPinnedRule,
+                        result: Err(crate::domain::AppError::new(
+                            crate::domain::ErrorCode::PlatformFailed,
+                            "verification busy",
+                        )),
+                    },
+                ));
+            super::pin::refresh_pinned_rule_notification(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let retry_undo_btn = cx
+        .debug_bounds("connections-undo-pin-rule")
+        .expect("undo action must remain retryable after transient failure");
+    cx.simulate_click(retry_undo_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let retry_env = rx.try_recv().expect("retry undo request dispatched");
+    assert!(matches!(
+        retry_env.request,
+        crate::ui::UiRequest::Profile(crate::domain::AppCommand::UndoLastPinnedRule)
+    ));
+    while rx.try_recv().is_ok() {}
+
+    // Once UndoLastPinnedRule succeeds, last_pinned_rule clears and the toast dismisses cleanly.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .apply_response_envelope(crate::ui::UiResponseEnvelope::for_request(
+                    &retry_env,
+                    crate::ui::UiResponse::Profile {
+                        request: crate::domain::AppCommand::UndoLastPinnedRule,
+                        result: Ok(crate::domain::AppCommandResult {
+                            output: crate::domain::AppCommandOutput::None,
+                            summary: "Undone".into(),
+                        }),
+                    },
+                ));
+            assert!(v.state.last_pinned_rule.is_none());
+            super::pin::clear_pinned_rule_notification(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connections-undo-pin-rule").is_none());
 
     // 3) Closed tab also retains Pin Route button and details sheet Pin Route action.
     cx.update(|_, cx| {

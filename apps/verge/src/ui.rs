@@ -1606,6 +1606,12 @@ impl UiState {
         if matches!(request, UiRequest::Profile(AppCommand::ListNodes { .. })) {
             self.nodes_loading = false;
         }
+        if matches!(request, UiRequest::Profile(AppCommand::UndoLastPinnedRule))
+            && error.code == ErrorCode::Conflict
+        {
+            self.last_pinned_rule = None;
+            self.last_pinned_profile = None;
+        }
         if matches!(request, UiRequest::Profile(AppCommand::CheckTailscale)) {
             self.tailscale_status = crate::domain::TailscaleStatus::Unconfirmed;
         }

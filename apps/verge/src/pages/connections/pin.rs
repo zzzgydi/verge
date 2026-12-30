@@ -69,6 +69,18 @@ pub(crate) fn clear_pinned_rule_notification(window: &mut Window, cx: &mut App) 
     }
 }
 
+pub(crate) fn refresh_pinned_rule_notification(window: &mut Window, cx: &mut App) {
+    if window
+        .root::<gpui_kit::component::Root>()
+        .flatten()
+        .is_some()
+    {
+        for note in window.notifications(cx).iter() {
+            note.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
 impl MainView {
     /// Consolidate pinned-rule feedback + Undo into a single top-right floating notification
     /// (zero layout shift on the Connections page).
@@ -115,23 +127,20 @@ impl MainView {
                     .outline()
                     .disabled(pending)
                     .when(!pending, |b| b.cursor_pointer())
-                    .on_click(cx.listener(move |note, _, window, cx| {
-                        let dispatched = view_for_click
-                            .update(cx, |v, cx| {
-                                let busy = v.is_pending(&["profile_write"])
-                                    || v.state.connection_notice.is_some()
-                                    || v.state.last_pinned_rule.as_deref()
-                                        != Some(rule_for_click.as_str());
-                                if busy {
-                                    return false;
-                                }
+                    .on_click(cx.listener(move |_note, _, _window, cx| {
+                        let _ = view_for_click.update(cx, |v, cx| {
+                            let busy = v.is_pending(&["profile_write"])
+                                || v.state.connection_notice.is_some()
+                                || v.state.last_pinned_rule.as_deref()
+                                    != Some(rule_for_click.as_str());
+                            if !busy {
                                 v.dispatch(UiAction::UndoLastPinnedRule, cx);
-                                true
-                            })
-                            .unwrap_or(false);
-                        if dispatched {
-                            note.dismiss(window, cx);
-                        }
+                            }
+                        });
+                        // Keep the toast open (with Undo disabled while `profile_write` is pending)
+                        // until `UndoLastPinnedRule` succeeds or returns Conflict so dropped/failed
+                        // attempts remain retryable.
+                        cx.notify();
                     }))
             })
             .on_close(move |_, cx| {
