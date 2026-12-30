@@ -23,6 +23,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::quarantine::{JsonVersion, parse_versioned_json};
 use super::{DataPaths, atomic_write_private, storage_error};
 use crate::domain::{AppError, ErrorCode};
 
@@ -170,34 +171,17 @@ pub struct NodeMetricsStore {
 
 impl NodeMetricsStore {
     fn load_file_typed(path: &Path) -> Result<NodeMetricsFile, super::ConfigLoadError> {
-        #[derive(Deserialize)]
-        struct NodeMetricsVersionHeader {
-            version: u32,
-        }
         let Some(bytes) = super::read_bounded_config(path, MAX_NODE_METRICS_FILE_BYTES)? else {
             return Ok(NodeMetricsFile::default());
         };
-        let header: NodeMetricsVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
-            super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
-                "node-metrics.json",
-                &error,
-            )))
-        })?;
-        if header.version != NODE_METRICS_VERSION {
-            return Err(super::ConfigLoadError::Incompatible(AppError::new(
-                ErrorCode::StorageFailed,
-                format!(
-                    "unsupported node-metrics.json version {} (expected {NODE_METRICS_VERSION})",
-                    header.version
-                ),
-            )));
-        }
-        let mut parsed: NodeMetricsFile = serde_json::from_slice(&bytes).map_err(|error| {
-            super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
-                "node-metrics.json",
-                &error,
-            )))
-        })?;
+        let mut parsed: NodeMetricsFile = parse_versioned_json(
+            &bytes,
+            JsonVersion::Required(NODE_METRICS_VERSION),
+            |error| storage_error(super::format_serde_json_error("node-metrics.json", &error)),
+            |version| storage_error(format!(
+                "unsupported node-metrics.json version {version} (expected {NODE_METRICS_VERSION})"
+            )),
+        ).map_err(super::ConfigLoadError::Incompatible)?;
         validate_and_normalize_loaded_file(&mut parsed)
             .map_err(super::ConfigLoadError::Incompatible)?;
         Ok(parsed)

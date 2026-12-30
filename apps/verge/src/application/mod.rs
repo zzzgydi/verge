@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::config::{FileProfileStore, ProfileUpdateJob, UpdateScheduler, UpdateTrigger};
+use crate::config::{FileProfileStore, ProfileUpdateJob, UpdateScheduler};
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, CommandActor, CommandContext,
     CommandRisk, ConnectionSnapshot, ErrorCode, NetworkSettings, Profile, ProfileId, ProviderKind,
@@ -1079,6 +1079,107 @@ impl fmt::Display for CommandFailure {
 
 impl std::error::Error for CommandFailure {}
 
+#[derive(Clone, Copy)]
+pub(crate) enum MergeTarget<'a> {
+    Global,
+    Profile(&'a ProfileId),
+}
+
+pub(crate) enum MergeChange<'a> {
+    Yaml(&'a str, Option<bool>),
+    Enabled(bool),
+}
+
+pub(crate) struct MergeRollback<'a> {
+    target: MergeTarget<'a>,
+    previous_yaml: Option<String>,
+    previous_override: Option<bool>,
+    restore_override: bool,
+}
+
+impl<'a> MergeTarget<'a> {
+    fn set_yaml(self, profiles: &mut FileProfileStore, yaml: &str) -> Result<(), AppError> {
+        match self {
+            Self::Global => profiles.set_merge_yaml(yaml),
+            Self::Profile(id) => profiles.set_profile_merge_yaml(id, yaml),
+        }
+    }
+
+    fn set_override(
+        self,
+        profiles: &mut FileProfileStore,
+        value: Option<bool>,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Global => profiles.set_merge_enabled_override(value),
+            Self::Profile(id) => profiles.set_profile_merge_enabled_override(id, value),
+        }
+    }
+
+    pub(crate) fn write(
+        self,
+        profiles: &mut FileProfileStore,
+        change: MergeChange<'_>,
+    ) -> Result<MergeRollback<'a>, CommandFailure> {
+        let (previous_yaml, enabled_override) = match change {
+            MergeChange::Yaml(_, value) => {
+                let previous = match self {
+                    Self::Global => profiles.merge_yaml(),
+                    Self::Profile(id) => profiles.profile_merge_yaml(id),
+                }
+                .map_err(no_recovery)?;
+                (Some(previous), value)
+            }
+            MergeChange::Enabled(enabled) => (None, Some(enabled)),
+        };
+        let previous_override = match self {
+            Self::Global => profiles.global_merge_enabled_override(),
+            Self::Profile(id) => profiles.profile_merge_enabled_override(id),
+        };
+        let mut rollback = MergeRollback {
+            target: self,
+            previous_yaml,
+            previous_override,
+            restore_override: false,
+        };
+        if let MergeChange::Yaml(yaml, _) = change {
+            self.set_yaml(profiles, yaml).map_err(no_recovery)?;
+            if enabled_override == previous_override {
+                return Ok(rollback);
+            }
+        }
+        if let Err(cause) = self.set_override(profiles, enabled_override) {
+            return Err(rollback.restore(profiles, cause));
+        }
+        rollback.restore_override = true;
+        Ok(rollback)
+    }
+}
+
+impl MergeRollback<'_> {
+    pub(crate) fn restore(
+        &self,
+        profiles: &mut FileProfileStore,
+        cause: AppError,
+    ) -> CommandFailure {
+        if self.previous_yaml.is_none() && !self.restore_override {
+            return no_recovery(cause);
+        }
+        let mut result = self
+            .previous_yaml
+            .as_deref()
+            .map_or(Ok(()), |yaml| self.target.set_yaml(profiles, yaml));
+        if self.restore_override {
+            // Attempt both writes even if restoring YAML failed, retaining the first error.
+            result = result.and(self.target.set_override(profiles, self.previous_override));
+        }
+        let recovery = result
+            .map(|()| RecoveryStatus::Restored)
+            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
+        CommandFailure { cause, recovery }
+    }
+}
+
 pub struct ConfigCommandHandler<'a, C> {
     profiles: &'a mut FileProfileStore,
     core: &'a mut C,
@@ -1327,90 +1428,13 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         &mut self,
         yaml: &str,
         enabled_override: Option<bool>,
-        _now: i64,
+        now: i64,
     ) -> Result<(), CommandFailure> {
-        let previous_yaml = self.profiles.merge_yaml().map_err(no_recovery)?;
-        let previous_override = self.profiles.global_merge_enabled_override();
-        let override_changed = enabled_override != previous_override;
-        self.profiles.set_merge_yaml(yaml).map_err(no_recovery)?;
-        if override_changed
-            && let Err(cause) = self.profiles.set_merge_enabled_override(enabled_override)
-        {
-            return Err(self.restore_merge(cause, &previous_yaml, previous_override, false));
-        }
-        let selected = self.profiles.selected().cloned();
-        // 先对所有非激活配置做纯函数合并,尽早暴露类型冲突,不依赖内核是否运行；
-        // 激活配置由下方 candidate 路径单次编译并校验,避免 Pipeline op: js 重复执行。
-        let merged = self
-            .profiles
-            .list()
-            .iter()
-            .filter(|profile| selected.as_ref() != Some(&profile.id))
-            .map(|profile| self.profiles.merged_yaml(&profile.id).map(|_| ()))
-            .collect::<Result<Vec<_>, _>>();
-        if let Err(cause) = merged {
-            return Err(self.restore_merge(
-                cause,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-            ));
-        }
-        let Some(selected) = selected else {
-            return Ok(());
-        };
-        let source = self.profiles.yaml(&selected).map_err(|cause| {
-            self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
-        })?;
-        let candidate = match &self.runtime_credentials {
-            Some(credentials) => self.profiles.prepare_runtime_candidate(
-                &selected,
-                &source,
-                credentials.controller,
-                &credentials.secret,
-            ),
-            None => self.profiles.prepare_merge_candidate(&selected),
-        }
-        .map_err(|cause| {
-            self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
-        })?;
-        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_merge(
-                cause,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-            ));
-        }
-        let previous_runtime = self.snapshot_runtime().map_err(|cause| {
-            self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
-        })?;
-        let active_path = self
-            .commit_validated_candidate(&selected, candidate)
-            .map_err(|cause| {
-                self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
-            })?;
-        if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_merge(
-                cause,
-                &selected,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-                previous_runtime.as_deref(),
-            ));
-        }
-        if let Err(cause) = self.core.health() {
-            return Err(self.recover_merge(
-                cause,
-                &selected,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-                previous_runtime.as_deref(),
-            ));
-        }
-        Ok(())
+        self.apply_merge_change(
+            MergeTarget::Global,
+            MergeChange::Yaml(yaml, enabled_override),
+            now,
+        )
     }
 
     /// 校验并置顶一条分流规则：统一写入当前激活配置的 Profile Merge（`profile-merges/<id>.yaml`），
@@ -1471,185 +1495,15 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         id: &ProfileId,
         yaml: &str,
         enabled_override: Option<bool>,
-        _now: i64,
+        now: i64,
     ) -> Result<(), CommandFailure> {
-        let previous_yaml = self.profiles.profile_merge_yaml(id).map_err(no_recovery)?;
-        let previous_override = self.profiles.profile_merge_enabled_override(id);
-        let override_changed = enabled_override != previous_override;
-        self.profiles
-            .set_profile_merge_yaml(id, yaml)
-            .map_err(no_recovery)?;
-        if override_changed
-            && let Err(cause) = self
-                .profiles
-                .set_profile_merge_enabled_override(id, enabled_override)
-        {
-            return Err(self.restore_profile_merge(
-                cause,
-                id,
-                &previous_yaml,
-                previous_override,
-                false,
-            ));
-        }
-        let source = self.profiles.yaml(id).map_err(|cause| {
-            self.restore_profile_merge(
-                cause,
-                id,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-            )
-        })?;
-        let candidate = match &self.runtime_credentials {
-            Some(credentials) => self.profiles.prepare_runtime_candidate(
-                id,
-                &source,
-                credentials.controller,
-                &credentials.secret,
-            ),
-            None => self.profiles.prepare_merge_candidate(id),
-        }
-        .map_err(|cause| {
-            self.restore_profile_merge(
-                cause,
-                id,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-            )
-        })?;
-        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_profile_merge(
-                cause,
-                id,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-            ));
-        }
-        if self.profiles.selected() != Some(id) {
-            return Ok(());
-        }
-        let previous_runtime = self.snapshot_runtime().map_err(|cause| {
-            self.restore_profile_merge(
-                cause,
-                id,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-            )
-        })?;
-        let active_path = self
-            .commit_validated_candidate(id, candidate)
-            .map_err(|cause| {
-                self.restore_profile_merge(
-                    cause,
-                    id,
-                    &previous_yaml,
-                    previous_override,
-                    override_changed,
-                )
-            })?;
-        if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_profile_merge(
-                cause,
-                id,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-                previous_runtime.as_deref(),
-            ));
-        }
-        if let Err(cause) = self.core.health() {
-            return Err(self.recover_profile_merge(
-                cause,
-                id,
-                &previous_yaml,
-                previous_override,
-                override_changed,
-                previous_runtime.as_deref(),
-            ));
-        }
-        Ok(())
+        self.apply_merge_change(
+            MergeTarget::Profile(id),
+            MergeChange::Yaml(yaml, enabled_override),
+            now,
+        )
     }
 
-    fn restore_profile_merge(
-        &mut self,
-        cause: AppError,
-        id: &ProfileId,
-        previous_yaml: &str,
-        previous_override: Option<bool>,
-        override_changed: bool,
-    ) -> CommandFailure {
-        let mut res = self.profiles.set_profile_merge_yaml(id, previous_yaml);
-        if override_changed {
-            let override_res = self
-                .profiles
-                .set_profile_merge_enabled_override(id, previous_override);
-            if res.is_ok() {
-                res = override_res;
-            }
-        }
-        let recovery = res
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
-    }
-
-    fn recover_profile_merge(
-        &mut self,
-        cause: AppError,
-        selected: &ProfileId,
-        previous_yaml: &str,
-        previous_override: Option<bool>,
-        override_changed: bool,
-        previous_runtime: Option<&[u8]>,
-    ) -> CommandFailure {
-        let mut restore = self
-            .profiles
-            .set_profile_merge_yaml(selected, previous_yaml);
-        if override_changed {
-            let override_res = self
-                .profiles
-                .set_profile_merge_enabled_override(selected, previous_override);
-            if restore.is_ok() {
-                restore = override_res;
-            }
-        }
-        let recovery = restore
-            .and_then(|()| {
-                let path = self.restore_runtime_path(selected, previous_runtime)?;
-                self.core.apply_config(&path)?;
-                self.core.health()
-            })
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
-    }
-
-    /// 内核尚未应用新配置时的回退:同时恢复上一份 merge 配置与启用覆盖标记。
-    fn restore_merge(
-        &mut self,
-        cause: AppError,
-        previous_yaml: &str,
-        previous_override: Option<bool>,
-        override_changed: bool,
-    ) -> CommandFailure {
-        let mut res = self.profiles.set_merge_yaml(previous_yaml);
-        if override_changed {
-            let override_res = self.profiles.set_merge_enabled_override(previous_override);
-            if res.is_ok() {
-                res = override_res;
-            }
-        }
-        let recovery = res
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
-    }
-
-    /// 新配置已应用但健康检查失败时的回退:先恢复 merge 配置与启用覆盖标记,再重新应用旧运行配置。
     /// Upsert a manual node in `NodeStore` without invoking core validation,
     /// compiling affected profiles, or reloading Mihomo; the next normal
     /// profile compilation reads the updated node.
@@ -1684,122 +1538,9 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         Ok((revision, false))
     }
 
-    fn recover_merge(
-        &mut self,
-        cause: AppError,
-        selected: &ProfileId,
-        previous_yaml: &str,
-        previous_override: Option<bool>,
-        override_changed: bool,
-        previous_runtime: Option<&[u8]>,
-    ) -> CommandFailure {
-        let mut restore = self.profiles.set_merge_yaml(previous_yaml);
-        if override_changed {
-            let override_res = self.profiles.set_merge_enabled_override(previous_override);
-            if restore.is_ok() {
-                restore = override_res;
-            }
-        }
-        let recovery = restore
-            .and_then(|()| {
-                let path = self.restore_runtime_path(selected, previous_runtime)?;
-                self.core.apply_config(&path)?;
-                self.core.health()
-            })
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
-    }
-
     /// 独立切换全局覆写（Global Merge）启用状态；存在激活配置时校验并热重载，失败自动回滚。
-    pub fn set_merge_enabled(&mut self, enabled: bool, _now: i64) -> Result<(), CommandFailure> {
-        let previous = self.profiles.global_merge_enabled_override();
-        self.profiles
-            .set_merge_enabled(enabled)
-            .map_err(no_recovery)?;
-        let selected = self.profiles.selected().cloned();
-        let merged = self
-            .profiles
-            .list()
-            .iter()
-            .filter(|profile| selected.as_ref() != Some(&profile.id))
-            .map(|profile| self.profiles.merged_yaml(&profile.id).map(|_| ()))
-            .collect::<Result<Vec<_>, _>>();
-        if let Err(cause) = merged {
-            return Err(self.restore_merge_enabled(cause, previous));
-        }
-        let Some(selected) = selected else {
-            return Ok(());
-        };
-        let source = self
-            .profiles
-            .yaml(&selected)
-            .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
-        let candidate = match &self.runtime_credentials {
-            Some(credentials) => self.profiles.prepare_runtime_candidate(
-                &selected,
-                &source,
-                credentials.controller,
-                &credentials.secret,
-            ),
-            None => self.profiles.prepare_merge_candidate(&selected),
-        }
-        .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
-        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_merge_enabled(cause, previous));
-        }
-        let previous_runtime = self
-            .snapshot_runtime()
-            .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
-        let active_path = self
-            .commit_validated_candidate(&selected, candidate)
-            .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
-        if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_merge_enabled(
-                cause,
-                &selected,
-                previous,
-                previous_runtime.as_deref(),
-            ));
-        }
-        if let Err(cause) = self.core.health() {
-            return Err(self.recover_merge_enabled(
-                cause,
-                &selected,
-                previous,
-                previous_runtime.as_deref(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn restore_merge_enabled(&mut self, cause: AppError, previous: Option<bool>) -> CommandFailure {
-        let recovery = self
-            .profiles
-            .set_merge_enabled_override(previous)
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
-    }
-
-    fn recover_merge_enabled(
-        &mut self,
-        cause: AppError,
-        selected: &ProfileId,
-        previous: Option<bool>,
-        previous_runtime: Option<&[u8]>,
-    ) -> CommandFailure {
-        let recovery = self
-            .profiles
-            .set_merge_enabled_override(previous)
-            .and_then(|()| {
-                let path = self.restore_runtime_path(selected, previous_runtime)?;
-                self.core.apply_config(&path)?;
-                self.core.health()
-            })
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
+    pub fn set_merge_enabled(&mut self, enabled: bool, now: i64) -> Result<(), CommandFailure> {
+        self.apply_merge_change(MergeTarget::Global, MergeChange::Enabled(enabled), now)
     }
 
     /// 独立切换单个配置专属覆写（Profile Merge）启用状态；校验并在激活时热重载，失败自动回滚。
@@ -1807,16 +1548,40 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         &mut self,
         id: &ProfileId,
         enabled: bool,
+        now: i64,
+    ) -> Result<(), CommandFailure> {
+        self.apply_merge_change(MergeTarget::Profile(id), MergeChange::Enabled(enabled), now)
+    }
+
+    pub(crate) fn apply_merge_change(
+        &mut self,
+        target: MergeTarget<'_>,
+        change: MergeChange<'_>,
         _now: i64,
     ) -> Result<(), CommandFailure> {
-        let previous = self.profiles.profile_merge_enabled_override(id);
-        self.profiles
-            .set_profile_merge_enabled(id, enabled)
-            .map_err(no_recovery)?;
+        let rollback = target.write(self.profiles, change)?;
+        let selected = self.profiles.selected().cloned();
+        let id = match target {
+            MergeTarget::Global => {
+                // Compile the active pipeline only once, through the candidate path below.
+                for profile in self.profiles.list() {
+                    if selected.as_ref() != Some(&profile.id)
+                        && let Err(cause) = self.profiles.merged_yaml(&profile.id)
+                    {
+                        return Err(rollback.restore(self.profiles, cause));
+                    }
+                }
+                let Some(id) = selected.as_ref() else {
+                    return Ok(());
+                };
+                id
+            }
+            MergeTarget::Profile(id) => id,
+        };
         let source = self
             .profiles
             .yaml(id)
-            .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
+            .map_err(|cause| rollback.restore(self.profiles, cause))?;
         let candidate = match &self.runtime_credentials {
             Some(credentials) => self.profiles.prepare_runtime_candidate(
                 id,
@@ -1826,70 +1591,30 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             ),
             None => self.profiles.prepare_merge_candidate(id),
         }
-        .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
-        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_profile_merge_enabled(cause, id, previous));
-        }
-        if self.profiles.selected() != Some(id) {
+        .map_err(|cause| rollback.restore(self.profiles, cause))?;
+        self.core
+            .validate_candidate(candidate.path())
+            .map_err(|cause| rollback.restore(self.profiles, cause))?;
+        if selected.as_ref() != Some(id) {
             return Ok(());
         }
         let previous_runtime = self
             .snapshot_runtime()
-            .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
+            .map_err(|cause| rollback.restore(self.profiles, cause))?;
         let active_path = self
             .commit_validated_candidate(id, candidate)
-            .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
-        if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_profile_merge_enabled(
-                cause,
-                id,
-                previous,
-                previous_runtime.as_deref(),
-            ));
-        }
-        if let Err(cause) = self.core.health() {
-            return Err(self.recover_profile_merge_enabled(
-                cause,
-                id,
-                previous,
-                previous_runtime.as_deref(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn restore_profile_merge_enabled(
-        &mut self,
-        cause: AppError,
-        id: &ProfileId,
-        previous: Option<bool>,
-    ) -> CommandFailure {
-        let recovery = self
-            .profiles
-            .set_profile_merge_enabled_override(id, previous)
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
-    }
-
-    fn recover_profile_merge_enabled(
-        &mut self,
-        cause: AppError,
-        selected: &ProfileId,
-        previous: Option<bool>,
-        previous_runtime: Option<&[u8]>,
-    ) -> CommandFailure {
-        let recovery = self
-            .profiles
-            .set_profile_merge_enabled_override(selected, previous)
-            .and_then(|()| {
-                let path = self.restore_runtime_path(selected, previous_runtime)?;
-                self.core.apply_config(&path)?;
-                self.core.health()
+            .map_err(|cause| rollback.restore(self.profiles, cause))?;
+        self.core
+            .apply_config(&active_path)
+            .and_then(|()| self.core.health())
+            .map_err(|cause| {
+                let failure = rollback.restore(self.profiles, cause);
+                if failure.recovery == RecoveryStatus::Restored {
+                    self.recover_runtime(failure.cause, Some(id), previous_runtime.as_deref())
+                } else {
+                    failure
+                }
             })
-            .map(|()| RecoveryStatus::Restored)
-            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
-        CommandFailure { cause, recovery }
     }
 
     fn snapshot_runtime(&self) -> Result<Option<Vec<u8>>, AppError> {
@@ -3091,21 +2816,6 @@ impl<'a, C: CoreControl, F: ProfileFetcher> ProfileUpdateCoordinator<'a, C, F> {
             .claim_manual(self.profiles, id)
             .map_err(no_recovery)?;
         self.run_job(job, now)
-    }
-
-    pub fn update_due(
-        &mut self,
-        now: i64,
-        trigger: UpdateTrigger,
-    ) -> Result<Vec<ProfileUpdateOutcome>, AppError> {
-        let jobs = self.scheduler.claim_due(self.profiles, now, trigger)?;
-        Ok(jobs
-            .into_iter()
-            .map(|job| {
-                let id = job.id.clone();
-                (id, self.run_job(job, now))
-            })
-            .collect())
     }
 
     fn run_job(&mut self, job: ProfileUpdateJob, now: i64) -> Result<(), CommandFailure> {

@@ -320,6 +320,212 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), AppError> {
     }
 }
 
+fn validate_tun_helper(
+    status: HelperStatus,
+    lang: crate::i18n::Lang,
+    missing_key: &'static str,
+) -> Result<(), AppError> {
+    match status {
+        HelperStatus::Ready { .. } => Ok(()),
+        HelperStatus::NotInstalled => Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            crate::i18n::tr(lang, missing_key),
+        )),
+        HelperStatus::Incompatible {
+            reason, message, ..
+        } => {
+            let localized = crate::i18n::fmt_helper_incompatibility_reason(lang, reason, &message);
+            Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                crate::i18n::fmt(
+                    lang,
+                    "tun.error.helper_incompatible",
+                    &[("message", &localized)],
+                ),
+            ))
+        }
+    }
+}
+
+// Compile and validate all constraints before asking the helper for a device.
+fn validate_tun_probe(
+    profiles: &mut FileProfileStore,
+    engine: &Engine,
+    config: &BackendConfig,
+    selected: &ProfileId,
+    ipv6: bool,
+    lang: crate::i18n::Lang,
+) -> Result<crate::config::CandidateConfig, AppError> {
+    let probe_device = if cfg!(windows) { "Verge" } else { "utun0" };
+    profiles.set_tun_device(Some((probe_device.into(), ipv6)));
+    let candidate = profiles.yaml(selected).and_then(|yaml| {
+        profiles.prepare_runtime_candidate(selected, &yaml, config.controller, &config.secret)
+    });
+    profiles.set_tun_device(None);
+    let candidate = candidate.map_err(|error| localize_tun_config_error(lang, error))?;
+    engine.supervisor.validate_candidate(candidate.path())?;
+    Ok(candidate)
+}
+
+#[cfg(unix)]
+fn prepare_tun_lease(
+    engine: &mut Engine,
+    config: &BackendConfig,
+    ipv6: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<crate::platform::TunLease, AppError> {
+    let lease = crate::platform::TunLease::prepare(&config.helper_socket, ipv6)?;
+    if let Some(cancel) = cancel
+        && let Err(err) = check_cancelled(cancel)
+    {
+        let _ = lease.release();
+        return Err(err);
+    }
+    let Ok(fd) = lease.fd.try_clone() else {
+        // Recovery explicitly releases the lease. Manual enable drops the unactivated socket.
+        if cancel.is_some() {
+            let _ = lease.release();
+        }
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            "Cannot inherit TUN descriptor",
+        ));
+    };
+    engine.supervisor.set_tun_fd(Some(fd));
+    Ok(lease)
+}
+
+#[cfg(windows)]
+fn wait_for_elevated_tun(
+    engine: &mut Engine,
+    device: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AppError> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut last_tun_error: Option<AppError> = None;
+    loop {
+        if let Some(cancel) = cancel {
+            check_cancelled(cancel)?;
+            let _ = engine.supervisor.poll(Instant::now());
+        }
+        if !matches!(
+            engine.supervisor.state(),
+            crate::mihomo::SupervisorState::Running { .. }
+        ) {
+            return Err(AppError::new(
+                ErrorCode::CoreUnavailable,
+                "Elevated Mihomo core exited before becoming healthy",
+            ));
+        }
+        if engine.runtime.version().is_ok() {
+            // On Windows, Mihomo starts its REST controller before Wintun finishes
+            // binding the TUN adapter (~300ms); wait for both TUN readiness and
+            // proxy port PID ownership (against the helper-managed core PID) before
+            // checking the runtime baseline.
+            match engine.runtime.verify_tun(device) {
+                Ok(()) => match engine.supervisor.health(Duration::from_millis(250)) {
+                    Ok(_) => break,
+                    Err(err) if err.code == ErrorCode::Conflict => return Err(err),
+                    Err(err) => last_tun_error = Some(err),
+                },
+                Err(err) => last_tun_error = Some(err),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(last_tun_error.unwrap_or_else(|| {
+                AppError::new(
+                    ErrorCode::RequestTimeout,
+                    "Timed out waiting for elevated Mihomo TUN core",
+                )
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_for_recovered_tun(engine: &mut Engine, cancel: &AtomicBool) -> Result<(), AppError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        check_cancelled(cancel)?;
+        let _ = engine.supervisor.poll(Instant::now());
+        if !matches!(
+            engine.supervisor.state(),
+            crate::mihomo::SupervisorState::Running { .. }
+        ) {
+            return Err(AppError::new(
+                ErrorCode::CoreUnavailable,
+                "TUN-managed Mihomo core exited before becoming healthy",
+            ));
+        }
+        let last_error = match engine.supervisor.health(Duration::from_millis(250)) {
+            Ok(_) => break,
+            Err(err) => err,
+        };
+        if Instant::now() >= deadline {
+            return Err(last_error);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn apply_tun_lease(
+    engine: &mut Engine,
+    profiles: &FileProfileStore,
+    config: &BackendConfig,
+    selected: &ProfileId,
+    lease: &mut crate::platform::TunLease,
+    baseline: Option<&RuntimeBaseline>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AppError> {
+    let candidate = profiles.materialize_runtime(selected, config.controller, &config.secret)?;
+    #[cfg(windows)]
+    engine
+        .supervisor
+        .set_managed_helper_pipe(Some(config.helper_socket.clone()));
+    let timeout = Duration::from_secs(if cfg!(windows) { 8 } else { 5 });
+    let mut core = SupervisorControl::new(&mut engine.supervisor, timeout);
+    core.validate_candidate(&candidate)?;
+    core.apply_config(&candidate)?;
+    #[cfg(windows)]
+    wait_for_elevated_tun(engine, &lease.device, cancel)?;
+    #[cfg(unix)]
+    if let Some(cancel) = cancel {
+        wait_for_recovered_tun(engine, cancel)?;
+    } else {
+        core.health()?;
+    }
+    if let Some(cancel) = cancel {
+        check_cancelled(cancel)?;
+    }
+    if let Some(saved) = baseline {
+        restore_selections(engine, saved)?;
+    }
+    // A controller can be healthy even when the TUN listener failed.
+    engine.runtime.verify_tun(&lease.device)?;
+    #[cfg(unix)]
+    {
+        lease.activate()?;
+        if let Some(cancel) = cancel {
+            check_cancelled(cancel)?;
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_failed_tun(engine: &mut Engine, lease: crate::platform::TunLease) -> bool {
+    let stopped = engine.supervisor.stop();
+    #[cfg(unix)]
+    engine.supervisor.set_tun_fd(None);
+    #[cfg(windows)]
+    engine.supervisor.set_managed_helper_pipe(None);
+    let released = lease.release();
+    stopped.is_ok() && released.is_ok()
+}
+
 fn run_tun_recovery_attempt(
     mut engine: Engine,
     mut profiles: FileProfileStore,
@@ -330,191 +536,64 @@ fn run_tun_recovery_attempt(
     cancel: Arc<AtomicBool>,
 ) -> (Engine, AttemptResult) {
     let TunSessionContext {
-        settings, baseline, ..
+        settings,
+        mut baseline,
+        ..
     } = session;
     let result = (|| {
         check_cancelled(&cancel)?;
-        match helper_status_for_config(&config) {
-            HelperStatus::Ready { .. } => {}
-            HelperStatus::NotInstalled => {
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    crate::i18n::tr(lang, "tun.alert.helper_unavailable"),
-                ));
-            }
-            HelperStatus::Incompatible {
-                reason, message, ..
-            } => {
-                let localized =
-                    crate::i18n::fmt_helper_incompatibility_reason(lang, reason, &message);
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    crate::i18n::fmt(
-                        lang,
-                        "tun.error.helper_incompatible",
-                        &[("message", &localized)],
-                    ),
-                ));
-            }
-        }
+        validate_tun_helper(
+            helper_status_for_config(&config),
+            lang,
+            "tun.alert.helper_unavailable",
+        )?;
         check_cancelled(&cancel)?;
-        let probe_device = if cfg!(windows) { "Verge" } else { "utun0" };
-        profiles.set_tun_device(Some((probe_device.into(), settings.ipv6_enabled)));
-        let candidate = profiles.yaml(&selected).and_then(|yaml| {
-            profiles.prepare_runtime_candidate(&selected, &yaml, config.controller, &config.secret)
-        });
-        profiles.set_tun_device(None);
-        let candidate = candidate.map_err(|error| localize_tun_config_error(lang, error))?;
-        engine.supervisor.validate_candidate(candidate.path())?;
+        let _probe = validate_tun_probe(
+            &mut profiles,
+            &engine,
+            &config,
+            &selected,
+            settings.ipv6_enabled,
+            lang,
+        )?;
         check_cancelled(&cancel)?;
 
         #[cfg(windows)]
-        let (lease, applied) = {
-            let helper_pipe = config.helper_socket.clone();
-            let lease = crate::platform::TunLease::managed_marker("Verge");
-            profiles.set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
-            let applied = (|| {
-                let candidate =
-                    profiles.materialize_runtime(&selected, config.controller, &config.secret)?;
-                engine.supervisor.set_managed_helper_pipe(Some(helper_pipe));
-                let mut core =
-                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(8));
-                core.validate_candidate(&candidate)?;
-                core.apply_config(&candidate)?;
-                let deadline = Instant::now() + Duration::from_secs(8);
-                let mut last_tun_error: Option<AppError> = None;
-                loop {
-                    check_cancelled(&cancel)?;
-                    let _ = engine.supervisor.poll(Instant::now());
-                    if !matches!(
-                        engine.supervisor.state(),
-                        crate::mihomo::SupervisorState::Running { .. }
-                    ) {
-                        return Err(AppError::new(
-                            ErrorCode::CoreUnavailable,
-                            "Elevated Mihomo core exited before becoming healthy",
-                        ));
-                    }
-                    if engine.runtime.version().is_ok() {
-                        match engine.runtime.verify_tun(&lease.device) {
-                            Ok(()) => match engine.supervisor.health(Duration::from_millis(250)) {
-                                Ok(_) => break,
-                                Err(err) if err.code == ErrorCode::Conflict => return Err(err),
-                                Err(err) => last_tun_error = Some(err),
-                            },
-                            Err(err) => last_tun_error = Some(err),
-                        }
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(last_tun_error.unwrap_or_else(|| {
-                            AppError::new(
-                                ErrorCode::RequestTimeout,
-                                "Timed out waiting for elevated Mihomo TUN core",
-                            )
-                        }));
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                check_cancelled(&cancel)?;
-                if let Some(mut saved) = baseline.clone() {
-                    saved.network.tun_enabled = true;
-                    restore_selections(&mut engine, &saved)?;
-                }
-                engine.runtime.verify_tun(&lease.device)?;
-                let actual = engine.runtime.network_settings()?;
-                if !actual.tun_enabled {
-                    return Err(AppError::new(
-                        ErrorCode::PlatformFailed,
-                        "TUN state verification failed after recovery",
-                    ));
-                }
-                let updated_baseline = engine.runtime.mode().ok().and_then(|mode| {
-                    engine
-                        .runtime
-                        .proxy_groups()
-                        .ok()
-                        .map(|groups| RuntimeBaseline::new(mode, actual.clone(), groups))
-                });
-                Ok((actual, updated_baseline))
-            })();
-            (lease, applied)
-        };
-
+        let mut lease = crate::platform::TunLease::managed_marker("Verge");
         #[cfg(unix)]
-        let (lease, applied) = {
-            let mut lease =
-                crate::platform::TunLease::prepare(&config.helper_socket, settings.ipv6_enabled)?;
-            if let Err(err) = check_cancelled(&cancel) {
-                let _ = lease.release();
-                return Err(err);
-            }
-            let fd = match lease.fd.try_clone() {
-                Ok(fd) => fd,
-                Err(_) => {
-                    let _ = lease.release();
-                    return Err(AppError::new(
-                        ErrorCode::PlatformFailed,
-                        "Cannot inherit TUN descriptor",
-                    ));
-                }
-            };
-            engine.supervisor.set_tun_fd(Some(fd));
+        let mut lease =
+            prepare_tun_lease(&mut engine, &config, settings.ipv6_enabled, Some(&cancel))?;
+        #[cfg(any(unix, windows))]
+        let applied = (|| {
             profiles.set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
-            let applied = (|| {
-                let candidate =
-                    profiles.materialize_runtime(&selected, config.controller, &config.secret)?;
-                let mut core =
-                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-                core.validate_candidate(&candidate)?;
-                core.apply_config(&candidate)?;
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    check_cancelled(&cancel)?;
-                    let _ = engine.supervisor.poll(Instant::now());
-                    if !matches!(
-                        engine.supervisor.state(),
-                        crate::mihomo::SupervisorState::Running { .. }
-                    ) {
-                        return Err(AppError::new(
-                            ErrorCode::CoreUnavailable,
-                            "TUN-managed Mihomo core exited before becoming healthy",
-                        ));
-                    }
-                    let last_error = match engine.supervisor.health(Duration::from_millis(250)) {
-                        Ok(_) => break,
-                        Err(err) => err,
-                    };
-                    if Instant::now() >= deadline {
-                        return Err(last_error);
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                check_cancelled(&cancel)?;
-                if let Some(mut saved) = baseline.clone() {
-                    saved.network.tun_enabled = true;
-                    restore_selections(&mut engine, &saved)?;
-                }
-                engine.runtime.verify_tun(&lease.device)?;
-                lease.activate()?;
-                check_cancelled(&cancel)?;
-                let actual = engine.runtime.network_settings()?;
-                if !actual.tun_enabled {
-                    return Err(AppError::new(
-                        ErrorCode::PlatformFailed,
-                        "TUN state verification failed after recovery",
-                    ));
-                }
-                let updated_baseline = engine.runtime.mode().ok().and_then(|mode| {
-                    engine
-                        .runtime
-                        .proxy_groups()
-                        .ok()
-                        .map(|groups| RuntimeBaseline::new(mode, actual.clone(), groups))
-                });
-                Ok((actual, updated_baseline))
-            })();
-            (lease, applied)
-        };
+            if let Some(saved) = &mut baseline {
+                saved.network.tun_enabled = true;
+            }
+            apply_tun_lease(
+                &mut engine,
+                &profiles,
+                &config,
+                &selected,
+                &mut lease,
+                baseline.as_ref(),
+                Some(&cancel),
+            )?;
+            let actual = engine.runtime.network_settings()?;
+            if !actual.tun_enabled {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    "TUN state verification failed after recovery",
+                ));
+            }
+            let updated_baseline = engine.runtime.mode().ok().and_then(|mode| {
+                engine
+                    .runtime
+                    .proxy_groups()
+                    .ok()
+                    .map(|groups| RuntimeBaseline::new(mode, actual.clone(), groups))
+            });
+            Ok((actual, updated_baseline))
+        })();
 
         #[cfg(all(not(unix), not(windows)))]
         let (lease, applied): (
@@ -533,12 +612,7 @@ fn run_tun_recovery_attempt(
         match applied {
             Ok((actual, updated_baseline)) => Ok((lease, actual, updated_baseline)),
             Err(cause) => {
-                let _ = engine.supervisor.stop();
-                #[cfg(unix)]
-                engine.supervisor.set_tun_fd(None);
-                #[cfg(windows)]
-                engine.supervisor.set_managed_helper_pipe(None);
-                let _ = lease.release();
+                cleanup_failed_tun(&mut engine, lease);
                 Err(cause)
             }
         }
@@ -1385,29 +1459,7 @@ impl Backend {
         saved_baseline: Option<RuntimeBaseline>,
     ) -> Result<(), AppError> {
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
-        match self.helper_status() {
-            HelperStatus::Ready { .. } => {}
-            HelperStatus::NotInstalled => {
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    crate::i18n::tr(lang, "tun.error.helper_not_installed"),
-                ));
-            }
-            HelperStatus::Incompatible {
-                reason, message, ..
-            } => {
-                let localized =
-                    crate::i18n::fmt_helper_incompatibility_reason(lang, reason, &message);
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    crate::i18n::fmt(
-                        lang,
-                        "tun.error.helper_incompatible",
-                        &[("message", &localized)],
-                    ),
-                ));
-            }
-        }
+        validate_tun_helper(self.helper_status(), lang, "tun.error.helper_not_installed")?;
         let selected = self
             .profiles
             .selected()
@@ -1433,139 +1485,45 @@ impl Backend {
         }
         let path = self.config.paths().runtime_config_yaml();
         let previous = self.profiles.runtime_bytes()?;
-        let probe_device = if cfg!(windows) { "Verge" } else { "utun0" };
-        // Compile and validate all constraints before asking the helper for a device.
-        self.profiles
-            .set_tun_device(Some((probe_device.into(), settings.ipv6_enabled)));
-        let candidate = self.profiles.yaml(&selected).and_then(|yaml| {
-            self.profiles.prepare_runtime_candidate(
-                &selected,
-                &yaml,
-                self.config.controller,
-                &self.config.secret,
-            )
-        });
-        self.profiles.set_tun_device(None);
-        let candidate = candidate.map_err(|error| localize_tun_config_error(lang, error))?;
-        self.engine
-            .as_ref()
-            .unwrap()
-            .supervisor
-            .validate_candidate(candidate.path())?;
-
+        let _probe = validate_tun_probe(
+            &mut self.profiles,
+            self.engine.as_ref().unwrap(),
+            &self.config,
+            &selected,
+            settings.ipv6_enabled,
+            lang,
+        )?;
         #[cfg(windows)]
-        let (lease, applied) = {
-            let helper_pipe = self.config.helper_socket.clone();
-            let lease = crate::platform::TunLease::managed_marker("Verge");
-            self.profiles
-                .set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
-            baseline.network.tun_enabled = true;
-            let applied = (|| {
-                let candidate = self.profiles.materialize_runtime(
-                    &selected,
-                    self.config.controller,
-                    &self.config.secret,
-                )?;
-                let engine = self.engine.as_mut().unwrap();
-                engine.supervisor.set_managed_helper_pipe(Some(helper_pipe));
-                let mut core =
-                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(8));
-                core.validate_candidate(&candidate)?;
-                core.apply_config(&candidate)?;
-                let deadline = Instant::now() + Duration::from_secs(8);
-                let mut last_tun_error: Option<AppError> = None;
-                loop {
-                    if !matches!(
-                        engine.supervisor.state(),
-                        crate::mihomo::SupervisorState::Running { .. }
-                    ) {
-                        return Err(AppError::new(
-                            ErrorCode::CoreUnavailable,
-                            "Elevated Mihomo core exited before becoming healthy",
-                        ));
-                    }
-                    if engine.runtime.version().is_ok() {
-                        // On Windows, Mihomo starts its REST controller before Wintun finishes
-                        // binding the TUN adapter (~300ms); wait for both TUN readiness and
-                        // proxy port PID ownership (against the helper-managed core PID) before
-                        // checking the runtime baseline.
-                        match engine.runtime.verify_tun(&lease.device) {
-                            Ok(()) => match engine.supervisor.health(Duration::from_millis(250)) {
-                                Ok(_) => break,
-                                Err(err) if err.code == ErrorCode::Conflict => return Err(err),
-                                Err(err) => last_tun_error = Some(err),
-                            },
-                            Err(err) => last_tun_error = Some(err),
-                        }
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(last_tun_error.unwrap_or_else(|| {
-                            AppError::new(
-                                ErrorCode::RequestTimeout,
-                                "Timed out waiting for elevated Mihomo TUN core",
-                            )
-                        }));
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                restore_selections(engine, &baseline)?;
-                engine.runtime.verify_tun(&lease.device)
-            })();
-            (lease, applied)
-        };
-
+        let mut lease = crate::platform::TunLease::managed_marker("Verge");
         #[cfg(unix)]
-        let (lease, applied) = {
-            let mut lease = crate::platform::TunLease::prepare(
-                &self.config.helper_socket,
-                settings.ipv6_enabled,
-            )
-            .map_err(|cause| {
-                if crate::platform::TunLease::parse_route_conflict_error(&cause).is_some() {
-                    self.format_manual_tun_enable_error(lang, cause, true)
-                } else {
-                    cause
-                }
-            })?;
-            let fd = lease.fd.try_clone().map_err(|_| {
-                AppError::new(ErrorCode::PlatformFailed, "Cannot inherit TUN descriptor")
-            })?;
-            self.engine
-                .as_mut()
-                .unwrap()
-                .supervisor
-                .set_tun_fd(Some(fd));
-            self.profiles
-                .set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
-            baseline.network.tun_enabled = true;
-            let applied = (|| {
-                let candidate = self.profiles.materialize_runtime(
-                    &selected,
-                    self.config.controller,
-                    &self.config.secret,
-                )?;
-                let engine = self.engine.as_mut().unwrap();
-                let mut core =
-                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-                core.validate_candidate(&candidate)?;
-                core.apply_config(&candidate)?;
-                core.health()?;
-                restore_selections(engine, &baseline)?;
-                // A controller can be healthy even when the TUN listener failed.
-                engine.runtime.verify_tun(&lease.device)?;
-                lease.activate()
-            })();
-            (lease, applied)
-        };
-        if let Err(cause) = applied {
+        let mut lease = prepare_tun_lease(
+            self.engine.as_mut().unwrap(),
+            &self.config,
+            settings.ipv6_enabled,
+            None,
+        )
+        .map_err(|cause| {
+            if crate::platform::TunLease::parse_route_conflict_error(&cause).is_some() {
+                self.format_manual_tun_enable_error(lang, cause, true)
+            } else {
+                cause
+            }
+        })?;
+        self.profiles
+            .set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
+        baseline.network.tun_enabled = true;
+        let engine = self.engine.as_mut().unwrap();
+        if let Err(cause) = apply_tun_lease(
+            engine,
+            &self.profiles,
+            &self.config,
+            &selected,
+            &mut lease,
+            Some(&baseline),
+            None,
+        ) {
             self.profiles.set_tun_device(None);
-            let engine = self.engine.as_mut().unwrap();
-            let stopped = engine.supervisor.stop();
-            #[cfg(unix)]
-            engine.supervisor.set_tun_fd(None);
-            #[cfg(windows)]
-            engine.supervisor.set_managed_helper_pipe(None);
-            let released = lease.release();
+            let cleaned = cleanup_failed_tun(engine, lease);
             baseline.network.tun_enabled = false;
             let restored = (|| {
                 crate::config::restore_runtime_artifact(&path, &previous)?;
@@ -1575,7 +1533,7 @@ impl Backend {
                 core.health()?;
                 restore_selections(engine, &baseline)
             })();
-            let rollback_verified = stopped.is_ok() && released.is_ok() && restored.is_ok();
+            let rollback_verified = cleaned && restored.is_ok();
             return Err(self.format_manual_tun_enable_error(lang, cause, rollback_verified));
         }
         let device = lease.device.clone();

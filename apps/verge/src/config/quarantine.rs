@@ -14,6 +14,7 @@ use std::{
 };
 
 use chrono::Local;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::domain::{AppError, StartupConfigQuarantineNotice};
 
@@ -38,6 +39,52 @@ impl ConfigLoadError {
             Self::Fatal(error) | Self::Incompatible(error) => error,
         }
     }
+}
+
+pub(crate) enum JsonVersion {
+    Required(u32),
+    DefaultToCurrent(u32),
+}
+
+/// Check the version before interpreting any other fields using the current schema.
+pub(crate) fn parse_versioned_json<T: DeserializeOwned>(
+    bytes: &[u8],
+    version: JsonVersion,
+    invalid: impl Fn(serde_json::Error) -> AppError,
+    unsupported: impl FnOnce(u32) -> AppError,
+) -> Result<T, AppError> {
+    // The rule set loader exposes Serde's expected type name in its parse errors.
+    #[derive(Deserialize)]
+    #[serde(rename = "RuleSetsVersionHeader")]
+    struct VersionHeader {
+        version: u32,
+    }
+
+    #[derive(Deserialize)]
+    struct OptionalVersionHeader {
+        #[serde(default, deserialize_with = "present_version")]
+        version: Option<u32>,
+    }
+
+    // Only a missing field may default. An explicit null is still a type error.
+    fn present_version<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+        u32::deserialize(de).map(Some)
+    }
+
+    let (actual, expected) = match version {
+        JsonVersion::Required(expected) => {
+            let header: VersionHeader = serde_json::from_slice(bytes).map_err(&invalid)?;
+            (header.version, expected)
+        }
+        JsonVersion::DefaultToCurrent(expected) => {
+            let header: OptionalVersionHeader = serde_json::from_slice(bytes).map_err(&invalid)?;
+            (header.version.unwrap_or(expected), expected)
+        }
+    };
+    if actual != expected {
+        return Err(unsupported(actual));
+    }
+    serde_json::from_slice(bytes).map_err(invalid)
 }
 
 /// Deterministic, secret-free JSON parse error summary (never includes raw file values).

@@ -1,3 +1,4 @@
+use super::quarantine::{JsonVersion, parse_versioned_json};
 use super::*;
 use crate::domain::CoreNetworkSettings;
 use serde_yaml::Value;
@@ -21,12 +22,6 @@ pub struct NetworkFile {
     pub listeners: Vec<serde_json::Value>,
 }
 
-#[derive(serde::Deserialize)]
-struct NetworkVersionHeader {
-    #[serde(default = "default_network_settings_version")]
-    version: u32,
-}
-
 fn load_typed(
     path: &Path,
     keychain_service: Option<&str>,
@@ -34,20 +29,13 @@ fn load_typed(
     let Some(bytes) = super::read_bounded_config(path, NETWORK_SETTINGS_FILE_LIMIT)? else {
         return Ok(None);
     };
-    let invalid = |_| {
-        super::ConfigLoadError::Incompatible(AppError::new(
-            ErrorCode::StorageFailed,
-            "invalid network settings file",
-        ))
-    };
-    let header: NetworkVersionHeader = serde_json::from_slice(&bytes).map_err(invalid)?;
-    if header.version != NETWORK_SETTINGS_VERSION {
-        return Err(super::ConfigLoadError::Incompatible(AppError::new(
-            ErrorCode::StorageFailed,
-            "unsupported network settings file version",
-        )));
-    }
-    let mut file: NetworkFile = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let mut file: NetworkFile = parse_versioned_json(
+        &bytes,
+        JsonVersion::DefaultToCurrent(NETWORK_SETTINGS_VERSION),
+        |_| storage_error("invalid network settings file"),
+        |_| storage_error("unsupported network settings file version"),
+    )
+    .map_err(super::ConfigLoadError::Incompatible)?;
     if let Some(account) = file.secret_account {
         if account.is_empty() || account.chars().any(char::is_control) {
             return Err(super::ConfigLoadError::Incompatible(AppError::new(

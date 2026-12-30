@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
+use super::quarantine::{JsonVersion, parse_versioned_json};
 use super::{atomic_write_private, storage_error};
 use crate::domain::{AppError, ErrorCode, McpClientGrant, McpSettings};
 
@@ -96,31 +97,16 @@ pub struct FileMcpStore {
 
 impl FileMcpStore {
     fn load_state_typed(path: &Path) -> Result<McpStateFile, super::ConfigLoadError> {
-        #[derive(Deserialize)]
-        struct McpVersionHeader {
-            #[serde(default = "default_version")]
-            version: u32,
-        }
         let Some(bytes) = super::read_bounded_config(path, MCP_STATE_FILE_LIMIT)? else {
             return Ok(McpStateFile::default());
         };
-        let header: McpVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
-            super::ConfigLoadError::Incompatible(AppError::new(
-                ErrorCode::StorageFailed,
-                super::format_serde_json_error("mcp-state.json", &error),
-            ))
-        })?;
-        if header.version != MCP_STORE_VERSION {
-            return Err(super::ConfigLoadError::Incompatible(storage_error(
-                format!("unsupported mcp state version {}", header.version),
-            )));
-        }
-        let parsed: McpStateFile = serde_json::from_slice(&bytes).map_err(|error| {
-            super::ConfigLoadError::Incompatible(AppError::new(
-                ErrorCode::StorageFailed,
-                super::format_serde_json_error("mcp-state.json", &error),
-            ))
-        })?;
+        let parsed: McpStateFile = parse_versioned_json(
+            &bytes,
+            JsonVersion::DefaultToCurrent(MCP_STORE_VERSION),
+            |error| storage_error(super::format_serde_json_error("mcp-state.json", &error)),
+            |version| storage_error(format!("unsupported mcp state version {version}")),
+        )
+        .map_err(super::ConfigLoadError::Incompatible)?;
         parsed
             .settings
             .validate()
