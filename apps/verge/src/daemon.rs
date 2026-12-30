@@ -10880,7 +10880,12 @@ mod tests {
         let metrics_path = crate::config::DataPaths::new(&dir).node_metrics_file();
         let _ = fs::remove_file(&metrics_path);
         fs::create_dir_all(&metrics_path).unwrap();
-        backend.handle_node_probe_completed(&[ok_v4_item], None);
+        let mut newer_v4_item = ok_v4_item;
+        newer_v4_item.probed_at += 1;
+        if let Some(ipv4) = newer_v4_item.ipv4.as_mut() {
+            ipv4.probed_at += 1;
+        }
+        backend.handle_node_probe_completed(&[newer_v4_item], None);
         let persist_log = backend.app_log_buffer.back().unwrap();
         assert_eq!(persist_log.level, "error");
         assert!(persist_log.payload.contains("保存节点探测指标失败"));

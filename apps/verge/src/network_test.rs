@@ -4149,7 +4149,7 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
     }
 
     #[test]
-    fn auto_probe_stops_after_three_failed_requests() {
+    fn auto_probe_stops_after_four_failed_requests() {
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -4175,7 +4175,8 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         )
         .unwrap();
         drop(std::net::TcpStream::connect(addr).unwrap());
-        assert_eq!(server.join().unwrap(), 3);
+        // Auto mode tries 3 IPv4 fallback providers (ipinfo, ipwho, cloudflare) + 1 IPv6 provider (ipify).
+        assert_eq!(server.join().unwrap(), 4);
         assert!(result.ipv4.is_none() && result.ipv6.is_none());
     }
 
