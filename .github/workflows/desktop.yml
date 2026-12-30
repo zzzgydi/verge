@@ -99,7 +99,7 @@ jobs:
           "./$name/verge-gpui" --install-for-user
           root="$HOME/.local/opt/Verge"
           cli="$HOME/.local/bin/verge"
-          menu="$HOME/.local/share/applications/verge.desktop"
+          menu="$HOME/.local/share/applications/com.zzzgydi.verge.desktop"
           icon="$HOME/.local/share/icons/hicolor/scalable/apps/verge.svg"
           test "$(readlink "$cli")" = "$root/verge-gpui"
           cmp "$name/verge-gpui" "$root/verge-gpui"

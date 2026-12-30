@@ -20,7 +20,7 @@ contents:
     file_info:
       mode: 0777
   - src: verge.desktop
-    dst: /usr/share/applications/verge.desktop
+    dst: /usr/share/applications/com.zzzgydi.verge.desktop
   - src: payload/verge.svg
     dst: /usr/share/icons/hicolor/scalable/apps/verge.svg
 overrides:

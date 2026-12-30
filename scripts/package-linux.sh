@@ -37,7 +37,7 @@ if [[ $packager == AppImage ]]; then
     curl --fail --location --retry 3 -o runtime \
         "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$(uname -m)"
     echo "$runtime_sha  runtime" | sha256sum -c -
-    sed 's|^Exec=.*|Exec=verge-gpui|' verge.desktop > payload/verge.desktop
+    sed 's|^Exec=.*|Exec=verge-gpui|' verge.desktop > payload/com.zzzgydi.verge.desktop
     ln -s verge-gpui payload/AppRun
     ln -s verge.svg payload/.DirIcon
     mksquashfs payload image.squashfs -all-root -noappend -comp zstd -no-progress
@@ -76,7 +76,7 @@ else
     esac
     diff -qr payload extracted/opt/Verge
     test "$(readlink extracted/usr/bin/verge)" = /opt/Verge/verge-gpui
-    cmp verge.desktop extracted/usr/share/applications/verge.desktop
+    cmp verge.desktop extracted/usr/share/applications/com.zzzgydi.verge.desktop
     cmp payload/verge.svg extracted/usr/share/icons/hicolor/scalable/apps/verge.svg
     extracted/opt/Verge/verge-gpui cli --help | grep 'Usage: verge-gpui cli'
 fi

@@ -401,6 +401,11 @@ mod linux_portal {
 
     fn classify_ashpd_error(error: &ashpd::Error) -> PortalErrorKind {
         match error {
+            ashpd::Error::Portal(ashpd::PortalError::NotAllowed(reason))
+                if reason.to_ascii_lowercase().contains("app id") =>
+            {
+                PortalErrorKind::Failed(format!("{reason}. Install Verge for this user or use the system package, then restart Verge."))
+            }
             ashpd::Error::Response(ResponseError::Cancelled)
             | ashpd::Error::Portal(ashpd::PortalError::Cancelled(_))
             | ashpd::Error::Portal(ashpd::PortalError::NotAllowed(_)) => PortalErrorKind::Cancelled,
@@ -508,6 +513,7 @@ mod linux_portal {
         on_status: &dyn Fn(GlobalHotkeyStatus),
     ) {
         let mut startup_pending = true;
+        let mut registered = false;
         let mut pending_cmd: Option<PortalCommand> = None;
 
         loop {
@@ -559,6 +565,13 @@ mod linux_portal {
                 detail: None,
             });
 
+            // Register before the first desktop portal call on ashpd's shared bus
+            // connection. Older portals and already-identified processes can still
+            // create a session without the host registry.
+            if !registered {
+                let id = ashpd::AppID::try_from("com.zzzgydi.verge").expect("valid desktop ID");
+                registered = ashpd::register_host_app(id).await.is_ok();
+            }
             let portal = match GlobalShortcuts::new().await {
                 Ok(portal) => portal,
                 Err(error) => {

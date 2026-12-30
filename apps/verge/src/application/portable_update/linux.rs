@@ -13,7 +13,7 @@ const DOCS: &[&str] = &[
     "verge.svg",
 ];
 const LAUNCHER: &str = "bin/verge";
-const DESKTOP: &str = "share/applications/verge.desktop";
+const DESKTOP: &str = "share/applications/com.zzzgydi.verge.desktop";
 const ICON: &str = "share/icons/hicolor/scalable/apps/verge.svg";
 
 pub(super) fn owned_directory(path: &Path) -> io::Result<()> {
