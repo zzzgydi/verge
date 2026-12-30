@@ -1552,46 +1552,124 @@ impl Backend {
                         },
                     },
                 );
-                let items: Vec<crate::domain::NodeProbeCompletedItem> = match batch_result {
-                    Ok(observations) => targets
-                        .into_iter()
-                        .zip(observations)
-                        .map(|(target, probe)| crate::domain::NodeProbeCompletedItem {
-                            node_ref: target.node_ref,
-                            node_id: target.node_id,
-                            dialers: target.dialers,
-                            ipv4: probe.ipv4,
-                            ipv6: probe.ipv6,
-                            ipv4_error: probe.ipv4_error,
-                            ipv6_error: probe.ipv6_error,
-                            probed_at,
-                            provider_id: probe.provider_id,
-                            revision: target.node_revision,
-                        })
-                        .collect(),
-                    Err(error) => {
-                        let message = error.message;
+                let (items, batch_error): (
+                    Vec<crate::domain::NodeProbeCompletedItem>,
+                    Option<String>,
+                ) = match batch_result {
+                    Ok(observations) => (
                         targets
                             .into_iter()
-                            .map(|target| crate::domain::NodeProbeCompletedItem {
+                            .zip(observations)
+                            .map(|(target, probe)| crate::domain::NodeProbeCompletedItem {
                                 node_ref: target.node_ref,
                                 node_id: target.node_id,
                                 dialers: target.dialers,
-                                ipv4: None,
-                                ipv6: None,
-                                ipv4_error: Some(message.clone()),
-                                ipv6_error: Some(message.clone()),
+                                ipv4: probe.ipv4,
+                                ipv6: probe.ipv6,
+                                ipv4_error: probe.ipv4_error,
+                                ipv6_error: probe.ipv6_error,
                                 probed_at,
-                                provider_id: provider_fallback.clone(),
+                                provider_id: probe.provider_id,
                                 revision: target.node_revision,
                             })
-                            .collect()
+                            .collect(),
+                        None,
+                    ),
+                    Err(error) => {
+                        let batch_error = format!("[{:?}] {}", error.code, error.message);
+                        let message = error.message;
+                        (
+                            targets
+                                .into_iter()
+                                .map(|target| crate::domain::NodeProbeCompletedItem {
+                                    node_ref: target.node_ref,
+                                    node_id: target.node_id,
+                                    dialers: target.dialers,
+                                    ipv4: None,
+                                    ipv6: None,
+                                    ipv4_error: Some(message.clone()),
+                                    ipv6_error: Some(message.clone()),
+                                    probed_at,
+                                    provider_id: provider_fallback.clone(),
+                                    revision: target.node_revision,
+                                })
+                                .collect(),
+                            Some(batch_error),
+                        )
                     }
                 };
-                let _ = event_tx.send(DaemonEvent::NodeProbeCompleted { items });
+                let _ = event_tx.send(DaemonEvent::NodeProbeCompleted { items, batch_error });
             });
         }
         Ok(AppCommandOutput::NodeProbeStarted { requested, summary })
+    }
+
+    fn handle_node_probe_completed(
+        &mut self,
+        items: &[crate::domain::NodeProbeCompletedItem],
+        batch_error: Option<&str>,
+    ) {
+        if let Some(batch_err) = batch_error {
+            self.log_app(
+                "warning",
+                format!(
+                    "节点出口 IP 探测批次失败 (count={}): {}",
+                    items.len(),
+                    sanitize_probe_log_detail(batch_err)
+                ),
+            );
+        } else {
+            let failed_items: Vec<&crate::domain::NodeProbeCompletedItem> = items
+                .iter()
+                .filter(|item| item.ipv4.is_none() && item.ipv6.is_none())
+                .collect();
+            if !failed_items.is_empty() {
+                let sample = failed_items
+                    .iter()
+                    .take(3)
+                    .map(|item| {
+                        let reason = item
+                            .ipv4_error
+                            .as_deref()
+                            .or(item.ipv6_error.as_deref())
+                            .unwrap_or("unknown error");
+                        format!("{}: {}", item.node_ref, sanitize_probe_log_detail(reason))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.log_app(
+                    "warning",
+                    format!(
+                        "节点出口 IP 探测失败 ({}/{}): {sample}",
+                        failed_items.len(),
+                        items.len()
+                    ),
+                );
+            }
+        }
+
+        let observations: Vec<crate::config::NodeMetricsEntry> = items
+            .iter()
+            .filter(|item| item.ipv4.is_some() || item.ipv6.is_some())
+            .filter(|item| {
+                !item.node_ref.starts_with("manual:")
+                    || self.profiles.nodes().get(&item.node_id).is_some()
+            })
+            .map(|item| crate::config::NodeMetricsEntry {
+                node_id: item.node_id.clone(),
+                dialers: item.dialers.clone(),
+                revision: item.revision.clone(),
+                ipv4: item.ipv4.clone(),
+                ipv6: item.ipv6.clone(),
+                delay_ms: None,
+                probed_at: item.probed_at,
+            })
+            .collect();
+        if !observations.is_empty()
+            && let Err(error) = self.profiles.record_node_metrics_batch(observations)
+        {
+            self.log_app("error", format!("保存节点探测指标失败: {}", error.message));
+        }
     }
 
     fn execute_test_node_delay(
@@ -6275,27 +6353,8 @@ fn run_daemon_backend(
                 }
                 server.broadcast_gui_realtime(RealtimeEvent::NodeRoutesCompared(result));
             }
-            DaemonEvent::NodeProbeCompleted { items } => {
-                let observations: Vec<crate::config::NodeMetricsEntry> = items
-                    .iter()
-                    .filter(|item| item.ipv4.is_some() || item.ipv6.is_some())
-                    .filter(|item| {
-                        !item.node_ref.starts_with("manual:")
-                            || backend.profiles.nodes().get(&item.node_id).is_some()
-                    })
-                    .map(|item| crate::config::NodeMetricsEntry {
-                        node_id: item.node_id.clone(),
-                        dialers: item.dialers.clone(),
-                        revision: item.revision.clone(),
-                        ipv4: item.ipv4.clone(),
-                        ipv6: item.ipv6.clone(),
-                        delay_ms: None,
-                        probed_at: item.probed_at,
-                    })
-                    .collect();
-                if !observations.is_empty() {
-                    let _ = backend.profiles.record_node_metrics_batch(observations);
-                }
+            DaemonEvent::NodeProbeCompleted { items, batch_error } => {
+                backend.handle_node_probe_completed(&items, batch_error.as_deref());
                 let revision = backend.profiles.nodes().revision();
                 server
                     .broadcast_gui_realtime(RealtimeEvent::NodeProbeCompleted { revision, items });
@@ -6308,8 +6367,10 @@ fn run_daemon_backend(
                     })
                     .map(|(_, entry)| entry)
                     .collect();
-                if !observations.is_empty() {
-                    let _ = backend.profiles.record_node_metrics_batch(observations);
+                if !observations.is_empty()
+                    && let Err(error) = backend.profiles.record_node_metrics_batch(observations)
+                {
+                    backend.log_app("error", format!("保存节点延迟指标失败: {}", error.message));
                 }
                 server.broadcast_gui_realtime(RealtimeEvent::NodeDelayCompleted { items });
             }
@@ -7780,6 +7841,7 @@ enum DaemonEvent {
     NodeRoutesCompared(Result<Vec<crate::config::NodeMetricsEntry>, AppError>),
     NodeProbeCompleted {
         items: Vec<crate::domain::NodeProbeCompletedItem>,
+        batch_error: Option<String>,
     },
     NodeDelayCompleted {
         items: Vec<crate::domain::NodeDelayCompletedItem>,
@@ -8179,6 +8241,24 @@ fn failed_response(request: UiRequest, error: AppError) -> UiResponse {
             result: Err(error),
         },
     }
+}
+
+fn sanitize_probe_log_detail(raw: &str) -> String {
+    const MAX_DETAIL_BYTES: usize = 240;
+    let collapsed = raw
+        .split_whitespace()
+        .map(|part| part.trim_matches(|ch: char| ch.is_control()))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.len() <= MAX_DETAIL_BYTES {
+        return collapsed;
+    }
+    let mut end = MAX_DETAIL_BYTES;
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &collapsed[..end])
 }
 
 #[cfg(test)]
@@ -10726,5 +10806,81 @@ mod tests {
 
         drop(backend);
         let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn handle_node_probe_completed_logs_sanitized_warnings_and_persistence_errors() {
+        let (mut backend, dir) = test_backend("probe-log-errors");
+        let secret = backend.config.secret.clone();
+
+        // 1. Batch error logs a single-line redacted warning.
+        let failed_item = crate::domain::NodeProbeCompletedItem {
+            node_ref: "sub:airport:11223344".into(),
+            node_id: "11223344".into(),
+            dialers: Vec::new(),
+            ipv4: None,
+            ipv6: None,
+            ipv4_error: Some("core failed".into()),
+            ipv6_error: Some("core failed".into()),
+            probed_at: 1_700_000_000,
+            provider_id: "auto".into(),
+            revision: "rev1".into(),
+        };
+        backend.handle_node_probe_completed(
+            std::slice::from_ref(&failed_item),
+            Some(&format!("[CoreUnavailable] line1\nleaked {secret}")),
+        );
+        let batch_log = backend.app_log_buffer.back().unwrap();
+        assert_eq!(batch_log.level, "warning");
+        assert!(batch_log.payload.contains("节点出口 IP 探测批次失败"));
+        assert!(!batch_log.payload.contains(&secret));
+        assert!(!batch_log.payload.contains('\n'));
+
+        // 2. Per-item failure warns only on items with neither IPv4 nor IPv6.
+        let ok_v4_item = crate::domain::NodeProbeCompletedItem {
+            node_ref: "sub:airport:55667788".into(),
+            node_id: "55667788".into(),
+            dialers: Vec::new(),
+            ipv4: Some(crate::config::IpFamilyObservation {
+                ip: "198.51.100.10".into(),
+                country: Some("United States".into()),
+                country_code: Some("US".into()),
+                region: None,
+                city: None,
+                asn: None,
+                org: None,
+                ip_type: None,
+                probed_at: 1_700_000_000,
+                provider_id: "cloudflare".into(),
+            }),
+            ipv6: None,
+            ipv4_error: None,
+            ipv6_error: Some("Timeout".into()),
+            probed_at: 1_700_000_000,
+            provider_id: "auto".into(),
+            revision: "rev2".into(),
+        };
+        backend.handle_node_probe_completed(&[failed_item, ok_v4_item.clone()], None);
+        let item_log = backend.app_log_buffer.back().unwrap();
+        assert_eq!(item_log.level, "warning");
+        assert!(item_log.payload.contains("节点出口 IP 探测失败 (1/2)"));
+        assert!(
+            item_log
+                .payload
+                .contains("sub:airport:11223344: core failed")
+        );
+
+        // 3. Metrics persistence error is logged as error instead of silently swallowed.
+        let metrics_path = crate::config::DataPaths::new(&dir).node_metrics_file();
+        let _ = fs::remove_file(&metrics_path);
+        fs::create_dir_all(&metrics_path).unwrap();
+        backend.handle_node_probe_completed(&[ok_v4_item], None);
+        let persist_log = backend.app_log_buffer.back().unwrap();
+        assert_eq!(persist_log.level, "error");
+        assert!(persist_log.payload.contains("保存节点探测指标失败"));
+
+        let _ = fs::remove_dir_all(&metrics_path);
+        backend.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
