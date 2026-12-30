@@ -47,6 +47,12 @@ fn snapshot() -> ProxySnapshot {
     }
 }
 
+fn toggle_filters(cx: &mut VisualTestContext) {
+    let trigger = cx.debug_bounds("toggle-group-filters-0").unwrap();
+    cx.simulate_click(trigger.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
 fn select_dropdown_item(
     cx: &mut VisualTestContext,
     trigger_selector: &'static str,
@@ -71,7 +77,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
     let (tx, _rx) = mpsc::sync_channel(32);
     let (view, cx) = cx.add_window_view(|window, cx| MainView::new(tx, window, cx));
     let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
-    cx.update(|window, cx| {
+    cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.state.page = Page::Proxies;
             view.state.mode = Some(RunMode::Rule);
@@ -92,7 +98,8 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
             // Construct the real toolbar before yielding to the spawned task.
             // The former hard index panicked at this exact point.
             let hairline = cx.theme().border;
-            let _ = super::tools::render(0, page, hairline, window, cx);
+            page.filters_expanded = true;
+            let _ = super::tools::render(0, page, hairline, cx);
         });
     });
     cx.run_until_parked();
@@ -325,6 +332,7 @@ fn group_animation_filters_and_batch_tests_keep_retained_state(cx: &mut TestAppC
     let card = cx.debug_bounds("proxy-card-0-0").unwrap();
     let group = cx.debug_bounds("proxy-group-0").unwrap();
     assert!(card.left() >= group.right() - px(1.));
+    toggle_filters(cx);
     assert!(tools.bottom() <= card.top());
     cx.update(|window, cx| {
         page.update(cx, |page, cx| {
@@ -633,6 +641,7 @@ fn workbench_chain_resolution_pick_fastest_udp_filter_and_cancel(cx: &mut TestAp
         UiRequest::Runtime(RuntimeCommand::SelectProxy { group, proxy })
             if group == "Proxy" && proxy == "SG-01"
     )));
+    toggle_filters(cx);
     // Flat toggle buttons are replaced by native Sort/Filter dropdowns; left rail keeps group type label.
     assert!(cx.debug_bounds("udp-only-0").is_none());
     assert!(cx.debug_bounds("hide-unavailable-0").is_none());
@@ -1319,6 +1328,7 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
     });
     cx.run_until_parked();
 
+    toggle_filters(cx);
     // 1. Apply per-group filter on Route: query "HK" + UDP-only.
     cx.update(|window, cx| {
         page.read(cx).group_searches["Route"]
@@ -1349,6 +1359,18 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
         );
     });
 
+    toggle_filters(cx);
+    assert!(cx.debug_bounds("group-search-0").is_none());
+    assert!(cx.debug_bounds("proxies-latency-spectrum").is_some());
+    assert_eq!(
+        cx.read_entity(&page, |p, _| p.rows[0].members.clone()),
+        vec![0]
+    );
+    toggle_filters(cx);
+    assert_eq!(
+        cx.read_entity(&page, |p, cx| p.group_searches["Route"].read(cx).value()),
+        "HK"
+    );
     // 2. Switch to Media via left rail and set hide-unavailable on Media via Filter dropdown.
     let media_row = cx.debug_bounds("proxy-group-1").unwrap();
     cx.simulate_click(media_row.center(), Modifiers::default());
@@ -1578,6 +1600,7 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         first_group_name.left(),
         nav.left()
     );
+    toggle_filters(cx);
     let strip = cx
         .debug_bounds("proxies-latency-strip")
         .expect("horizontal latency spectrum strip must render in middle pane");
@@ -1668,12 +1691,12 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         test_group.size.height,
         topbar_test_all.size.height
     );
-    assert!(
-        (test_group.size.width - topbar_test_all.size.width).abs() <= px(0.5),
-        "group test button width {:?} must match topbar test-all width {:?}",
-        test_group.size.width,
-        topbar_test_all.size.width
-    );
+    let toggle = cx.debug_bounds("toggle-group-filters-0").unwrap();
+    for action in [toggle, locate, pick_fastest, test_group] {
+        assert_eq!(action.size, topbar_refresh.size);
+        assert!((action.center().y - strip.center().y).abs() < px(1.));
+    }
+    assert!(strip.right() < toggle.left() && toggle.right() < locate.left());
     assert!(
         topbar_refresh.right() < topbar_test_all.left(),
         "topbar action order must be [Refresh] [Test all]"
@@ -1720,31 +1743,13 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         cx.debug_bounds("proxies-rail-total").is_none(),
         "numeric node count next to inline latency spectrum must be removed"
     );
-    assert!(
-        node_sort.right() < node_filter.left() && node_filter.right() < strip.left(),
-        "filter row order must be [Search] [Sort dropdown] [Filter dropdown] [Mini spectrum]"
-    );
-    assert!(
-        (strip.center().y - node_filter.center().y).abs() <= px(1.),
-        "mini spectrum bar must share the exact same toolbar row as Sort/Filter dropdowns"
-    );
+    assert!(group_search.right() < node_sort.left() && node_sort.right() < node_filter.left());
+    assert!(strip.bottom() < node_filter.top());
     assert!(
         (test_group.right() - topbar_test_all.right()).abs() <= px(0.5),
         "test-group right {:?} must flush-align with topbar test-all right {:?}",
         test_group.right(),
         topbar_test_all.right()
-    );
-    assert!(
-        (strip.right() - test_group.right()).abs() <= px(0.5),
-        "inline spectrum strip right {:?} must flush-align with test-group right {:?}",
-        strip.right(),
-        test_group.right()
-    );
-    assert!(
-        (strip.left() - test_group.left()).abs() <= px(0.5),
-        "inline spectrum strip left {:?} must align with test-group left {:?}",
-        strip.left(),
-        test_group.left()
     );
     let cols = cx.read_entity(&page, |p, _| p.columns.max(1));
     let rightmost_selector = match cols {
@@ -1769,13 +1774,7 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     // 2. Idle concentric horizontal spectrum geometry (6px inner bar in 10px capsule) and 0 idle frames.
     let idle_capsule = cx.debug_bounds("proxies-latency-capsule").unwrap();
     assert!((f32::from(idle_capsule.size.height) - 10.0).abs() < 0.5);
-    assert!(
-        (idle_capsule.size.width - test_group.size.width).abs() <= px(0.5)
-            && (idle_capsule.right() - test_group.right()).abs() <= px(0.5),
-        "latency capsule {:?} must match test-group width and right edge {:?}",
-        idle_capsule,
-        test_group
-    );
+    assert_eq!(idle_capsule.size.width, strip.size.width);
     let first_seg = cx.debug_bounds("proxies-latency-segment-first").unwrap();
     let last_seg = cx.debug_bounds("proxies-latency-segment-last").unwrap();
     assert!(first_seg.top() >= idle_capsule.top() + px(1.5));
@@ -2385,12 +2384,10 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
 
         let test_group = cx.debug_bounds("test-group-0").unwrap();
         let topbar_test_all = cx.debug_bounds("test-all-groups").unwrap();
-        assert!(
-            (test_group.size.width - topbar_test_all.size.width).abs() < px(0.5),
-            "{language}: test-group width {:?} must match topbar test-all width {:?}",
-            test_group.size.width,
-            topbar_test_all.size.width
-        );
+        if cx.debug_bounds("group-search-0").is_none() {
+            toggle_filters(cx);
+        }
+        assert_eq!(test_group.size.width, test_group.size.height);
         assert!(
             (test_group.right() - topbar_test_all.right()).abs() < px(0.5),
             "{language}: test-group right {:?} must align with topbar test-all right {:?}",
@@ -2405,22 +2402,10 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
         assert!(cx.debug_bounds("proxies-rail-total").is_none());
         assert!(cx.debug_bounds("hide-unavailable-0").is_none());
         assert!(cx.debug_bounds("udp-only-0").is_none());
-        assert!(
-            (test_group.right() - spectrum.right()).abs() < px(0.5)
-                && (test_group.left() - spectrum.left()).abs() < px(0.5)
-                && (test_group.size.width - spectrum.size.width).abs() < px(0.5),
-            "{language}: test-group {:?} must match latency spectrum width and edges {:?}",
-            test_group,
-            spectrum
-        );
-        assert!(
-            (test_group.right() - capsule.right()).abs() < px(0.5)
-                && (test_group.left() - capsule.left()).abs() < px(0.5)
-                && (test_group.size.width - capsule.size.width).abs() < px(0.5),
-            "{language}: test-group {:?} must match latency capsule width and edges {:?}",
-            test_group,
-            capsule
-        );
+        assert_eq!(capsule.size.width, spectrum.size.width);
+        assert!(spectrum.right() < test_group.left());
+        assert!((spectrum.center().y - test_group.center().y).abs() < px(0.5));
+        assert!((node_filter.right() - test_group.right()).abs() < px(0.5));
         for (name, bounds) in [
             ("test-group", test_group),
             ("node-sort", node_sort),
@@ -2645,6 +2630,10 @@ fn r13b2_sort_and_filter_dropdowns_update_order_and_reset(cx: &mut TestAppContex
     };
     assert_eq!(member_order(cx), vec![0, 1, 2]);
 
+    assert!(cx.debug_bounds("group-search-0").is_none());
+    let compact = cx.debug_bounds("proxy-tools-0").unwrap();
+    toggle_filters(cx);
+    assert!(cx.debug_bounds("proxy-tools-0").unwrap().size.height > compact.size.height);
     // Sort dropdown: item 1 = Latency Asc (Alpha 40ms, Zeta 180ms, Beta 0ms/failed last).
     select_dropdown_item(cx, "node-sort-0", 1);
     assert_eq!(member_order(cx), vec![1, 0, 2]);

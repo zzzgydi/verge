@@ -241,7 +241,6 @@ pub(super) fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
     let font = window.text_style().font();
     let max_label_width = [
         tr(lang, "proxies.test_all_groups"),
-        tr(lang, "proxies.test_group"),
         tr(lang, "proxies.stop_testing"),
     ]
     .into_iter()
@@ -279,20 +278,11 @@ pub(super) fn render(
     group: usize,
     page: &mut ProxyPage,
     hairline: Hsla,
-    window: &Window,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let entry = &page.snapshot.groups[group];
     let name = entry.name.clone();
     let lang = page.lang;
-    let trailing_action_width = trailing_action_width(lang, window);
-    let fallback_width = f32::from(trailing_action_width);
-    let spectrum_width = page
-        .measured_test_group_width
-        .filter(|(measured_lang, _)| *measured_lang == lang)
-        .map(|(_, width)| px(width))
-        .unwrap_or(trailing_action_width);
-    let current_spectrum_width = f32::from(spectrum_width);
     if page
         .group_summary
         .as_ref()
@@ -312,10 +302,19 @@ pub(super) fn render(
     }
     let (_, stats, summary) = page.group_summary.as_ref().unwrap();
     let can_cancel = stats.queued > 0;
-    let filter = page.group_filters.get(&name);
-    let sort = filter.map_or(0, |f| f.sort);
-    let available = filter.is_some_and(|f| f.available_only);
-    let udp_only = filter.is_some_and(|f| f.udp_only);
+    let has_filters = page.group_filters.get(&name).is_some_and(|f| {
+        !f.query.trim().is_empty() || f.sort != 0 || f.available_only || f.udp_only
+    });
+    let toggle_label = tr(
+        lang,
+        if page.filters_expanded {
+            "proxies.collapse_filters"
+        } else if has_filters {
+            "proxies.active_filters"
+        } else {
+            "proxies.filter_nodes"
+        },
+    );
     let is_selector = entry.kind == "Selector";
     let fastest_target = stats.fastest.as_ref();
     let fastest_actionable = is_selector
@@ -329,39 +328,8 @@ pub(super) fn render(
         Some(_) => tr(lang, "proxies.pick_fastest_already").to_owned(),
         None => tr(lang, "proxies.pick_fastest_empty").to_owned(),
     };
-    let shown_count: usize = page
-        .rows
-        .iter()
-        .filter(|row| row.group == group)
-        .map(|row| row.members.len())
-        .sum();
-    let total_count = entry.members.len();
-
-    let sort_entity = cx.entity().downgrade();
-    let filter_entity = cx.entity().downgrade();
     let title_tip = name.clone();
-    let sort_name = name.clone();
-    let filter_name = name.clone();
     let dark = cx.theme().is_dark();
-    let active_filters = usize::from(udp_only) + usize::from(available);
-    let sort_short_key = match sort {
-        2 => "proxies.sort_delay_short",
-        1 => "proxies.sort_name_short",
-        _ => "proxies.sort_default_short",
-    };
-    let sort_label = fmt(
-        lang,
-        "proxies.sort_trigger",
-        &[("value", tr(lang, sort_short_key))],
-    );
-    let filter_value = match (udp_only, available) {
-        (false, false) => tr(lang, "proxies.filter_all").to_owned(),
-        (true, false) => tr(lang, "proxies.filter_udp_only").to_owned(),
-        (false, true) => tr(lang, "proxies.hide_unavailable").to_owned(),
-        (true, true) => fmt(lang, "proxies.filter_count", &[("count", "2")]),
-    };
-    let filter_label = fmt(lang, "proxies.filter_trigger", &[("value", &filter_value)]);
-
     let identity_row = h_flex()
         .w_full()
         .min_w_0()
@@ -381,6 +349,39 @@ pub(super) fn render(
                 .text_color(cx.theme().foreground)
                 .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
                 .child(name.clone()),
+        )
+        .child(super::rail::render_inline(
+            group,
+            page,
+            summary,
+            px(108.),
+            cx,
+        ))
+        .child(
+            Button::new(("toggle-group-filters", group))
+                .debug_selector(move || format!("toggle-group-filters-{group}"))
+                .small()
+                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .flex_shrink_0()
+                .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                .outline()
+                .cursor_pointer()
+                .icon(IconName::Settings2)
+                .aria_expanded(page.filters_expanded)
+                .accessibility_label(toggle_label)
+                .tooltip(toggle_label)
+                .selected(page.filters_expanded)
+                .when(has_filters || page.filters_expanded, |button| {
+                    active_dropdown_style(button, dark, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.filters_expanded = !this.filters_expanded;
+                    if !this.filters_expanded {
+                        this.node_focus.focus(window, cx);
+                    }
+                    cx.notify();
+                })),
         )
         .child(crate::kubai_icons::attach_kubai_button_icon(
             Button::new(SharedString::from(format!("locate-{group}")))
@@ -417,6 +418,8 @@ pub(super) fn render(
                     .flex_shrink_0()
                     .rounded(px(TOOLBAR_CONTROL_RADIUS))
                     .outline()
+                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .accessibility_label(tr(lang, "proxies.pick_fastest"))
                     .tooltip(fastest_tooltip)
                     .when(fastest_actionable, |button| {
                         active_dropdown_style(button, dark, cx).cursor_pointer()
@@ -431,102 +434,116 @@ pub(super) fn render(
                 ),
                 crate::kubai_icons::KubaiLineIcon::Zap,
                 px(TOOLBAR_ICON_SIZE),
-                Some(tr(lang, "proxies.pick_fastest").into()),
+                None,
                 !fastest_actionable,
                 false,
             ))
         })
         .child({
-            let test_group_button = if can_cancel {
-                crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new(SharedString::from(format!("test-group-{group}")))
-                        .debug_selector(move || format!("test-group-{group}"))
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .w(trailing_action_width)
-                        .justify_center()
-                        .flex_shrink_0()
-                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                        .danger()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_group_tests(group, cx);
-                        })),
-                    page.kubai_icons.clone(),
-                    crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                        group,
-                        crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
-                    ),
-                    crate::kubai_icons::KubaiLineIcon::CircleStop,
-                    px(TOOLBAR_ICON_SIZE),
-                    Some(tr(lang, "proxies.stop_testing").into()),
-                    false,
-                    false,
-                )
-            } else {
-                let tests_blocked = page.tests_blocked();
-                crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new(SharedString::from(format!("test-group-{group}")))
-                        .debug_selector(move || format!("test-group-{group}"))
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .w(trailing_action_width)
-                        .justify_center()
-                        .flex_shrink_0()
-                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                        .outline()
-                        .when(!tests_blocked, |button| button.cursor_pointer())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.test_all(group, cx);
-                        })),
-                    page.kubai_icons.clone(),
-                    crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                        group,
-                        crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
-                    ),
-                    crate::kubai_icons::KubaiLineIcon::Gauge,
-                    px(TOOLBAR_ICON_SIZE),
-                    Some(tr(lang, "proxies.test_group").into()),
-                    tests_blocked,
-                    false,
-                )
-            };
-            let entity_for_test_group = cx.entity().downgrade();
-            let measure_test_group = canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let width = f32::from(bounds.size.width);
-                    if width <= 1.0 || (width - current_spectrum_width).abs() <= 0.5 {
-                        return;
-                    }
-                    let entity = entity_for_test_group.clone();
-                    window.on_next_frame(move |_, cx| {
-                        let _ = entity.update(cx, |page, cx| {
-                            let prev = page
-                                .measured_test_group_width
-                                .filter(|(measured_lang, _)| *measured_lang == lang)
-                                .map(|(_, measured)| measured)
-                                .unwrap_or(fallback_width);
-                            if (prev - width).abs() > 0.5 {
-                                page.measured_test_group_width = Some((lang, width));
-                                cx.notify();
-                            }
-                        });
-                    });
+            let label = tr(
+                lang,
+                if can_cancel {
+                    "proxies.stop_testing"
+                } else {
+                    "proxies.test_group"
                 },
+            );
+            let disabled = !can_cancel && page.tests_blocked();
+            crate::kubai_icons::attach_kubai_button_icon(
+                Button::new(("test-group", group))
+                    .debug_selector(move || format!("test-group-{group}"))
+                    .small()
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .flex_shrink_0()
+                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .when(can_cancel, |button| button.danger())
+                    .when(!can_cancel, |button| button.outline())
+                    .when(!disabled, |button| button.cursor_pointer())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if can_cancel {
+                            this.cancel_group_tests(group, cx);
+                        } else {
+                            this.test_all(group, cx);
+                        }
+                    })),
+                page.kubai_icons.clone(),
+                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                    group,
+                    crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                ),
+                if can_cancel {
+                    crate::kubai_icons::KubaiLineIcon::CircleStop
+                } else {
+                    crate::kubai_icons::KubaiLineIcon::Gauge
+                },
+                px(TOOLBAR_ICON_SIZE),
+                None,
+                disabled,
+                false,
             )
-            .absolute()
-            .size_full();
-            div()
-                .relative()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .child(measure_test_group)
-                .child(test_group_button)
         });
 
-    let filter_row = h_flex()
+    v_flex()
+        .debug_selector(move || format!("proxy-tools-{group}"))
+        .flex_shrink_0()
+        .w_full()
+        .pl(px(MIDDLE_PANE_LEFT_INSET))
+        .pr(px(MIDDLE_PANE_RIGHT_INSET))
+        .py(px(10.))
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(hairline)
+        .child(identity_row)
+        .when(page.filters_expanded, |band| {
+            band.child(render_filters(group, page, cx))
+        })
+        .into_any_element()
+}
+
+fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> impl IntoElement {
+    let entry = &page.snapshot.groups[group];
+    let name = entry.name.clone();
+    let lang = page.lang;
+    let filter = page.group_filters.get(&name);
+    let sort = filter.map_or(0, |f| f.sort);
+    let available = filter.is_some_and(|f| f.available_only);
+    let udp_only = filter.is_some_and(|f| f.udp_only);
+    let shown_count: usize = page
+        .rows
+        .iter()
+        .filter(|row| row.group == group)
+        .map(|row| row.members.len())
+        .sum();
+    let total_count = entry.members.len();
+
+    let sort_entity = cx.entity().downgrade();
+    let filter_entity = cx.entity().downgrade();
+    let sort_name = name.clone();
+    let filter_name = name.clone();
+    let dark = cx.theme().is_dark();
+    let active_filters = usize::from(udp_only) + usize::from(available);
+    let sort_short_key = match sort {
+        2 => "proxies.sort_delay_short",
+        1 => "proxies.sort_name_short",
+        _ => "proxies.sort_default_short",
+    };
+    let sort_label = fmt(
+        lang,
+        "proxies.sort_trigger",
+        &[("value", tr(lang, sort_short_key))],
+    );
+    let filter_value = match (udp_only, available) {
+        (false, false) => tr(lang, "proxies.filter_all").to_owned(),
+        (true, false) => tr(lang, "proxies.filter_udp_only").to_owned(),
+        (false, true) => tr(lang, "proxies.hide_unavailable").to_owned(),
+        (true, true) => fmt(lang, "proxies.filter_count", &[("count", "2")]),
+    };
+    let filter_label = fmt(lang, "proxies.filter_trigger", &[("value", &filter_value)]);
+
+    h_flex()
         .w_full()
         .min_w_0()
         .items_center()
@@ -543,7 +560,7 @@ pub(super) fn render(
                             .small()
                             .rounded(px(TOOLBAR_CONTROL_RADIUS))
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Settings2).size(px(TOOLBAR_ICON_SIZE))),
+                            .prefix(Icon::new(IconName::Search).size(px(TOOLBAR_ICON_SIZE))),
                         px(metrics::TOOLBAR_CONTROL_HEIGHT),
                     ))
                 }),
@@ -654,25 +671,4 @@ pub(super) fn render(
                     )
                 }),
         )
-        .child(super::rail::render_inline(
-            group,
-            page,
-            summary,
-            spectrum_width,
-            cx,
-        ));
-
-    v_flex()
-        .debug_selector(move || format!("proxy-tools-{group}"))
-        .flex_shrink_0()
-        .w_full()
-        .pl(px(MIDDLE_PANE_LEFT_INSET))
-        .pr(px(MIDDLE_PANE_RIGHT_INSET))
-        .py(px(10.))
-        .gap(px(8.))
-        .border_b_1()
-        .border_color(hairline)
-        .child(identity_row)
-        .child(filter_row)
-        .into_any_element()
 }

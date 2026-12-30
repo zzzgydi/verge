@@ -67,7 +67,7 @@ pub(super) const TOOLBAR_ICON_SIZE: f32 = 14.0;
 /// group heading, filter input, and left-column node labels align on one vertical spine.
 pub(super) const MIDDLE_PANE_LEFT_INSET: f32 = metrics::ITEM_INSET + 2.0;
 /// Shared right inset matching the topbar (`FULL_BLEED_HEADER_PX`) so `test-all-groups`,
-/// `test-group`, and the latency spectrum share one right edge.
+/// `test-group`, and the rightmost node delay share one right edge.
 pub(super) const MIDDLE_PANE_RIGHT_INSET: f32 = metrics::FULL_BLEED_HEADER_PX;
 const NODE_LIST_SCROLLBAR_GUTTER: f32 = 10.0;
 pub(super) const NODE_CELL_RIGHT_INSET: f32 = MIDDLE_PANE_RIGHT_INSET - NODE_LIST_SCROLLBAR_GUTTER;
@@ -120,7 +120,7 @@ pub struct ProxyPage {
     sizes: Rc<Vec<Size<Pixels>>>,
     content_width: f32,
     columns: usize,
-    pub(super) measured_test_group_width: Option<(Lang, f32)>,
+    filters_expanded: bool,
     pub(crate) rail_overlay: rail::ProxyRailOverlay,
     node_focus: FocusHandle,
     cursor: Option<(usize, usize)>,
@@ -195,7 +195,7 @@ impl ProxyPage {
             sizes: Rc::default(),
             content_width: initial_content,
             columns: Self::estimate_columns(initial_content, None),
-            measured_test_group_width: None,
+            filters_expanded: false,
             rail_overlay: rail::ProxyRailOverlay::default(),
             node_focus: cx.focus_handle(),
             cursor: None,
@@ -1114,7 +1114,7 @@ impl Render for ProxyPage {
             let compact_nav = !global && self.content_width < metrics::PROXIES_COMPACT_BREAKPOINT;
 
             let middle_pane = if let Some(group_index) = active_group {
-                let command_band = tools::render(group_index, self, hairline, window, cx);
+                let command_band = tools::render(group_index, self, hairline, cx);
                 let matrix_body = if self.rows.is_empty() {
                     v_flex()
                         .debug_selector(|| "proxies-empty-filtered".into())

@@ -312,6 +312,8 @@
   "proxies.empty.desc": "启用配置后，这里会显示代理组和节点。",
   "proxies.empty.title": "暂无代理组",
   "proxies.expand_all": "全部展开",
+  "proxies.collapse_filters": "收起节点筛选",
+  "proxies.active_filters": "查看已生效的筛选和排序",
   "proxies.filter_nodes": "过滤节点",
   "proxies.failed_count": "{failed} 不可用",
   "proxies.global_exit": "全局出口",

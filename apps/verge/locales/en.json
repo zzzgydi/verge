@@ -312,6 +312,8 @@
   "proxies.empty.desc": "Activate a profile to see proxy groups and nodes here.",
   "proxies.empty.title": "No Proxy Groups",
   "proxies.expand_all": "Expand all",
+  "proxies.collapse_filters": "Collapse node filters",
+  "proxies.active_filters": "Show active filters and sorting",
   "proxies.filter_nodes": "Filter nodes",
   "proxies.failed_count": "{failed} failed",
   "proxies.global_exit": "Global exit",
