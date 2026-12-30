@@ -7948,15 +7948,31 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("settings-exported-notice").is_none());
     assert!(cx.debug_bounds("reveal-exported-file").is_none());
     assert!(cx.debug_bounds("copy-exported-path").is_none());
+    let baseline_reset = cx.debug_bounds("settings-reset-default").unwrap();
 
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.state.last_diagnostic_path = Some("/tmp/verge-settings-export.json".into());
+            let path = "/tmp/verge-settings-export.json".to_owned();
+            v.state.last_diagnostic_path = Some(path.clone());
+            crate::pages::settings::push_settings_exported_notification(
+                v.lang(),
+                "toast.settings_exported",
+                path,
+                window,
+                cx,
+            );
             cx.notify();
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("settings-exported-notice").is_some());
+    assert!(
+        cx.debug_bounds("settings-exported-notice").is_none(),
+        "exporting settings must not insert an inline row shifting Settings"
+    );
+    assert_eq!(
+        cx.debug_bounds("settings-reset-default").unwrap(),
+        baseline_reset
+    );
     assert!(cx.debug_bounds("reveal-exported-file").is_some());
     assert!(cx.debug_bounds("copy-exported-path").is_some());
 

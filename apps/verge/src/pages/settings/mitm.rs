@@ -28,6 +28,67 @@ use crate::tap::{TapCaptureConfig, TapUpstreamMode};
 use crate::ui::UiAction;
 use crate::view::MainView;
 
+pub(crate) struct MitmCaExportedToast;
+
+/// Floating success notification for exported MITM CA certificate with Reveal & Copy actions,
+/// avoiding mid-section insertion above the Mobile CA row.
+pub(crate) fn push_mitm_ca_exported_notification(
+    lang: Lang,
+    path: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if window
+        .root::<gpui_kit::component::Root>()
+        .flatten()
+        .is_none()
+    {
+        return;
+    }
+    let reveal_path = path.clone();
+    let copy_path = path.clone();
+    let note = Notification::success(i18n::fmt(lang, "mitm.cert.exported", &[("path", &path)]))
+        .id::<MitmCaExportedToast>()
+        .autohide(false)
+        .content(move |_note, _window, _cx| {
+            let reveal_path = reveal_path.clone();
+            let copy_path = copy_path.clone();
+            h_flex()
+                .pt_2()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("mitm-reveal-exported-ca")
+                        .debug_selector(|| "mitm-reveal-exported-ca".into())
+                        .outline()
+                        .xsmall()
+                        .cursor_pointer()
+                        .label(tr(lang, "mitm.cert.reveal"))
+                        .on_click(move |_, _, cx| {
+                            cx.reveal_path(Path::new(&reveal_path));
+                        }),
+                )
+                .child(
+                    Button::new("mitm-copy-exported-ca")
+                        .debug_selector(|| "mitm-copy-exported-ca".into())
+                        .outline()
+                        .xsmall()
+                        .cursor_pointer()
+                        .icon(IconName::Copy)
+                        .label(tr(lang, "mitm.action.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
+                                cx,
+                            );
+                        }),
+                )
+                .into_any_element()
+        });
+    window.push_notification(note, cx);
+}
+
 pub(super) fn render(
     view: &MainView,
     _search: &SettingsSearch,
@@ -42,7 +103,6 @@ pub(super) fn render(
     let tap_status = &view.state.tap_status;
     let running = tap_status.running;
     let busy = view.state.tap_busy;
-    let exported_path = view.state.tap_last_exported_path.clone();
 
     let state = view.mitm_page.read(cx);
     let paused = state.is_paused(tap_status);
@@ -255,65 +315,6 @@ pub(super) fn render(
                         }),
                 ),
         );
-
-    if let Some(path) = exported_path {
-        let reveal_path = path.clone();
-        let copy_path = path.clone();
-        cert_section = cert_section.persistent_notice(
-            h_flex()
-                .w_full()
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .bg(appearance::well_background(cx))
-                .border_1()
-                .border_color(hairline.opacity(0.75))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(cx.theme().success)
-                        .child(i18n::fmt(lang, "mitm.cert.exported", &[("path", &path)])),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1p5()
-                        .child(
-                            Button::new("mitm-reveal-exported-ca")
-                                .outline()
-                                .xsmall()
-                                .cursor_pointer()
-                                .label(tr(lang, "mitm.cert.reveal"))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.reveal_path(Path::new(&reveal_path));
-                                })),
-                        )
-                        .child(
-                            Button::new("mitm-copy-exported-ca")
-                                .ghost()
-                                .xsmall()
-                                .cursor_pointer()
-                                .icon(IconName::Copy)
-                                .accessibility_label(tr(lang, "mitm.action.copy"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_path.clone(),
-                                    ));
-                                    window.push_notification(
-                                        Notification::success(tr(this.lang(), "common.copied")),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
-        );
-    }
 
     let qr_cert_url = cert_download_url.clone();
     cert_section = cert_section.row(

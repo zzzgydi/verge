@@ -829,8 +829,54 @@ pub fn run() {
                                         },
                                         _ => None,
                                     };
+                                    let settings_exported_toast = match &envelope.response {
+                                        UiResponse::Profile {
+                                            request: AppCommand::ExportDiagnostics { .. },
+                                            result:
+                                                Ok(crate::domain::AppCommandResult {
+                                                    output: AppCommandOutput::DiagnosticsExported { path },
+                                                    ..
+                                                }),
+                                        } => Some(("toast.diagnostics_exported", path.clone())),
+                                        UiResponse::Profile {
+                                            request: AppCommand::ExportApplicationSettings { .. },
+                                            result:
+                                                Ok(crate::domain::AppCommandResult {
+                                                    output:
+                                                        AppCommandOutput::ApplicationSettingsExported {
+                                                            path,
+                                                        },
+                                                    ..
+                                                }),
+                                        } => Some(("toast.settings_exported", path.clone())),
+                                        _ => None,
+                                    };
+                                    let mitm_ca_exported_path = match &envelope.response {
+                                        UiResponse::Tap {
+                                            request: TapCommand::ExportCaCert { .. },
+                                            result: Ok(TapCommandOutput::Exported { path }),
+                                        } => Some(path.clone()),
+                                        _ => None,
+                                    };
                                     let response_request_id = envelope.request_id;
                                     view.state.apply_response_envelope(*envelope);
+                                    if let Some((title_key, path)) = settings_exported_toast {
+                                        crate::pages::settings::push_settings_exported_notification(
+                                            view.lang(),
+                                            title_key,
+                                            path,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    if let Some(path) = mitm_ca_exported_path {
+                                        crate::pages::settings::mitm::push_mitm_ca_exported_notification(
+                                            view.lang(),
+                                            path,
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                     if let Some((rule, kind)) = pinned_rule_toast
                                         && view.state.last_pinned_rule.as_deref()
                                             == Some(rule.as_str())
@@ -1595,6 +1641,22 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                     }
                     AppCommand::PinConnectionRule { .. }
                         if matches!(cmd_result.output, AppCommandOutput::PinnedRule { .. }) =>
+                    {
+                        None
+                    }
+                    AppCommand::ExportDiagnostics { .. }
+                        if matches!(
+                            cmd_result.output,
+                            AppCommandOutput::DiagnosticsExported { .. }
+                        ) =>
+                    {
+                        None
+                    }
+                    AppCommand::ExportApplicationSettings { .. }
+                        if matches!(
+                            cmd_result.output,
+                            AppCommandOutput::ApplicationSettingsExported { .. }
+                        ) =>
                     {
                         None
                     }

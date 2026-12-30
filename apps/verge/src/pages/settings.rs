@@ -64,6 +64,69 @@ fn helper_label(lang: Lang, view: &MainView) -> String {
     }
 }
 
+pub(crate) struct SettingsExportedToast;
+
+/// Consolidated floating notification for exported diagnostics or application settings,
+/// keeping Reveal in Finder and Copy Path actions with zero Settings layout shift.
+pub(crate) fn push_settings_exported_notification(
+    lang: Lang,
+    title_key: &'static str,
+    path: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if window
+        .root::<gpui_kit::component::Root>()
+        .flatten()
+        .is_none()
+    {
+        return;
+    }
+    let reveal_path = path.clone();
+    let copy_path = path.clone();
+    let note = Notification::success(i18n::fmt_exported(lang, &path))
+        .id::<SettingsExportedToast>()
+        .title(tr(lang, title_key))
+        .autohide(false)
+        .content(move |_note, _window, _cx| {
+            let reveal_path = reveal_path.clone();
+            let copy_path = copy_path.clone();
+            h_flex()
+                .pt_2()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("reveal-exported-file")
+                        .debug_selector(|| "reveal-exported-file".into())
+                        .label(tr(lang, "settings.system.reveal_in_finder"))
+                        .xsmall()
+                        .outline()
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            open_path_in_finder(&reveal_path, true, lang, window, cx);
+                        }),
+                )
+                .child(
+                    Button::new("copy-exported-path")
+                        .debug_selector(|| "copy-exported-path".into())
+                        .xsmall()
+                        .icon(IconName::Copy)
+                        .label(tr(lang, "settings.system.copy_path"))
+                        .outline()
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "settings.system.path_copied")),
+                                cx,
+                            );
+                        }),
+                )
+                .into_any_element()
+        });
+    window.push_notification(note, cx);
+}
+
 fn open_path_in_finder(path: &str, reveal: bool, lang: Lang, window: &mut Window, cx: &mut App) {
     let target = std::path::Path::new(path);
     if !target.exists() {
@@ -208,7 +271,9 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
 
     let sections: Vec<SettingsSection> = if search_active {
         let mut all = Vec::with_capacity(14);
-        all.push(build_general_section(view, &settings, dev, lang, window, cx));
+        all.push(build_general_section(
+            view, &settings, dev, lang, window, cx,
+        ));
         all.push(network::render(view, cx));
         all.extend(tailscale::render(view, &search, cx));
         all.extend(automation::render(
@@ -235,7 +300,9 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     } else {
         match view.settings_category {
             SettingsCategory::General => {
-                vec![build_general_section(view, &settings, dev, lang, window, cx)]
+                vec![build_general_section(
+                    view, &settings, dev, lang, window, cx,
+                )]
             }
             SettingsCategory::Network => vec![network::render(view, cx)],
             SettingsCategory::Tailscale => tailscale::render(view, &search, cx),
@@ -788,7 +855,14 @@ fn build_general_section(
                 .debug_id("settings-global-hotkey")
                 .label(tr(lang, "settings.global_hotkey"))
                 .description(hotkey_desc)
-                .keywords(&["hotkey", "shortcut", "keybinding", "portal", "wayland", "快捷键"])
+                .keywords(&[
+                    "hotkey",
+                    "shortcut",
+                    "keybinding",
+                    "portal",
+                    "wayland",
+                    "快捷键",
+                ])
                 .child(
                     h_flex()
                         .w_full()
@@ -887,11 +961,7 @@ pub(crate) fn global_hotkey_description(
     }
 }
 
-fn render_global_hotkey_status_notice(
-    view: &MainView,
-    lang: Lang,
-    cx: &App,
-) -> Option<AnyElement> {
+fn render_global_hotkey_status_notice(view: &MainView, lang: Lang, cx: &App) -> Option<AnyElement> {
     use crate::domain::GlobalHotkeyState;
     let status = &view.state.global_hotkey_status;
     let is_problem = matches!(
@@ -981,7 +1051,7 @@ fn build_system_section(
     let data_directory_open = data_directory.clone();
     let data_directory_copy = data_directory.clone();
 
-    let mut section = SettingsSection::new()
+    let section = SettingsSection::new()
         .id("settings-system")
         .category(tr(lang, "settings.group.system"))
         .title(tr(lang, "settings.group.system"))
@@ -1242,72 +1312,6 @@ fn build_system_section(
                     ),
                 ),
         );
-    if let Some(path) = view.state.last_diagnostic_path.clone() {
-        let mono = cx.theme().mono_font_family.clone();
-        let reveal_path = path.clone();
-        let copy_path = path.clone();
-        section = section.persistent_notice(
-            h_flex()
-                .debug_selector(|| "settings-exported-notice".into())
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        super::selectable_text(
-                            "settings-exported-path",
-                            i18n::fmt_exported(lang, &path),
-                        )
-                        .font_family(mono)
-                        .text_xs()
-                        .text_color(components::secondary_text_color(cx)),
-                    ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("reveal-exported-file")
-                                .debug_selector(|| "reveal-exported-file".into())
-                                .label(tr(lang, "settings.system.reveal_in_finder"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .cursor_pointer()
-                                .on_click(move |_, window, cx| {
-                                    open_path_in_finder(&reveal_path, true, lang, window, cx);
-                                }),
-                        )
-                        .child(
-                            Button::new("copy-exported-path")
-                                .debug_selector(|| "copy-exported-path".into())
-                                .small()
-                                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .icon(IconName::Copy)
-                                .accessibility_label(tr(lang, "settings.system.copy_path"))
-                                .tooltip(tr(lang, "settings.system.copy_path"))
-                                .outline()
-                                .cursor_pointer()
-                                .on_click(move |_, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_path.clone(),
-                                    ));
-                                    window.push_notification(
-                                        Notification::success(tr(
-                                            lang,
-                                            "settings.system.path_copied",
-                                        )),
-                                        cx,
-                                    );
-                                }),
-                        ),
-                ),
-        );
-    }
     section
 }
 
@@ -1334,7 +1338,10 @@ mod hotkey_status_tests {
             active_trigger: None,
             detail: None,
         };
-        assert!(global_hotkey_description(&wayland_caps, &disabled, Lang::En).contains("GlobalShortcuts"));
+        assert!(
+            global_hotkey_description(&wayland_caps, &disabled, Lang::En)
+                .contains("GlobalShortcuts")
+        );
         assert!(global_hotkey_description(&wayland_caps, &disabled, Lang::ZhCn).contains("Portal"));
 
         let active = GlobalHotkeyStatus {
@@ -1343,8 +1350,12 @@ mod hotkey_status_tests {
             active_trigger: Some("Ctrl+Shift+V".into()),
             detail: None,
         };
-        assert!(global_hotkey_description(&wayland_caps, &active, Lang::En).contains("Ctrl+Shift+V"));
-        assert!(global_hotkey_description(&wayland_caps, &active, Lang::ZhCn).contains("Ctrl+Shift+V"));
+        assert!(
+            global_hotkey_description(&wayland_caps, &active, Lang::En).contains("Ctrl+Shift+V")
+        );
+        assert!(
+            global_hotkey_description(&wayland_caps, &active, Lang::ZhCn).contains("Ctrl+Shift+V")
+        );
 
         let denied = GlobalHotkeyStatus {
             backend: GlobalHotkeyBackendKind::WaylandPortal,
@@ -1361,8 +1372,13 @@ mod hotkey_status_tests {
             active_trigger: None,
             detail: None,
         };
-        assert!(global_hotkey_description(&wayland_caps, &unsupported, Lang::En).contains("not supported"));
-        assert!(global_hotkey_description(&wayland_caps, &unsupported, Lang::ZhCn).contains("不支持"));
+        assert!(
+            global_hotkey_description(&wayland_caps, &unsupported, Lang::En)
+                .contains("not supported")
+        );
+        assert!(
+            global_hotkey_description(&wayland_caps, &unsupported, Lang::ZhCn).contains("不支持")
+        );
 
         let failed = GlobalHotkeyStatus {
             backend: GlobalHotkeyBackendKind::X11,
@@ -1370,7 +1386,12 @@ mod hotkey_status_tests {
             active_trigger: None,
             detail: Some("already grabbed".into()),
         };
-        assert!(global_hotkey_description(&wayland_caps, &failed, Lang::En).contains("already grabbed"));
-        assert!(global_hotkey_description(&wayland_caps, &failed, Lang::ZhCn).contains("already grabbed"));
+        assert!(
+            global_hotkey_description(&wayland_caps, &failed, Lang::En).contains("already grabbed")
+        );
+        assert!(
+            global_hotkey_description(&wayland_caps, &failed, Lang::ZhCn)
+                .contains("already grabbed")
+        );
     }
 }
