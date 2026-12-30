@@ -1835,10 +1835,18 @@ const DEFAULT_AUTO_PROBE_ENDPOINTS: AutoProbeEndpoints<'static> = AutoProbeEndpo
     ipify_v6_url: "https://api6.ipify.org?format=json",
 };
 
-fn capped_attempt_deadline(deadline: Instant, max_attempt: Duration) -> Instant {
+fn proportional_attempt_deadline(
+    deadline: Instant,
+    providers_left: u32,
+    max_attempt: Duration,
+) -> Instant {
     let now = Instant::now();
     let remaining = deadline.saturating_duration_since(now);
-    now + remaining.min(max_attempt)
+    if providers_left <= 1 {
+        return now + remaining;
+    }
+    let share = remaining / providers_left;
+    now + share.min(max_attempt)
 }
 
 fn probe_auto_observations(
@@ -1870,30 +1878,20 @@ fn probe_auto_observations_with_endpoints(
             let mut retained_v6: Option<IpFamilyObservation> = None;
             let mut last_error: Option<String> = None;
 
-            let attempts: [(
-                &str,
-                fn(&str, i64) -> Result<IpFamilyObservation, String>,
-                bool,
-            ); 3] = [
-                (endpoints.ipinfo_url, parse_ipinfo_observation, true),
-                (endpoints.ipwho_url, parse_ipwho_observation, true),
-                (
-                    endpoints.cloudflare_v4_url,
-                    parse_cloudflare_observation,
-                    false,
-                ),
+            let attempts: [(&str, fn(&str, i64) -> Result<IpFamilyObservation, String>); 3] = [
+                (endpoints.ipinfo_url, parse_ipinfo_observation),
+                (endpoints.ipwho_url, parse_ipwho_observation),
+                (endpoints.cloudflare_v4_url, parse_cloudflare_observation),
             ];
 
-            for (url, parse_fn, cap_attempt) in attempts {
+            for (idx, (url, parse_fn)) in attempts.into_iter().enumerate() {
                 if deadline.saturating_duration_since(Instant::now()).is_zero() {
                     last_error.get_or_insert_with(|| ERROR_TIMEOUT.into());
                     break;
                 }
-                let attempt_deadline = if cap_attempt {
-                    capped_attempt_deadline(deadline, max_attempt_timeout)
-                } else {
-                    deadline
-                };
+                let providers_left = (attempts.len() - idx) as u32;
+                let attempt_deadline =
+                    proportional_attempt_deadline(deadline, providers_left, max_attempt_timeout);
                 match fetch_text_until_deadline(client, url, attempt_deadline, redactor)
                     .and_then(|body| parse_fn(&body, probed_at))
                 {
@@ -4534,5 +4532,106 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         assert_eq!(v6.country_code.as_deref(), Some("JP"));
         assert_eq!(v6.asn.as_deref(), Some("AS64512"));
         assert_eq!(v6.provider_id, "ipwho");
+    }
+
+    #[test]
+    fn probe_auto_observations_reserves_budget_for_cloudflare_under_short_timeout_with_production_cap()
+     {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let server_release = Arc::clone(&release);
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let release = Arc::clone(&server_release);
+                workers.push(std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let read = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..read]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let response = match path {
+                        "/ipinfo" | "/ipwho" => {
+                            let (lock, cvar) = &*release;
+                            let mut done = lock.lock().unwrap();
+                            while !*done {
+                                let (guard, timeout) = cvar
+                                    .wait_timeout(done, Duration::from_secs(5))
+                                    .unwrap();
+                                done = guard;
+                                if timeout.timed_out() {
+                                    break;
+                                }
+                            }
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+                        }
+                        "/trace" => {
+                            let body = "fl=12f\nip=203.0.113.88\nloc=SG\ncolo=SIN\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/ipify6" => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let ipinfo_url = format!("http://{addr}/ipinfo");
+        let ipwho_url = format!("http://{addr}/ipwho");
+        let trace_url = format!("http://{addr}/trace");
+        let ipify6_url = format!("http://{addr}/ipify6");
+        let endpoints = AutoProbeEndpoints {
+            ipinfo_url: &ipinfo_url,
+            ipwho_url: &ipwho_url,
+            cloudflare_v4_url: &trace_url,
+            ipify_v6_url: &ipify6_url,
+        };
+        let redactor = ProxyCredentialRedactor::from_proxy_url("", None);
+        // Use the exact production per-attempt cap (6s) with a short total budget (< 6s)
+        // while BOTH ipinfo and ipwho stall completely: proportional budgeting must leave
+        // positive time for the final Cloudflare IPv4 fallback to execute and succeed.
+        let result = probe_auto_observations_with_endpoints(
+            &client,
+            &endpoints,
+            Instant::now() + Duration::from_millis(1_500),
+            AUTO_PROVIDER_MAX_ATTEMPT_TIMEOUT,
+            1_700_000_000,
+            &redactor,
+        );
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        server.join().unwrap();
+
+        assert!(result.ipv4_error.is_none());
+        let v4 = result.ipv4.expect(
+            "Cloudflare IPv4 fallback must execute under short total timeout with production cap",
+        );
+        assert_eq!(v4.ip, "203.0.113.88");
+        assert_eq!(v4.country_code.as_deref(), Some("SG"));
+        assert_eq!(v4.provider_id, "cloudflare");
     }
 }
