@@ -426,9 +426,9 @@ impl NodeStore {
 
             let display_name =
                 import::validate_optional_display_name(input.display_name.as_deref())
-                    .map_err(&wrap_err)?;
+                    .map_err(wrap_err)?;
             let normalized_tags = match input.tags {
-                Some(tags) => Some(normalize_tags(tags).map_err(&wrap_err)?),
+                Some(tags) => Some(normalize_tags(tags).map_err(wrap_err)?),
                 None => None,
             };
 
@@ -439,7 +439,7 @@ impl NodeStore {
                 )));
             };
             let normalized_map =
-                import::validate_and_normalize_proxy_mapping(raw_map).map_err(&wrap_err)?;
+                import::validate_and_normalize_proxy_mapping(raw_map).map_err(wrap_err)?;
             let content_fp = compute_proxy_content_fingerprint(&normalized_map);
             let proxy_value = serde_yaml::Value::Mapping(normalized_map);
 
