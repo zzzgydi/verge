@@ -790,7 +790,12 @@ pub fn compose_profile_yaml(
         Some(resolve_group_specs(&recipe.groups)?)
     };
 
-    let pool_proxies = store.pool_proxies()?;
+    let needed_ids = recipe
+        .nodes
+        .iter()
+        .map(|node| node.node_id.trim())
+        .collect();
+    let pool_proxies = store.pool_proxies_for_ids(Some(&needed_ids))?;
     let mut warnings = Vec::new();
     let mut missing_node_ids = Vec::new();
     let mut missing_node_aliases = HashSet::new();
@@ -1559,6 +1564,52 @@ mod tests {
                 target
             );
         }
+    }
+
+    #[test]
+    fn composition_skips_unrelated_sources_but_checks_every_lock_for_conflicts() {
+        let (_dir, mut store) = store("selective-pool");
+        let manual = add_manual(&mut store, "Home", 1080);
+        let spec = recipe(
+            vec![node(format!(" {} ", manual.node_id), None, None)],
+            Vec::new(),
+            "Proxy",
+        );
+        let source = "proxies: [{name: Remote, type: socks5, server: 192.0.2.1, port: 1080}]\n";
+        import_source(&mut store, "sub", source);
+        let sub = ProfileId::parse("sub").unwrap();
+        let mut lock = store.profile_lock(&sub).unwrap().unwrap();
+        let sub_spec = recipe(
+            vec![node(&lock.node_ids["Remote"], None, None)],
+            Vec::new(),
+            "Proxy",
+        );
+
+        // A source with a stale name is only an error if its lock matched.
+        fs::write(
+            store.profile_path(&sub),
+            source.replace("Remote", "Renamed"),
+        )
+        .unwrap();
+        let missing = store.pool_proxies().unwrap_err();
+        assert_eq!(missing.code, ErrorCode::StorageFailed);
+        assert_eq!(
+            compose_profile_yaml(&sub_spec, store.nodes(), &store).unwrap_err(),
+            missing
+        );
+        let output = compose_profile_yaml(&spec, store.nodes(), &store).unwrap();
+        assert_eq!(proxy_names(&parsed_composed(&output.yaml)), vec!["Home"]);
+
+        fs::write(store.profile_path(&sub), source).unwrap();
+        lock.node_ids.insert("Remote".into(), manual.node_id);
+        crate::config::save_profile_lock(&store.paths().profile_lock_file(sub.as_str()), &lock)
+            .unwrap();
+        let conflict = store.pool_proxies().unwrap_err();
+        assert_eq!(conflict.code, ErrorCode::Conflict);
+        assert_eq!(
+            compose_profile_yaml(&spec, store.nodes(), &store).unwrap_err(),
+            conflict
+        );
     }
 
     #[test]

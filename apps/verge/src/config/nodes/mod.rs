@@ -3,7 +3,7 @@
 //! delete reference guard.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -228,9 +228,34 @@ pub struct NodeStore {
     dir: PathBuf,
     path: PathBuf,
     file: NodesFile,
+    node_positions: HashMap<String, usize>,
+    hidden_refs: HashSet<String>,
 }
 
 impl NodeStore {
+    fn from_file(dir: PathBuf, path: PathBuf, file: NodesFile) -> Self {
+        let mut store = Self {
+            dir,
+            path,
+            file,
+            node_positions: HashMap::new(),
+            hidden_refs: HashSet::new(),
+        };
+        store.rebuild_indices();
+        store
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.node_positions = self
+            .file
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.node_id.clone(), index))
+            .collect();
+        self.hidden_refs = self.file.hidden_refs.iter().cloned().collect();
+    }
+
     /// Open `profiles/nodes.json` under `paths`. If the file does not exist yet,
     /// returns an empty in-memory store at revision `0` without writing to disk.
     fn load_file_typed(path: &Path) -> Result<NodesFile, super::ConfigLoadError> {
@@ -270,7 +295,7 @@ impl NodeStore {
         let dir = paths.profiles_dir();
         let path = paths.nodes_file();
         let file = Self::load_file_typed(&path).map_err(super::ConfigLoadError::into_app_error)?;
-        Ok(Self { dir, path, file })
+        Ok(Self::from_file(dir, path, file))
     }
 
     pub(crate) fn open_with_quarantine(
@@ -281,7 +306,7 @@ impl NodeStore {
         let path = paths.nodes_file();
         let file =
             quarantine.load_or_quarantine(&path, Self::load_file_typed, NodesFile::default)?;
-        Ok(Self { dir, path, file })
+        Ok(Self::from_file(dir, path, file))
     }
 
     pub fn revision(&self) -> u64 {
@@ -293,10 +318,9 @@ impl NodeStore {
     }
 
     pub fn get(&self, node_id: &str) -> Option<&ManualNodeRecord> {
-        self.file
-            .nodes
-            .iter()
-            .find(|record| record.node_id == node_id)
+        self.node_positions
+            .get(node_id)
+            .map(|&index| &self.file.nodes[index])
     }
 
     pub fn hidden_refs(&self) -> &[String] {
@@ -304,7 +328,7 @@ impl NodeStore {
     }
 
     pub fn is_ref_hidden(&self, node_ref: &str) -> bool {
-        self.file.hidden_refs.iter().any(|item| item == node_ref)
+        self.hidden_refs.contains(node_ref)
     }
 
     /// Restore `[REDACTED]` placeholders in an agent-supplied `proxy` value from
@@ -326,11 +350,10 @@ impl NodeStore {
         validate_loaded_nodes_file(&previous)?;
         if previous == NodesFile::default() && !self.path.exists() {
             self.file = previous;
+            self.rebuild_indices();
             return Ok(());
         }
-        self.persist_file(&previous)?;
-        self.file = previous;
-        Ok(())
+        self.persist_file(previous)
     }
 
     /// Restore node pool contents (used by MCP UndoRing v2) while advancing
@@ -341,17 +364,15 @@ impl NodeStore {
         hidden_refs: Vec<String>,
     ) -> Result<u64, AppError> {
         hydrate_missing_content_fps(&mut nodes);
-        let mut next = NodesFile {
+        let next = NodesFile {
             version: NODES_FILE_VERSION,
             revision: next_revision(self.file.revision)?,
             nodes,
             hidden_refs,
         };
         validate_loaded_nodes_file(&next)?;
-        self.persist_file(&next)?;
-        let rev = next.revision;
-        std::mem::swap(&mut self.file, &mut next);
-        Ok(rev)
+        self.persist_file(next)?;
+        Ok(self.file.revision)
     }
 
     pub fn restore_proxy_placeholders(
@@ -497,17 +518,14 @@ impl NodeStore {
         let mut saved_records = Vec::with_capacity(prepared.len());
         for item in prepared {
             let saved_record = if let Some(target_id) = item.node_id {
-                let record = next
-                    .nodes
-                    .iter_mut()
-                    .find(|node| node.node_id == target_id)
-                    .ok_or_else(|| {
-                        AppError::new(
-                            ErrorCode::NotFound,
-                            format!("manual node '{target_id}' not found"),
-                        )
-                    })?;
+                let index = self.node_positions.get(&target_id).ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        format!("manual node '{target_id}' not found"),
+                    )
+                })?;
 
+                let record = &mut next.nodes[*index];
                 record.display_name = item.display_name;
                 if let Some(hidden) = item.hidden {
                     record.hidden = hidden;
@@ -538,8 +556,7 @@ impl NodeStore {
         }
 
         next.revision = next_revision(next.revision)?;
-        self.persist_file(&next)?;
-        self.file = next;
+        self.persist_file(next)?;
         Ok(saved_records)
     }
 
@@ -553,25 +570,21 @@ impl NodeStore {
     ) -> Result<ManualNodeRecord, AppError> {
         self.check_revision(expected_revision)?;
 
-        let mut next = self.file.clone();
-        let record = next
-            .nodes
-            .iter_mut()
-            .find(|node| node.node_id == node_id)
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::NotFound,
-                    format!("manual node '{node_id}' not found"),
-                )
-            })?;
+        let index = self.node_positions.get(node_id).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!("manual node '{node_id}' not found"),
+            )
+        })?;
 
+        let mut next = self.file.clone();
+        let record = &mut next.nodes[*index];
         record.hidden = hidden;
         record.updated_at = now;
         let updated = record.clone();
 
         next.revision = next_revision(next.revision)?;
-        self.persist_file(&next)?;
-        self.file = next;
+        self.persist_file(next)?;
         Ok(updated)
     }
 
@@ -589,11 +602,11 @@ impl NodeStore {
         self.check_revision(expected_revision)?;
         let normalized_ref = validate_node_ref(node_ref)?;
 
+        if self.is_ref_hidden(&normalized_ref) == hidden {
+            return Ok(false);
+        }
         let mut next = self.file.clone();
         if hidden {
-            if next.hidden_refs.iter().any(|item| item == &normalized_ref) {
-                return Ok(false);
-            }
             if next.hidden_refs.len() >= MAX_HIDDEN_REFS {
                 return Err(AppError::new(
                     ErrorCode::ValidationFailed,
@@ -602,16 +615,11 @@ impl NodeStore {
             }
             next.hidden_refs.push(normalized_ref);
         } else {
-            let before = next.hidden_refs.len();
             next.hidden_refs.retain(|item| item != &normalized_ref);
-            if next.hidden_refs.len() == before {
-                return Ok(false);
-            }
         }
 
         next.revision = next_revision(next.revision)?;
-        self.persist_file(&next)?;
-        self.file = next;
+        self.persist_file(next)?;
         Ok(true)
     }
 
@@ -628,12 +636,7 @@ impl NodeStore {
     ) -> Result<(), AppError> {
         self.check_revision(expected_revision)?;
 
-        let Some(index) = self
-            .file
-            .nodes
-            .iter()
-            .position(|node| node.node_id == node_id)
-        else {
+        let Some(&index) = self.node_positions.get(node_id) else {
             return Err(AppError::new(
                 ErrorCode::NotFound,
                 format!("manual node '{node_id}' not found"),
@@ -668,8 +671,7 @@ impl NodeStore {
         let mut next = self.file.clone();
         next.nodes.remove(index);
         next.revision = next_revision(next.revision)?;
-        self.persist_file(&next)?;
-        self.file = next;
+        self.persist_file(next)?;
         Ok(())
     }
 
@@ -699,8 +701,8 @@ impl NodeStore {
         Ok(())
     }
 
-    fn persist_file(&self, file: &NodesFile) -> Result<(), AppError> {
-        let bytes = serde_json::to_vec_pretty(file).map_err(storage_error)?;
+    fn persist_file(&mut self, file: NodesFile) -> Result<(), AppError> {
+        let bytes = serde_json::to_vec_pretty(&file).map_err(storage_error)?;
         if bytes.len() > MAX_NODES_FILE_BYTES {
             return Err(AppError::new(
                 ErrorCode::ValidationFailed,
@@ -712,7 +714,10 @@ impl NodeStore {
             ));
         }
         DataPaths::ensure_private_dir(&self.dir).map_err(storage_error)?;
-        atomic_write_private(&self.path, &bytes).map_err(storage_error)
+        atomic_write_private(&self.path, &bytes).map_err(storage_error)?;
+        self.file = file;
+        self.rebuild_indices();
+        Ok(())
     }
 }
 

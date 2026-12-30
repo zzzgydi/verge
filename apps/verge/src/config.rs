@@ -68,6 +68,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
+pub(crate) use tailscale::exit_node_map as tailscale_exit_node_map;
 pub(crate) use tap::loop_guard_clause as tap_loop_guard_clause;
 
 use crate::domain::{
@@ -1665,31 +1666,31 @@ impl FileProfileStore {
         hidden_refs: Vec<String>,
     ) -> Result<u64, AppError> {
         let next_ids: HashSet<&str> = nodes.iter().map(|node| node.node_id.as_str()).collect();
+        let refs_by_id = self.node_references_by_id();
         let mut blocking = Vec::new();
         for existing in self.nodes.list() {
-            if !next_ids.contains(existing.node_id.as_str()) {
-                let references = self.find_node_references(&existing.node_id);
-                if !references.is_empty() {
-                    let details: Vec<String> = references
-                        .iter()
-                        .map(|r| {
-                            let state = if r.step_enabled {
-                                "enabled"
-                            } else {
-                                "disabled"
-                            };
-                            format!(
-                                "{}: step \'{}\' (\"{}\", {state})",
-                                r.scope, r.step_id, r.step_name
-                            )
-                        })
-                        .collect();
-                    blocking.push(format!(
-                        "'{}' referenced by [{}]",
-                        existing.node_id,
-                        details.join("; ")
-                    ));
-                }
+            if !next_ids.contains(existing.node_id.as_str())
+                && let Some(references) = refs_by_id.get(&existing.node_id)
+            {
+                let details: Vec<String> = references
+                    .iter()
+                    .map(|r| {
+                        let state = if r.step_enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        };
+                        format!(
+                            "{}: step \'{}\' (\"{}\", {state})",
+                            r.scope, r.step_id, r.step_name
+                        )
+                    })
+                    .collect();
+                blocking.push(format!(
+                    "'{}' referenced by [{}]",
+                    existing.node_id,
+                    details.join("; ")
+                ));
             }
         }
         if !blocking.is_empty() {
@@ -1900,17 +1901,31 @@ impl FileProfileStore {
     pub fn pool_proxies(
         &self,
     ) -> Result<std::collections::HashMap<String, serde_yaml::Mapping>, AppError> {
-        let mut out = std::collections::HashMap::with_capacity(self.nodes.list().len());
-        for record in self.nodes.list() {
-            let Some(map) = record.proxy_mapping() else {
-                continue;
-            };
-            let mut proxy = map.clone();
-            proxy.insert(
-                serde_yaml::Value::String("name".to_owned()),
-                serde_yaml::Value::String(record.effective_name()),
-            );
-            out.insert(record.node_id.clone(), proxy);
+        self.pool_proxies_for_ids(None)
+    }
+
+    fn pool_proxies_for_ids(
+        &self,
+        needed_ids: Option<&HashSet<&str>>,
+    ) -> Result<std::collections::HashMap<String, serde_yaml::Mapping>, AppError> {
+        let mut out = std::collections::HashMap::with_capacity(
+            needed_ids.map_or_else(|| self.nodes.list().len(), HashSet::len),
+        );
+        let mut add_manual = |record: &ManualNodeRecord| {
+            if let Some(map) = record.proxy_mapping() {
+                let mut proxy = map.clone();
+                proxy.insert("name".into(), record.effective_name().into());
+                out.insert(record.node_id.clone(), proxy);
+            }
+        };
+        if let Some(ids) = needed_ids {
+            for record in ids.iter().filter_map(|id| self.nodes.get(id)) {
+                add_manual(record);
+            }
+        } else {
+            for record in self.nodes.list() {
+                add_manual(record);
+            }
         }
 
         let paths = self.paths();
@@ -1918,6 +1933,21 @@ impl FileProfileStore {
             if profile.is_composed() {
                 continue;
             }
+            let load_ids = || {
+                lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))
+                    .map(|lock| lock.map(|lock| lock.node_ids).unwrap_or_default())
+            };
+            // Check every lock, even after finding all requested IDs: a later
+            // source may conflict with a manual node or another subscription.
+            let selected_ids = if let Some(ids) = needed_ids {
+                let lock_ids = load_ids()?;
+                if !lock_ids.values().any(|id| ids.contains(id.as_str())) {
+                    continue;
+                }
+                Some(lock_ids)
+            } else {
+                None
+            };
             let Ok(raw_yaml) = fs::read_to_string(self.profile_path(&profile.id)) else {
                 continue;
             };
@@ -1928,31 +1958,36 @@ impl FileProfileStore {
             let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
                 continue;
             };
-            let lock_ids = lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))?
-                .map(|l| l.node_ids)
-                .unwrap_or_default();
-            out.reserve(proxies.len());
+            let lock_ids = match selected_ids {
+                Some(ids) => ids,
+                None => {
+                    out.reserve(proxies.len());
+                    load_ids()?
+                }
+            };
             for item in proxies {
                 let Some(map) = item.as_mapping() else {
                     continue;
                 };
                 let Some(name) = map
-                    .get(serde_yaml::Value::String("name".to_owned()))
+                    .get("name")
                     .and_then(serde_yaml::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 else {
                     continue;
                 };
-                let node_id = lock_ids
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| AppError::new(ErrorCode::StorageFailed, format!("Missing node ID for '{}' in profile '{}'. Refresh or save this profile.",name,profile.name)))?;
+                let node_id = lock_ids.get(name).ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::StorageFailed,
+                        format!("Missing node ID for '{}' in profile '{}'. Refresh or save this profile.", name, profile.name),
+                    )
+                })?;
+                if needed_ids.is_some_and(|ids| !ids.contains(node_id.as_str())) {
+                    continue;
+                }
                 let mut proxy = map.clone();
-                proxy.insert(
-                    serde_yaml::Value::String("name".to_owned()),
-                    serde_yaml::Value::String(name.to_owned()),
-                );
+                proxy.insert("name".into(), name.into());
                 if out.insert(node_id.clone(), proxy).is_some() {
                     return Err(AppError::new(
                         ErrorCode::Conflict,
@@ -2240,7 +2275,6 @@ impl FileProfileStore {
     > {
         let paths = self.paths();
         let global_root = paths.profiles_dir();
-        let profile_root = paths.profile_dir(id.as_str());
         let mut registry = pipeline::ManagedProxyRegistry::default();
         let (after_global, mut logs, mut warnings) = self.apply_pipeline_with_boa(
             id,
@@ -2251,6 +2285,13 @@ impl FileProfileStore {
             redact_js_input,
             Some(&mut registry),
         )?;
+        // The global stage just validated this exact graph. Disabled steps still
+        // need schema validation, but cannot change the value or registry.
+        if !profile_merge.steps.iter().any(|step| step.enabled) {
+            profile_merge.validate()?;
+            return Ok((after_global, logs, warnings, registry));
+        }
+        let profile_root = paths.profile_dir(id.as_str());
         let (value, profile_logs, profile_warnings) = self.apply_pipeline_with_boa(
             id,
             profile_name,
@@ -3142,7 +3183,7 @@ impl FileProfileStore {
             .filter_map(|group| group.get("name").and_then(serde_yaml::Value::as_str))
             .map(str::to_owned)
             .collect();
-        let tailscale_exit_nodes = tailscale::exit_node_map(&value);
+        let tailscale_exit_nodes = tailscale_exit_node_map(&value);
         Ok(ProxySnapshotMetadata {
             group_order,
             tailscale_exit_nodes,
@@ -3154,7 +3195,7 @@ impl FileProfileStore {
         if let Ok(bytes) = self.runtime_bytes()
             && let Ok(yaml) = serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
         {
-            return tailscale::exit_node_map(&yaml);
+            return tailscale_exit_node_map(&yaml);
         }
         self.proxy_snapshot_metadata()
             .map(|meta| meta.tailscale_exit_nodes)
@@ -3250,7 +3291,7 @@ impl FileProfileStore {
                 CompileMode::Runtime,
             )?
             .0;
-        let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
+        let runtime = self.render_compiled_runtime(compiled, controller, secret)?;
         let paths = self.paths();
         paths.ensure_private_runtime_dir().map_err(storage_error)?;
         let path = paths.runtime_config_yaml();
@@ -3360,7 +3401,7 @@ impl FileProfileStore {
         let compiled = self
             .compile(id, yaml, &self.merge, &profile_merge, CompileMode::Runtime)?
             .0;
-        let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
+        let runtime = self.render_compiled_runtime(compiled, controller, secret)?;
         self.stage_runtime_candidate(id, runtime.as_bytes())
     }
 
@@ -4434,42 +4475,6 @@ fn build_redacted_merge_diff(
     }
 }
 
-fn render_runtime_yaml(
-    yaml: &str,
-    merge: &PipelineConfig,
-    controller: SocketAddr,
-    secret: &str,
-) -> Result<String, AppError> {
-    if !controller.ip().is_loopback() || secret.is_empty() || secret.chars().any(char::is_control) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "runtime controller must be loopback and secret must be valid",
-        ));
-    }
-    let value: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|error| {
-        AppError::new(
-            ErrorCode::ValidationFailed,
-            format!("invalid YAML: {error}"),
-        )
-    })?;
-    let mut value = apply_merge(&value, merge)?;
-    let mapping = value.as_mapping_mut().ok_or_else(|| {
-        AppError::new(
-            ErrorCode::ValidationFailed,
-            "profile YAML root must be a mapping",
-        )
-    })?;
-    mapping.insert(
-        serde_yaml::Value::String("external-controller".into()),
-        serde_yaml::Value::String(controller.to_string()),
-    );
-    mapping.insert(
-        serde_yaml::Value::String("secret".into()),
-        serde_yaml::Value::String(secret.to_owned()),
-    );
-    serde_yaml::to_string(&value).map_err(storage_error)
-}
-
 pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic(path, bytes, true)
 }
@@ -5206,6 +5211,57 @@ pub(crate) mod tests {
         assert_eq!(merged["mode"], "global");
         assert_eq!(merged["dns"]["enable"], true);
         assert_eq!(merged["dns"]["ipv6"], false);
+    }
+
+    #[test]
+    fn pipeline_sequence_merge_keeps_first_match_and_append_order() {
+        let source = source_value("dns: {items: [{name: A, x: 1}, {name: A, x: 2}, plain]}");
+        let merge = parse_merge_yaml(
+            "dns: {items: [first, {name: B, y: 1}, {name: A, z: 2}, {x: 3}, {name: B, z: 4}, last]}",
+        ).unwrap();
+        let expected = source_value(
+            "dns: {items: [{name: A, x: 1, z: 2}, {name: A, x: 2}, plain, first, {name: B, y: 1, z: 4}, {x: 3}, last]}",
+        );
+        assert_eq!(apply_merge(&source, &merge).unwrap(), expected);
+    }
+
+    #[test]
+    fn empty_pipelines_and_runtime_validate_cycles_in_first_edge_order() {
+        let dir = TestDir::new("runtime-cycle");
+        let store = FileProfileStore::open(&dir.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        let source = source_value(
+            "proxy-groups: [{name: A, proxies: [C, C, B]}, {name: B, proxies: [A]}, {name: C, proxies: [A]}]",
+        );
+        let empty = PipelineConfig::default();
+        let error = store
+            .apply_global_and_profile_pipelines(&id, "daily", &source, &empty, &empty, false)
+            .unwrap_err();
+        assert!(error.message.contains("A -> C -> A"));
+        let controller = "127.0.0.1:9090".parse().unwrap();
+        assert_eq!(
+            store
+                .render_compiled_runtime_yaml(&source, controller, "test")
+                .unwrap_err(),
+            error
+        );
+
+        let invalid = PipelineConfig {
+            version: 0,
+            ..empty.clone()
+        };
+        assert!(
+            store
+                .apply_global_and_profile_pipelines(
+                    &id,
+                    "daily",
+                    &source_value("{}"),
+                    &empty,
+                    &invalid,
+                    false,
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -6846,6 +6902,74 @@ proxy-groups:
         store.rollback_to_last_good(&id, 2_001).unwrap();
         assert_eq!(store.yaml(&id).unwrap(), "mode: rule\n");
         assert!(paths.runtime_config_yaml().is_dir());
+    }
+
+    #[test]
+    fn restore_nodes_reports_all_references_including_disabled_steps() {
+        let dir = TestDir::new("restore-guard");
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+        let input =
+            UpsertManualNodeInput::from(parse_proxy_uri("socks5://192.0.2.1:1080").unwrap());
+        let nodes = store
+            .upsert_manual_nodes_batch(vec![input.clone(), input], None, 10)
+            .unwrap();
+        store
+            .set_merge_yaml(&format!(
+                "version: 1
+steps:
+  - id: active
+    name: Active
+    op: proxy-node
+    with: {{target: {{node-id: '{}'}}}}
+  - id: inactive
+    name: Inactive
+    enabled: false
+    op: proxy-node
+    with: {{target: {{node-id: '{}'}}}}",
+                nodes[0].node_id, nodes[1].node_id,
+            ))
+            .unwrap();
+        let error = store
+            .restore_nodes_contents(Vec::new(), Vec::new())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("disabled"));
+        for node in &nodes {
+            assert!(error.message.contains(&node.node_id));
+        }
+        assert_eq!(store.nodes().list(), nodes);
+    }
+
+    #[test]
+    fn node_indices_follow_deletion_restore_rollback_and_reopen() {
+        let dir = TestDir::new("node-indices");
+        let paths = DataPaths::new(&dir.0);
+        let mut store = NodeStore::open(&paths).unwrap();
+        let input =
+            UpsertManualNodeInput::from(parse_proxy_uri("socks5://192.0.2.1:1080").unwrap());
+        let nodes = store
+            .upsert_batch(vec![input.clone(), input], None, 10)
+            .unwrap();
+        let hidden = "sub:daily:abcdef01";
+        store.set_ref_hidden(hidden, true, None).unwrap();
+        let snapshot = store.snapshot_file();
+        let original = store.clone();
+        store.delete(&nodes[0].node_id, &[], None).unwrap();
+        assert_eq!(store.get(&nodes[1].node_id), Some(&nodes[1]));
+        assert_eq!(original.get(&nodes[0].node_id), Some(&nodes[0]));
+
+        let mut reversed = nodes.clone();
+        reversed.reverse();
+        store.restore_contents(reversed, Vec::new()).unwrap();
+        assert_eq!(store.get(&nodes[0].node_id), Some(&nodes[0]));
+        assert!(!store.is_ref_hidden(hidden));
+        store.rollback_file(snapshot).unwrap();
+        for current in [store, NodeStore::open(&paths).unwrap()] {
+            assert!(current.is_ref_hidden(hidden));
+            for node in &nodes {
+                assert_eq!(current.get(&node.node_id), Some(node));
+            }
+        }
     }
 
     #[test]

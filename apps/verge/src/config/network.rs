@@ -278,12 +278,12 @@ impl FileProfileStore {
             &serde_yaml::from_str(source).map_err(storage_error)?,
             &self.merge,
         )?;
-        self.render_compiled_runtime(&source, controller, secret)
+        self.render_compiled_runtime(source, controller, secret)
     }
 
     pub(super) fn render_compiled_runtime(
         &self,
-        value: &Value,
+        value: Value,
         controller: SocketAddr,
         secret: &str,
     ) -> Result<String, AppError> {
@@ -300,24 +300,45 @@ impl FileProfileStore {
         controller: SocketAddr,
         secret: &str,
     ) -> Result<String, AppError> {
-        self.render_runtime_value(value, controller, secret, false)
+        self.render_runtime_value(value.clone(), controller, secret, false)
     }
 
     fn render_runtime_value(
         &self,
-        value: &Value,
+        mut value: Value,
         controller: SocketAddr,
         secret: &str,
         apply_network: bool,
     ) -> Result<String, AppError> {
-        let source = serde_yaml::to_string(value).map_err(storage_error)?;
-        let yaml = render_runtime_yaml(&source, &PipelineConfig::default(), controller, secret)?;
-        let parsed: Value = serde_yaml::from_str(&yaml).map_err(storage_error)?;
-        let mut value = if apply_network {
-            self.apply_network(parsed)?
-        } else {
-            parsed
+        if !controller.ip().is_loopback()
+            || secret.is_empty()
+            || secret.chars().any(char::is_control)
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "runtime controller must be loopback and secret must be valid",
+            ));
+        }
+        // As with an empty pipeline, keep only the root mapping and check the
+        // graph again here because scripts can change it after compilation.
+        while let Value::Tagged(tagged) = value {
+            value = tagged.value;
+        }
+        pipeline::validate_proxy_graph_acyclic(&value)?;
+        let Value::Mapping(ref mut mapping) = value else {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "profile YAML root must be a mapping",
+            ));
         };
+        mapping.insert(
+            "external-controller".into(),
+            Value::String(controller.to_string()),
+        );
+        mapping.insert("secret".into(), Value::String(secret.to_owned()));
+        if apply_network {
+            value = self.apply_network(value)?;
+        }
         if let Some(tap) = &self.tap_injection {
             let mapping = value.as_mapping_mut().expect("validated runtime mapping");
             super::tap::inject(mapping, tap)?;
@@ -699,6 +720,25 @@ mod tests {
             Some("127.0.0.1:9097")
         );
         assert_eq!(value["secret"].as_str(), Some("test-external-secret"));
+    }
+
+    #[test]
+    fn runtime_rejects_invalid_credentials_and_non_mapping_values() {
+        let directory = TestDir::new("runtime-validation");
+        let store = FileProfileStore::open(&directory.0).unwrap();
+        let local = "127.0.0.1:9090".parse().unwrap();
+        let remote = "192.0.2.1:9090".parse().unwrap();
+        for (controller, secret) in [(remote, "test"), (local, ""), (local, "test\n")] {
+            let error = store
+                .render_compiled_runtime(Value::Mapping(Default::default()), controller, secret)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidInput);
+        }
+        let error = store
+            .render_compiled_runtime(Value::Null, local, "test")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert!(error.message.contains("root must be a mapping"));
     }
 
     #[test]

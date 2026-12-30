@@ -995,6 +995,13 @@ impl ProxyGraphNode {
     }
 }
 
+#[derive(Default)]
+struct GraphNeighbors {
+    // DFS must visit the first occurrence of each edge in source order.
+    ordered: Vec<ProxyGraphNode>,
+    seen: HashSet<ProxyGraphNode>,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum DfsState {
     Visiting,
@@ -1012,7 +1019,7 @@ pub fn validate_proxy_graph_acyclic(doc: &serde_yaml::Value) -> Result<(), AppEr
         return Ok(());
     };
 
-    let mut adj: BTreeMap<ProxyGraphNode, Vec<ProxyGraphNode>> = BTreeMap::new();
+    let mut adj: BTreeMap<ProxyGraphNode, GraphNeighbors> = BTreeMap::new();
     let mut static_proxy_names: Vec<String> = Vec::new();
     let mut provider_names: Vec<String> = Vec::new();
 
@@ -1322,19 +1329,19 @@ fn extract_override_expr_dialer_targets(expr: &str) -> Vec<String> {
 }
 
 fn push_graph_edge(
-    adj: &mut BTreeMap<ProxyGraphNode, Vec<ProxyGraphNode>>,
+    adj: &mut BTreeMap<ProxyGraphNode, GraphNeighbors>,
     from: ProxyGraphNode,
     to: ProxyGraphNode,
 ) {
     let neighbors = adj.entry(from).or_default();
-    if !neighbors.contains(&to) {
-        neighbors.push(to);
+    if neighbors.seen.insert(to.clone()) {
+        neighbors.ordered.push(to);
     }
 }
 
 fn dfs_find_proxy_cycle(
     node: &ProxyGraphNode,
-    adj: &BTreeMap<ProxyGraphNode, Vec<ProxyGraphNode>>,
+    adj: &BTreeMap<ProxyGraphNode, GraphNeighbors>,
     state: &mut HashMap<ProxyGraphNode, DfsState>,
     stack: &mut Vec<ProxyGraphNode>,
 ) -> Option<Vec<ProxyGraphNode>> {
@@ -1342,7 +1349,7 @@ fn dfs_find_proxy_cycle(
     stack.push(node.clone());
 
     if let Some(neighbors) = adj.get(node) {
-        for next in neighbors {
+        for next in &neighbors.ordered {
             match state.get(next) {
                 Some(DfsState::Visiting) => {
                     if let Some(start_idx) = stack.iter().position(|item| item == next) {
@@ -2156,18 +2163,31 @@ fn merge_values(
             Ok(serde_yaml::Value::Mapping(base))
         }
         (serde_yaml::Value::Sequence(mut base), serde_yaml::Value::Sequence(patch)) => {
+            let mut positions = None;
             for item in patch {
-                let name = item.get("name").and_then(serde_yaml::Value::as_str);
-                let position = name.and_then(|name| {
-                    base.iter().position(|candidate| {
-                        candidate.get("name").and_then(serde_yaml::Value::as_str) == Some(name)
-                    })
-                });
-                match position {
-                    Some(index) => {
-                        base[index] = merge_values(base[index].clone(), item, key)?;
+                let Some(name) = item.get("name").and_then(serde_yaml::Value::as_str) else {
+                    base.push(item.clone());
+                    continue;
+                };
+                // Only index sequences with named patches. Keep the first base
+                // match and include new names for subsequent patches.
+                let by_name = positions.get_or_insert_with(|| {
+                    let mut by_name = HashMap::new();
+                    for (index, candidate) in base.iter().enumerate() {
+                        if let Some(name) =
+                            candidate.get("name").and_then(serde_yaml::Value::as_str)
+                        {
+                            by_name.entry(name.to_owned()).or_insert(index);
+                        }
                     }
-                    None => base.push(item.clone()),
+                    by_name
+                });
+                if let Some(&index) = by_name.get(name) {
+                    let original = std::mem::take(&mut base[index]);
+                    base[index] = merge_values(original, item, key)?;
+                } else {
+                    by_name.insert(name.to_owned(), base.len());
+                    base.push(item.clone());
                 }
             }
             Ok(serde_yaml::Value::Sequence(base))

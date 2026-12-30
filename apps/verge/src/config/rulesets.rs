@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::LazyLock,
 };
 
 use serde::{Deserialize, Serialize};
@@ -483,6 +484,12 @@ fn normalize_and_validate_ruleset(
 }
 
 fn load_builtin_rulesets() -> Result<Vec<RuleSet>, AppError> {
+    static BUILTINS: LazyLock<Result<Vec<RuleSet>, String>> =
+        LazyLock::new(|| parse_builtin_rulesets().map_err(|error| error.message));
+    BUILTINS.as_ref().cloned().map_err(storage_error)
+}
+
+fn parse_builtin_rulesets() -> Result<Vec<RuleSet>, AppError> {
     let entries: Vec<RuleSet> = serde_json::from_str(BUILTIN_CATALOG_JSON).map_err(|error| {
         AppError::new(
             ErrorCode::StorageFailed,
