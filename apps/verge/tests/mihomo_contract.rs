@@ -739,7 +739,7 @@ proxies:
         dns: Some(dns),
     };
 
-    let plan = verge::mihomo::probe::build_ephemeral_probe_yaml(&[target.clone()])
+    let plan = verge::mihomo::probe::build_ephemeral_probe_yaml(std::slice::from_ref(&target))
         .expect("build_ephemeral_probe_yaml with inherited DNS must succeed");
     let parsed: serde_yaml::Value =
         serde_yaml::from_str(&plan.yaml).expect("probe YAML must parse");

@@ -3824,7 +3824,7 @@ nameserver-policy:
             proxies: vec![socks5_proxy("Node-IPv6", "203.0.113.1", 1080, "pw", None)],
             dns: Some(raw_dns),
         };
-        let secrets = collect_proxy_secrets(&[target.clone()]);
+        let secrets = collect_proxy_secrets(std::slice::from_ref(&target));
         assert!(secrets.iter().any(|s| s == ipv6_uuid));
 
         let mihomo_error = format!(
