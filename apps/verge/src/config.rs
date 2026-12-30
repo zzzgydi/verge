@@ -43,6 +43,9 @@ pub use nodes::{
     redact_manual_node_for_mcp, validate_agent_proxy_mapping,
 };
 pub use paths::DataPaths;
+use pipeline::redact::{
+    ensure_no_redacted_placeholders, is_redacted_placeholder_value, restore_redacted_yaml_value,
+};
 pub use pipeline::{
     AGENT_ALLOWED_PIPELINE_KEYS, DANGEROUS_AGENT_INBOUND_CONTROL_KEYS, PINNED_ROUTES_STEP_ID,
     PROTECTED_AGENT_NETWORK_KEYS, PipelineConfig, PipelineOp, PipelineStep, RESERVED_PIPELINE_KEYS,
@@ -505,152 +508,10 @@ fn redact_yaml_value_in_context(
     }
 }
 
-fn is_redacted_placeholder_str(text: &str) -> bool {
-    text.contains("[REDACTED]")
-        || text.contains("[REDACTED_URL]")
-        || text.contains("[REDACTED_SECRET]")
-        || text.contains("[REDACTED TAILSCALE CREDENTIAL]")
-}
-
-fn is_redacted_placeholder_value(value: &serde_yaml::Value) -> bool {
-    match value {
-        serde_yaml::Value::String(text) => matches!(
-            text.as_str(),
-            "[REDACTED]"
-                | "[REDACTED_URL]"
-                | "[REDACTED_SECRET]"
-                | "[REDACTED TAILSCALE CREDENTIAL]"
-        ),
-        serde_yaml::Value::Tagged(tagged) => is_redacted_placeholder_value(&tagged.value),
-        _ => false,
-    }
-}
-
 fn unwrap_yaml_tagged(value: &serde_yaml::Value) -> &serde_yaml::Value {
     match value {
         serde_yaml::Value::Tagged(tagged) => unwrap_yaml_tagged(&tagged.value),
         other => other,
-    }
-}
-
-fn mapping_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
-    map.get(serde_yaml::Value::String(key.into()))
-        .and_then(yaml_key_as_str)
-}
-
-fn mapping_server_port(map: &serde_yaml::Mapping) -> Option<(String, u64)> {
-    let server = mapping_str_field(map, "server")?;
-    let port = map
-        .get(serde_yaml::Value::String("port".into()))
-        .map(unwrap_yaml_tagged)
-        .and_then(serde_yaml::Value::as_u64)?;
-    Some((server.to_owned(), port))
-}
-
-fn restore_redacted_yaml_value(
-    original: &serde_yaml::Value,
-    candidate: &mut serde_yaml::Value,
-) -> usize {
-    if is_redacted_placeholder_value(candidate) {
-        *candidate = original.clone();
-        return 1;
-    }
-    let original_unwrapped = unwrap_yaml_tagged(original);
-    match (original_unwrapped, candidate) {
-        (_, serde_yaml::Value::Tagged(tagged)) => {
-            restore_redacted_yaml_value(original_unwrapped, &mut tagged.value)
-        }
-        (serde_yaml::Value::Mapping(orig_map), serde_yaml::Value::Mapping(cand_map)) => {
-            let mut restored = 0;
-            for (key, cand_val) in cand_map.iter_mut() {
-                let Some(orig_val) = orig_map.get(key) else {
-                    continue;
-                };
-                if is_redacted_placeholder_value(cand_val) {
-                    *cand_val = orig_val.clone();
-                    restored += 1;
-                } else {
-                    restored += restore_redacted_yaml_value(orig_val, cand_val);
-                }
-            }
-            restored
-        }
-        (serde_yaml::Value::Sequence(orig_seq), serde_yaml::Value::Sequence(cand_seq)) => {
-            let mut by_name: BTreeMap<&str, &serde_yaml::Value> = BTreeMap::new();
-            let mut by_server_port: BTreeMap<(String, u64), &serde_yaml::Value> = BTreeMap::new();
-            for item in orig_seq {
-                if let Some(map) = unwrap_yaml_tagged(item).as_mapping() {
-                    if let Some(name) = mapping_str_field(map, "name") {
-                        by_name.insert(name, item);
-                    } else if let Some(sp) = mapping_server_port(map) {
-                        by_server_port.insert(sp, item);
-                    }
-                }
-            }
-            let mut restored = 0;
-            for cand_item in cand_seq.iter_mut() {
-                let matched_orig = match unwrap_yaml_tagged(cand_item).as_mapping() {
-                    Some(map) => {
-                        if let Some(name) = mapping_str_field(map, "name") {
-                            by_name.get(name).copied()
-                        } else if let Some(sp) = mapping_server_port(map) {
-                            by_server_port.get(&sp).copied()
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                };
-                if let Some(orig_item) = matched_orig {
-                    restored += restore_redacted_yaml_value(orig_item, cand_item);
-                }
-            }
-            restored
-        }
-        _ => 0,
-    }
-}
-
-fn ensure_no_redacted_placeholders(value: &serde_yaml::Value, path: &str) -> Result<(), AppError> {
-    match value {
-        serde_yaml::Value::String(text) => {
-            if is_redacted_placeholder_str(text) {
-                let loc = if path.is_empty() { "<root>" } else { path };
-                return Err(AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!(
-                        "YAML contains unresolved redaction placeholder at '{loc}'; keep existing node/provider names unchanged to auto-preserve credentials, or supply real credentials for new or renamed entries"
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        serde_yaml::Value::Mapping(map) => {
-            for (key, val) in map {
-                let key_display = yaml_key_as_str(key).unwrap_or("<key>");
-                let next_path = if path.is_empty() {
-                    key_display.to_owned()
-                } else {
-                    format!("{path}.{key_display}")
-                };
-                ensure_no_redacted_placeholders(key, &next_path)?;
-                ensure_no_redacted_placeholders(val, &next_path)?;
-            }
-            Ok(())
-        }
-        serde_yaml::Value::Sequence(items) => {
-            for (index, item) in items.iter().enumerate() {
-                let label = unwrap_yaml_tagged(item)
-                    .as_mapping()
-                    .and_then(|map| mapping_str_field(map, "name"))
-                    .map(|name| format!("{path}[{name}]"))
-                    .unwrap_or_else(|| format!("{path}[{index}]"));
-                ensure_no_redacted_placeholders(item, &label)?;
-            }
-            Ok(())
-        }
-        serde_yaml::Value::Tagged(tagged) => ensure_no_redacted_placeholders(&tagged.value, path),
-        _ => Ok(()),
     }
 }
 
@@ -661,11 +522,11 @@ pub(crate) fn restore_and_validate_profile_yaml(
     let mut candidate = parse_yaml_mapping(candidate_yaml)?;
     let restored = if let Some(original_str) = original_yaml {
         let original = parse_yaml_mapping(original_str)?;
-        restore_redacted_yaml_value(&original, &mut candidate)
+        restore_redacted_yaml_value(&original, &mut candidate)?
     } else {
         0
     };
-    ensure_no_redacted_placeholders(&candidate, "")?;
+    ensure_no_redacted_placeholders(&candidate, "", "YAML")?;
     if restored > 0 {
         serde_yaml::to_string(&candidate).map_err(storage_error)
     } else {
@@ -918,28 +779,6 @@ pub(crate) fn redact_yaml_str(
     ))
 }
 
-fn ensure_protected_network_keys_unchanged(
-    before: &serde_yaml::Value,
-    after: &serde_yaml::Value,
-    action: &str,
-    profile_name: &str,
-) -> Result<(), AppError> {
-    for key in PROTECTED_AGENT_NETWORK_KEYS {
-        let yaml_key = serde_yaml::Value::String(key.into());
-        let before_val = before.as_mapping().and_then(|m| m.get(&yaml_key));
-        let after_val = after.as_mapping().and_then(|m| m.get(&yaml_key));
-        if before_val != after_val {
-            return Err(AppError::new(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "{action} would alter protected network setting '{key}' on profile '{profile_name}'"
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn ensure_no_dangerous_inbound_keys_present(
     value: &serde_yaml::Value,
     action: &str,
@@ -955,28 +794,6 @@ fn ensure_no_dangerous_inbound_keys_present(
                 ErrorCode::PermissionDenied,
                 format!(
                     "{action} is not permitted to configure dangerous inbound/control setting '{key}' on profile '{profile_name}'"
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn ensure_no_dangerous_inbound_keys_mutated(
-    before: &serde_yaml::Value,
-    after: &serde_yaml::Value,
-    action: &str,
-    profile_name: &str,
-) -> Result<(), AppError> {
-    for key in DANGEROUS_AGENT_INBOUND_CONTROL_KEYS {
-        let yaml_key = serde_yaml::Value::String(key.into());
-        let before_val = before.as_mapping().and_then(|m| m.get(&yaml_key));
-        let after_val = after.as_mapping().and_then(|m| m.get(&yaml_key));
-        if after_val.is_some_and(|val| !val.is_null()) && after_val != before_val {
-            return Err(AppError::new(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "{action} is not permitted to introduce or modify dangerous inbound/control setting '{key}' on profile '{profile_name}'"
                 ),
             ));
         }
@@ -3020,7 +2837,7 @@ impl FileProfileStore {
                 return Ok(());
             }
             let current_value = self.effective_value(current_id)?;
-            ensure_protected_network_keys_unchanged(
+            pipeline::ensure_protected_network_keys_unchanged(
                 &current_value,
                 &target_value,
                 "agent profile switch",
@@ -3028,7 +2845,7 @@ impl FileProfileStore {
             )?;
         } else {
             let baseline = self.apply_network(serde_yaml::Value::Mapping(Default::default()))?;
-            ensure_protected_network_keys_unchanged(
+            pipeline::ensure_protected_network_keys_unchanged(
                 &baseline,
                 &target_value,
                 "agent profile switch",
@@ -3062,7 +2879,7 @@ impl FileProfileStore {
             )?
             .0,
         )?;
-        ensure_protected_network_keys_unchanged(
+        pipeline::ensure_protected_network_keys_unchanged(
             &current_value,
             &next_value,
             "agent profile refresh",
@@ -3104,7 +2921,7 @@ impl FileProfileStore {
             None,
         )?;
         let baseline_after_network = self.apply_network(empty_merged)?;
-        ensure_no_dangerous_inbound_keys_mutated(
+        pipeline::ensure_no_dangerous_inbound_keys_mutated(
             &baseline_after_network,
             &compiled,
             "agent local profile creation",
@@ -3116,7 +2933,7 @@ impl FileProfileStore {
             } else {
                 self.apply_network(serde_yaml::Value::Mapping(Default::default()))?
             };
-            ensure_protected_network_keys_unchanged(
+            pipeline::ensure_protected_network_keys_unchanged(
                 &baseline,
                 &compiled,
                 "agent local profile activation",
@@ -3138,7 +2955,7 @@ impl FileProfileStore {
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
         let previous_raw = parse_yaml_mapping(&self.yaml(id)?)?;
         let next_raw = parse_yaml_mapping(next_yaml)?;
-        ensure_no_dangerous_inbound_keys_mutated(
+        pipeline::ensure_no_dangerous_inbound_keys_mutated(
             &previous_raw,
             &next_raw,
             "agent profile YAML update",
@@ -3150,14 +2967,14 @@ impl FileProfileStore {
             self.compile_ephemeral(id, next_yaml, &self.merge, &profile_merge, None)?
                 .0,
         )?;
-        ensure_no_dangerous_inbound_keys_mutated(
+        pipeline::ensure_no_dangerous_inbound_keys_mutated(
             &before_effective,
             &after_effective,
             "agent profile YAML update",
             &profile.name,
         )?;
         if self.selected() == Some(id) {
-            ensure_protected_network_keys_unchanged(
+            pipeline::ensure_protected_network_keys_unchanged(
                 &before_effective,
                 &after_effective,
                 "agent profile YAML update",
@@ -3227,14 +3044,14 @@ impl FileProfileStore {
                 )?
                 .0,
             )?;
-            ensure_no_dangerous_inbound_keys_mutated(
+            pipeline::ensure_no_dangerous_inbound_keys_mutated(
                 &before_effective,
                 &after_effective,
                 action,
                 &profile.name,
             )?;
             if self.selected() == Some(&profile.id) {
-                ensure_protected_network_keys_unchanged(
+                pipeline::ensure_protected_network_keys_unchanged(
                     &before_effective,
                     &after_effective,
                     action,
@@ -4887,22 +4704,32 @@ pub(crate) mod tests {
         assert!(!reopened.system_proxy_enabled());
     }
 
-    #[test]
-    fn network_scenes_persist_and_remain_compatible_with_old_settings_json() {
-        use crate::domain::{NetworkSceneAction, NetworkSceneMatch, NetworkSceneRule, RunMode};
-        let directory = TestDir::new("network-scenes-compat");
-        // Legacy settings.json without `network_scenes` field must load cleanly.
+    fn open_legacy_settings(directory: &TestDir, language: &str) -> FileSettingsStore {
+        // Legacy settings omit both network_scenes and tailremote_targets.
         let legacy = serde_json::json!({
             "version": SETTINGS_VERSION,
             "settings": {
                 "theme": "dark",
-                "language": "en",
-                "log_limit": 500
+                "language": language,
+                "log_limit": 750
             },
             "system_proxy_enabled": false
         });
-        fs::write(directory.0.join("settings.json"), legacy.to_string()).unwrap();
-        let mut store = FileSettingsStore::open(&directory.0).unwrap();
+        let paths = DataPaths::new(&directory.0);
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        fs::write(paths.settings_file(), legacy.to_string()).unwrap();
+        let store = FileSettingsStore::open(&directory.0).unwrap();
+        assert_eq!(store.get().theme, crate::domain::ThemePreference::Dark);
+        assert_eq!(store.get().language, language);
+        assert_eq!(store.get().log_limit, 750);
+        store
+    }
+
+    #[test]
+    fn network_scenes_persist_and_remain_compatible_with_old_settings_json() {
+        use crate::domain::{NetworkSceneAction, NetworkSceneMatch, NetworkSceneRule, RunMode};
+        let directory = TestDir::new("network-scenes-compat");
+        let mut store = open_legacy_settings(&directory, "en");
         assert!(store.get().network_scenes.is_empty());
 
         let mut updated = store.get().clone();
@@ -4929,17 +4756,7 @@ pub(crate) mod tests {
     fn tailremote_targets_persist_and_remain_compatible_with_old_settings_json() {
         use crate::domain::TailRemoteTarget;
         let directory = TestDir::new("tailremote-targets-compat");
-        let legacy = serde_json::json!({
-            "version": SETTINGS_VERSION,
-            "settings": {
-                "theme": "dark",
-                "language": "zh-CN",
-                "log_limit": 500
-            },
-            "system_proxy_enabled": false
-        });
-        fs::write(directory.0.join("settings.json"), legacy.to_string()).unwrap();
-        let mut store = FileSettingsStore::open(&directory.0).unwrap();
+        let mut store = open_legacy_settings(&directory, "zh-CN");
         assert!(store.get().tailremote_targets.is_empty());
 
         let mut updated = store.get().clone();
@@ -6050,6 +5867,89 @@ tuic-server:
                 refresh_err.message
             );
         }
+    }
+
+    #[test]
+    fn full_profile_restore_rejects_ambiguous_original_or_candidate_proxy() {
+        let proxy =
+            "  - {name: Edge, type: trojan, server: edge.example.com, port: 443, password: sample}";
+        let redacted = proxy.replace("sample", "'[REDACTED]'");
+        let original = format!("proxies:\n{proxy}\n");
+        let candidate = format!("proxies:\n{redacted}\n");
+        let duplicate_original = format!("{original}{}\n", proxy.replace("sample", "other"));
+        let duplicate_candidate = format!("{candidate}{redacted}\n");
+        for (source, edit) in [
+            (&duplicate_original, &candidate),
+            (&original, &duplicate_candidate),
+        ] {
+            let error = restore_and_validate_profile_yaml(Some(source), edit).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed);
+            assert!(error.message.contains("unresolved redaction placeholder"));
+        }
+    }
+
+    const PROFILE_WITH_PROXY: &str = r#"
+proxies:
+  - name: Edge
+    type: trojan
+    server: edge.example.com
+    port: 443
+    password: sample
+    network: ws
+    ws-opts:
+      path: /original
+    udp: false
+rules:
+  - MATCH,Edge
+"#;
+
+    #[test]
+    fn full_profile_restore_rejects_proxy_destination_and_transport_changes() {
+        let redacted = PROFILE_WITH_PROXY.replace("sample", "'[REDACTED]'");
+        for edit in [
+            redacted.replace("edge.example.com", "other.example.com"),
+            redacted.replace("443", "8443"),
+            redacted.replace("trojan", "ss"),
+            redacted.replace("/original", "/changed"),
+            redacted.replace("network: ws", "network: grpc"),
+            redacted.replace("network: ws", "network: ws\n    sni: other.example.com"),
+            redacted.replace("    network: ws\n", ""),
+        ] {
+            let error =
+                restore_and_validate_profile_yaml(Some(PROFILE_WITH_PROXY), &edit).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed);
+            assert!(
+                error.message.contains("unresolved redaction placeholder")
+                    || error
+                        .message
+                        .contains("cannot restore redacted credentials")
+            );
+            assert!(!error.message.contains("sample"));
+        }
+    }
+
+    #[test]
+    fn full_profile_restore_preserves_credentials_during_metadata_and_rule_edits() {
+        let edit = PROFILE_WITH_PROXY
+            .replace("sample", "'[REDACTED]'")
+            .replace("udp: false", "udp: true")
+            .replace("MATCH,Edge", "MATCH,DIRECT");
+        let restored = restore_and_validate_profile_yaml(Some(PROFILE_WITH_PROXY), &edit).unwrap();
+        let value = parse_yaml_mapping(&restored).unwrap();
+        assert_eq!(value["proxies"][0]["password"], "sample");
+        assert_eq!(value["proxies"][0]["udp"].as_bool(), Some(true));
+        assert_eq!(value["rules"][0], "MATCH,DIRECT");
+    }
+
+    #[test]
+    fn full_profile_allows_new_destination_with_explicit_credentials_verbatim() {
+        let edit = PROFILE_WITH_PROXY
+            .replace("edge.example.com", "other.example.com")
+            .replace("sample", "replacement # keep comment");
+        assert_eq!(
+            restore_and_validate_profile_yaml(Some(PROFILE_WITH_PROXY), &edit).unwrap(),
+            edit
+        );
     }
 
     #[test]

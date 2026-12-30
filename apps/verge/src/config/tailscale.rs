@@ -1,3 +1,4 @@
+use super::tap::{prepare_proxy_injection, sequence};
 use crate::domain::{
     AppError, ErrorCode, TAILSCALE_PROXY, TailscaleSettings, is_tailscale_proxy_kind,
 };
@@ -39,31 +40,7 @@ fn collect_tailscale_exit_nodes(entries: &[Value], out: &mut HashMap<String, boo
 }
 
 pub(super) fn inject(root: &mut Mapping, settings: &TailscaleSettings) -> Result<(), AppError> {
-    for key in ["proxies", "proxy-groups"] {
-        if let Some(items) = root.get_mut(key).and_then(Value::as_sequence_mut) {
-            for item in items {
-                if item.get("name").and_then(Value::as_str) == Some(TAILSCALE_PROXY) {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        "Proxy name Verge-Tailscale is already in use",
-                    ));
-                }
-                // Subscription groups using include-all must not select the private route.
-                if key == "proxy-groups"
-                    && ["include-all", "include-all-proxies"]
-                        .iter()
-                        .any(|k| item.get(*k).and_then(Value::as_bool) == Some(true))
-                {
-                    let exclude = format!("^{TAILSCALE_PROXY}$");
-                    let filter = match item.get("exclude-filter").and_then(Value::as_str) {
-                        Some(old) if !old.is_empty() => format!("{old}`{exclude}"),
-                        _ => exclude,
-                    };
-                    item["exclude-filter"] = Value::String(filter);
-                }
-            }
-        }
-    }
+    prepare_proxy_injection(root, TAILSCALE_PROXY)?;
     let mut proxy = serde_yaml::to_value(serde_json::json!({
         "name": TAILSCALE_PROXY,
         "type": "tailscale",
@@ -127,21 +104,36 @@ pub(super) fn inject(root: &mut Mapping, settings: &TailscaleSettings) -> Result
     Ok(())
 }
 
-fn sequence<'a>(root: &'a mut Mapping, key: &str) -> Result<&'a mut Vec<Value>, AppError> {
-    let value = root
-        .entry(Value::String(key.to_string()))
-        .or_insert(Value::Null);
-    if value.is_null() {
-        *value = Value::Sequence(vec![]);
-    }
-    value
-        .as_sequence_mut()
-        .ok_or_else(|| AppError::new(ErrorCode::ValidationFailed, format!("{key} must be a list")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inject_excludes_tailscale_once_from_all_enabled_groups() {
+        let mut root: Mapping = serde_yaml::from_str(
+            r#"
+proxy-groups:
+  - include-all: true
+  - include-all-proxies: 2
+    exclude-filter: "^Verge-Tap$"
+  - include-all: 1
+    exclude-filter: "^Verge-Tap$`^Verge-Tailscale$`^Other$"
+  - include-all: false
+    include-all-proxies: 0
+"#,
+        )
+        .unwrap();
+        inject(&mut root, &TailscaleSettings::default()).unwrap();
+
+        let groups = root.get("proxy-groups").unwrap().as_sequence().unwrap();
+        assert_eq!(groups[0]["exclude-filter"], "^Verge-Tailscale$");
+        assert_eq!(groups[1]["exclude-filter"], "^Verge-Tap$`^Verge-Tailscale$");
+        assert_eq!(
+            groups[2]["exclude-filter"],
+            "^Verge-Tap$`^Verge-Tailscale$`^Other$"
+        );
+        assert!(groups[3].get("exclude-filter").is_none());
+    }
 
     #[test]
     fn exit_node_map_extracts_tailscale_proxies_only() {

@@ -42,36 +42,7 @@ pub(super) fn inject(root: &mut Mapping, injection: &TapRuntimeInjection) -> Res
         ));
     }
 
-    for key in ["proxies", "proxy-groups"] {
-        if let Some(items) = root.get_mut(key).and_then(Value::as_sequence_mut) {
-            for item in items {
-                if item.get("name").and_then(Value::as_str) == Some(TAP_PROXY_NAME) {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        format!("Proxy name {TAP_PROXY_NAME} is already in use"),
-                    ));
-                }
-                if key == "proxy-groups"
-                    && ["include-all", "include-all-proxies"]
-                        .iter()
-                        .any(|flag| is_yaml_truthy_flag(item.get(*flag)))
-                {
-                    let exclude = format!("^{TAP_PROXY_NAME}$");
-                    let filter = match item.get("exclude-filter").and_then(Value::as_str) {
-                        Some(old) if !old.is_empty() => {
-                            if old.split('`').any(|part| part == exclude) {
-                                old.to_owned()
-                            } else {
-                                format!("{old}`{exclude}")
-                            }
-                        }
-                        _ => exclude,
-                    };
-                    item["exclude-filter"] = Value::String(filter);
-                }
-            }
-        }
-    }
+    prepare_proxy_injection(root, TAP_PROXY_NAME)?;
 
     if let Some(listeners) = root.get("listeners").and_then(Value::as_sequence) {
         for listener in listeners {
@@ -215,6 +186,38 @@ pub(super) fn inject(root: &mut Mapping, injection: &TapRuntimeInjection) -> Res
     Ok(())
 }
 
+/// Reserve the injected proxy name and keep private routes out of subscription groups.
+pub(crate) fn prepare_proxy_injection(root: &mut Mapping, name: &str) -> Result<(), AppError> {
+    let exclude = format!("^{name}$");
+    for key in ["proxies", "proxy-groups"] {
+        let Some(items) = root.get_mut(key).and_then(Value::as_sequence_mut) else {
+            continue;
+        };
+        for item in items {
+            if item.get("name").and_then(Value::as_str) == Some(name) {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    format!("Proxy name {name} is already in use"),
+                ));
+            }
+            if key != "proxy-groups"
+                || !["include-all", "include-all-proxies"]
+                    .iter()
+                    .any(|flag| is_yaml_truthy_flag(item.get(*flag)))
+            {
+                continue;
+            }
+            let filter = match item.get("exclude-filter").and_then(Value::as_str) {
+                Some(old) if old.split('`').any(|part| part == exclude) => continue,
+                Some(old) if !old.is_empty() => format!("{old}`{exclude}"),
+                _ => exclude.clone(),
+            };
+            item["exclude-filter"] = Value::String(filter);
+        }
+    }
+    Ok(())
+}
+
 fn is_yaml_truthy_flag(value: Option<&Value>) -> bool {
     match value {
         Some(Value::Bool(flag)) => *flag,
@@ -265,7 +268,10 @@ fn build_bypass_not(bypass_hosts: &[String]) -> Option<String> {
     build_any_clause(&clauses).map(|clause| wrap_not(&clause))
 }
 
-fn sequence<'a>(root: &'a mut Mapping, key: &str) -> Result<&'a mut Vec<Value>, AppError> {
+pub(crate) fn sequence<'a>(
+    root: &'a mut Mapping,
+    key: &str,
+) -> Result<&'a mut Vec<Value>, AppError> {
     let value = root
         .entry(Value::String(key.to_string()))
         .or_insert(Value::Null);

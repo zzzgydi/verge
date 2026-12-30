@@ -196,124 +196,6 @@ impl SubscriptionDiff {
     }
 }
 
-/// Built-in canonical proxy content fingerprint (`sha256:<hex>`).
-///
-/// Excludes `name` and `dialer-proxy` so display renames and proxy-chaining
-/// metadata do not alter content identity. Normalizes `type` to lowercase and
-/// numeric string `port` values to integer, and encodes nested mappings in
-/// deterministic sorted-key order.
-pub fn default_proxy_content_fingerprint(proxy: &serde_yaml::Mapping) -> String {
-    let mut canonical = Vec::new();
-    encode_canonical_proxy_mapping(&mut canonical, proxy);
-    format!("sha256:{}", sha256_hex(&canonical))
-}
-
-fn encode_str(out: &mut Vec<u8>, text: &str) {
-    out.push(b'S');
-    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
-}
-
-fn encode_u64(out: &mut Vec<u8>, value: u64) {
-    out.push(b'U');
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn encode_canonical_proxy_mapping(out: &mut Vec<u8>, proxy: &serde_yaml::Mapping) {
-    let mut entries: Vec<(Vec<u8>, Option<&str>, &serde_yaml::Value)> =
-        Vec::with_capacity(proxy.len());
-    for (key, value) in proxy {
-        let key_str = key.as_str();
-        if matches!(key_str, Some("name" | "dialer-proxy")) {
-            continue;
-        }
-        let mut key_buf = Vec::new();
-        encode_canonical_value(&mut key_buf, key);
-        entries.push((key_buf, key_str, value));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    out.push(b'M');
-    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    for (key_buf, key_str, value) in entries {
-        out.extend_from_slice(&key_buf);
-        match (key_str, value.as_str()) {
-            (Some("type"), Some(raw_type)) => {
-                let normalized = raw_type.trim().to_ascii_lowercase();
-                encode_str(out, &normalized);
-            }
-            (Some("port"), Some(raw_port)) => {
-                if let Ok(port) = raw_port.trim().parse::<u16>() {
-                    encode_u64(out, u64::from(port));
-                } else {
-                    encode_canonical_value(out, value);
-                }
-            }
-            _ => encode_canonical_value(out, value),
-        }
-    }
-}
-
-fn encode_canonical_value(out: &mut Vec<u8>, value: &serde_yaml::Value) {
-    match value {
-        serde_yaml::Value::Null => out.push(b'N'),
-        serde_yaml::Value::Bool(flag) => out.push(if *flag { b'T' } else { b'F' }),
-        serde_yaml::Value::Number(number) => {
-            if let Some(unsigned) = number.as_u64() {
-                encode_u64(out, unsigned);
-            } else if let Some(signed) = number.as_i64() {
-                out.push(b'I');
-                out.extend_from_slice(&signed.to_le_bytes());
-            } else if let Some(float) = number.as_f64() {
-                out.push(b'D');
-                let bits = if float == 0.0 {
-                    0.0_f64.to_bits()
-                } else if float.is_nan() {
-                    f64::NAN.to_bits()
-                } else {
-                    float.to_bits()
-                };
-                out.extend_from_slice(&bits.to_le_bytes());
-            } else {
-                let fallback = number.to_string();
-                out.push(b'X');
-                out.extend_from_slice(&(fallback.len() as u64).to_le_bytes());
-                out.extend_from_slice(fallback.as_bytes());
-            }
-        }
-        serde_yaml::Value::String(text) => encode_str(out, text),
-        serde_yaml::Value::Sequence(items) => {
-            out.push(b'L');
-            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
-            for item in items {
-                encode_canonical_value(out, item);
-            }
-        }
-        serde_yaml::Value::Mapping(map) => {
-            let mut entries: Vec<(Vec<u8>, &serde_yaml::Value)> = Vec::with_capacity(map.len());
-            for (key, val) in map {
-                let mut key_buf = Vec::new();
-                encode_canonical_value(&mut key_buf, key);
-                entries.push((key_buf, val));
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            out.push(b'M');
-            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-            for (key_buf, val) in entries {
-                out.extend_from_slice(&key_buf);
-                encode_canonical_value(out, val);
-            }
-        }
-        serde_yaml::Value::Tagged(tagged) => {
-            out.push(b'G');
-            let tag = tagged.tag.to_string();
-            out.extend_from_slice(&(tag.len() as u64).to_le_bytes());
-            out.extend_from_slice(tag.as_bytes());
-            encode_canonical_value(out, &tagged.value);
-        }
-    }
-}
-
 fn extract_proxy_fingerprints(
     yaml: &str,
     label: &str,
@@ -615,6 +497,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::config::nodes::compute_proxy_content_fingerprint;
 
     struct TestDir(PathBuf);
 
@@ -722,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn default_proxy_content_fingerprint_normalizes_and_excludes_name_and_dialer() {
+    fn compute_proxy_content_fingerprint_normalizes_and_excludes_name_and_dialer() {
         let a: serde_yaml::Mapping = serde_yaml::from_str(
             r#"
 name: "JP-01"
@@ -770,9 +653,9 @@ password: "rotated-secret"
         )
         .unwrap();
 
-        let fp_a = default_proxy_content_fingerprint(&a);
-        let fp_b = default_proxy_content_fingerprint(&b);
-        let fp_c = default_proxy_content_fingerprint(&c);
+        let fp_a = compute_proxy_content_fingerprint(&a);
+        let fp_b = compute_proxy_content_fingerprint(&b);
+        let fp_c = compute_proxy_content_fingerprint(&c);
 
         assert!(fp_a.starts_with("sha256:"));
         assert_eq!(fp_a, fp_b);
@@ -839,7 +722,7 @@ proxies:
 "#;
 
         let diff =
-            diff_subscription_yamls(previous, current, &default_proxy_content_fingerprint).unwrap();
+            diff_subscription_yamls(previous, current, &compute_proxy_content_fingerprint).unwrap();
 
         assert!(diff.has_changes());
         assert_eq!(diff.unchanged, vec!["HK-Stay"]);
@@ -912,7 +795,7 @@ proxies:
 "#;
 
         let diff =
-            diff_subscription_yamls(previous, current, &default_proxy_content_fingerprint).unwrap();
+            diff_subscription_yamls(previous, current, &compute_proxy_content_fingerprint).unwrap();
 
         assert_eq!(diff.renamed.len(), 1);
         assert_eq!(diff.renamed[0].old_name, "Keep-Clone-Old");
@@ -923,7 +806,7 @@ proxies:
         assert_eq!(diff.ambiguous_fingerprints.len(), 1);
         let conflict = "proxies: [{name: A, port: 1}, {name: ' A ', port: 2}]";
         assert_eq!(
-            diff_subscription_yamls(previous, conflict, &default_proxy_content_fingerprint)
+            diff_subscription_yamls(previous, conflict, &compute_proxy_content_fingerprint)
                 .unwrap_err()
                 .code,
             ErrorCode::Conflict
@@ -961,7 +844,7 @@ proxies:
     password: "v2"
 "#;
         let mod_diff =
-            diff_subscription_yamls(prev_mod, curr_mod, &default_proxy_content_fingerprint)
+            diff_subscription_yamls(prev_mod, curr_mod, &compute_proxy_content_fingerprint)
                 .unwrap();
         assert_eq!(mod_diff.modified_same_name, vec!["Mod-Node"]);
         assert!(mod_diff.renamed.is_empty());
@@ -1010,14 +893,14 @@ proxies:
         assert!(diff.removed.is_empty());
 
         let empty_diff =
-            diff_subscription_yamls("", "mixed-port: 7890\n", &default_proxy_content_fingerprint)
+            diff_subscription_yamls("", "mixed-port: 7890\n", &compute_proxy_content_fingerprint)
                 .unwrap();
         assert!(!empty_diff.has_changes());
 
         let err = diff_subscription_yamls(
             "proxies: not-a-list\n",
             "",
-            &default_proxy_content_fingerprint,
+            &compute_proxy_content_fingerprint,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
@@ -1249,7 +1132,7 @@ proxies:
             None,
             None,
             v1,
-            &default_proxy_content_fingerprint,
+            &compute_proxy_content_fingerprint,
             &external,
         )
         .unwrap();
@@ -1264,7 +1147,7 @@ proxies:
             Some(v1),
             Some(&ids_v1),
             v2,
-            &default_proxy_content_fingerprint,
+            &compute_proxy_content_fingerprint,
             &external,
         )
         .unwrap();
@@ -1291,7 +1174,7 @@ proxies:
             Some(v2),
             Some(&ids_v2),
             v2,
-            &default_proxy_content_fingerprint,
+            &compute_proxy_content_fingerprint,
             &colliding_external,
         )
         .unwrap();

@@ -13,7 +13,7 @@ use super::{
     RawYamlOp, UpsertGroupOp, parse_raw_yaml_mapping,
 };
 use crate::{
-    config::redact_yaml_value,
+    config::{redact_yaml_value, unwrap_yaml_tagged, yaml_key_as_str},
     domain::{AppError, ErrorCode},
 };
 
@@ -314,7 +314,7 @@ pub fn restore_pipeline_placeholders(
                     let original = serde_yaml::Value::Mapping(orig_map);
                     restore_redacted_yaml_value(&original, &mut candidate)?;
                 }
-                ensure_no_redacted_placeholders(&candidate, &step.id)?;
+                ensure_no_redacted_placeholders(&candidate, &step.id, "pipeline raw-yaml")?;
                 raw_op.yaml = serde_yaml::to_string(&candidate).map_err(|error| {
                     AppError::new(
                         ErrorCode::StorageFailed,
@@ -378,6 +378,7 @@ pub fn restore_pipeline_placeholders(
                     ensure_no_redacted_placeholders(
                         &cand_val,
                         &format!("{}.target.inline", step.id),
+                        "pipeline raw-yaml",
                     )?;
                     if let serde_yaml::Value::Mapping(restored_map) = cand_val {
                         *cand_map = restored_map;
@@ -1259,7 +1260,7 @@ fn contains_redacted_js_or_secret_placeholder(text: &str) -> bool {
     is_redacted_placeholder_str(text) || text.contains("[REDACTED JS:")
 }
 
-fn is_redacted_placeholder_value(value: &serde_yaml::Value) -> bool {
+pub(crate) fn is_redacted_placeholder_value(value: &serde_yaml::Value) -> bool {
     match value {
         serde_yaml::Value::String(text) => matches!(
             text.as_str(),
@@ -1270,21 +1271,6 @@ fn is_redacted_placeholder_value(value: &serde_yaml::Value) -> bool {
         ),
         serde_yaml::Value::Tagged(tagged) => is_redacted_placeholder_value(&tagged.value),
         _ => false,
-    }
-}
-
-fn unwrap_yaml_tagged(value: &serde_yaml::Value) -> &serde_yaml::Value {
-    match value {
-        serde_yaml::Value::Tagged(tagged) => unwrap_yaml_tagged(&tagged.value),
-        other => other,
-    }
-}
-
-fn yaml_key_as_str(key: &serde_yaml::Value) -> Option<&str> {
-    match key {
-        serde_yaml::Value::String(text) => Some(text.as_str()),
-        serde_yaml::Value::Tagged(tagged) => yaml_key_as_str(&tagged.value),
-        _ => None,
     }
 }
 
@@ -1349,7 +1335,7 @@ fn mapping_seq_item_key(map: &serde_yaml::Mapping) -> Option<SeqItemKey> {
     }
 }
 
-fn restore_redacted_yaml_value(
+pub(crate) fn restore_redacted_yaml_value(
     original: &serde_yaml::Value,
     candidate: &mut serde_yaml::Value,
 ) -> Result<usize, AppError> {
@@ -1431,7 +1417,11 @@ fn restore_redacted_yaml_value(
     }
 }
 
-fn ensure_no_redacted_placeholders(value: &serde_yaml::Value, path: &str) -> Result<(), AppError> {
+pub(crate) fn ensure_no_redacted_placeholders(
+    value: &serde_yaml::Value,
+    path: &str,
+    context: &str,
+) -> Result<(), AppError> {
     match value {
         serde_yaml::Value::String(text) => {
             if is_redacted_placeholder_str(text) {
@@ -1439,7 +1429,7 @@ fn ensure_no_redacted_placeholders(value: &serde_yaml::Value, path: &str) -> Res
                 return Err(AppError::new(
                     ErrorCode::ValidationFailed,
                     format!(
-                        "pipeline raw-yaml contains unresolved redaction placeholder at '{loc}'; keep existing node/provider names unchanged to auto-preserve credentials, or supply real credentials for new or renamed entries"
+                        "{context} contains unresolved redaction placeholder at '{loc}'; keep existing node/provider names unchanged to auto-preserve credentials, or supply real credentials for new or renamed entries"
                     ),
                 ));
             }
@@ -1453,8 +1443,8 @@ fn ensure_no_redacted_placeholders(value: &serde_yaml::Value, path: &str) -> Res
                 } else {
                     format!("{path}.{key_display}")
                 };
-                ensure_no_redacted_placeholders(key, &next_path)?;
-                ensure_no_redacted_placeholders(val, &next_path)?;
+                ensure_no_redacted_placeholders(key, &next_path, context)?;
+                ensure_no_redacted_placeholders(val, &next_path, context)?;
             }
             Ok(())
         }
@@ -1465,11 +1455,13 @@ fn ensure_no_redacted_placeholders(value: &serde_yaml::Value, path: &str) -> Res
                     .and_then(|map| mapping_str_field(map, "name"))
                     .map(|name| format!("{path}[{name}]"))
                     .unwrap_or_else(|| format!("{path}[{index}]"));
-                ensure_no_redacted_placeholders(item, &label)?;
+                ensure_no_redacted_placeholders(item, &label, context)?;
             }
             Ok(())
         }
-        serde_yaml::Value::Tagged(tagged) => ensure_no_redacted_placeholders(&tagged.value, path),
+        serde_yaml::Value::Tagged(tagged) => {
+            ensure_no_redacted_placeholders(&tagged.value, path, context)
+        }
         _ => Ok(()),
     }
 }

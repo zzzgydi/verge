@@ -13,10 +13,8 @@ use crate::domain::{
 
 use super::{atomic_write_private, storage_error};
 
-pub const NETWORK_TEST_SITES_FILE: &str = "network-test-sites.json";
 const NETWORK_TEST_SITES_VERSION: u32 = 1;
 pub const NETWORK_TEST_SITES_LIMIT: usize = 64 * 1024;
-pub const IP_PROVIDER_SETTINGS_FILE: &str = "ip-provider.json";
 const IP_PROVIDER_SETTINGS_VERSION: u32 = 1;
 pub const IP_PROVIDER_SETTINGS_LIMIT: usize = 16 * 1024;
 
@@ -286,28 +284,12 @@ fn save_ip_provider_settings_to_with_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_sites_path(tag: &str) -> PathBuf {
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).unwrap();
-        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        std::env::temp_dir()
-            .join(format!("verge-network-test-{tag}-{suffix}"))
-            .join(NETWORK_TEST_SITES_FILE)
-    }
-
-    fn temp_ip_provider_path(tag: &str) -> PathBuf {
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).unwrap();
-        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        std::env::temp_dir()
-            .join(format!("verge-ip-provider-{tag}-{suffix}"))
-            .join(IP_PROVIDER_SETTINGS_FILE)
-    }
+    use crate::config::{DataPaths, tests::TestDir};
 
     #[test]
     fn missing_file_loads_empty_and_roundtrips_custom_sites() {
-        let path = temp_sites_path("roundtrip");
+        let directory = TestDir::new("network-test-roundtrip");
+        let path = DataPaths::new(&directory.0).network_test_sites_file();
         assert!(load_custom_sites_from(&path).unwrap().is_empty());
 
         let (added, list) = add_custom_site_to(&path, "Claude", "https://claude.ai").unwrap();
@@ -322,13 +304,12 @@ mod tests {
         let remaining = remove_custom_site_from(&path, &added.id).unwrap();
         assert!(remaining.is_empty());
         assert!(load_custom_sites_from(&path).unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn rejects_invalid_sites_builtin_deletion_and_excess_count() {
-        let path = temp_sites_path("limits");
+        let directory = TestDir::new("network-test-limits");
+        let path = DataPaths::new(&directory.0).network_test_sites_file();
         assert!(add_custom_site_to(&path, "", "https://example.com").is_err());
         assert!(add_custom_site_to(&path, "Bad", "ftp://example.com").is_err());
         assert!(remove_custom_site_from(&path, "builtin-github").is_err());
@@ -342,13 +323,12 @@ mod tests {
             .unwrap();
         }
         assert!(add_custom_site_to(&path, "Overflow", "https://overflow.example.com").is_err());
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn blocks_oversized_serialized_payload_before_writing_to_disk() {
-        let path = temp_sites_path("size-guard");
+        let directory = TestDir::new("network-test-size-guard");
+        let path = DataPaths::new(&directory.0).network_test_sites_file();
         let sites = vec![
             NetworkTestSite {
                 id: "custom-1".into(),
@@ -386,8 +366,6 @@ mod tests {
             load_custom_sites_from(&path).unwrap().len(),
             MAX_CUSTOM_TEST_SITES
         );
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -396,7 +374,8 @@ mod tests {
             CustomIpFieldMapping, CustomIpProviderConfig, CustomIpResponseFormat, IpProviderKind,
         };
 
-        let path = temp_ip_provider_path("roundtrip");
+        let directory = TestDir::new("ip-provider-roundtrip");
+        let path = DataPaths::new(&directory.0).ip_provider_file();
         assert_eq!(
             load_ip_provider_settings_from(&path).unwrap(),
             IpProviderSettings::default()
@@ -437,8 +416,6 @@ mod tests {
             Some("data.company.type")
         );
         assert_eq!(load_ip_provider_settings_from(&path).unwrap(), saved_custom);
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -448,7 +425,8 @@ mod tests {
             MAX_IP_PROVIDER_PATH_CHARS,
         };
 
-        let path = temp_ip_provider_path("ip-type-path");
+        let directory = TestDir::new("ip-provider-ip-type-path");
+        let path = DataPaths::new(&directory.0).ip_provider_file();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
 
         // Legacy file without `ip_type_path` must deserialize cleanly with `None`.
@@ -500,15 +478,14 @@ mod tests {
             };
             assert!(save_ip_provider_settings_to(&path, &invalid).is_err());
         }
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn rejects_invalid_and_oversized_ip_provider_settings_before_writing() {
         use crate::domain::{CustomIpProviderConfig, IpProviderKind};
 
-        let path = temp_ip_provider_path("invalid");
+        let directory = TestDir::new("ip-provider-invalid");
+        let path = DataPaths::new(&directory.0).ip_provider_file();
         let invalid = IpProviderSettings {
             active: IpProviderKind::Custom,
             custom: CustomIpProviderConfig {
@@ -526,7 +503,5 @@ mod tests {
         let err = save_ip_provider_settings_to_with_limit(&path, &valid, 32).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
         assert!(!path.exists());
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
