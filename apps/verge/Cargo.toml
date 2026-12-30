@@ -104,6 +104,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["global_shortcuts", "tokio"] }
 ksni = { version = "0.3", features = ["blocking"] }
 tar = { version = "0.4.47", default-features = false }
 

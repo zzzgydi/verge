@@ -814,3 +814,62 @@ fn node_delay_command_output_and_realtime_event_wire_round_trip() {
     assert_eq!(forward_item.delay_ms, Some(18));
     assert!(forward_item.error.is_none());
 }
+
+#[test]
+fn desktop_capabilities_and_global_hotkey_status_are_additive_on_wire() {
+    let legacy_snapshot = json!({
+        "capabilities": [],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
+    assert!(decoded_legacy.desktop_capabilities.system_proxy_supported);
+    assert_eq!(
+        decoded_legacy.desktop_capabilities.desktop_kind,
+        crate::domain::DesktopEnvironmentKind::Native
+    );
+    assert_eq!(
+        decoded_legacy.global_hotkey_status.state,
+        crate::domain::GlobalHotkeyState::Disabled
+    );
+
+    let caps = crate::domain::DesktopCapabilities {
+        system_proxy_supported: false,
+        desktop_kind: crate::domain::DesktopEnvironmentKind::Unknown,
+        detected_desktop: Some("Hyprland".into()),
+        global_hotkey_uses_portal: true,
+    };
+    let hotkey = crate::domain::GlobalHotkeyStatus {
+        backend: crate::domain::GlobalHotkeyBackendKind::WaylandPortal,
+        state: crate::domain::GlobalHotkeyState::PermissionDenied,
+        active_trigger: None,
+        detail: None,
+    };
+    let snapshot_wire = json!({
+        "capabilities": [],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null,
+        "desktop_capabilities": caps,
+        "global_hotkey_status": hotkey,
+    });
+    let decoded_new: InitialSnapshot = serde_json::from_value(snapshot_wire).unwrap();
+    assert_eq!(decoded_new.desktop_capabilities, caps);
+    assert_eq!(decoded_new.global_hotkey_status, hotkey);
+
+    let event = RealtimeEvent::GlobalHotkeyStatus(hotkey);
+    let event_wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RealtimeEvent>(event_wire).unwrap(),
+        event
+    );
+}

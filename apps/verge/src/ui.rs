@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, AppUpdateStatus, ApplicationSettings,
-    ApplicationSettingsSnapshot, CommandContext, CommandRisk, ConnectionSnapshot, ErrorCode,
-    HelperStatus, IpProviderSettings, LogEvent, LogSource, MemoryEvent, NetworkSettings,
-    NetworkTestCommand, NetworkTestCommandOutput, NetworkTestSite, Profile, ProfileId,
-    ProfileSource, ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic,
-    RuleEntry, RunMode, RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult,
-    RuntimeSettings, SettingsImportPreview, SettingsScope, SystemProxyCommand,
-    SystemProxyCommandResult, SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput,
-    TapRuleset, TapSessionStatus, TrafficEvent, TunFailureAlert, UpdatePolicy, UpdateTarget,
+    ApplicationSettingsSnapshot, CommandContext, CommandRisk, ConnectionSnapshot,
+    DesktopCapabilities, ErrorCode, GlobalHotkeyStatus, HelperStatus, IpProviderSettings, LogEvent,
+    LogSource, MemoryEvent, NetworkSettings, NetworkTestCommand, NetworkTestCommandOutput,
+    NetworkTestSite, Profile, ProfileId, ProfileSource, ProviderKind, ProviderSummary,
+    ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode, RuntimeCommand,
+    RuntimeCommandOutput, RuntimeCommandResult, RuntimeSettings, SettingsImportPreview,
+    SettingsScope, SystemProxyCommand, SystemProxyCommandResult, SystemProxyState,
+    TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapSessionStatus, TrafficEvent,
+    TunFailureAlert, UpdatePolicy, UpdateTarget,
 };
 #[cfg(test)]
 use crate::tap::TapLogEntry;
@@ -1152,6 +1153,10 @@ pub struct UiState {
     /// Persistent TUN auto-recovery failure alert; stays visible across pages and window reopens
     /// until explicitly dismissed or TUN is toggled.
     pub tun_failure_alert: Option<TunFailureAlert>,
+    /// Platform desktop capabilities reported by the daemon (Linux GNOME/KDE/unknown detection).
+    pub desktop_capabilities: DesktopCapabilities,
+    /// Live global hotkey registration/authorization status reported by the daemon.
+    pub global_hotkey_status: GlobalHotkeyStatus,
     discarded_request_id: u64,
     highest_request_id: u64,
     discarded_all_delay_request_id: u64,
@@ -2205,6 +2210,9 @@ impl UiState {
             }
             RealtimeEvent::TunFailureAlert(alert) => {
                 self.tun_failure_alert = alert;
+            }
+            RealtimeEvent::GlobalHotkeyStatus(status) => {
+                self.global_hotkey_status = status;
             }
             RealtimeEvent::NodeRoutesCompared(result) => {
                 self.node_probe_pending = false;

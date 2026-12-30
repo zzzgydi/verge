@@ -1,3 +1,8 @@
+mod desktop;
+pub use desktop::{
+    DesktopCapabilities, DesktopEnvironmentKind, GlobalHotkeyBackendKind, GlobalHotkeyState,
+    GlobalHotkeyStatus,
+};
 mod system_proxy;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use system_proxy::translate_windows_bypass_entries;
@@ -1654,6 +1659,7 @@ pub enum RealtimeEvent {
     McpAuthPending(PendingMcpAuthRequest),
     McpClientsUpdated(Vec<McpClientGrant>),
     TunFailureAlert(Option<TunFailureAlert>),
+    GlobalHotkeyStatus(GlobalHotkeyStatus),
     NodeRoutesCompared(Result<Vec<crate::config::NodeMetricsEntry>, AppError>),
     NodeProbeCompleted {
         revision: u64,

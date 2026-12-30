@@ -7,7 +7,7 @@ pub(crate) mod mcp;
 pub(crate) mod mitm;
 pub(crate) mod network;
 mod qr;
-mod system_proxy;
+pub(crate) mod system_proxy;
 pub(crate) mod tailscale;
 mod updates;
 use crate::appearance::metrics;
@@ -657,7 +657,7 @@ fn build_general_section(
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
-    SettingsSection::new()
+    let mut section = SettingsSection::new()
         .id("settings-general")
         .category(tr(lang, "settings.nav.general"))
         .title(tr(lang, "settings.nav.general"))
@@ -778,11 +778,17 @@ fn build_general_section(
                     )
                 }),
         )
-        .row(
+        .row({
+            let hotkey_desc = global_hotkey_description(
+                &view.state.desktop_capabilities,
+                &view.state.global_hotkey_status,
+                lang,
+            );
             field()
+                .debug_id("settings-global-hotkey")
                 .label(tr(lang, "settings.global_hotkey"))
-                .description(tr(lang, "settings.global_hotkey.desc"))
-                .keywords(&["hotkey", "shortcut", "keybinding", "快捷键"])
+                .description(hotkey_desc)
+                .keywords(&["hotkey", "shortcut", "keybinding", "portal", "wayland", "快捷键"])
                 .child(
                     h_flex()
                         .w_full()
@@ -793,7 +799,9 @@ fn build_general_section(
                             px(metrics::TOOLBAR_CONTROL_HEIGHT),
                         ))
                         .child({
-                            let hotkey_loading = view.is_pending(&["application_settings_write"]);
+                            let hotkey_loading = view.is_pending(&["application_settings_write"])
+                                || view.state.global_hotkey_status.state
+                                    == crate::domain::GlobalHotkeyState::PendingAuthorization;
                             Button::new("save-global-hotkey")
                                 .disabled(dev)
                                 .label(tr(lang, "common.save"))
@@ -815,8 +823,121 @@ fn build_general_section(
                                     this.dispatch(UiAction::UpdateSettings(updated), cx);
                                 }))
                         }),
-                ),
-        )
+                )
+        });
+    if let Some(notice) = render_global_hotkey_status_notice(view, lang, cx) {
+        section = section.notice(notice);
+    }
+    section
+}
+
+pub(crate) fn global_hotkey_description(
+    capabilities: &crate::domain::DesktopCapabilities,
+    status: &crate::domain::GlobalHotkeyStatus,
+    lang: Lang,
+) -> String {
+    use crate::domain::{GlobalHotkeyBackendKind, GlobalHotkeyState};
+    match status.state {
+        GlobalHotkeyState::Disabled => {
+            if capabilities.global_hotkey_uses_portal {
+                tr(lang, "settings.global_hotkey.wayland_desc").into()
+            } else {
+                tr(lang, "settings.global_hotkey.desc").into()
+            }
+        }
+        GlobalHotkeyState::PendingAuthorization => {
+            tr(lang, "settings.global_hotkey.status.pending").into()
+        }
+        GlobalHotkeyState::Active => {
+            if status.backend == GlobalHotkeyBackendKind::WaylandPortal
+                && let Some(trigger) = status
+                    .active_trigger
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                i18n::fmt(
+                    lang,
+                    "settings.global_hotkey.status.active_portal",
+                    &[("trigger", trigger)],
+                )
+            } else {
+                tr(lang, "settings.global_hotkey.desc").into()
+            }
+        }
+        GlobalHotkeyState::PermissionDenied => {
+            tr(lang, "settings.global_hotkey.status.denied").into()
+        }
+        GlobalHotkeyState::Unsupported => {
+            tr(lang, "settings.global_hotkey.status.unsupported").into()
+        }
+        GlobalHotkeyState::Failed => match status
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(detail) => i18n::fmt(
+                lang,
+                "settings.global_hotkey.status.failed_detail",
+                &[("error", detail)],
+            ),
+            None => tr(lang, "settings.global_hotkey.status.failed").into(),
+        },
+    }
+}
+
+fn render_global_hotkey_status_notice(
+    view: &MainView,
+    lang: Lang,
+    cx: &App,
+) -> Option<AnyElement> {
+    use crate::domain::GlobalHotkeyState;
+    let status = &view.state.global_hotkey_status;
+    let is_problem = matches!(
+        status.state,
+        GlobalHotkeyState::PermissionDenied
+            | GlobalHotkeyState::Unsupported
+            | GlobalHotkeyState::Failed
+    );
+    if !is_problem && status.state != GlobalHotkeyState::PendingAuthorization {
+        return None;
+    }
+    let dark = cx.theme().is_dark();
+    let tint = if status.state == GlobalHotkeyState::Failed {
+        cx.theme().danger
+    } else if is_problem {
+        cx.theme().warning
+    } else {
+        cx.theme().primary
+    };
+    let text = global_hotkey_description(&view.state.desktop_capabilities, status, lang);
+    Some(
+        div()
+            .debug_selector(|| "settings-global-hotkey-status".into())
+            .w_full()
+            .px(px(24.))
+            .pr(px(38.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.65))
+            .bg(cx.theme().background)
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(tint.opacity(if dark { 0.12 } else { 0.08 }))
+                    .border_1()
+                    .border_color(tint.opacity(if dark { 0.34 } else { 0.28 }))
+                    .text_xs()
+                    .line_height(px(17.))
+                    .text_color(cx.theme().foreground)
+                    .child(text),
+            )
+            .into_any_element(),
+    )
 }
 
 fn build_system_section(
@@ -1188,4 +1309,68 @@ fn build_system_section(
         );
     }
     section
+}
+
+#[cfg(test)]
+mod hotkey_status_tests {
+    use super::global_hotkey_description;
+    use crate::domain::{
+        DesktopCapabilities, DesktopEnvironmentKind, GlobalHotkeyBackendKind, GlobalHotkeyState,
+        GlobalHotkeyStatus,
+    };
+    use crate::i18n::Lang;
+
+    #[test]
+    fn formats_wayland_portal_and_error_hotkey_descriptions_in_both_locales() {
+        let wayland_caps = DesktopCapabilities {
+            system_proxy_supported: true,
+            desktop_kind: DesktopEnvironmentKind::Gnome,
+            detected_desktop: Some("GNOME".into()),
+            global_hotkey_uses_portal: true,
+        };
+        let disabled = GlobalHotkeyStatus {
+            backend: GlobalHotkeyBackendKind::WaylandPortal,
+            state: GlobalHotkeyState::Disabled,
+            active_trigger: None,
+            detail: None,
+        };
+        assert!(global_hotkey_description(&wayland_caps, &disabled, Lang::En).contains("GlobalShortcuts"));
+        assert!(global_hotkey_description(&wayland_caps, &disabled, Lang::ZhCn).contains("Portal"));
+
+        let active = GlobalHotkeyStatus {
+            backend: GlobalHotkeyBackendKind::WaylandPortal,
+            state: GlobalHotkeyState::Active,
+            active_trigger: Some("Ctrl+Shift+V".into()),
+            detail: None,
+        };
+        assert!(global_hotkey_description(&wayland_caps, &active, Lang::En).contains("Ctrl+Shift+V"));
+        assert!(global_hotkey_description(&wayland_caps, &active, Lang::ZhCn).contains("Ctrl+Shift+V"));
+
+        let denied = GlobalHotkeyStatus {
+            backend: GlobalHotkeyBackendKind::WaylandPortal,
+            state: GlobalHotkeyState::PermissionDenied,
+            active_trigger: None,
+            detail: None,
+        };
+        assert!(global_hotkey_description(&wayland_caps, &denied, Lang::En).contains("denied"));
+        assert!(global_hotkey_description(&wayland_caps, &denied, Lang::ZhCn).contains("拒绝"));
+
+        let unsupported = GlobalHotkeyStatus {
+            backend: GlobalHotkeyBackendKind::WaylandPortal,
+            state: GlobalHotkeyState::Unsupported,
+            active_trigger: None,
+            detail: None,
+        };
+        assert!(global_hotkey_description(&wayland_caps, &unsupported, Lang::En).contains("not supported"));
+        assert!(global_hotkey_description(&wayland_caps, &unsupported, Lang::ZhCn).contains("不支持"));
+
+        let failed = GlobalHotkeyStatus {
+            backend: GlobalHotkeyBackendKind::X11,
+            state: GlobalHotkeyState::Failed,
+            active_trigger: None,
+            detail: Some("already grabbed".into()),
+        };
+        assert!(global_hotkey_description(&wayland_caps, &failed, Lang::En).contains("already grabbed"));
+        assert!(global_hotkey_description(&wayland_caps, &failed, Lang::ZhCn).contains("already grabbed"));
+    }
 }

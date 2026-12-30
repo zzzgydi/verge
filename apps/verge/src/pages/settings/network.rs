@@ -143,8 +143,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
         .title(tr(lang, "settings.group.network"))
         .subtitle(tr(lang, "settings.group.network.desc"));
     let Some(settings) = view.state.core_network_settings.clone() else {
+        section = section.row(super::system_proxy::render_row(view, cx));
+        if !view.state.desktop_capabilities.system_proxy_supported {
+            section = section.notice(super::system_proxy::render_unsupported_desktop_card(view, cx));
+        }
         return section
-            .row(super::system_proxy::render_row(view, cx))
             .row(render_log_limit_row(view, lang))
             .notice(super::super::skeleton_rows(4));
     };
@@ -243,6 +246,9 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             ),
     );
     section = section.row(super::system_proxy::render_row(view, cx));
+    if !view.state.desktop_capabilities.system_proxy_supported {
+        section = section.notice(super::system_proxy::render_unsupported_desktop_card(view, cx));
+    }
     if let Some(network) = &view.state.network_settings {
         let dev = crate::identity::AppChannel::current().is_dev();
         let helper_status = view.state.helper_status.as_ref();

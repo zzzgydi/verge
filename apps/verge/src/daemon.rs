@@ -353,6 +353,10 @@ struct Backend {
     ip_provider_settings: IpProviderSettings,
     /// 全局快捷键注册同步请求通道（守护主线程消费；测试中 None 表示未接线）。
     hotkey_sync: Option<Sender<Option<String>>>,
+    /// 当前桌面能力（Linux GNOME/KDE 检测与 Wayland portal 标记）。
+    desktop_capabilities: crate::domain::DesktopCapabilities,
+    /// 当前全局快捷键运行状态（绑定/授权/拒绝/不支持）。
+    global_hotkey_status: crate::domain::GlobalHotkeyStatus,
     /// 应用自身运行事件的有界缓冲（引擎状态、IPC、错误等），
     /// 经实时流发给 GUI 日志页显示（与 Mihomo 内核日志并列）。
     app_log_buffer: std::collections::VecDeque<LogEvent>,
@@ -444,6 +448,17 @@ impl Backend {
         let network_context: Box<dyn crate::platform::NetworkContextProvider> =
             Box::new(crate::platform::MacNetworkContextProvider);
         let initial_network_context = network_context.current();
+        let desktop_capabilities = crate::platform::detect_desktop_capabilities();
+        let global_hotkey_status = crate::domain::GlobalHotkeyStatus {
+            backend: if desktop_capabilities.global_hotkey_uses_portal {
+                crate::domain::GlobalHotkeyBackendKind::WaylandPortal
+            } else if cfg!(target_os = "linux") {
+                crate::domain::GlobalHotkeyBackendKind::X11
+            } else {
+                crate::domain::GlobalHotkeyBackendKind::Native
+            },
+            ..Default::default()
+        };
         let mut backend = Self {
             probes: Default::default(),
             active_node_delay_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -503,6 +518,8 @@ impl Backend {
             network_test_sites,
             ip_provider_settings,
             hotkey_sync: None,
+            desktop_capabilities,
+            global_hotkey_status,
             app_log_buffer: std::collections::VecDeque::new(),
             proxy_log_tx,
             proxy_log_rx,
@@ -2433,12 +2450,24 @@ impl Backend {
             }
             AppCommand::UpdateApplicationSettings { settings } => {
                 // Proxy preferences and network scenes have their own commands; general settings saves must not overwrite them.
+                let previous = self.settings.get().clone();
                 let mut settings = settings.clone();
-                settings.system_proxy = self.settings.get().system_proxy.clone();
-                settings.network_scenes = self.settings.get().network_scenes.clone();
-                settings.tailremote_targets = self.settings.get().tailremote_targets.clone();
-                settings.tap = self.settings.get().tap.clone();
+                settings.system_proxy = previous.system_proxy.clone();
+                settings.network_scenes = previous.network_scenes.clone();
+                settings.tailremote_targets = previous.tailremote_targets.clone();
+                settings.tap = previous.tap.clone();
                 self.persist_settings(&settings)?;
+                if settings == previous
+                    && settings.global_hotkey.is_some()
+                    && matches!(
+                        self.global_hotkey_status.state,
+                        crate::domain::GlobalHotkeyState::PermissionDenied
+                            | crate::domain::GlobalHotkeyState::Unsupported
+                            | crate::domain::GlobalHotkeyState::Failed
+                    )
+                {
+                    self.queue_hotkey_sync(settings.global_hotkey.as_deref());
+                }
             }
             AppCommand::UpdateSystemProxySettings { settings } => {
                 self.update_system_proxy_settings(settings)?;
@@ -4877,6 +4906,8 @@ impl Backend {
             closed_connections: self.closed_connections.iter().cloned().collect(),
             recent_logs: self.recent_logs.iter().cloned().collect(),
             tun_failure_alert: self.tun_failure_alert.clone(),
+            desktop_capabilities: self.desktop_capabilities.clone(),
+            global_hotkey_status: self.global_hotkey_status.clone(),
             network_test_sites: self.network_test_sites.clone(),
             ip_provider_settings: self.ip_provider_settings.clone(),
         };
@@ -5042,6 +5073,8 @@ pub fn run_daemon() {
     // 必须在主线程创建和调用）；backend 收尾完成后经 shutdown channel 请求
     // 主线程终止 AppKit 循环，守护进程真正退出。
     let (hotkey_sync_tx, hotkey_sync_rx) = mpsc::channel::<Option<String>>();
+    #[cfg(target_os = "linux")]
+    let (linux_hotkey_tx, linux_hotkey_rx) = mpsc::channel::<LinuxHotkeyEvent>();
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     #[cfg(target_os = "macos")]
     let (released, wait_release) = mpsc::channel();
@@ -5055,6 +5088,8 @@ pub fn run_daemon() {
             tray_rx,
             tray_updates_tx,
             hotkey_sync_tx,
+            #[cfg(target_os = "linux")]
+            linux_hotkey_rx,
             move |restart, installed| {
                 #[cfg(target_os = "macos")]
                 if installed.is_some() || restart {
@@ -5090,6 +5125,9 @@ pub fn run_daemon() {
             },
         );
     });
+    #[cfg(target_os = "linux")]
+    run_daemon_appkit(tray, hotkey_sync_rx, linux_hotkey_tx, shutdown_rx);
+    #[cfg(not(target_os = "linux"))]
     run_daemon_appkit(tray, hotkey_sync_rx, shutdown_rx, #[cfg(target_os = "macos")] released);
     // 主线程返回只发生在 AppKit 终止之后；backend 已完成清理。
     let _ = backend_thread.join();
@@ -5187,6 +5225,7 @@ fn run_daemon_backend(
     tray_rx: Receiver<TrayCommand>,
     tray_updates: TrayUpdateSender,
     hotkey_sync: Sender<Option<String>>,
+    #[cfg(target_os = "linux")] linux_hotkey_events: Receiver<LinuxHotkeyEvent>,
     finish_shutdown: impl FnOnce(bool, Option<updates::Installed>),
 ) {
     let mut backend = match Backend::init(
@@ -5251,11 +5290,35 @@ fn run_daemon_backend(
     tray_state.publish(&backend, |snapshot| tray_updates.send(snapshot));
 
     // 全局快捷键按下事件转发线程（global-hotkey 全局 channel 的消费端）。
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    // Linux Wayland 使用 XDG GlobalShortcuts Portal，事件由 portal worker 直接上报。
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let hotkey_tx = event_tx.clone();
         crate::platform::spawn_hotkey_listener(move || {
             let _ = hotkey_tx.send(DaemonEvent::HotkeyPressed);
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !backend.desktop_capabilities.global_hotkey_uses_portal {
+            let hotkey_tx = event_tx.clone();
+            crate::platform::spawn_hotkey_listener(move || {
+                let _ = hotkey_tx.send(DaemonEvent::HotkeyPressed);
+            });
+        }
+        let linux_tx = event_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = linux_hotkey_events.recv() {
+                let mapped = match event {
+                    LinuxHotkeyEvent::Pressed => DaemonEvent::HotkeyPressed,
+                    LinuxHotkeyEvent::StatusChanged(status) => {
+                        DaemonEvent::GlobalHotkeyStatusChanged(status)
+                    }
+                };
+                if linux_tx.send(mapped).is_err() {
+                    break;
+                }
+            }
         });
     }
 
@@ -5823,6 +5886,61 @@ fn run_daemon_backend(
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             DaemonEvent::HotkeyPressed => {
                 show_main_window(&server);
+            }
+            #[cfg(target_os = "linux")]
+            DaemonEvent::GlobalHotkeyStatusChanged(status) => {
+                let changed = backend.global_hotkey_status != status;
+                backend.global_hotkey_status = status.clone();
+                if changed {
+                    let lang = crate::i18n::Lang::from_code(&backend.settings.get().language);
+                    match status.state {
+                        crate::domain::GlobalHotkeyState::PermissionDenied => {
+                            let msg = crate::i18n::tr(lang, "settings.global_hotkey.status.denied");
+                            backend.log_app("warning", msg);
+                            let mut notifier = crate::platform::MacNotifier::new(ProcessRunner);
+                            let _ = notifier
+                                .notify(crate::identity::AppChannel::current().name(), msg);
+                        }
+                        crate::domain::GlobalHotkeyState::Unsupported => {
+                            let msg =
+                                crate::i18n::tr(lang, "settings.global_hotkey.status.unsupported");
+                            backend.log_app("warning", msg);
+                            let mut notifier = crate::platform::MacNotifier::new(ProcessRunner);
+                            let _ = notifier
+                                .notify(crate::identity::AppChannel::current().name(), msg);
+                        }
+                        crate::domain::GlobalHotkeyState::Failed => {
+                            let sanitized_detail = status.detail.as_deref().map(|err| {
+                                err.chars()
+                                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                                    .collect::<String>()
+                            });
+                            let msg = sanitized_detail
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map_or_else(
+                                    || {
+                                        crate::i18n::tr(lang, "settings.global_hotkey.status.failed")
+                                            .to_owned()
+                                    },
+                                    |err| {
+                                        crate::i18n::fmt(
+                                            lang,
+                                            "settings.global_hotkey.status.failed_detail",
+                                            &[("error", err)],
+                                        )
+                                    },
+                                );
+                            backend.log_app("error", &msg);
+                            let mut notifier = crate::platform::MacNotifier::new(ProcessRunner);
+                            let _ = notifier
+                                .notify(crate::identity::AppChannel::current().name(), &msg);
+                        }
+                        _ => {}
+                    }
+                    server.broadcast_gui_realtime(RealtimeEvent::GlobalHotkeyStatus(status));
+                }
             }
             DaemonEvent::Tray(TrayCommand::Quit) => {
                 backend.log_app("info", "收到托盘退出请求，正在清理系统状态");
@@ -7122,69 +7240,93 @@ fn run_daemon_appkit(
     tray.run_event_loop(hotkey_sync, shutdown);
 }
 
-/// Linux 守护主线程：驱动全局快捷键同步（X11 可用，Wayland 自动降级），阻塞等待退出信号。
+/// Linux 守护主线程：
+/// - Wayland 会话通过 XDG GlobalShortcuts Portal (v1+) 完成授权、绑定与触发（无需提权）；
+/// - X11 会话保留原有 `global-hotkey` 路径。
 #[cfg(target_os = "linux")]
 fn run_daemon_appkit(
     _tray: Arc<TrayService>,
     hotkey_sync: Receiver<Option<String>>,
+    hotkey_events: Sender<LinuxHotkeyEvent>,
     shutdown: Receiver<()>,
 ) {
-    use crate::platform::{GlobalHotKeyBackend, HotkeyRegistration, MacNotifier};
+    use crate::domain::{GlobalHotkeyBackendKind, GlobalHotkeyState, GlobalHotkeyStatus};
+    use crate::platform::{GlobalHotKeyBackend, HotkeyRegistration};
 
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if crate::platform::is_wayland_session() {
+        let pressed_tx = hotkey_events.clone();
+        let status_tx = hotkey_events;
+        crate::platform::run_wayland_portal_loop(
+            hotkey_sync,
+            shutdown,
+            move || {
+                let _ = pressed_tx.send(LinuxHotkeyEvent::Pressed);
+            },
+            move |status| {
+                let _ = status_tx.send(LinuxHotkeyEvent::StatusChanged(status));
+            },
+        );
+        return;
+    }
+
     match GlobalHotKeyBackend::new() {
-        Ok(backend) if !is_wayland => {
+        Ok(backend) => {
             std::thread::spawn(move || {
                 let mut registration = HotkeyRegistration::new(backend);
-                let mut notifier = MacNotifier::new(ProcessRunner);
                 while let Ok(desired) = hotkey_sync.recv() {
-                    if let Err(error) = registration.sync(desired.as_deref()) {
-                        eprintln!(
-                            "[verge] [error] global hotkey sync failed: {}",
-                            error.message
-                        );
-                        let _ = notifier.notify(
-                            crate::identity::AppChannel::current().name(),
-                            &error.message,
-                        );
-                    }
-                }
-            });
-        }
-        Ok(_) => {
-            eprintln!("[verge] global hotkey unavailable on Linux Wayland session (X11 required)");
-            std::thread::spawn(move || {
-                let mut notifier = MacNotifier::new(ProcessRunner);
-                let mut notified = false;
-                while let Ok(desired) = hotkey_sync.recv() {
-                    if desired.is_some() && !notified {
-                        notified = true;
-                        let _ = notifier.notify(
-                            crate::identity::AppChannel::current().name(),
-                            "Global hotkeys are unavailable on Linux Wayland sessions (X11 session required).",
-                        );
+                    match registration.sync(desired.as_deref()) {
+                        Ok(()) => {
+                            let status = match desired {
+                                Some(value) => GlobalHotkeyStatus {
+                                    backend: GlobalHotkeyBackendKind::X11,
+                                    state: GlobalHotkeyState::Active,
+                                    active_trigger: Some(value),
+                                    detail: None,
+                                },
+                                None => GlobalHotkeyStatus {
+                                    backend: GlobalHotkeyBackendKind::X11,
+                                    state: GlobalHotkeyState::Disabled,
+                                    active_trigger: None,
+                                    detail: None,
+                                },
+                            };
+                            let _ = hotkey_events.send(LinuxHotkeyEvent::StatusChanged(status));
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[verge] [error] global hotkey sync failed: {}",
+                                error.message
+                            );
+                            let _ = hotkey_events.send(LinuxHotkeyEvent::StatusChanged(
+                                GlobalHotkeyStatus {
+                                    backend: GlobalHotkeyBackendKind::X11,
+                                    state: GlobalHotkeyState::Failed,
+                                    active_trigger: None,
+                                    detail: Some(error.message),
+                                },
+                            ));
+                        }
                     }
                 }
             });
         }
         Err(error) => {
             eprintln!(
-                "[verge] global hotkey unavailable on Linux: {}",
+                "[verge] global hotkey unavailable on Linux X11: {}",
                 error.message
             );
             let reason = error.message;
             std::thread::spawn(move || {
-                let mut notifier = MacNotifier::new(ProcessRunner);
-                let mut notified = false;
                 while let Ok(desired) = hotkey_sync.recv() {
-                    if desired.is_some() && !notified {
-                        notified = true;
-                        let msg = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                            "Global hotkeys are unavailable on Linux Wayland sessions (X11/XWayland required)."
-                        } else {
-                            reason.as_str()
-                        };
-                        let _ = notifier.notify(crate::identity::AppChannel::current().name(), msg);
+                    if desired.is_some() {
+                        let _ = hotkey_events.send(LinuxHotkeyEvent::StatusChanged(
+                            GlobalHotkeyStatus {
+                                backend: GlobalHotkeyBackendKind::X11,
+                                state: GlobalHotkeyState::Unsupported,
+                                active_trigger: None,
+                                detail: Some(reason.clone()),
+                            },
+                        ));
                     }
                 }
             });
@@ -7373,8 +7515,16 @@ enum DaemonEvent {
     /// 全局快捷键按下（守护进程持有注册，GUI 不在跑时也能呼出主窗口）。
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     HotkeyPressed,
+    #[cfg(target_os = "linux")]
+    GlobalHotkeyStatusChanged(crate::domain::GlobalHotkeyStatus),
     RealtimeTick,
     PollTick,
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxHotkeyEvent {
+    Pressed,
+    StatusChanged(crate::domain::GlobalHotkeyStatus),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -8216,6 +8366,41 @@ mod tests {
             .unwrap();
         assert_eq!(rx.try_recv().unwrap(), None);
         assert!(rx.try_recv().is_err());
+
+        // 授权被拒绝后，使用相同快捷键再次保存会重新触发同步；修改其他无关设置不会误触发。
+        let configured = ApplicationSettings {
+            global_hotkey: Some("CmdOrCtrl+Shift+V".into()),
+            ..ApplicationSettings::default()
+        };
+        backend
+            .execute_profile(AppCommand::UpdateApplicationSettings {
+                settings: configured.clone(),
+            })
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Some("CmdOrCtrl+Shift+V".to_owned()));
+        backend.global_hotkey_status = crate::domain::GlobalHotkeyStatus {
+            backend: crate::domain::GlobalHotkeyBackendKind::WaylandPortal,
+            state: crate::domain::GlobalHotkeyState::PermissionDenied,
+            active_trigger: None,
+            detail: None,
+        };
+        // Changing theme alone must not re-open the shortcut authorization prompt.
+        let mut theme_change = configured.clone();
+        theme_change.theme = crate::domain::ThemePreference::Dark;
+        backend
+            .execute_profile(AppCommand::UpdateApplicationSettings {
+                settings: theme_change.clone(),
+            })
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        // Re-saving identical settings retries shortcut authorization.
+        backend
+            .execute_profile(AppCommand::UpdateApplicationSettings {
+                settings: theme_change,
+            })
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Some("CmdOrCtrl+Shift+V".to_owned()));
+
         let _ = fs::remove_dir_all(data_dir);
     }
 

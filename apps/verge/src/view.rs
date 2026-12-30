@@ -1082,6 +1082,7 @@ impl MainView {
         let mut connections_updated = false;
         let mut reconnecting = false;
         let mut mcp_toasts = Vec::new();
+        let mut hotkey_toasts: Vec<gpui_kit::component::notification::Notification> = Vec::new();
         let mut pending_mcp_auths = Vec::new();
         let mut refresh_tap_status = false;
         let mut node_probe_completed = false;
@@ -1115,6 +1116,63 @@ impl MainView {
                 }
                 crate::domain::RealtimeEvent::McpClientsUpdated(_) => true,
                 crate::domain::RealtimeEvent::TunFailureAlert(_) => true,
+                crate::domain::RealtimeEvent::GlobalHotkeyStatus(status) => {
+                    let prev = &self.state.global_hotkey_status;
+                    if prev != status {
+                        use crate::domain::{GlobalHotkeyBackendKind, GlobalHotkeyState};
+                        match status.state {
+                            GlobalHotkeyState::PermissionDenied => {
+                                hotkey_toasts.push(
+                                    gpui_kit::component::notification::Notification::warning(tr(
+                                        lang,
+                                        "settings.global_hotkey.status.denied",
+                                    )),
+                                );
+                            }
+                            GlobalHotkeyState::Unsupported => {
+                                hotkey_toasts.push(
+                                    gpui_kit::component::notification::Notification::warning(tr(
+                                        lang,
+                                        "settings.global_hotkey.status.unsupported",
+                                    )),
+                                );
+                            }
+                            GlobalHotkeyState::Failed => {
+                                let msg = status.detail.as_deref().map_or_else(
+                                    || tr(lang, "settings.global_hotkey.status.failed").to_owned(),
+                                    |err| {
+                                        crate::i18n::fmt(
+                                            lang,
+                                            "settings.global_hotkey.status.failed_detail",
+                                            &[("error", err)],
+                                        )
+                                    },
+                                );
+                                hotkey_toasts.push(
+                                    gpui_kit::component::notification::Notification::error(msg),
+                                );
+                            }
+                            GlobalHotkeyState::Active
+                                if status.backend == GlobalHotkeyBackendKind::WaylandPortal
+                                    && prev.state == GlobalHotkeyState::PendingAuthorization =>
+                            {
+                                if let Some(trigger) = status.active_trigger.as_deref() {
+                                    hotkey_toasts.push(
+                                        gpui_kit::component::notification::Notification::success(
+                                            crate::i18n::fmt(
+                                                lang,
+                                                "settings.global_hotkey.status.active_portal",
+                                                &[("trigger", trigger)],
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    true
+                }
                 crate::domain::RealtimeEvent::NodeRoutesCompared(_)
                 | crate::domain::RealtimeEvent::NodeProbeCompleted { .. } => {
                     node_probe_completed = true;
@@ -1131,6 +1189,9 @@ impl MainView {
                 gpui_kit::component::notification::Notification::info(message),
                 cx,
             );
+        }
+        for toast in hotkey_toasts {
+            gpui_kit::component::WindowExt::push_notification(window, toast, cx);
         }
         if !pending_mcp_auths.is_empty() {
             #[cfg(not(test))]
@@ -1418,6 +1479,8 @@ impl MainView {
         self.state.application_settings = Some(initial.application_settings);
         self.state.runtime_settings = initial.runtime_settings;
         self.state.tun_failure_alert = initial.tun_failure_alert;
+        self.state.desktop_capabilities = initial.desktop_capabilities;
+        self.state.global_hotkey_status = initial.global_hotkey_status;
         self.state.mihomo_version = initial.mihomo_version;
         self.state.network_test_sites = initial.network_test_sites;
         self.state.ip_provider_settings = initial.ip_provider_settings;

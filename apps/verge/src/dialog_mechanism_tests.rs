@@ -9769,3 +9769,236 @@ fn tun_failure_banner_persists_across_pages_copies_redacted_diagnostics_and_dism
         "dismissing banner must notify daemon to clear persistent alert"
     );
 }
+
+#[gpui_kit::test]
+fn unknown_linux_desktop_disables_system_proxy_and_offers_copy_and_tun_guidance(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,
+        DesktopCapabilities, DesktopEnvironmentKind, NetworkSettings, ProxyEndpoint,
+        RuntimeSettings, SystemProxyCommand,
+    };
+    use crate::ipc::InitialSnapshot;
+    use crate::ui::{Page, UiRequest};
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1160.), gpui_kit::px(760.)));
+    let unknown_desktop = DesktopCapabilities {
+        system_proxy_supported: false,
+        desktop_kind: DesktopEnvironmentKind::Unknown,
+        detected_desktop: Some("Hyprland".into()),
+        global_hotkey_uses_portal: true,
+    };
+    let runtime = RuntimeSettings {
+        system_proxy_services: vec!["Default".into()],
+        system_proxy_endpoint: ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: 7897,
+        },
+        system_proxy_socks_endpoint: Some(ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: 7897,
+        }),
+        system_proxy_unified: true,
+    };
+    let initial = InitialSnapshot {
+        application_settings: ApplicationSettingsSnapshot {
+            settings: ApplicationSettings {
+                language: "en".into(),
+                ..Default::default()
+            },
+            data_directory: "/tmp/verge".into(),
+            app_version: None,
+            network_scene_status: Default::default(),
+        },
+        runtime_settings: Some(runtime),
+        desktop_capabilities: unknown_desktop,
+        ..Default::default()
+    };
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_initial_snapshot(initial, window, cx);
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            v.state.network_settings = Some(NetworkSettings {
+                tun_enabled: false,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            });
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Home page shows degraded guidance and provides copy address / copy env / Use TUN.
+    assert!(cx.debug_bounds("home-system-proxy-unsupported").is_some());
+
+    let copy_addr = cx
+        .debug_bounds("home-unsupported-copy-address")
+        .expect("home copy address button");
+    cx.simulate_click(copy_addr.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("127.0.0.1:7897"));
+
+    let copy_env = cx
+        .debug_bounds("home-unsupported-copy-env")
+        .expect("home copy command button");
+    cx.simulate_click(copy_env.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(
+        copied.as_deref(),
+        Some(
+            "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
+        )
+    );
+
+    // Clicking "Use TUN" navigates directly to Settings -> Network.
+    let open_tun = cx
+        .debug_bounds("home-unsupported-open-tun")
+        .expect("home open tun button");
+    cx.simulate_click(open_tun.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let on_settings = cx.update(|_, app| view.read(app).state.page == Page::Settings);
+    assert!(on_settings);
+    assert!(cx.debug_bounds("settings-system-proxy-unsupported").is_some());
+
+    // Clicking Enable TUN in the Settings degraded card dispatches TUN enable without touching system proxy.
+    let enable_tun = cx
+        .debug_bounds("settings-unsupported-tun-action")
+        .expect("settings enable tun button");
+    cx.simulate_click(enable_tun.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    assert!(
+        !dispatched
+            .iter()
+            .any(|env| matches!(env.request, UiRequest::SystemProxy(SystemProxyCommand::SetEnabled { .. }))),
+        "unsupported desktop must not dispatch SetSystemProxy"
+    );
+    assert!(
+        dispatched.iter().any(|env| matches!(
+            env.request,
+            UiRequest::Runtime(crate::domain::RuntimeCommand::SetNetworkSettings {
+                settings: NetworkSettings { tun_enabled: true, .. }
+            })
+        )),
+        "TUN guidance action must enable TUN"
+    );
+
+    // Supported desktop (GNOME) hides the degraded card on both Settings and Home.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.desktop_capabilities = DesktopCapabilities {
+                system_proxy_supported: true,
+                desktop_kind: DesktopEnvironmentKind::Gnome,
+                detected_desktop: Some("GNOME".into()),
+                global_hotkey_uses_portal: true,
+            };
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-system-proxy-unsupported").is_none());
+}
+
+#[gpui_kit::test]
+fn global_hotkey_portal_status_renders_feedback_in_settings(cx: &mut TestAppContext) {
+    use crate::domain::{
+        ApplicationSettings, ApplicationSettingsSnapshot, DesktopCapabilities,
+        DesktopEnvironmentKind, GlobalHotkeyBackendKind, GlobalHotkeyState, GlobalHotkeyStatus,
+        RealtimeEvent,
+    };
+    use crate::ipc::InitialSnapshot;
+    use crate::pages::settings::SettingsCategory;
+
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1160.), gpui_kit::px(760.)));
+    let initial = InitialSnapshot {
+        application_settings: ApplicationSettingsSnapshot {
+            settings: ApplicationSettings {
+                language: "zh-CN".into(),
+                global_hotkey: Some("CmdOrCtrl+Shift+V".into()),
+                ..Default::default()
+            },
+            data_directory: "/tmp/verge".into(),
+            app_version: None,
+            network_scene_status: Default::default(),
+        },
+        desktop_capabilities: DesktopCapabilities {
+            system_proxy_supported: true,
+            desktop_kind: DesktopEnvironmentKind::Gnome,
+            detected_desktop: Some("GNOME".into()),
+            global_hotkey_uses_portal: true,
+        },
+        ..Default::default()
+    };
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_initial_snapshot(initial, window, cx);
+            v.navigate_to_settings_category(SettingsCategory::General, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-global-hotkey").is_some());
+    assert!(cx.debug_bounds("settings-global-hotkey-status").is_none());
+
+    // Portal authorization denied -> visible inline notice.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_realtime_batch(
+                vec![RealtimeEvent::GlobalHotkeyStatus(GlobalHotkeyStatus {
+                    backend: GlobalHotkeyBackendKind::WaylandPortal,
+                    state: GlobalHotkeyState::PermissionDenied,
+                    active_trigger: None,
+                    detail: None,
+                })],
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-global-hotkey-status").is_some());
+
+    // Portal becomes Active -> error/warning notice clears.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_realtime_batch(
+                vec![RealtimeEvent::GlobalHotkeyStatus(GlobalHotkeyStatus {
+                    backend: GlobalHotkeyBackendKind::WaylandPortal,
+                    state: GlobalHotkeyState::Active,
+                    active_trigger: Some("Ctrl+Shift+V".into()),
+                    detail: None,
+                })],
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-global-hotkey-status").is_none());
+}

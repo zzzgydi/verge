@@ -182,7 +182,8 @@ impl TrayState {
                     .system_proxy
                     .as_ref()
                     .is_some_and(SystemProxyState::unified_enabled),
-                can_enable_system_proxy: backend.engine.is_some()
+                can_enable_system_proxy: backend.desktop_capabilities.system_proxy_supported
+                    && backend.engine.is_some()
                     && backend
                         .runtime_settings_snapshot()
                         .is_some_and(|settings| settings.supports_system_proxy()),
@@ -798,6 +799,49 @@ mode: rule
         );
 
         server.shutdown();
+        drop(backend);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn tray_disables_system_proxy_on_unsupported_desktop_while_keeping_copy_env() {
+        let (mut backend, directory) = super::super::tests::test_backend("tray-unsupported-de");
+        let mixed_id = crate::domain::ProfileId::parse("mixed-de").unwrap();
+        backend
+            .profiles
+            .import(
+                crate::domain::Profile::new(
+                    mixed_id.clone(),
+                    "Mixed",
+                    ProfileSource::Local,
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mixed-port: 7897\n",
+            )
+            .unwrap();
+        backend.profiles.select(&mixed_id).unwrap();
+        backend.desktop_capabilities = crate::domain::DesktopCapabilities {
+            system_proxy_supported: false,
+            desktop_kind: crate::domain::DesktopEnvironmentKind::Unknown,
+            detected_desktop: Some("sway".into()),
+            global_hotkey_uses_portal: true,
+        };
+
+        let mut state = TrayState::new();
+        let (tx, rx) = mpsc::sync_channel(1);
+        state.publish(&backend, |snapshot| tx.send(snapshot).unwrap());
+        let snapshot = rx.recv().unwrap();
+        assert!(!snapshot.menu.can_enable_system_proxy);
+        assert_eq!(
+            snapshot.menu.proxy_env_command.as_deref(),
+            Some(
+                "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
+            )
+        );
+
         drop(backend);
         let _ = fs::remove_dir_all(directory);
     }

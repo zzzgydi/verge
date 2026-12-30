@@ -5,9 +5,9 @@
 //! 订阅、窗口激活、重复实例）与批量实时事件转发。
 
 use crate::domain::{
-    ApplicationSettingsSnapshot, ClosedConnectionEntry, IpProviderSettings, LogEvent,
-    NetworkTestSite, Profile, ProfileId, RealtimeEvent, RuntimeSettings, TrafficEvent,
-    TunFailureAlert,
+    ApplicationSettingsSnapshot, ClosedConnectionEntry, DesktopCapabilities, GlobalHotkeyStatus,
+    IpProviderSettings, LogEvent, NetworkTestSite, Profile, ProfileId, RealtimeEvent,
+    RuntimeSettings, TrafficEvent, TunFailureAlert,
 };
 use crate::ui::{UiRequestEnvelope, UiResponseEnvelope};
 use serde::{Deserialize, Serialize};
@@ -120,6 +120,10 @@ pub struct InitialSnapshot {
     #[serde(default)]
     pub tun_failure_alert: Option<TunFailureAlert>,
     #[serde(default)]
+    pub desktop_capabilities: DesktopCapabilities,
+    #[serde(default)]
+    pub global_hotkey_status: GlobalHotkeyStatus,
+    #[serde(default)]
     pub network_test_sites: Vec<NetworkTestSite>,
     #[serde(default)]
     pub ip_provider_settings: IpProviderSettings,
@@ -152,6 +156,8 @@ impl Default for InitialSnapshot {
             closed_connections: Vec::new(),
             recent_logs: Vec::new(),
             tun_failure_alert: None,
+            desktop_capabilities: DesktopCapabilities::default(),
+            global_hotkey_status: GlobalHotkeyStatus::default(),
             network_test_sites: Vec::new(),
             ip_provider_settings: IpProviderSettings::default(),
         }

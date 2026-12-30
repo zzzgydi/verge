@@ -2216,5 +2216,22 @@
   "rules.ruleset.status.loaded": "Loaded",
   "rules.ruleset.status.unloaded": "Not Loaded",
   "rules.ruleset.status.unloaded_profile_hint": "Not loaded in the active profile runtime.",
-  "rules.ruleset.view_detail": "View Details"
+  "rules.ruleset.view_detail": "View Details",
+  "proxy.unsupported_desktop.address_label": "Proxy address",
+  "proxy.unsupported_desktop.command_label": "Terminal command",
+  "proxy.unsupported_desktop.copy_command": "Copy command",
+  "proxy.unsupported_desktop.enable_tun": "Enable TUN",
+  "proxy.unsupported_desktop.hint": "Use the proxy address or terminal command below, or enable TUN mode. Verge will not modify your shell config files.",
+  "proxy.unsupported_desktop.open_tun": "Use TUN",
+  "proxy.unsupported_desktop.summary": "Automatic system proxy is unavailable on this desktop environment (GNOME and KDE are supported).",
+  "proxy.unsupported_desktop.summary_named": "Automatic system proxy is unavailable on {desktop} (GNOME and KDE are supported).",
+  "proxy.unsupported_desktop.tun_active": "TUN active",
+  "proxy.unsupported_desktop.tun_guidance": "Need system-wide proxying on this desktop? Use TUN mode instead of desktop system proxy.",
+  "settings.global_hotkey.status.active_portal": "Active via system portal ({trigger})",
+  "settings.global_hotkey.status.denied": "System global shortcut authorization was cancelled or denied. Save again and allow the system prompt to enable it.",
+  "settings.global_hotkey.status.failed": "Failed to register global shortcut.",
+  "settings.global_hotkey.status.failed_detail": "Failed to register global shortcut: {error}",
+  "settings.global_hotkey.status.pending": "Waiting for system shortcut authorization…",
+  "settings.global_hotkey.status.unsupported": "Global shortcuts are not supported by the current desktop session (XDG GlobalShortcuts portal unavailable).",
+  "settings.global_hotkey.wayland_desc": "Show or hide the main window via the system GlobalShortcuts portal (no elevated privileges required)"
 }

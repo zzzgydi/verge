@@ -90,6 +90,19 @@ mod hotkey;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use hotkey::{GlobalHotKeyBackend, HotkeyBackend, HotkeyRegistration, spawn_hotkey_listener};
 
+mod desktop_env;
+#[cfg(any(target_os = "linux", test))]
+pub use desktop_env::is_wayland_session;
+pub use desktop_env::{
+    detect_desktop_capabilities, detect_linux_capabilities_from_env, detect_linux_desktop_from_env,
+    is_wayland_session_from_env,
+};
+
+#[cfg(any(target_os = "linux", test))]
+mod hotkey_portal;
+#[cfg(target_os = "linux")]
+pub use hotkey_portal::run_wayland_portal_loop;
+
 mod daemon;
 #[cfg(target_os = "macos")]
 pub(crate) mod window_drag;

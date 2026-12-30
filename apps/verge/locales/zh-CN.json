@@ -2216,5 +2216,22 @@
   "rules.ruleset.status.loaded": "已加载",
   "rules.ruleset.status.unloaded": "未加载",
   "rules.ruleset.status.unloaded_profile_hint": "当前生效配置未加载此规则集",
-  "rules.ruleset.view_detail": "查看详情"
+  "rules.ruleset.view_detail": "查看详情",
+  "proxy.unsupported_desktop.address_label": "代理地址",
+  "proxy.unsupported_desktop.command_label": "终端命令",
+  "proxy.unsupported_desktop.copy_command": "复制命令",
+  "proxy.unsupported_desktop.enable_tun": "开启 TUN",
+  "proxy.unsupported_desktop.hint": "请使用下方代理地址或终端命令手动配置，或开启 TUN 模式接管系统流量。Verge 不会修改你的 shell 配置文件。",
+  "proxy.unsupported_desktop.open_tun": "使用 TUN",
+  "proxy.unsupported_desktop.summary": "当前桌面环境不支持自动设置系统代理（仅支持 GNOME 和 KDE）。",
+  "proxy.unsupported_desktop.summary_named": "当前桌面（{desktop}）不支持自动设置系统代理（仅支持 GNOME 和 KDE）。",
+  "proxy.unsupported_desktop.tun_active": "TUN 已开启",
+  "proxy.unsupported_desktop.tun_guidance": "需要系统级代理？建议开启 TUN 模式，无需依赖桌面系统代理。",
+  "settings.global_hotkey.status.active_portal": "已通过系统快捷键生效（{trigger}）",
+  "settings.global_hotkey.status.denied": "系统全局快捷键授权已被取消或拒绝。请重新点击保存并在系统弹窗中允许。",
+  "settings.global_hotkey.status.failed": "全局快捷键注册失败。",
+  "settings.global_hotkey.status.failed_detail": "全局快捷键注册失败：{error}",
+  "settings.global_hotkey.status.pending": "等待系统快捷键授权确认…",
+  "settings.global_hotkey.status.unsupported": "当前桌面会话不支持全局快捷键（XDG GlobalShortcuts Portal 不可用）。",
+  "settings.global_hotkey.wayland_desc": "通过系统 GlobalShortcuts Portal 全局唤起或隐藏主窗口（无需提权）"
 }
