@@ -1625,10 +1625,6 @@ impl ComposerState {
             });
         }
 
-        let raw_merge = self.merge_editor.read(cx).value().to_string();
-        let verge_merge = crate::config::parse_composed_verge_merge_yaml(&raw_merge)
-            .map_err(|err| err.message)?;
-
         Ok((
             name,
             ComposedRecipe {
@@ -1640,9 +1636,51 @@ impl ComposerState {
                     rules,
                     fallback,
                 },
-                verge_merge,
+                verge_merge: None,
             },
         ))
+    }
+
+    fn build_recipe_checked(
+        &self,
+        require_name: bool,
+        cx: &App,
+    ) -> Result<(String, ComposedRecipe), RecipeBuildError> {
+        let (name, mut recipe) = self
+            .build_recipe(require_name, cx)
+            .map_err(RecipeBuildError::General)?;
+        let raw_merge = self.merge_editor.read(cx).value().to_string();
+        recipe.verge_merge = crate::config::parse_composed_verge_merge_yaml(&raw_merge)
+            .map_err(|err| RecipeBuildError::MergeYaml(err.message))?;
+        Ok((name, recipe))
+    }
+}
+
+enum RecipeBuildError {
+    General(String),
+    MergeYaml(String),
+}
+
+fn apply_recipe_build_error(
+    state_entity: &Entity<ComposerState>,
+    error: RecipeBuildError,
+    cx: &mut App,
+) {
+    match error {
+        RecipeBuildError::General(message) => {
+            state_entity.update(cx, |state, cx| state.set_error(message, cx));
+        }
+        RecipeBuildError::MergeYaml(message) => {
+            // Keep YAML validation feedback strictly in the fixed-height inline status slot
+            // instead of inserting a duplicate footer Alert that shifts dialog height.
+            state_entity.update(cx, |state, cx| {
+                state.clear_error(cx);
+                state.merge_error = Some(message);
+                state.step = WizardStep::Routing;
+                state.merge_expanded = true;
+                cx.notify();
+            });
+        }
     }
 }
 
@@ -1651,7 +1689,7 @@ fn dispatch_preview(
     view_entity: &Entity<MainView>,
     cx: &mut App,
 ) {
-    let built = state_entity.read(cx).build_recipe(false, cx);
+    let built = state_entity.read(cx).build_recipe_checked(false, cx);
     match built {
         Ok((_, recipe)) => {
             state_entity.update(cx, |state, cx| state.clear_error(cx));
@@ -1659,8 +1697,8 @@ fn dispatch_preview(
                 this.dispatch(UiAction::PreviewComposition { recipe }, cx);
             });
         }
-        Err(message) => {
-            state_entity.update(cx, |state, cx| state.set_error(message, cx));
+        Err(error) => {
+            apply_recipe_build_error(state_entity, error, cx);
         }
     }
 }
@@ -1675,7 +1713,7 @@ fn dispatch_submit(
         (
             state.editing_id.clone(),
             state.submission.clone(),
-            state.build_recipe(true, cx),
+            state.build_recipe_checked(true, cx),
         )
     };
     match built {
@@ -1692,8 +1730,8 @@ fn dispatch_submit(
                 );
             });
         }
-        Err(message) => {
-            state_entity.update(cx, |state, cx| state.set_error(message, cx));
+        Err(error) => {
+            apply_recipe_build_error(state_entity, error, cx);
         }
     }
 }
