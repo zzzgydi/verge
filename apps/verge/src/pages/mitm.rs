@@ -2548,39 +2548,47 @@ fn resolve_status_error_toast(
 }
 
 #[cfg(test)]
-#[gpui_kit::test]
-fn stream_redraw_flushes_the_tail_and_critical_transitions(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(gpui_kit::init);
-    let cx = cx.add_empty_window();
-    let page = cx.update(|window, app| app.new(|cx| MitmPageState::new(window, cx)));
-    cx.update(|_, app| {
-        page.update(app, |state, cx| {
-            for commit_seq in 1..=10 {
-                state.apply_stream_event(
-                    TapStreamEvent::Sse(tap::TapLiveUpdate {
-                        commit_seq,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-            }
-            assert_eq!(state.last_commit_seq, 10);
-            assert!(state.stream_redraw_task.is_some());
+mod stream_redraw_tests {
+    use std::time::Duration;
+
+    use gpui_kit::AppContext as _;
+
+    use super::{MitmPageState, STREAM_REDRAW_INTERVAL, TapStreamEvent, tap};
+
+    #[gpui_kit::test]
+    fn stream_redraw_flushes_the_tail_and_critical_transitions(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cx = cx.add_empty_window();
+        let page = cx.update(|window, app| app.new(|cx| MitmPageState::new(window, cx)));
+        cx.update(|_, app| {
+            page.update(app, |state, cx| {
+                for commit_seq in 1..=10 {
+                    state.apply_stream_event(
+                        TapStreamEvent::Sse(tap::TapLiveUpdate {
+                            commit_seq,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                assert_eq!(state.last_commit_seq, 10);
+                assert!(state.stream_redraw_task.is_some());
+            });
         });
-    });
-    cx.run_until_parked();
-    cx.executor()
-        .advance_clock(STREAM_REDRAW_INTERVAL + Duration::from_millis(1));
-    cx.run_until_parked();
-    cx.update(|_, app| {
-        page.update(app, |state, cx| {
-            assert!(state.stream_redraw_task.is_none());
-            state.request_stream_redraw(cx);
-            assert!(state.stream_redraw_task.is_some());
-            state.apply_stream_event(TapStreamEvent::Breakpoints { pending_count: 0 }, cx);
-            assert!(state.stream_redraw_task.is_none());
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(STREAM_REDRAW_INTERVAL + Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            page.update(app, |state, cx| {
+                assert!(state.stream_redraw_task.is_none());
+                state.request_stream_redraw(cx);
+                assert!(state.stream_redraw_task.is_some());
+                state.apply_stream_event(TapStreamEvent::Breakpoints { pending_count: 0 }, cx);
+                assert!(state.stream_redraw_task.is_none());
+            });
         });
-    });
+    }
 }
 
 #[cfg(test)]

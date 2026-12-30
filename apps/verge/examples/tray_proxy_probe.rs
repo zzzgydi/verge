@@ -6,6 +6,10 @@ pub use verge::{domain, identity};
 #[path = "../src/i18n.rs"]
 #[allow(dead_code)]
 mod i18n;
+#[cfg(target_os = "macos")]
+#[path = "../src/platform/tray_types.rs"]
+#[allow(dead_code)]
+mod tray_types;
 
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]

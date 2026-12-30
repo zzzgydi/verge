@@ -391,14 +391,14 @@ impl NodeStore {
                     proxy,
                     &format!("manual node '{id}'"),
                 )?;
-                restore_redacted_yaml_value(&existing.proxy, proxy)
+                restore_redacted_yaml_value(&existing.proxy, proxy)?
             } else {
                 0
             }
         } else {
             0
         };
-        ensure_no_redacted_placeholders(proxy, "proxy")?;
+        ensure_no_redacted_placeholders(proxy, "proxy", "manual node proxy")?;
         Ok(restored)
     }
 
