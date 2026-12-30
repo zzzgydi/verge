@@ -126,6 +126,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
             channel: current_channel.id().into(),
             agent: false,
             hotkey_events: false,
+            network_events: false,
         },
     )
     .unwrap();
@@ -279,6 +280,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
             channel: current_channel.id().into(),
             agent: true,
             hotkey_events: false,
+            network_events: false,
         },
     )
     .unwrap();
@@ -4640,6 +4642,7 @@ fn agent_ipc_cannot_read_tap_status_or_ui_token_and_mcp_errors_are_sanitized() {
             channel: current_channel.id().into(),
             agent: true,
             hotkey_events: false,
+            network_events: false,
         },
     )
     .unwrap();

@@ -2267,6 +2267,7 @@ impl UiState {
                     }
                 }
             }
+            RealtimeEvent::NetworkChanged => {}
         }
     }
 

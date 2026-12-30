@@ -873,3 +873,76 @@ fn desktop_capabilities_and_global_hotkey_status_are_additive_on_wire() {
         event
     );
 }
+
+#[test]
+fn generation_13_network_events_hello_and_event_wire_compatibility() {
+    // 1. Legacy v13 Hello JSON omitting `network_events` defaults it to false.
+    let legacy_hello: DaemonMessage = serde_json::from_value(json!({
+        "Hello": {
+            "protocol_version": PROTOCOL_VERSION,
+            "app_version": "0.1.0",
+            "maintenance": false,
+            "channel": "stable",
+            "agent": false,
+            "hotkey_events": true
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_hello,
+        DaemonMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            hotkey_events: true,
+            network_events: false,
+            ..
+        }
+    ));
+
+    // 2. New Hello JSON with `network_events: true` deserializes cleanly into a legacy v13 reader
+    // that does not know about `network_events`.
+    #[derive(serde::Deserialize)]
+    enum LegacyDaemonMessageV13 {
+        Hello {
+            protocol_version: u32,
+            app_version: String,
+            maintenance: bool,
+            channel: String,
+            #[serde(default)]
+            agent: bool,
+            #[serde(default)]
+            hotkey_events: bool,
+        },
+    }
+    let new_hello = DaemonMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        app_version: "0.2.0".into(),
+        maintenance: false,
+        channel: "stable".into(),
+        agent: false,
+        hotkey_events: true,
+        network_events: true,
+    };
+    let wire = serde_json::to_value(&new_hello).unwrap();
+    assert_eq!(wire["Hello"]["network_events"], json!(true));
+    let decoded_by_legacy: LegacyDaemonMessageV13 = serde_json::from_value(wire).unwrap();
+    assert!(matches!(
+        decoded_by_legacy,
+        LegacyDaemonMessageV13::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            app_version,
+            maintenance: false,
+            channel,
+            agent: false,
+            hotkey_events: true,
+        } if app_version == "0.2.0" && channel == "stable"
+    ));
+
+    // 3. RealtimeEvent::NetworkChanged wire shape is `{"type":"network_changed"}`.
+    let event = RealtimeEvent::NetworkChanged;
+    let event_wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(event_wire, json!({ "type": "network_changed" }));
+    assert_eq!(
+        serde_json::from_value::<RealtimeEvent>(event_wire).unwrap(),
+        event
+    );
+}

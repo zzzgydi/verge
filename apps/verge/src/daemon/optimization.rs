@@ -50,6 +50,7 @@ mod tests {
                 channel: "stable".into(),
                 agent: false,
                 hotkey_events: false,
+                network_events: false,
             },
         )
         .unwrap();

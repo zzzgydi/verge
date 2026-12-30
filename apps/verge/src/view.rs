@@ -154,6 +154,9 @@ pub struct MainView {
     pub filters: pages::filters::PageFilters,
     /// 点击“预览导入”后等待预览结果再打开确认弹窗的设置文件路径。
     pub pending_settings_import: Option<String>,
+    /// Set when `RealtimeEvent::NetworkChanged` arrives while neither Home nor Test is visible,
+    /// so returning to Home or Test refreshes the local network interface snapshot immediately.
+    pub(crate) pending_local_network_refresh: bool,
     focus_handle: FocusHandle,
     pub(crate) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     sidebar_collapsed: bool,
@@ -487,6 +490,7 @@ impl MainView {
             rule_layout: Default::default(),
             filters: pages::filters::PageFilters::new(window, cx),
             pending_settings_import: None,
+            pending_local_network_refresh: false,
             sheet_state,
             script_editor: None,
             details_request: cx.new(|_| None),
@@ -1086,6 +1090,7 @@ impl MainView {
         let mut pending_mcp_auths = Vec::new();
         let mut refresh_tap_status = false;
         let mut node_probe_completed = false;
+        let mut network_changed = false;
         let lang = self.lang();
         for event in events {
             redraw |= match &event {
@@ -1179,6 +1184,10 @@ impl MainView {
                     true
                 }
                 crate::domain::RealtimeEvent::NodeDelayCompleted { .. } => true,
+                crate::domain::RealtimeEvent::NetworkChanged => {
+                    network_changed = true;
+                    false
+                }
                 _ => false,
             };
             self.state.apply_realtime(event);
@@ -1223,9 +1232,22 @@ impl MainView {
                 cx,
             );
         }
+        if network_changed {
+            if matches!(self.state.page, Page::Test | Page::Home) {
+                self.refresh_local_network_interfaces(cx);
+            } else {
+                self.pending_local_network_refresh = true;
+            }
+        }
         if redraw {
             cx.notify();
         }
+    }
+
+    pub(crate) fn refresh_local_network_interfaces(&mut self, cx: &mut Context<Self>) {
+        self.pending_local_network_refresh = false;
+        self.test_page
+            .update(cx, |page, cx| page.start_local_network_probe(cx));
     }
 
     /// Enqueue a group of active connection IDs for bounded, backpressure-aware closure so
@@ -1596,6 +1618,7 @@ impl MainView {
         if page == Page::Connections {
             self.sync_connections(cx);
         }
+        let prev_local_network_gen = self.test_page.read(cx).local_network_gen();
         if page == Page::Test {
             if self.state.rules.is_empty() {
                 self.dispatch(UiAction::RefreshRules, cx);
@@ -1606,6 +1629,13 @@ impl MainView {
             self.sync_test_page(cx);
             if self.test_page.read(cx).should_auto_probe_on_enter() {
                 self.trigger_test_page_full_probe(cx);
+            }
+        }
+        if self.pending_local_network_refresh && matches!(page, Page::Home | Page::Test) {
+            if self.test_page.read(cx).local_network_gen() != prev_local_network_gen {
+                self.pending_local_network_refresh = false;
+            } else {
+                self.refresh_local_network_interfaces(cx);
             }
         }
         self.refresh_current_page(cx);

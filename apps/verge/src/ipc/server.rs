@@ -73,12 +73,16 @@ struct ConnectionHandle {
     writer_done: Receiver<()>,
     graceful: Arc<AtomicBool>,
     hotkey_events: Arc<AtomicBool>,
+    network_events: Arc<AtomicBool>,
 }
 
 impl ConnectionHandle {
     fn accepts(&self, event: &RealtimeEvent) -> bool {
-        !matches!(event, RealtimeEvent::GlobalHotkeyStatus(_))
-            || self.hotkey_events.load(Ordering::Relaxed)
+        match event {
+            RealtimeEvent::GlobalHotkeyStatus(_) => self.hotkey_events.load(Ordering::Relaxed),
+            RealtimeEvent::NetworkChanged => self.network_events.load(Ordering::Relaxed),
+            _ => true,
+        }
     }
 }
 
@@ -201,6 +205,7 @@ impl IpcServer {
         let graceful = Arc::new(AtomicBool::new(false));
         let writer_graceful = graceful.clone();
         let hotkey_events = Arc::new(AtomicBool::new(false));
+        let network_events = Arc::new(AtomicBool::new(false));
         if stream
             .set_write_timeout(Some(std::time::Duration::from_secs(2)))
             .is_err()
@@ -215,6 +220,7 @@ impl IpcServer {
                 writer_done,
                 graceful,
                 hotkey_events: hotkey_events.clone(),
+                network_events: network_events.clone(),
             },
         );
         std::thread::spawn(move || {
@@ -249,8 +255,10 @@ impl IpcServer {
                         channel,
                         agent,
                         hotkey_events: requested,
+                        network_events: requested_network_events,
                     }) => {
                         hotkey_events.store(requested, Ordering::Relaxed);
+                        network_events.store(requested_network_events, Ordering::Relaxed);
                         (protocol_version, app_version, maintenance, channel, agent)
                     }
                     _ => {
@@ -481,7 +489,8 @@ fn event_topic(event: &RealtimeEvent) -> Option<RealtimeTopic> {
         | RealtimeEvent::GlobalHotkeyStatus(_)
         | RealtimeEvent::NodeRoutesCompared(_)
         | RealtimeEvent::NodeProbeCompleted { .. }
-        | RealtimeEvent::NodeDelayCompleted { .. } => return None,
+        | RealtimeEvent::NodeDelayCompleted { .. }
+        | RealtimeEvent::NetworkChanged => return None,
     })
 }
 
@@ -528,6 +537,7 @@ mod tests {
                 channel: "stable".into(),
                 agent: false,
                 hotkey_events: false,
+                network_events: false,
             },
         )
         .unwrap();
@@ -540,6 +550,7 @@ mod tests {
         server.try_claim_primary(conn_id);
         // The client opted out, so it must see Closed next without an unknown wire variant.
         server.broadcast_gui_realtime(RealtimeEvent::GlobalHotkeyStatus(Default::default()));
+        server.broadcast_gui_realtime(RealtimeEvent::NetworkChanged);
         server.shutdown();
         assert!(
             matches!(frame::read_message::<ClientMessage>(&mut stream).unwrap(), ClientMessage::Closed { reason } if reason == "daemon_shutdown")
@@ -594,6 +605,7 @@ mod tests {
             }),
             None
         );
+        assert_eq!(event_topic(&RealtimeEvent::NetworkChanged), None);
     }
 
     #[test]
@@ -659,6 +671,7 @@ mod tests {
                 writer_done: mpsc::channel().1,
                 graceful: Arc::new(AtomicBool::new(false)),
                 hotkey_events: Arc::new(AtomicBool::new(false)),
+                network_events: Arc::new(AtomicBool::new(false)),
             },
         );
         server.send(99, ClientMessage::ActivateWindow).unwrap();
@@ -723,5 +736,108 @@ mod tests {
             ClientMessage::Closed { reason } if reason == "daemon_shutdown"
         ));
         server.shutdown();
+    }
+
+    #[test]
+    fn network_events_gating_respects_hello_opt_in_across_gui_subscribers_and_cli() {
+        let socket = temp_socket("network-events-gating");
+        let (server, incoming) = IpcServer::bind(&socket).unwrap();
+        server.spawn_accept();
+
+        let connect_client = |agent: bool, hotkey_events: bool, network_events: bool| {
+            let mut stream = connect_stream(&socket).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            frame::write_message(
+                &mut stream,
+                &DaemonMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    app_version: "test".into(),
+                    maintenance: false,
+                    channel: "stable".into(),
+                    agent,
+                    hotkey_events,
+                    network_events,
+                },
+            )
+            .unwrap();
+            let IpcServerEvent::Connected { conn_id, .. } = incoming
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+            else {
+                panic!("connected expected")
+            };
+            (stream, conn_id)
+        };
+
+        // 1. Primary GUI with network_events=true and NO topic subscriptions.
+        let (mut primary_gui, primary_id) = connect_client(false, true, true);
+        assert!(server.try_claim_primary(primary_id));
+        // 2. Network-only subscribed GUI client (hotkey_events=false, network_events=true).
+        let (mut network_only_sub, network_only_id) = connect_client(false, false, true);
+        server.set_subscriptions(network_only_id, vec![RealtimeTopic::Traffic]);
+        // 3. Hotkey-only subscribed legacy v13 client (hotkey_events=true, network_events=false).
+        let (mut hotkey_only_sub, hotkey_only_id) = connect_client(false, true, false);
+        server.set_subscriptions(hotkey_only_id, vec![RealtimeTopic::Traffic]);
+        // 4. CLI/agent client (network_events=false, hotkey_events=false).
+        let (mut cli_client, _cli_id) = connect_client(true, false, false);
+
+        // GUI broadcast delivers NetworkChanged to primary (unsubscribed) and network-only subscriber,
+        // while excluding hotkey-only and CLI clients.
+        server.broadcast_gui_realtime(RealtimeEvent::NetworkChanged);
+
+        // Mixed realtime batch verifies per-capability gating on broadcast_realtime.
+        let traffic = RealtimeEvent::Traffic(TrafficEvent { up: 7, down: 9 });
+        let hotkey = RealtimeEvent::GlobalHotkeyStatus(Default::default());
+        server.broadcast_realtime(&[
+            traffic.clone(),
+            hotkey.clone(),
+            RealtimeEvent::NetworkChanged,
+        ]);
+        server.shutdown();
+
+        // Primary GUI (no topic subscription): gets NetworkChanged from broadcast_gui_realtime, then Closed.
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut primary_gui).unwrap(),
+            ClientMessage::RealtimeBatch(batch) if batch == vec![RealtimeEvent::NetworkChanged]
+        ));
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut primary_gui).unwrap(),
+            ClientMessage::Closed { reason } if reason == "daemon_shutdown"
+        ));
+
+        // Network-only subscriber: gets NetworkChanged from broadcast_gui_realtime,
+        // then [Traffic, NetworkChanged] (NO GlobalHotkeyStatus!) from mixed batch, then Closed.
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut network_only_sub).unwrap(),
+            ClientMessage::RealtimeBatch(batch) if batch == vec![RealtimeEvent::NetworkChanged]
+        ));
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut network_only_sub).unwrap(),
+            ClientMessage::RealtimeBatch(batch)
+                if batch == vec![traffic.clone(), RealtimeEvent::NetworkChanged]
+        ));
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut network_only_sub).unwrap(),
+            ClientMessage::Closed { reason } if reason == "daemon_shutdown"
+        ));
+
+        // Hotkey-only subscriber: skips NetworkChanged from broadcast_gui_realtime,
+        // gets ONLY [Traffic, GlobalHotkeyStatus] from mixed batch, then Closed.
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut hotkey_only_sub).unwrap(),
+            ClientMessage::RealtimeBatch(batch) if batch == vec![traffic, hotkey]
+        ));
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut hotkey_only_sub).unwrap(),
+            ClientMessage::Closed { reason } if reason == "daemon_shutdown"
+        ));
+
+        // CLI client: gets neither event, sees Closed directly.
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut cli_client).unwrap(),
+            ClientMessage::Closed { reason } if reason == "daemon_shutdown"
+        ));
     }
 }

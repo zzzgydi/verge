@@ -102,6 +102,7 @@ impl IpcClient {
                 channel: crate::identity::AppChannel::current().id().into(),
                 agent: false,
                 hotkey_events: true,
+                network_events: true,
             },
         )
         .map_err(ConnectError::Io)?;
@@ -194,7 +195,9 @@ impl IpcClient {
                 if !connected.load(Ordering::Acquire) {
                     break;
                 }
-                if frame::write_message(&mut writer, &DaemonMessage::Request(Box::new(envelope))).is_err() {
+                if frame::write_message(&mut writer, &DaemonMessage::Request(Box::new(envelope)))
+                    .is_err()
+                {
                     break;
                 }
             }

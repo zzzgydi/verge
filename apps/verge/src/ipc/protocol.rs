@@ -53,6 +53,9 @@ pub enum DaemonMessage {
         /// Opt in to the new event variant without changing the generation-13 wire format.
         #[serde(default)]
         hotkey_events: bool,
+        /// Opt in to `RealtimeEvent::NetworkChanged` without changing the generation-13 wire format.
+        #[serde(default)]
+        network_events: bool,
     },
     /// 常规请求，语义与单进程时代 `UiRequestEnvelope` 完全一致。
     /// 实时订阅复用 `RuntimeCommand::StartRealtime` / `StopRealtime`，

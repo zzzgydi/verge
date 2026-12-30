@@ -199,6 +199,10 @@ impl TestPageState {
         state
     }
 
+    pub(crate) fn local_network_gen(&self) -> u64 {
+        self.local_network_gen
+    }
+
     pub fn start_local_network_probe(&mut self, cx: &mut Context<Self>) {
         self.local_network_gen = self.local_network_gen.wrapping_add(1);
         let expected_gen = self.local_network_gen;
@@ -209,24 +213,34 @@ impl TestPageState {
                 .spawn(async move { crate::network_test::collect_local_network_info() })
                 .await;
             let _ = this.update(cx, |state, cx| {
-                if state.local_network_gen != expected_gen {
-                    return;
+                if state.apply_local_network_snapshot(expected_gen, snapshot) {
+                    cx.notify();
                 }
-                if let Some(selected) = state.selected_local_interface.as_deref()
-                    && !snapshot.interfaces.is_empty()
-                    && !snapshot
-                        .interfaces
-                        .iter()
-                        .any(|iface| iface.name == selected)
-                {
-                    state.selected_local_interface = None;
-                }
-                state.local_network = Some(snapshot);
-                state.local_network_loading = false;
-                state.local_network_task = None;
-                cx.notify();
             });
         }));
+    }
+
+    pub(crate) fn apply_local_network_snapshot(
+        &mut self,
+        expected_gen: u64,
+        snapshot: LocalNetworkSnapshot,
+    ) -> bool {
+        if self.local_network_gen != expected_gen {
+            return false;
+        }
+        if let Some(selected) = self.selected_local_interface.as_deref()
+            && !snapshot.interfaces.is_empty()
+            && !snapshot
+                .interfaces
+                .iter()
+                .any(|iface| iface.name == selected)
+        {
+            self.selected_local_interface = None;
+        }
+        self.local_network = Some(snapshot);
+        self.local_network_loading = false;
+        self.local_network_task = None;
+        true
     }
 
     pub fn should_auto_probe_on_enter(&self) -> bool {
@@ -5734,6 +5748,189 @@ mod tests {
                 Some(ERROR_PROXY_UNAVAILABLE)
             );
             assert_eq!(page.multi_sources[3].colo.as_deref(), Some("NRT"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_network_snapshot_update_preserves_clears_and_guards_generation(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        let test_page = cx.update(|_, cx| view.read(cx).test_page.clone());
+
+        let iface = |name: &str, primary: bool| LocalNetworkInterface {
+            name: name.into(),
+            wifi_ssid: None,
+            lan_ipv4: Some("192.0.2.10".into()),
+            local_ipv6: None,
+            dns_servers: vec!["192.0.2.1".into()],
+            is_primary: primary,
+        };
+
+        cx.update(|_, cx| {
+            test_page.update(cx, |page, _| {
+                page.local_network_gen = 2;
+                page.local_network_loading = true;
+                page.selected_local_interface = Some("utun4".into());
+
+                // 1. Out-of-order generation is ignored without mutating state.
+                let stale = LocalNetworkSnapshot {
+                    interface_name: Some("en0".into()),
+                    interfaces: vec![iface("en0", true)],
+                    ..Default::default()
+                };
+                assert!(!page.apply_local_network_snapshot(1, stale));
+                assert!(page.local_network.is_none());
+                assert!(page.local_network_loading);
+                assert_eq!(page.selected_local_interface.as_deref(), Some("utun4"));
+
+                // 2. Empty snapshot keeps existing selection intact.
+                assert!(page.apply_local_network_snapshot(2, LocalNetworkSnapshot::default()));
+                assert!(!page.local_network_loading);
+                assert_eq!(page.selected_local_interface.as_deref(), Some("utun4"));
+
+                // 3. Non-empty snapshot where selected interface is still present preserves it.
+                page.local_network_gen = 3;
+                let with_vpn = LocalNetworkSnapshot {
+                    interface_name: Some("en0".into()),
+                    interfaces: vec![iface("en0", true), iface("utun4", false)],
+                    ..Default::default()
+                };
+                assert!(page.apply_local_network_snapshot(3, with_vpn.clone()));
+                assert_eq!(page.local_network, Some(with_vpn));
+                assert_eq!(page.selected_local_interface.as_deref(), Some("utun4"));
+
+                // 4. Non-empty snapshot where selected interface disappeared clears selection.
+                page.local_network_gen = 4;
+                let without_vpn = LocalNetworkSnapshot {
+                    interface_name: Some("en0".into()),
+                    interfaces: vec![iface("en0", true)],
+                    ..Default::default()
+                };
+                assert!(page.apply_local_network_snapshot(4, without_vpn.clone()));
+                assert_eq!(page.local_network, Some(without_vpn));
+                assert_eq!(page.selected_local_interface, None);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn network_changed_event_refreshes_visible_and_defers_for_hidden_test_and_home_pages(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::RealtimeEvent;
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (tx, _rx) = mpsc::sync_channel(64);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        let test_page = cx.update(|_, cx| view.read(cx).test_page.clone());
+
+        cx.update(|window, app| {
+            // 1. Visible Home page refreshes immediately on NetworkChanged (and collapses batches).
+            let gen0 = test_page.read(app).local_network_gen();
+            view.update(app, |v, cx| {
+                assert_eq!(v.state.page, Page::Home);
+                v.apply_realtime_batch(
+                    vec![RealtimeEvent::NetworkChanged, RealtimeEvent::NetworkChanged],
+                    window,
+                    cx,
+                );
+                assert!(!v.pending_local_network_refresh);
+            });
+            let gen1 = test_page.read(app).local_network_gen();
+            assert_eq!(gen1, gen0 + 1);
+
+            // 2. Visible Test page refreshes immediately on NetworkChanged.
+            view.update(app, |v, cx| {
+                v.navigate(Page::Test, cx);
+                v.apply_realtime_batch(vec![RealtimeEvent::NetworkChanged], window, cx);
+                assert!(!v.pending_local_network_refresh);
+            });
+            let gen2 = test_page.read(app).local_network_gen();
+            assert_eq!(gen2, gen1 + 1);
+
+            // 3. Hidden page (Logs): defers refresh; navigating to another hidden page keeps it
+            // pending; returning to Home triggers exactly one refresh.
+            view.update(app, |v, cx| {
+                v.navigate(Page::Logs, cx);
+                v.apply_realtime_batch(vec![RealtimeEvent::NetworkChanged], window, cx);
+                assert!(v.pending_local_network_refresh);
+            });
+            assert_eq!(test_page.read(app).local_network_gen(), gen2);
+
+            view.update(app, |v, cx| {
+                v.navigate(Page::Rules, cx);
+                assert!(v.pending_local_network_refresh);
+            });
+            assert_eq!(test_page.read(app).local_network_gen(), gen2);
+
+            view.update(app, |v, cx| {
+                v.navigate(Page::Home, cx);
+                assert!(!v.pending_local_network_refresh);
+            });
+            let gen3 = test_page.read(app).local_network_gen();
+            assert_eq!(gen3, gen2 + 1);
+
+            // 4. Hidden page -> return to Test (with auto_probe_on_enter=false): refreshes once.
+            view.update(app, |v, cx| {
+                v.navigate(Page::Logs, cx);
+                v.apply_realtime_batch(vec![RealtimeEvent::NetworkChanged], window, cx);
+                assert!(v.pending_local_network_refresh);
+                v.navigate(Page::Test, cx);
+                assert!(!v.pending_local_network_refresh);
+            });
+            let gen4 = test_page.read(app).local_network_gen();
+            assert_eq!(gen4, gen3 + 1);
+
+            // 5. Hidden page -> return to Test with auto_probe_on_enter=true deduplicates with
+            // Test's own enter probe so local_network_gen advances once (not twice).
+            test_page.update(app, |page, _| {
+                page.auto_probe_on_enter = true;
+                page.has_initial_probed = true;
+                page.awaiting_daemon_cache = true;
+            });
+            view.update(app, |v, cx| {
+                v.navigate(Page::Logs, cx);
+                v.sync_test_page(cx);
+                v.apply_realtime_batch(vec![RealtimeEvent::NetworkChanged], window, cx);
+                assert!(v.pending_local_network_refresh);
+                v.navigate(Page::Test, cx);
+                assert!(!v.pending_local_network_refresh);
+            });
+            let gen5 = test_page.read(app).local_network_gen();
+            assert_eq!(gen5, gen4 + 1);
+
+            // Cancel spawned background probe task so test exits immediately without OS subprocesses.
+            test_page.update(app, |page, _| {
+                page.local_network_task = None;
+            });
         });
     }
 }

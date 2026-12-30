@@ -6267,6 +6267,7 @@ fn run_daemon_backend(
                         && let Some(reason) = network_coalescer.take_ready(now)
                     {
                         backend.mark_network_change_triggered(reason);
+                        server.broadcast_gui_realtime(RealtimeEvent::NetworkChanged);
                         let _ = event_tx.send(DaemonEvent::PollTick);
                     }
                 }

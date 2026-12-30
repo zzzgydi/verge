@@ -1316,7 +1316,11 @@ pub struct AutomaticChecks {
 
 impl Default for AutomaticChecks {
     fn default() -> Self {
-        Self { app: true, mihomo: false, tap: false }
+        Self {
+            app: true,
+            mihomo: false,
+            tap: false,
+        }
     }
 }
 
@@ -1668,6 +1672,7 @@ pub enum RealtimeEvent {
     NodeDelayCompleted {
         items: Vec<NodeDelayCompletedItem>,
     },
+    NetworkChanged,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

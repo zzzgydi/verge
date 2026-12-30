@@ -80,6 +80,7 @@ impl DaemonClient {
                 channel: crate::identity::AppChannel::current().id().into(),
                 agent: true,
                 hotkey_events: false,
+                network_events: false,
             },
         )
         .map_err(|e| {
@@ -177,9 +178,11 @@ impl DaemonClient {
             },
             request,
         };
-        frame::write_message(&mut self.writer, &DaemonMessage::Request(Box::new(envelope))).map_err(|e| {
-            AppError::new(ErrorCode::CoreUnavailable, format!("IPC write failed: {e}"))
-        })?;
+        frame::write_message(
+            &mut self.writer,
+            &DaemonMessage::Request(Box::new(envelope)),
+        )
+        .map_err(|e| AppError::new(ErrorCode::CoreUnavailable, format!("IPC write failed: {e}")))?;
 
         loop {
             match frame::read_message::<ClientMessage>(&mut self.reader).map_err(|e| {
