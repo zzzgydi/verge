@@ -6168,7 +6168,8 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
         "searching Cooldown must preserve Failover inline error banner"
     );
 
-    // 4b) Doctor check errors belong to the Network Diagnosis section, not Smart Failover.
+    // 4b) Doctor check errors do not appear under Smart Failover and do not insert inline
+    //     notices under Settings -> Automation (they surface as deduplicated floating notifications).
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.state.optimization.failover_error = None;
@@ -6185,8 +6186,8 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
         "diagnosis error must not appear under Smart Failover"
     );
     assert!(
-        cx.debug_bounds("settings-doctor-error").is_some(),
-        "diagnosis error must remain visible under Network Diagnosis"
+        cx.debug_bounds("settings-doctor-error").is_none(),
+        "transient diagnosis error must not insert an inline row shifting Settings -> Automation"
     );
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {

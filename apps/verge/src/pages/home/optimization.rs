@@ -11,9 +11,10 @@ use crate::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, IconName, Sizable as _,
-    Size as ComponentSize, StyledExt as _,
+    Size as ComponentSize, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    notification::Notification,
     scroll::ScrollableElement as _,
     spinner::Spinner,
     tooltip::Tooltip,
@@ -357,7 +358,9 @@ pub(crate) fn render_overlay(
                 .bg(overlay_scrim_color(cx, progress))
                 .when(cfg!(target_os = "linux"), |scrim| {
                     let corners = gpui_kit::component::window_corner_radii(window, cx);
-                    scrim.rounded_bl(corners.bottom_left).rounded_br(corners.bottom_right)
+                    scrim
+                        .rounded_bl(corners.bottom_left)
+                        .rounded_br(corners.bottom_right)
                 })
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -621,6 +624,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.home_overlay.dismiss_all();
+        clear_optimization_error_notification(window, cx);
         let panel = self.optimization_panel.clone();
         let view = cx.entity().downgrade();
         let lang = self.lang();
@@ -782,9 +786,42 @@ fn hero_summary(lang: Lang, snapshot: &Snapshot, verdict: &Verdict, pending_star
     tr(lang, verdict.detail).to_owned()
 }
 
+pub(crate) struct OptimizationErrorToast;
+
+pub(crate) fn push_optimization_error_notification(
+    lang: Lang,
+    err_code: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if window
+        .root::<gpui_kit::component::Root>()
+        .flatten()
+        .is_some()
+    {
+        window.push_notification(
+            Notification::error(message(lang, err_code))
+                .id::<OptimizationErrorToast>()
+                .autohide(false),
+            cx,
+        );
+    }
+}
+
+pub(crate) fn clear_optimization_error_notification(window: &mut Window, cx: &mut App) {
+    if window
+        .root::<gpui_kit::component::Root>()
+        .flatten()
+        .is_some()
+    {
+        window.remove_notification::<OptimizationErrorToast>(cx);
+    }
+}
+
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = v_flex()
+            .relative()
             .flex_1()
             .min_h_0()
             .size_full()
@@ -834,6 +871,7 @@ impl Render for Panel {
                 )
                 .vertical_scrollbar(scroll),
         )
+        .when_some(self.floating_error_toast(cx), |el, toast| el.child(toast))
     }
 }
 
@@ -961,7 +999,8 @@ impl Panel {
                             .text_color(cx.theme().foreground)
                             .child(subview_title),
                     );
-                let has_reports = self.snapshot.report.is_some() || !self.snapshot.history.is_empty();
+                let has_reports =
+                    self.snapshot.report.is_some() || !self.snapshot.history.is_empty();
                 let right = h_flex()
                     .items_center()
                     .gap_2()
@@ -987,12 +1026,11 @@ impl Panel {
 
     fn status_notice_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
         let lang = self.lang;
-        if !self.disconnected && self.active_error().is_none() {
+        if !self.disconnected {
             return None;
         }
-        let mut stack = v_flex().gap_1p5();
-        if self.disconnected {
-            stack = stack.child(
+        Some(
+            v_flex().gap_1p5().child(
                 div()
                     .px_2p5()
                     .py(px(6.))
@@ -1003,46 +1041,57 @@ impl Panel {
                     .whitespace_normal()
                     .text_color(cx.theme().danger)
                     .child(tr(lang, "health.disconnected")),
-            );
-        }
-        if let Some(error) = self.active_error() {
-            let error_owned = error.to_owned();
-            stack = stack.child(
-                h_flex()
-                    .debug_selector(|| "health-operation-error".into())
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2p5()
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().danger.opacity(0.35))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(cx.theme().danger)
-                            .child(message(lang, error)),
-                    )
-                    .child(
-                        Button::new("health-dismiss-error")
-                            .icon(IconName::Close)
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
-                            .accessibility_label(tr(lang, "common.close"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.dismissed_error = Some(error_owned.clone());
-                                this.focus_overlay(window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        Some(stack)
+            ),
+        )
+    }
+
+    /// Floating bottom error card inside the optimization panel (zero layout shift on Main and History).
+    fn floating_error_toast(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let lang = self.lang;
+        let error = self.active_error()?;
+        let error_owned = error.to_owned();
+        let danger = cx.theme().danger;
+        Some(
+            h_flex()
+                .debug_selector(|| "health-operation-error".into())
+                .absolute()
+                .bottom(px(16.))
+                .left(px(16.))
+                .right(px(16.))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(metrics::PANEL_RADIUS))
+                .border_1()
+                .border_color(danger.opacity(0.4))
+                .bg(cx.theme().background)
+                .shadow(appearance::panel_shadows(cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .whitespace_normal()
+                        .text_color(danger)
+                        .child(message(lang, error)),
+                )
+                .child(
+                    Button::new("health-dismiss-error")
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .accessibility_label(tr(lang, "common.close"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dismissed_error = Some(error_owned.clone());
+                            this.focus_overlay(window, cx);
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     fn main_view(&self, cx: &mut Context<Self>) -> Div {

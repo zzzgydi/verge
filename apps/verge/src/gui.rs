@@ -801,6 +801,11 @@ pub fn run() {
                                             result: Err(_),
                                         }
                                     );
+                                    let is_optimization_response = matches!(
+                                        &envelope.response,
+                                        UiResponse::Optimization { .. }
+                                    );
+                                    let prev_opt_error = view.state.optimization.error.clone();
                                     let had_pinned_rule = view.state.last_pinned_rule.is_some();
                                     let pinned_rule_toast = match &envelope.response {
                                         UiResponse::Profile {
@@ -837,6 +842,26 @@ pub fn run() {
                                         crate::pages::connections::pin::clear_pinned_rule_notification(
                                             window, cx,
                                         );
+                                    }
+                                    if is_optimization_response {
+                                        if let Some(err_code) =
+                                            view.state.optimization.error.as_deref()
+                                        {
+                                            if prev_opt_error.as_deref() != Some(err_code)
+                                                && !view.optimization_overlay.is_open()
+                                            {
+                                                crate::pages::home::optimization::push_optimization_error_notification(
+                                                    view.lang(),
+                                                    err_code,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        } else if prev_opt_error.is_some() {
+                                            crate::pages::home::optimization::clear_optimization_error_notification(
+                                                window, cx,
+                                            );
+                                        }
                                     }
                                     if let Some((target, automatic, true)) = check {
                                         view.update_check_finished(target, automatic, window, cx);

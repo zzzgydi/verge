@@ -629,7 +629,7 @@ pub(super) fn render(
 
     let active_probes = opt.active_probes;
     let observe = opt.observe;
-    let mut doctor_section = SettingsSection::new()
+    let doctor_section = SettingsSection::new()
         .id("settings-automation-doctor")
         .category(tr(lang, "settings.group.automation"))
         .title(tr(lang, "settings.automation.doctor.title"))
@@ -704,17 +704,6 @@ pub(super) fn render(
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "health.retention")),
         );
-    if let Some(err_code) = opt.error.as_ref() {
-        doctor_section = doctor_section.persistent_notice(
-            div()
-                .debug_selector(|| "settings-doctor-error".into())
-                .text_xs()
-                .text_color(cx.theme().danger)
-                .whitespace_normal()
-                .child(crate::pages::home::optimization::message(lang, err_code)),
-        );
-    }
-
     vec![failover_section, scenes_section, doctor_section]
 }
 
