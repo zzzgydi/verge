@@ -585,6 +585,8 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
             cx.notify();
         });
     });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
     cx.run_until_parked();
     assert!(cx.debug_bounds("connections-undo-pin-rule").is_none());
 
