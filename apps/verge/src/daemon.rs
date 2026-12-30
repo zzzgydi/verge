@@ -3746,11 +3746,15 @@ impl Backend {
         tun::helper_status_for_config(&self.config)
     }
 
-    /// 安装/修复特权 helper：只在非就绪状态时执行；非 .app 运行给可读错误。
-    /// 安装本身即“清残留 + 重装”，覆盖 NotInstalled 与 Incompatible 两种修复路径。
+    /// 安装/修复/升级特权 helper：已就绪且无需升级时直接返回；非打包运行给可读错误。
+    /// 安装本身即“清残留 + 重装”，覆盖 NotInstalled、Incompatible 修复与旧版本显式升级。
+    /// 提权前不停止现有代理或 TUN，确保用户拒绝授权时原有代理/TUN 完好保留。
     fn install_helper(&mut self) -> Result<crate::domain::HelperStatus, AppError> {
-        if let status @ crate::domain::HelperStatus::Ready { protocol_version } =
-            self.helper_status()
+        if let status @ crate::domain::HelperStatus::Ready {
+            protocol_version,
+            upgrade_available: false,
+            ..
+        } = self.helper_status()
             && protocol_version == verge_helper_protocol::PROTOCOL_VERSION
         {
             return Ok(status);
@@ -3780,18 +3784,47 @@ impl Backend {
                 self.config.data_dir.clone(),
             );
         }
+        let active_tun_settings = self.active_tun_settings_for_helper_upgrade();
         installer.install(&bundle)?;
-        match self.helper_status() {
-            status @ crate::domain::HelperStatus::Ready { .. } => Ok(status),
-            crate::domain::HelperStatus::Incompatible { message } => Err(AppError::new(
-                ErrorCode::PlatformFailed,
-                format!("helper installed but incompatible: {message}"),
-            )),
-            crate::domain::HelperStatus::NotInstalled => Err(AppError::new(
-                ErrorCode::PlatformFailed,
-                "helper installed but did not become ready",
-            )),
+        let status = match self.helper_status() {
+            status @ crate::domain::HelperStatus::Ready {
+                upgrade_available: false,
+                ..
+            } => status,
+            crate::domain::HelperStatus::Ready {
+                helper_version,
+                bundled_version,
+                upgrade_available: true,
+                ..
+            } => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!(
+                        "helper upgraded but still reports version {} (expected {})",
+                        helper_version.as_deref().unwrap_or("unknown"),
+                        bundled_version
+                            .as_deref()
+                            .unwrap_or(crate::platform::BUNDLED_HELPER_VERSION),
+                    ),
+                ));
+            }
+            crate::domain::HelperStatus::Incompatible { message, .. } => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("helper installed but incompatible: {message}"),
+                ));
+            }
+            crate::domain::HelperStatus::NotInstalled => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    "helper installed but did not become ready",
+                ));
+            }
+        };
+        if let Some(tun_settings) = active_tun_settings {
+            self.rebind_tun_after_helper_upgrade(&tun_settings);
         }
+        Ok(status)
     }
 
     /// 卸载特权 helper：若 TUN 正在运行则先安全停用，再单次提权移除 LaunchDaemon、二进制与 socket。
@@ -8764,6 +8797,159 @@ mod tests {
             "got: {}",
             error.message
         );
+
+        server.join().unwrap();
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn compatible_older_v3_helper_reports_optional_upgrade_and_allows_explicit_upgrade() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+        };
+
+        let (mut backend, data_dir) = test_backend("helper-v3-older-upgrade");
+        let socket =
+            PathBuf::from(format!("/tmp/verge-helper-v3-old-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            // 2 calls for backend.helper_status() + 2 calls inside execute_profile(InstallHelper)
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: verge_helper_protocol::HelperRequest =
+                    serde_json::from_str(&line).unwrap();
+                let response = match req {
+                    verge_helper_protocol::HelperRequest::Ping { protocol_version } => {
+                        verge_helper_protocol::HelperResponse::Pong { protocol_version }
+                    }
+                    verge_helper_protocol::HelperRequest::GetCapabilities => {
+                        verge_helper_protocol::HelperResponse::Capabilities {
+                            protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
+                            helper_version: Some("0.0.9".into()),
+                            tun_lifecycle: true,
+                            tun_fd_lease: true,
+                            system_proxy: true,
+                            managed_core_tun: false,
+                            managed_core_sha256: None,
+                            managed_data_dir: None,
+                        }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                serde_json::to_writer(&mut stream, &response).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+        backend.config.helper_socket = socket.clone();
+
+        let status = backend.helper_status();
+        assert_eq!(
+            status,
+            crate::domain::HelperStatus::Ready {
+                protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
+                helper_version: Some("0.0.9".into()),
+                bundled_version: Some(crate::platform::BUNDLED_HELPER_VERSION.to_owned()),
+                upgrade_available: true,
+            }
+        );
+
+        // Must NOT short-circuit as up-to-date: proceeds to bundled helper upgrade check.
+        let error = backend
+            .execute_profile(AppCommand::InstallHelper)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        let expected_hint = if cfg!(target_os = "macos") {
+            "packaged Verge.app"
+        } else if cfg!(windows) {
+            "packaged Verge Windows"
+        } else {
+            "packaged Verge Linux"
+        };
+        assert!(
+            error.message.contains(expected_hint),
+            "got: {}",
+            error.message
+        );
+
+        server.join().unwrap();
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn incompatible_helper_blocks_tun_with_explicit_reason_without_stopping_normal_proxy() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+        };
+
+        let (mut backend, data_dir) = test_backend("helper-missing-cap-tun");
+        let socket = PathBuf::from(format!(
+            "/tmp/verge-helper-nocap-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: verge_helper_protocol::HelperRequest =
+                    serde_json::from_str(&line).unwrap();
+                let response = match req {
+                    verge_helper_protocol::HelperRequest::Ping { protocol_version } => {
+                        verge_helper_protocol::HelperResponse::Pong { protocol_version }
+                    }
+                    verge_helper_protocol::HelperRequest::GetCapabilities => {
+                        verge_helper_protocol::HelperResponse::Capabilities {
+                            protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
+                            helper_version: Some(crate::platform::BUNDLED_HELPER_VERSION.into()),
+                            tun_lifecycle: true,
+                            tun_fd_lease: false,
+                            system_proxy: true,
+                            managed_core_tun: false,
+                            managed_core_sha256: None,
+                            managed_data_dir: None,
+                        }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                serde_json::to_writer(&mut stream, &response).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+        backend.config.helper_socket = socket.clone();
+
+        assert!(matches!(
+            backend.helper_status(),
+            crate::domain::HelperStatus::Incompatible {
+                reason: Some(crate::domain::HelperIncompatibilityReason::MissingCapability),
+                ..
+            }
+        ));
+
+        let error = backend
+            .set_tun_network(&crate::domain::NetworkSettings {
+                tun_enabled: true,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(
+            error.message.contains("TUN") || error.message.contains("capability"),
+            "error must include explicit incompatibility reason, got: {}",
+            error.message
+        );
+        assert!(backend.tun_lease.is_none());
 
         server.join().unwrap();
         let _ = fs::remove_file(&socket);

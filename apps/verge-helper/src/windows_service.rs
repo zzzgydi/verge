@@ -127,11 +127,18 @@ impl ManagedCore {
 pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--version") | Some("-V") | Some("version") => {
+            if args.next().is_some() {
+                return Err("unexpected argument for version".into());
+            }
+            println!("verge-helper {}", crate::HELPER_VERSION);
+            Ok(())
+        }
         Some("install") => run_install(args),
         Some("uninstall") => run_uninstall(),
         Some("service") => run_service(args),
         _ => Err(
-            "usage: verge-helper <install --source PATH --sha256 HEX --core-source PATH --core-sha256 HEX --sid SID --data-dir DIR | uninstall | service --sid SID --core-sha256 HEX --data-dir DIR>"
+            "usage: verge-helper <--version | install --source PATH --sha256 HEX --core-source PATH --core-sha256 HEX --sid SID --data-dir DIR | uninstall | service --sid SID --core-sha256 HEX --data-dir DIR>"
                 .into(),
         ),
     }
@@ -965,6 +972,7 @@ fn handle_pipe_client(
                 &mut file,
                 &HelperResponse::Capabilities {
                     protocol_version: PROTOCOL_VERSION,
+                    helper_version: Some(crate::HELPER_VERSION.to_owned()),
                     tun_lifecycle: false,
                     tun_fd_lease: false,
                     system_proxy: false,

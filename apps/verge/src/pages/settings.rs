@@ -44,13 +44,22 @@ const SETTINGS_NARROW_BREAKPOINT: f32 = 760.;
 
 fn helper_label(lang: Lang, view: &MainView) -> String {
     match &view.state.helper_status {
-        Some(HelperStatus::Ready { protocol_version }) => {
-            i18n::fmt_helper_ready(lang, *protocol_version)
-        }
+        Some(HelperStatus::Ready {
+            protocol_version,
+            helper_version,
+            bundled_version,
+            upgrade_available,
+        }) => i18n::fmt_helper_ready_status(
+            lang,
+            *protocol_version,
+            helper_version.as_deref(),
+            bundled_version.as_deref(),
+            *upgrade_available,
+        ),
         Some(HelperStatus::NotInstalled) => tr(lang, "settings.helper.not_installed").into(),
-        Some(HelperStatus::Incompatible { message }) => {
-            i18n::fmt_helper_incompatible(lang, message)
-        }
+        Some(HelperStatus::Incompatible {
+            reason, message, ..
+        }) => i18n::fmt_helper_incompatible(lang, *reason, message),
         None => tr(lang, "common.unknown").into(),
     }
 }
@@ -823,10 +832,26 @@ fn build_system_section(
     let helper_busy = view.is_pending(&["helper_write"]);
     let settings_writing = view.is_pending(&["application_settings_write"]);
     let import_preview_loading = view.is_pending(&["settings_import_preview"]);
-    let helper_installable = matches!(
-        view.state.helper_status,
-        Some(HelperStatus::NotInstalled | HelperStatus::Incompatible { .. })
-    );
+    let helper_action_label_key = match &view.state.helper_status {
+        Some(HelperStatus::NotInstalled) => Some("settings.system.helper.install"),
+        Some(HelperStatus::Incompatible { .. }) => Some("settings.system.helper.repair"),
+        Some(HelperStatus::Ready {
+            upgrade_available: true,
+            ..
+        }) => Some("settings.system.helper.upgrade"),
+        _ => None,
+    };
+    let helper_description = match &view.state.helper_status {
+        Some(HelperStatus::Ready {
+            upgrade_available: true,
+            bundled_version,
+            ..
+        }) => i18n::fmt_system_helper_upgrade_desc(lang, bundled_version.as_deref()),
+        Some(HelperStatus::Incompatible {
+            reason, message, ..
+        }) => i18n::fmt_tun_helper_incompatible(lang, *reason, message),
+        _ => i18n::helper_platform_desc(lang).to_owned(),
+    };
     let helper_uninstallable = !dev
         && matches!(
             view.state.helper_status,
@@ -900,31 +925,29 @@ fn build_system_section(
             field()
                 .debug_id("settings-helper")
                 .label(tr(lang, "settings.system.helper"))
-                .description(if cfg!(target_os = "macos") {
-                    tr(lang, "settings.system.helper.desc_macos")
-                } else {
-                    tr(lang, "settings.system.helper.desc")
-                })
+                .description(helper_description)
                 .keywords(&[
                     "helper",
                     "daemon",
                     "tun",
                     "privilege",
+                    "upgrade",
                     "特权",
                     "卸载",
                     "安装",
+                    "升级",
                 ])
                 .child(
                     h_flex()
                         .items_center()
                         .gap_2()
                         .child(muted(helper, cx))
-                        .when(helper_installable, |row| {
+                        .when_some(helper_action_label_key, |row, label_key| {
                             row.child(
                                 Button::new("install-helper")
                                     .debug_selector(|| "install-helper".into())
                                     .disabled(dev || helper_busy)
-                                    .label(tr(lang, "settings.system.helper.install"))
+                                    .label(tr(lang, label_key))
                                     .small()
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()

@@ -31,7 +31,8 @@ use std::{
 use fs2::FileExt;
 
 use crate::domain::{
-    AppError, ErrorCode, HelperStatus, ProxyEndpoint, SystemProxyState, SystemProxyTarget,
+    AppError, ErrorCode, HelperIncompatibilityReason, HelperStatus, ProxyEndpoint,
+    SystemProxyState, SystemProxyTarget,
 };
 #[cfg(target_os = "macos")]
 use crate::domain::{AutoProxyState, ProxyProtocolState, SystemProxyServiceState};
@@ -48,9 +49,9 @@ pub use app_bundle::{bundle_short_version, current_app_bundle, directory_writabl
 
 mod helper_install;
 pub use helper_install::{
-    HELPER_LABEL, HELPER_SOCKET_PATH, HelperBundle, HelperInstallLayout, MacHelperInstaller,
-    bundled_resources_directory, current_uid, discover_bundled_helper, run_privileged_script,
-    shell_quote,
+    BUNDLED_HELPER_VERSION, HELPER_LABEL, HELPER_SOCKET_PATH, HelperBundle, HelperInstallLayout,
+    MacHelperInstaller, bundled_resources_directory, current_uid, discover_bundled_helper,
+    run_privileged_script, shell_quote,
 };
 
 #[cfg(target_os = "macos")]
@@ -188,29 +189,44 @@ impl MacHelperClient {
             Ok(HelperResponse::Pong { protocol_version })
                 if protocol_version == PROTOCOL_VERSION =>
             {
-                HelperStatus::Ready { protocol_version }
+                HelperStatus::ready(protocol_version)
             }
             Ok(HelperResponse::Pong { protocol_version }) => HelperStatus::Incompatible {
                 message: format!(
                     "helper protocol version {protocol_version} is incompatible (expected {PROTOCOL_VERSION}); repair to upgrade"
                 ),
+                reason: Some(HelperIncompatibilityReason::ProtocolMismatch),
+                protocol_version: Some(protocol_version),
+                helper_version: None,
             },
-            Ok(HelperResponse::Error { message, .. }) => HelperStatus::Incompatible { message },
-            Ok(response) => HelperStatus::Incompatible {
-                message: format!("unexpected helper response: {response:?}"),
-            },
+            Ok(HelperResponse::Error { code, message }) => {
+                let reason = match code.as_str() {
+                    "protocol_mismatch" => HelperIncompatibilityReason::ProtocolMismatch,
+                    "tun_unsupported" | "managed_core_unsupported" => {
+                        HelperIncompatibilityReason::MissingCapability
+                    }
+                    _ => HelperIncompatibilityReason::Unreachable,
+                };
+                HelperStatus::incompatible(Some(reason), message)
+            }
+            Ok(response) => HelperStatus::incompatible(
+                Some(HelperIncompatibilityReason::Unreachable),
+                format!("unexpected helper response: {response:?}"),
+            ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => HelperStatus::NotInstalled,
-            Err(error) => HelperStatus::Incompatible {
-                message: error.to_string(),
-            },
+            Err(error) => HelperStatus::incompatible(
+                Some(HelperIncompatibilityReason::Unreachable),
+                error.to_string(),
+            ),
         }
     }
 
-    /// helper 自述的能力集（协议版本 + TUN 生命周期支持）。
+    /// helper 自述的能力集（协议版本 + Helper 程序版本 + TUN 生命周期支持）。
     pub fn capabilities(&self) -> Result<HelperCapabilities, AppError> {
         match self.exchange(&HelperRequest::GetCapabilities) {
             Ok(HelperResponse::Capabilities {
                 protocol_version,
+                helper_version,
                 tun_lifecycle,
                 tun_fd_lease,
                 system_proxy,
@@ -219,6 +235,7 @@ impl MacHelperClient {
                 managed_data_dir,
             }) => Ok(HelperCapabilities {
                 protocol_version,
+                helper_version,
                 tun_lifecycle,
                 tun_fd_lease,
                 system_proxy,
@@ -375,12 +392,95 @@ impl MacHelperClient {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HelperCapabilities {
     pub protocol_version: u32,
+    pub helper_version: Option<String>,
     pub tun_lifecycle: bool,
     pub tun_fd_lease: bool,
     pub system_proxy: bool,
     pub managed_core_tun: bool,
     pub managed_core_sha256: Option<String>,
     pub managed_data_dir: Option<String>,
+}
+
+/// Evaluate helper capabilities into a structured `HelperStatus`.
+///
+/// Compatibility checks (protocol version, platform TUN capability, and on Windows
+/// the pinned Mihomo core SHA-256 and authorized data directory) produce explicit
+/// `Incompatible` reasons so TUN is guided to repair before starting.
+/// When everything is compatible but the helper program version is older (or absent
+/// on an older v3 helper), returns `Ready` with `upgrade_available: true` so TUN is
+/// unaffected while Settings can offer an explicit optional upgrade.
+pub(crate) fn evaluate_helper_capabilities(
+    caps: &HelperCapabilities,
+    bundled_helper_version: &str,
+    windows_expected: Option<(Option<&str>, &Path)>,
+    require_managed_core_tun: bool,
+) -> HelperStatus {
+    if caps.protocol_version != PROTOCOL_VERSION {
+        return HelperStatus::Incompatible {
+            message: format!(
+                "helper protocol version {} is incompatible (expected {}); repair to upgrade",
+                caps.protocol_version, PROTOCOL_VERSION
+            ),
+            reason: Some(HelperIncompatibilityReason::ProtocolMismatch),
+            protocol_version: Some(caps.protocol_version),
+            helper_version: caps.helper_version.clone(),
+        };
+    }
+
+    let tun_capable = if require_managed_core_tun {
+        caps.managed_core_tun
+    } else {
+        caps.tun_fd_lease
+    };
+    if !tun_capable {
+        return HelperStatus::Incompatible {
+            message: if require_managed_core_tun {
+                "Repair the Windows privileged helper service to enable managed TUN core".into()
+            } else {
+                "Repair the helper to enable TUN descriptor leases".into()
+            },
+            reason: Some(HelperIncompatibilityReason::MissingCapability),
+            protocol_version: Some(caps.protocol_version),
+            helper_version: caps.helper_version.clone(),
+        };
+    }
+
+    if let Some((expected_core_sha, expected_data_dir)) = windows_expected {
+        if let Some(expected) = expected_core_sha {
+            let installed = caps
+                .managed_core_sha256
+                .as_deref()
+                .map(str::to_ascii_lowercase);
+            if installed.as_deref() != Some(expected.to_ascii_lowercase().as_str()) {
+                return HelperStatus::Incompatible {
+                    message: "Repair the Windows privileged helper service to update its pinned Mihomo core".into(),
+                    reason: Some(HelperIncompatibilityReason::ManagedCoreMismatch),
+                    protocol_version: Some(caps.protocol_version),
+                    helper_version: caps.helper_version.clone(),
+                };
+            }
+        }
+        if !windows_data_dirs_match(expected_data_dir, caps.managed_data_dir.as_deref()) {
+            return HelperStatus::Incompatible {
+                message: "Repair the Windows privileged helper service to authorize this Verge data directory".into(),
+                reason: Some(HelperIncompatibilityReason::DataDirMismatch),
+                protocol_version: Some(caps.protocol_version),
+                helper_version: caps.helper_version.clone(),
+            };
+        }
+    }
+
+    let upgrade_available = verge_helper_protocol::helper_version_is_older(
+        caps.helper_version.as_deref(),
+        bundled_helper_version,
+    );
+    HelperStatus::Ready {
+        protocol_version: caps.protocol_version,
+        helper_version: caps.helper_version.clone(),
+        bundled_version: (!bundled_helper_version.trim().is_empty())
+            .then(|| bundled_helper_version.to_owned()),
+        upgrade_available,
+    }
 }
 
 /// Normalize a Windows data directory path for case-insensitive, separator-insensitive
@@ -439,35 +539,191 @@ pub(crate) fn windows_data_dirs_match(expected: &Path, reported: Option<&str>) -
 
 #[cfg(test)]
 mod windows_helper_auth_tests {
-    use super::windows_data_dirs_match;
+    use super::{HelperCapabilities, evaluate_helper_capabilities, windows_data_dirs_match};
+    use crate::domain::{HelperIncompatibilityReason, HelperStatus};
     use std::path::Path;
+    use verge_helper_protocol::PROTOCOL_VERSION;
 
     #[test]
     fn windows_data_dir_matching_enforces_exact_directory_authorization() {
-        let prod = Path::new(r"C:\Users\verge\Library\Application Support\Verge");
+        let prod = Path::new(r"C:\TestData\Verge");
         assert!(windows_data_dirs_match(
             prod,
-            Some(r"C:\Users\verge\Library\Application Support\Verge")
+            Some(r"C:\TestData\Verge")
         ));
         assert!(windows_data_dirs_match(
             prod,
-            Some(r"\\?\C:\Users\verge\Library\Application Support\Verge\")
+            Some(r"\\?\C:\TestData\Verge\")
         ));
         assert!(windows_data_dirs_match(
             prod,
-            Some(r"c:/users/verge/library/application support/verge")
+            Some(r"c:/testdata/verge")
         ));
         // Older helpers without managed_data_dir, preview data dirs, and sibling prefixes must fail.
         assert!(!windows_data_dirs_match(prod, None));
         assert!(!windows_data_dirs_match(
             prod,
-            Some(r"C:\Users\verge\AppData\Local\VergePreview\d92b349\data")
+            Some(r"C:\TestData\Preview\data")
         ));
         assert!(!windows_data_dirs_match(
             prod,
-            Some(r"C:\Users\verge\Library\Application Support\Verge2")
+            Some(r"C:\TestData\Verge2")
         ));
         assert!(!windows_data_dirs_match(prod, Some(r"C:\")));
+    }
+
+    #[test]
+    fn evaluate_helper_capabilities_classifies_versions_and_explicit_reasons() {
+        let unix_caps = HelperCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            helper_version: Some("0.1.0".into()),
+            tun_lifecycle: true,
+            tun_fd_lease: true,
+            system_proxy: true,
+            managed_core_tun: false,
+            managed_core_sha256: None,
+            managed_data_dir: None,
+        };
+        assert_eq!(
+            evaluate_helper_capabilities(&unix_caps, "0.1.0", None, false),
+            HelperStatus::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                helper_version: Some("0.1.0".into()),
+                bundled_version: Some("0.1.0".into()),
+                upgrade_available: false,
+            }
+        );
+
+        // Compatible older version (and legacy v3 without helper_version) stays Ready
+        // with optional upgrade flag set so TUN is unaffected.
+        let mut older_unix = unix_caps.clone();
+        older_unix.helper_version = Some("0.0.9".into());
+        assert_eq!(
+            evaluate_helper_capabilities(&older_unix, "0.1.0", None, false),
+            HelperStatus::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                helper_version: Some("0.0.9".into()),
+                bundled_version: Some("0.1.0".into()),
+                upgrade_available: true,
+            }
+        );
+        let mut legacy_v3 = unix_caps.clone();
+        legacy_v3.helper_version = None;
+        assert_eq!(
+            evaluate_helper_capabilities(&legacy_v3, "0.1.0", None, false),
+            HelperStatus::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                helper_version: None,
+                bundled_version: Some("0.1.0".into()),
+                upgrade_available: true,
+            }
+        );
+
+        // Newer installed helper does not prompt downgrade.
+        let mut newer_unix = unix_caps.clone();
+        newer_unix.helper_version = Some("0.2.0".into());
+        assert_eq!(
+            evaluate_helper_capabilities(&newer_unix, "0.1.0", None, false),
+            HelperStatus::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                helper_version: Some("0.2.0".into()),
+                bundled_version: Some("0.1.0".into()),
+                upgrade_available: false,
+            }
+        );
+
+        // Protocol mismatch & missing TUN capability produce explicit reasons.
+        let mut old_proto = unix_caps.clone();
+        old_proto.protocol_version = 2;
+        assert!(matches!(
+            evaluate_helper_capabilities(&old_proto, "0.1.0", None, false),
+            HelperStatus::Incompatible {
+                reason: Some(HelperIncompatibilityReason::ProtocolMismatch),
+                protocol_version: Some(2),
+                ..
+            }
+        ));
+        let mut no_lease = unix_caps;
+        no_lease.tun_fd_lease = false;
+        assert!(matches!(
+            evaluate_helper_capabilities(&no_lease, "0.1.0", None, false),
+            HelperStatus::Incompatible {
+                reason: Some(HelperIncompatibilityReason::MissingCapability),
+                ..
+            }
+        ));
+
+        // Windows checks: compatible older version -> Ready + optional upgrade;
+        // core mismatch or data dir mismatch -> explicit Incompatible reason.
+        let sha = "a".repeat(64);
+        let data_dir = Path::new(r"C:\TestData\Verge");
+        let win_caps = HelperCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            helper_version: Some("0.0.9".into()),
+            tun_lifecycle: false,
+            tun_fd_lease: false,
+            system_proxy: false,
+            managed_core_tun: true,
+            managed_core_sha256: Some(sha.clone()),
+            managed_data_dir: Some(r"C:\TestData\Verge".into()),
+        };
+        assert_eq!(
+            evaluate_helper_capabilities(
+                &win_caps,
+                "0.1.0",
+                Some((Some(sha.as_str()), data_dir)),
+                true,
+            ),
+            HelperStatus::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                helper_version: Some("0.0.9".into()),
+                bundled_version: Some("0.1.0".into()),
+                upgrade_available: true,
+            }
+        );
+
+        let wrong_sha = "b".repeat(64);
+        assert!(matches!(
+            evaluate_helper_capabilities(
+                &win_caps,
+                "0.1.0",
+                Some((Some(wrong_sha.as_str()), data_dir)),
+                true,
+            ),
+            HelperStatus::Incompatible {
+                reason: Some(HelperIncompatibilityReason::ManagedCoreMismatch),
+                ..
+            }
+        ));
+
+        let other_dir = Path::new(r"C:\TestData\Preview\data");
+        assert!(matches!(
+            evaluate_helper_capabilities(
+                &win_caps,
+                "0.1.0",
+                Some((Some(sha.as_str()), other_dir)),
+                true,
+            ),
+            HelperStatus::Incompatible {
+                reason: Some(HelperIncompatibilityReason::DataDirMismatch),
+                ..
+            }
+        ));
+
+        let mut win_no_tun = win_caps;
+        win_no_tun.managed_core_tun = false;
+        assert!(matches!(
+            evaluate_helper_capabilities(
+                &win_no_tun,
+                "0.1.0",
+                Some((Some(sha.as_str()), data_dir)),
+                true,
+            ),
+            HelperStatus::Incompatible {
+                reason: Some(HelperIncompatibilityReason::MissingCapability),
+                ..
+            }
+        ));
     }
 }
 
@@ -993,8 +1249,31 @@ fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 pub trait CommandRunner {
     fn run(&mut self, program: &str, args: &[String]) -> Result<String, AppError>;
+
+    /// Run a command while preserving its exit status code, stdout, and stderr.
+    fn run_status(&mut self, program: &str, args: &[String]) -> Result<CommandOutput, AppError> {
+        match self.run(program, args) {
+            Ok(stdout) => Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout,
+                stderr: String::new(),
+            }),
+            Err(error) => Ok(CommandOutput {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: error.message,
+            }),
+        }
+    }
 
     #[cfg(not(target_os = "macos"))]
     fn uses_local_keychain_fallback(&self) -> bool {
@@ -1092,16 +1371,32 @@ pub struct ProcessRunner;
 
 impl CommandRunner for ProcessRunner {
     fn run(&mut self, program: &str, args: &[String]) -> Result<String, AppError> {
+        let output = self.run_status(program, args)?;
+        if output.exit_code != Some(0) {
+            let detail = output.stderr.trim();
+            return Err(if !detail.is_empty() {
+                platform_error(detail)
+            } else if let Some(code) = output.exit_code {
+                platform_error(format!("{program} exited with status {code}"))
+            } else {
+                platform_error(format!("{program} terminated by signal"))
+            });
+        }
+        Ok(output.stdout)
+    }
+
+    fn run_status(&mut self, program: &str, args: &[String]) -> Result<CommandOutput, AppError> {
         let output = Command::new(program)
             .args(args)
             .output()
             .map_err(platform_io_error)?;
-        if !output.status.success() {
-            return Err(platform_error(
-                String::from_utf8_lossy(&output.stderr).trim(),
-            ));
-        }
-        String::from_utf8(output.stdout).map_err(platform_error)
+        let stdout = String::from_utf8(output.stdout).map_err(platform_error)?;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        Ok(CommandOutput {
+            exit_code: output.status.code(),
+            stdout,
+            stderr,
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2355,9 +2650,7 @@ mod tests {
         });
         assert_eq!(
             MacHelperClient::new(&socket).status(),
-            HelperStatus::Ready {
-                protocol_version: PROTOCOL_VERSION,
-            }
+            HelperStatus::ready(PROTOCOL_VERSION)
         );
         server.join().unwrap();
     }

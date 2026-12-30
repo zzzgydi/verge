@@ -1348,12 +1348,101 @@ pub struct AppUpdateStatus {
     pub release_notes: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperIncompatibilityReason {
+    ProtocolMismatch,
+    MissingCapability,
+    ManagedCoreMismatch,
+    DataDirMismatch,
+    Unreachable,
+}
+
+impl HelperIncompatibilityReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProtocolMismatch => "protocol_mismatch",
+            Self::MissingCapability => "missing_capability",
+            Self::ManagedCoreMismatch => "managed_core_mismatch",
+            Self::DataDirMismatch => "data_dir_mismatch",
+            Self::Unreachable => "unreachable",
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::ProtocolMismatch => "settings.helper.reason.protocol_mismatch",
+            Self::MissingCapability => "settings.helper.reason.missing_capability",
+            Self::ManagedCoreMismatch => "settings.helper.reason.managed_core_mismatch",
+            Self::DataDirMismatch => "settings.helper.reason.data_dir_mismatch",
+            Self::Unreachable => "settings.helper.reason.unreachable",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HelperStatus {
     NotInstalled,
-    Ready { protocol_version: u32 },
-    Incompatible { message: String },
+    Ready {
+        protocol_version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        helper_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundled_version: Option<String>,
+        #[serde(default)]
+        upgrade_available: bool,
+    },
+    Incompatible {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<HelperIncompatibilityReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        helper_version: Option<String>,
+    },
+}
+
+impl HelperStatus {
+    pub fn ready(protocol_version: u32) -> Self {
+        Self::Ready {
+            protocol_version,
+            helper_version: None,
+            bundled_version: None,
+            upgrade_available: false,
+        }
+    }
+
+    pub fn incompatible(
+        reason: Option<HelperIncompatibilityReason>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Incompatible {
+            message: message.into(),
+            reason,
+            protocol_version: None,
+            helper_version: None,
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    pub fn upgrade_available(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready {
+                upgrade_available: true,
+                ..
+            }
+        )
+    }
+
+    pub fn needs_install_or_repair(&self) -> bool {
+        matches!(self, Self::NotInstalled | Self::Incompatible { .. })
+    }
 }
 
 const fn default_true() -> bool {

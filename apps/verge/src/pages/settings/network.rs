@@ -3,7 +3,7 @@ use super::components::{SettingRow, SettingsSection, field, v_form};
 use crate::{
     domain::{CoreNetworkSettings, HelperStatus, RuntimeSettings},
     format,
-    i18n::{Lang, tr},
+    i18n::{self, Lang, tr},
     ui::UiAction,
     view::MainView,
 };
@@ -249,31 +249,65 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
         let helper_busy = view.is_pending(&["helper_write"]);
         let tun_busy = busy || view.is_pending(&["network_settings_write"]);
         let system_proxy_enabled = view.state.system_proxy_enabled();
-        let (description, helper_action): (&'static str, Option<(&'static str, &'static str)>) =
-            if dev {
-                (tr(lang, "dev.system_read_only"), None)
-            } else {
-                match helper_status {
-                    Some(HelperStatus::NotInstalled) => (
-                        tr(lang, "settings.network.tun.helper_not_installed"),
-                        Some((
-                            "network-install-helper",
-                            "settings.network.tun.install_helper",
-                        )),
-                    ),
-                    Some(HelperStatus::Incompatible { .. }) => (
-                        tr(lang, "settings.network.tun.helper_incompatible"),
-                        Some((
-                            "network-repair-helper",
-                            "settings.network.tun.repair_helper",
-                        )),
-                    ),
-                    _ if network.tun_enabled && system_proxy_enabled => {
-                        (tr(lang, "settings.network.tun.system_proxy_overlap"), None)
-                    }
-                    _ => (tr(lang, "settings.network.tun.desc"), None),
-                }
-            };
+        let (description, helper_action, blocks_tun): (
+            String,
+            Option<(&'static str, &'static str)>,
+            bool,
+        ) = if dev {
+            (tr(lang, "dev.system_read_only").to_owned(), None, false)
+        } else {
+            match helper_status {
+                Some(HelperStatus::NotInstalled) => (
+                    tr(lang, "settings.network.tun.helper_not_installed").to_owned(),
+                    Some((
+                        "network-install-helper",
+                        "settings.network.tun.install_helper",
+                    )),
+                    true,
+                ),
+                Some(HelperStatus::Incompatible {
+                    reason, message, ..
+                }) => (
+                    i18n::fmt_tun_helper_incompatible(lang, *reason, message),
+                    Some((
+                        "network-repair-helper",
+                        "settings.network.tun.repair_helper",
+                    )),
+                    true,
+                ),
+                Some(HelperStatus::Ready {
+                    upgrade_available: true,
+                    helper_version,
+                    bundled_version,
+                    ..
+                }) => (
+                    if network.tun_enabled && system_proxy_enabled {
+                        tr(lang, "settings.network.tun.system_proxy_overlap").to_owned()
+                    } else {
+                        i18n::fmt_tun_helper_upgrade(
+                            lang,
+                            helper_version.as_deref(),
+                            bundled_version.as_deref(),
+                        )
+                    },
+                    Some((
+                        "network-upgrade-helper",
+                        "settings.network.tun.upgrade_helper",
+                    )),
+                    false,
+                ),
+                _ if network.tun_enabled && system_proxy_enabled => (
+                    tr(lang, "settings.network.tun.system_proxy_overlap").to_owned(),
+                    None,
+                    false,
+                ),
+                _ => (
+                    tr(lang, "settings.network.tun.desc").to_owned(),
+                    None,
+                    false,
+                ),
+            }
+        };
         let mut control = h_flex().justify_end().items_center().gap_3().child(
             Button::new("settings-tun-configure")
                 .debug_selector(|| "settings-tun-configure".into())
@@ -305,7 +339,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     })),
             );
         }
-        if helper_action.is_none() || network.tun_enabled {
+        if !blocks_tun || network.tun_enabled {
             control = control.child(
                 div().debug_selector(|| "switch-tun".into()).child(
                     Switch::new("switch-tun")
@@ -313,11 +347,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                         .checked(network.tun_enabled)
                         .disabled(dev || tun_busy)
                         .when(!dev && !tun_busy, |s| s.cursor_pointer())
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(mut settings) = this.state.network_settings.clone() {
-                                settings.tun_enabled = *checked;
-                                this.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
-                            }
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.request_tun_toggle(*checked, window, cx);
                         })),
                 ),
             );
@@ -632,13 +663,30 @@ mod tun_dialog {
 
     fn helper_status_badge(status: Option<&HelperStatus>, lang: Lang, cx: &App) -> (Hsla, String) {
         match status {
-            Some(HelperStatus::Ready { protocol_version }) => (
-                cx.theme().success,
-                i18n::fmt_helper_ready(lang, *protocol_version),
+            Some(HelperStatus::Ready {
+                protocol_version,
+                helper_version,
+                bundled_version,
+                upgrade_available,
+            }) => (
+                if *upgrade_available {
+                    cx.theme().info
+                } else {
+                    cx.theme().success
+                },
+                i18n::fmt_helper_ready_status(
+                    lang,
+                    *protocol_version,
+                    helper_version.as_deref(),
+                    bundled_version.as_deref(),
+                    *upgrade_available,
+                ),
             ),
-            Some(HelperStatus::Incompatible { message }) => (
+            Some(HelperStatus::Incompatible {
+                reason, message, ..
+            }) => (
                 cx.theme().warning,
-                i18n::fmt_helper_incompatible(lang, message),
+                i18n::fmt_helper_incompatible(lang, *reason, message),
             ),
             Some(HelperStatus::NotInstalled) => (
                 cx.theme().muted_foreground,
@@ -687,11 +735,15 @@ mod tun_dialog {
             let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
             window.open_dialog(cx, move |dialog, _, cx| {
                 let _observation = &observation;
-                let (dev, is_macos, helper_status, helper_busy, save_busy) = {
+                let (dev, helper_platform_supported, helper_status, helper_busy, save_busy) = {
                     let view = owner.read(cx);
                     (
                         crate::identity::AppChannel::current().is_dev(),
-                        cfg!(target_os = "macos"),
+                        cfg!(any(
+                            target_os = "macos",
+                            target_os = "windows",
+                            target_os = "linux"
+                        )),
                         view.state.helper_status.clone(),
                         view.is_pending(&["helper_write"]),
                         view.is_pending(&["core_network_write"]),
@@ -701,14 +753,42 @@ mod tun_dialog {
                     helper_status,
                     Some(HelperStatus::Ready { .. } | HelperStatus::Incompatible { .. })
                 );
+                let helper_primary_action = match &helper_status {
+                    Some(HelperStatus::NotInstalled) => Some("settings.network.tun.install_helper"),
+                    Some(HelperStatus::Incompatible { .. }) => {
+                        Some("settings.network.tun.repair_helper")
+                    }
+                    Some(HelperStatus::Ready {
+                        upgrade_available: true,
+                        ..
+                    }) => Some("settings.network.tun.upgrade_helper"),
+                    None => Some("settings.network.tun.helper.reinstall"),
+                    Some(HelperStatus::Ready {
+                        upgrade_available: false,
+                        ..
+                    }) => None,
+                };
                 let (badge_color, badge_label) =
                     helper_status_badge(helper_status.as_ref(), lang, cx);
                 let helper_note = if dev {
-                    tr(lang, "dev.system_read_only")
-                } else if !is_macos {
-                    tr(lang, "settings.network.tun.helper.non_macos_note")
+                    tr(lang, "dev.system_read_only").to_owned()
+                } else if !helper_platform_supported {
+                    tr(lang, "settings.network.tun.helper.unsupported_platform").to_owned()
                 } else {
-                    tr(lang, "settings.system.helper.desc_macos")
+                    match &helper_status {
+                        Some(HelperStatus::Incompatible {
+                            reason, message, ..
+                        }) => i18n::fmt_tun_helper_incompatible(lang, *reason, message),
+                        Some(HelperStatus::Ready {
+                            upgrade_available: true,
+                            bundled_version,
+                            ..
+                        }) => i18n::fmt_system_helper_upgrade_desc(
+                            lang,
+                            bundled_version.as_deref(),
+                        ),
+                        _ => i18n::helper_platform_desc(lang).to_owned(),
+                    }
                 };
 
                 let (
@@ -767,32 +847,36 @@ mod tun_dialog {
                                     )
                                     .child(status_pill(badge_color, badge_label, cx)),
                             )
-                            .when(is_macos, |row| {
+                            .when(helper_platform_supported, |row| {
                                 row.child(
                                     h_flex()
                                         .items_center()
                                         .gap_2()
-                                        .child(
-                                            Button::new("tun-dialog-install-helper")
-                                                .debug_selector(|| {
-                                                    "tun-dialog-install-helper".into()
-                                                })
-                                                .label(tr(
-                                                    lang,
-                                                    "settings.network.tun.helper.reinstall",
-                                                ))
-                                                .small()
-                                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                                .outline()
-                                                .loading(helper_busy)
-                                                .disabled(dev || helper_busy)
-                                                .when(!dev && !helper_busy, |b| b.cursor_pointer())
-                                                .on_click(move |_, _, cx| {
-                                                    install_owner.update(cx, |this, cx| {
-                                                        this.dispatch(UiAction::InstallHelper, cx);
-                                                    });
-                                                }),
-                                        )
+                                        .when_some(helper_primary_action, |actions, label_key| {
+                                            actions.child(
+                                                Button::new("tun-dialog-install-helper")
+                                                    .debug_selector(|| {
+                                                        "tun-dialog-install-helper".into()
+                                                    })
+                                                    .label(tr(lang, label_key))
+                                                    .small()
+                                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                                    .outline()
+                                                    .loading(helper_busy)
+                                                    .disabled(dev || helper_busy)
+                                                    .when(!dev && !helper_busy, |b| {
+                                                        b.cursor_pointer()
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        install_owner.update(cx, |this, cx| {
+                                                            this.dispatch(
+                                                                UiAction::InstallHelper,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        })
                                         .when(!dev && helper_installed, |actions| {
                                             actions.child(
                                                 Button::new("tun-dialog-uninstall-helper")

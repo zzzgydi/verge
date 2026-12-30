@@ -654,6 +654,7 @@ pub fn run() {
                                         UiResponse::Profile {
                                             request: AppCommand::ImportApplicationSettings { .. }
                                                 | AppCommand::ResetApplicationSettingsScope { .. }
+                                                | AppCommand::InstallHelper
                                                 | AppCommand::UninstallHelper,
                                             result: Ok(_)
                                         }
@@ -889,10 +890,20 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
         });
     });
     cx.on_action(|_: &ToggleTunMode, cx| {
-        let _ = with_main_view(cx, false, |view, _, cx| {
-            if let Some(mut settings) = view.state.network_settings.clone() {
-                settings.tun_enabled = !settings.tun_enabled;
-                view.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
+        let _ = with_main_view(cx, false, |view, window, cx| {
+            if let Some(settings) = view.state.network_settings.clone() {
+                let enable = !settings.tun_enabled;
+                if enable
+                    && !crate::identity::AppChannel::current().is_dev()
+                    && view
+                        .state
+                        .helper_status
+                        .as_ref()
+                        .is_some_and(crate::domain::HelperStatus::needs_install_or_repair)
+                {
+                    foreground_window(window, cx);
+                }
+                view.request_tun_toggle(enable, window, cx);
             }
         });
     });
@@ -1548,6 +1559,34 @@ mod tests {
             )),
         };
         assert!(toast_for(Lang::ZhCn, &failed).is_some());
+        assert!(toast_for(Lang::En, &failed).is_some());
+
+        // Linux pkexec exit code 126 cancel recovers quietly; exit code 127 preserves reason.
+        let pkexec_cancel_err = AppError::new(
+            ErrorCode::PermissionDenied,
+            "helper install canceled by user: pkexec exited with code 126",
+        );
+        let pkexec_cancel = UiResponse::Profile {
+            request: AppCommand::InstallHelper,
+            result: Err(pkexec_cancel_err.clone()),
+        };
+        assert!(toast_for(Lang::ZhCn, &pkexec_cancel).is_some());
+        assert!(toast_for(Lang::En, &pkexec_cancel).is_some());
+        assert!(crate::ui::is_helper_user_canceled(
+            &crate::ui::UiRequest::Profile(AppCommand::InstallHelper),
+            &pkexec_cancel_err,
+        ));
+
+        let pkexec_denied = AppError::new(
+            ErrorCode::PlatformFailed,
+            "helper install failed: pkexec exited with code 127: Not authorized",
+        );
+        assert!(!crate::ui::is_helper_user_canceled(
+            &crate::ui::UiRequest::Profile(AppCommand::InstallHelper),
+            &pkexec_denied,
+        ));
+        assert!(toast_error_message(Lang::En, &pkexec_denied).contains("127"));
+        assert!(toast_error_message(Lang::En, &pkexec_denied).contains("Not authorized"));
     }
 
     #[test]

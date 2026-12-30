@@ -2479,7 +2479,11 @@ pub(crate) fn is_helper_user_canceled(request: &UiRequest, error: &AppError) -> 
         return false;
     }
     let lower = error.message.to_ascii_lowercase();
-    lower.contains("canceled") || lower.contains("cancelled") || lower.contains("-128")
+    lower.contains("canceled")
+        || lower.contains("cancelled")
+        || lower.contains("-128")
+        || lower.contains("code 126")
+        || lower.contains("request dismissed")
 }
 
 impl UpdateTarget {

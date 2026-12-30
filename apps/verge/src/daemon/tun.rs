@@ -159,61 +159,37 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 pub(super) fn helper_status_for_config(config: &BackendConfig) -> HelperStatus {
     let client = MacHelperClient::new(&config.helper_socket);
     match client.status() {
-        status @ HelperStatus::Ready { protocol_version }
-            if protocol_version == verge_helper_protocol::PROTOCOL_VERSION =>
-        {
-            match client.capabilities() {
-                Ok(c)
-                    if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                        && c.supports_platform_tun() =>
-                {
-                    #[cfg(windows)]
-                    {
-                        let expected_core_sha = SidecarManifest::load(&config.manifest)
+        HelperStatus::Ready { protocol_version, .. } => match client.capabilities() {
+            Ok(caps) => {
+                #[cfg(windows)]
+                let expected_core_sha = SidecarManifest::load(&config.manifest)
+                    .ok()
+                    .and_then(|manifest| {
+                        sidecar_target()
                             .ok()
-                            .and_then(|manifest| {
-                                sidecar_target()
-                                    .ok()
-                                    .and_then(|id| manifest.target(id).ok())
-                                    .map(|entry| entry.executable_sha256.to_ascii_lowercase())
-                            });
-                        if let Some(expected) = expected_core_sha {
-                            let installed = c
-                                .managed_core_sha256
-                                .as_deref()
-                                .map(str::to_ascii_lowercase);
-                            if installed.as_deref() != Some(expected.as_str()) {
-                                return HelperStatus::Incompatible {
-                                    message: "Repair the Windows privileged helper service to update its pinned Mihomo core".into(),
-                                };
-                            }
-                        }
-                        if !crate::platform::windows_data_dirs_match(
-                            &config.data_dir,
-                            c.managed_data_dir.as_deref(),
-                        ) {
-                            return HelperStatus::Incompatible {
-                                message: "Repair the Windows privileged helper service to authorize this Verge data directory".into(),
-                            };
-                        }
-                    }
-                    status
-                }
-                _ => HelperStatus::Incompatible {
-                    message: if cfg!(windows) {
-                        "Repair the Windows privileged helper service to enable TUN mode".into()
-                    } else {
-                        "Repair the helper to upgrade protocol and enable TUN descriptor leases"
-                            .into()
-                    },
-                },
+                            .and_then(|id| manifest.target(id).ok())
+                            .map(|entry| entry.executable_sha256.to_ascii_lowercase())
+                    });
+                #[cfg(windows)]
+                let windows_expected = Some((
+                    expected_core_sha.as_deref(),
+                    config.data_dir.as_path(),
+                ));
+                #[cfg(not(windows))]
+                let windows_expected = None;
+                crate::platform::evaluate_helper_capabilities(
+                    &caps,
+                    crate::platform::BUNDLED_HELPER_VERSION,
+                    windows_expected,
+                    cfg!(windows),
+                )
             }
-        }
-        HelperStatus::Ready { protocol_version } => HelperStatus::Incompatible {
-            message: format!(
-                "helper protocol version {protocol_version} is outdated (expected {}); repair to upgrade",
-                verge_helper_protocol::PROTOCOL_VERSION
-            ),
+            Err(error) => HelperStatus::Incompatible {
+                message: error.message,
+                reason: Some(crate::domain::HelperIncompatibilityReason::Unreachable),
+                protocol_version: Some(protocol_version),
+                helper_version: None,
+            },
         },
         status => status,
     }
@@ -347,13 +323,17 @@ fn run_tun_recovery_attempt(
                     crate::i18n::tr(lang, "tun.alert.helper_unavailable"),
                 ));
             }
-            HelperStatus::Incompatible { message } => {
+            HelperStatus::Incompatible {
+                reason, message, ..
+            } => {
+                let localized =
+                    crate::i18n::fmt_helper_incompatibility_reason(lang, reason, &message);
                 return Err(AppError::new(
                     ErrorCode::PlatformFailed,
                     crate::i18n::fmt(
                         lang,
                         "tun.error.helper_incompatible",
-                        &[("message", &message)],
+                        &[("message", &localized)],
                     ),
                 ));
             }
@@ -749,7 +729,7 @@ impl Backend {
         let helper_note = match helper {
             HelperStatus::Ready { .. } => None,
             HelperStatus::NotInstalled => Some("Privileged helper service is unavailable".into()),
-            HelperStatus::Incompatible { message } => {
+            HelperStatus::Incompatible { message, .. } => {
                 Some(format!("Privileged helper incompatible: {message}"))
             }
         };
@@ -1144,13 +1124,32 @@ impl Backend {
             .map(Duration::as_secs)
             .collect();
         let helper_summary = match self.helper_status() {
-            HelperStatus::Ready { protocol_version } => format!("ready(v{protocol_version})"),
+            HelperStatus::Ready {
+                protocol_version,
+                helper_version,
+                upgrade_available,
+                ..
+            } => match (helper_version.as_deref(), upgrade_available) {
+                (Some(version), true) => {
+                    format!("ready(v{version}, proto=v{protocol_version}, upgrade_available)")
+                }
+                (Some(version), false) => {
+                    format!("ready(v{version}, proto=v{protocol_version})")
+                }
+                (None, true) => {
+                    format!("ready(proto=v{protocol_version}, upgrade_available)")
+                }
+                (None, false) => format!("ready(v{protocol_version})"),
+            },
             HelperStatus::NotInstalled => "unavailable".into(),
-            HelperStatus::Incompatible { message } => {
-                format!(
-                    "incompatible({})",
-                    sanitize_single_line(&self.redact_tun_text(&message))
-                )
+            HelperStatus::Incompatible {
+                reason, message, ..
+            } => {
+                let detail = sanitize_single_line(&self.redact_tun_text(&message));
+                match reason {
+                    Some(reason) => format!("incompatible({}: {detail})", reason.as_str()),
+                    None => format!("incompatible({detail})"),
+                }
             }
         };
         let system_proxy_enabled = self
@@ -1344,13 +1343,17 @@ impl Backend {
                     crate::i18n::tr(lang, "tun.error.helper_not_installed"),
                 ));
             }
-            HelperStatus::Incompatible { message } => {
+            HelperStatus::Incompatible {
+                reason, message, ..
+            } => {
+                let localized =
+                    crate::i18n::fmt_helper_incompatibility_reason(lang, reason, &message);
                 return Err(AppError::new(
                     ErrorCode::PlatformFailed,
                     crate::i18n::fmt(
                         lang,
                         "tun.error.helper_incompatible",
-                        &[("message", &message)],
+                        &[("message", &localized)],
                     ),
                 ));
             }
@@ -1598,6 +1601,53 @@ impl Backend {
             "TUN stopped after its helper lease or core was lost",
         );
         result
+    }
+
+    pub(super) fn active_tun_settings_for_helper_upgrade(&mut self) -> Option<NetworkSettings> {
+        if self.tun_lease.is_none() && !self.tun_recovery_active() {
+            return None;
+        }
+        if let Some(active) = &self.tun_recovery {
+            return Some(active.context.settings.clone());
+        }
+        if let Some(session) = &self.tun_session {
+            return Some(session.settings.clone());
+        }
+        self.engine
+            .as_mut()
+            .and_then(|engine| engine.runtime.network_settings().ok())
+            .filter(|settings| settings.tun_enabled)
+    }
+
+    pub(super) fn rebind_tun_after_helper_upgrade(&mut self, settings: &NetworkSettings) {
+        self.cancel_tun_recovery();
+        self.tun_failure_alert = None;
+        self.optimization.invalidate();
+        if let Err(error) = self.disable_tun() {
+            self.log_app(
+                "warning",
+                format!(
+                    "特权 Helper 升级后清理旧 TUN 租约失败，已尝试继续恢复: {}",
+                    self.redact_tun_text(&error.message)
+                ),
+            );
+        }
+        let mut desired = settings.clone();
+        desired.tun_enabled = true;
+        match self.enable_tun_with_baseline(&desired, None) {
+            Ok(()) => {
+                self.log_app("info", "特权 Helper 升级完成，已自动重新绑定 TUN");
+            }
+            Err(error) => {
+                self.log_app(
+                    "warning",
+                    format!(
+                        "特权 Helper 已升级，但重新启用 TUN 失败，已保留普通代理: {}",
+                        self.redact_tun_text(&error.message)
+                    ),
+                );
+            }
+        }
     }
 
     pub(super) fn stop_tun_for_helper_uninstall(&mut self) -> Result<(), AppError> {

@@ -161,12 +161,148 @@ pub fn fmt_helper_ready(lang: Lang, protocol_version: u32) -> String {
     )
 }
 
-pub fn fmt_helper_incompatible(lang: Lang, message: &str) -> String {
+pub fn fmt_helper_ready_status(
+    lang: Lang,
+    protocol_version: u32,
+    helper_version: Option<&str>,
+    bundled_version: Option<&str>,
+    upgrade_available: bool,
+) -> String {
+    if upgrade_available && let Some(bundled) = bundled_version.filter(|v| !v.is_empty()) {
+        return match helper_version.filter(|v| !v.is_empty()) {
+            Some(current) => fmt(
+                lang,
+                "settings.helper.ready_upgrade",
+                &[("helper_version", current), ("bundled_version", bundled)],
+            ),
+            None => fmt(
+                lang,
+                "settings.helper.ready_upgrade_legacy",
+                &[("bundled_version", bundled)],
+            ),
+        };
+    }
+    match helper_version.filter(|v| !v.is_empty()) {
+        Some(current) => fmt(
+            lang,
+            "settings.helper.ready_version",
+            &[
+                ("helper_version", current),
+                ("protocol_version", &protocol_version.to_string()),
+            ],
+        ),
+        None => fmt_helper_ready(lang, protocol_version),
+    }
+}
+
+pub fn fmt_helper_incompatibility_reason(
+    lang: Lang,
+    reason: Option<crate::domain::HelperIncompatibilityReason>,
+    message: &str,
+) -> String {
+    match reason {
+        Some(crate::domain::HelperIncompatibilityReason::Unreachable) => {
+            if message.trim().is_empty() {
+                tr(lang, crate::domain::HelperIncompatibilityReason::Unreachable.i18n_key())
+                    .to_owned()
+            } else {
+                format!(
+                    "{} ({})",
+                    tr(
+                        lang,
+                        crate::domain::HelperIncompatibilityReason::Unreachable.i18n_key()
+                    ),
+                    message.trim()
+                )
+            }
+        }
+        Some(known) => tr(lang, known.i18n_key()).to_owned(),
+        None => message.to_owned(),
+    }
+}
+
+pub fn fmt_helper_incompatible(
+    lang: Lang,
+    reason: Option<crate::domain::HelperIncompatibilityReason>,
+    message: &str,
+) -> String {
+    let reason_text = fmt_helper_incompatibility_reason(lang, reason, message);
     fmt(
         lang,
         "settings.helper.incompatible",
-        &[("message", message)],
+        &[("message", &reason_text)],
     )
+}
+
+pub fn fmt_tun_helper_incompatible(
+    lang: Lang,
+    reason: Option<crate::domain::HelperIncompatibilityReason>,
+    message: &str,
+) -> String {
+    let reason_text = fmt_helper_incompatibility_reason(lang, reason, message);
+    fmt(
+        lang,
+        "settings.network.tun.helper_incompatible_reason",
+        &[("reason", &reason_text)],
+    )
+}
+
+pub fn fmt_tun_helper_upgrade(
+    lang: Lang,
+    helper_version: Option<&str>,
+    bundled_version: Option<&str>,
+) -> String {
+    let to = bundled_version
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("VERGE_HELPER_VERSION"));
+    match helper_version.filter(|v| !v.is_empty()) {
+        Some(from) => fmt(
+            lang,
+            "settings.network.tun.helper_upgrade_available",
+            &[("from", from), ("to", to)],
+        ),
+        None => fmt(
+            lang,
+            "settings.network.tun.helper_upgrade_available_legacy",
+            &[("to", to)],
+        ),
+    }
+}
+
+pub fn fmt_system_helper_upgrade_desc(lang: Lang, bundled_version: Option<&str>) -> String {
+    let target = bundled_version
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("VERGE_HELPER_VERSION"));
+    fmt(
+        lang,
+        "settings.system.helper.upgrade_desc",
+        &[("target", target)],
+    )
+}
+
+pub fn fmt_helper_repair_before_tun(
+    lang: Lang,
+    reason: Option<crate::domain::HelperIncompatibilityReason>,
+    message: &str,
+) -> String {
+    let reason_text = fmt_helper_incompatibility_reason(lang, reason, message);
+    fmt(
+        lang,
+        "dialog.helper_before_tun.repair.desc",
+        &[("reason", &reason_text)],
+    )
+}
+
+pub fn helper_platform_desc(lang: Lang) -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr(lang, "settings.system.helper.desc_macos")
+    } else if cfg!(target_os = "windows") {
+        tr(lang, "settings.system.helper.desc_windows")
+    } else if cfg!(target_os = "linux") {
+        tr(lang, "settings.system.helper.desc_linux")
+    } else {
+        tr(lang, "settings.system.helper.desc")
+    }
 }
 
 /// 应用更新待重启行。
@@ -415,6 +551,63 @@ mod tests {
                     "missing TUN alert i18n key {key:?} in locale {}",
                     locale.code
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn helper_version_and_auth_keys_exist_in_all_locales() {
+        const HELPER_KEYS: &[&str] = &[
+            "dialog.helper_before_tun.install.title",
+            "dialog.helper_before_tun.install.desc",
+            "dialog.helper_before_tun.repair.title",
+            "dialog.helper_before_tun.repair.desc",
+            "dialog.helper_before_tun.keep_proxy",
+            "settings.helper.ready_version",
+            "settings.helper.ready_upgrade",
+            "settings.helper.ready_upgrade_legacy",
+            "settings.helper.reason.protocol_mismatch",
+            "settings.helper.reason.missing_capability",
+            "settings.helper.reason.managed_core_mismatch",
+            "settings.helper.reason.data_dir_mismatch",
+            "settings.helper.reason.unreachable",
+            "settings.system.helper.desc_linux",
+            "settings.system.helper.desc_macos",
+            "settings.system.helper.desc_windows",
+            "settings.system.helper.repair",
+            "settings.system.helper.upgrade",
+            "settings.system.helper.upgrade_desc",
+            "settings.network.tun.helper_incompatible_reason",
+            "settings.network.tun.helper_upgrade_available",
+            "settings.network.tun.helper_upgrade_available_legacy",
+            "settings.network.tun.upgrade_helper",
+            "settings.network.tun.helper.unsupported_platform",
+        ];
+        for locale in LOCALES {
+            for &key in HELPER_KEYS {
+                assert!(
+                    lookup(locale, key).is_some(),
+                    "missing helper i18n key {key:?} in locale {}",
+                    locale.code
+                );
+            }
+        }
+        for lang in [Lang::En, Lang::ZhCn] {
+            let ready = fmt_helper_ready_status(lang, 3, Some("0.1.0"), Some("0.1.0"), false);
+            assert!(ready.contains("0.1.0") && ready.contains('3'));
+            let upgrade = fmt_helper_ready_status(lang, 3, Some("0.0.9"), Some("0.1.0"), true);
+            assert!(upgrade.contains("0.0.9") && upgrade.contains("0.1.0"));
+            let legacy_upgrade = fmt_helper_ready_status(lang, 3, None, Some("0.1.0"), true);
+            assert!(legacy_upgrade.contains("0.1.0"));
+            for reason in [
+                crate::domain::HelperIncompatibilityReason::ProtocolMismatch,
+                crate::domain::HelperIncompatibilityReason::MissingCapability,
+                crate::domain::HelperIncompatibilityReason::ManagedCoreMismatch,
+                crate::domain::HelperIncompatibilityReason::DataDirMismatch,
+                crate::domain::HelperIncompatibilityReason::Unreachable,
+            ] {
+                let text = fmt_helper_repair_before_tun(lang, Some(reason), "raw detail");
+                assert!(!text.is_empty());
             }
         }
     }

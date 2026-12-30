@@ -5857,9 +5857,9 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
                 }),
                 system_proxy_unified: true,
             });
-            v.state.helper_status = Some(HelperStatus::Ready {
-                protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
-            });
+            v.state.helper_status = Some(HelperStatus::ready(
+                verge_helper_protocol::PROTOCOL_VERSION,
+            ));
             v.state.mihomo_version = Some("v1.19.0".into());
             v.sync_form_inputs(window, cx);
             cx.notify();
@@ -7777,9 +7777,10 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
     // Incompatible helper shows Repair Helper button instead.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.state.helper_status = Some(HelperStatus::Incompatible {
-                message: "old protocol".into(),
-            });
+            v.state.helper_status = Some(HelperStatus::incompatible(
+                Some(crate::domain::HelperIncompatibilityReason::ProtocolMismatch),
+                "old protocol",
+            ));
             cx.notify();
         });
     });
@@ -7800,15 +7801,16 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
     // Ready helper hides install/repair buttons and renders the TUN switch to the right of the gear.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.state.helper_status = Some(HelperStatus::Ready {
-                protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
-            });
+            v.state.helper_status = Some(HelperStatus::ready(
+                verge_helper_protocol::PROTOCOL_VERSION,
+            ));
             cx.notify();
         });
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("network-install-helper").is_none());
     assert!(cx.debug_bounds("network-repair-helper").is_none());
+    assert!(cx.debug_bounds("network-upgrade-helper").is_none());
     let tun_gear = cx
         .debug_bounds("settings-tun-configure")
         .expect("TUN row must show settings gear button");
@@ -7819,6 +7821,114 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
         tun_gear.right() <= tun_switch.left(),
         "TUN gear button must sit to the left of TUN switch: gear={tun_gear:?}, switch={tun_switch:?}"
     );
+
+    // Compatible older helper shows optional Upgrade Helper button WITHOUT hiding/blocking TUN switch.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.remove("helper_write");
+            v.state.helper_status = Some(HelperStatus::Ready {
+                protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
+                helper_version: Some("0.0.9".into()),
+                bundled_version: Some("0.1.0".into()),
+                upgrade_available: true,
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let tun_gear = cx
+        .debug_bounds("settings-tun-configure")
+        .expect("TUN gear must remain visible");
+    let upgrade_btn = cx
+        .debug_bounds("network-upgrade-helper")
+        .expect("Compatible older helper must render optional Upgrade Helper button");
+    let tun_switch = cx
+        .debug_bounds("switch-tun")
+        .expect("Compatible older helper must keep TUN switch enabled and visible");
+    assert!(
+        tun_gear.right() <= upgrade_btn.left() && upgrade_btn.right() <= tun_switch.left(),
+        "expected gear -> upgrade -> switch order: gear={tun_gear:?}, upgrade={upgrade_btn:?}, switch={tun_switch:?}"
+    );
+    while rx.try_recv().is_ok() {}
+    cx.simulate_click(upgrade_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let mut dispatched_upgrade = false;
+    while let Ok(envelope) = rx.try_recv() {
+        if matches!(
+            envelope.request,
+            UiRequest::Profile(AppCommand::InstallHelper)
+        ) {
+            dispatched_upgrade = true;
+        }
+    }
+    assert!(
+        dispatched_upgrade,
+        "clicking Upgrade Helper must explicitly dispatch InstallHelper"
+    );
+
+    // Clearing pending state, toggling TUN on with compatible older helper proceeds directly.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.remove("helper_write");
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.request_tun_toggle(true, window, cx));
+    });
+    cx.run_until_parked();
+    let mut dispatched_tun_enable = false;
+    while let Ok(envelope) = rx.try_recv() {
+        if matches!(
+            envelope.request,
+            UiRequest::Runtime(crate::domain::RuntimeCommand::SetNetworkSettings { ref settings })
+                if settings.tun_enabled
+        ) {
+            dispatched_tun_enable = true;
+        }
+    }
+    assert!(
+        dispatched_tun_enable,
+        "compatible older helper must not block enabling TUN"
+    );
+
+    // Incompatible helper (e.g. Windows managed core mismatch) opens pre-TUN repair guidance
+    // dialog instead of enabling TUN, and declining keeps normal proxy without dispatching.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.remove("network_settings_write");
+            v.state.helper_status = Some(HelperStatus::incompatible(
+                Some(crate::domain::HelperIncompatibilityReason::ManagedCoreMismatch),
+                "core sha mismatch",
+            ));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.request_tun_toggle(true, window, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, cx| window.has_active_dialog(cx)),
+        "enabling TUN with incompatible helper must open repair guidance dialog"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "declining or before confirming pre-TUN repair must not dispatch TUN enable or helper install"
+    );
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        view.update(cx, |v, cx| {
+            v.state.helper_status = Some(HelperStatus::ready(
+                verge_helper_protocol::PROTOCOL_VERSION,
+            ));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
 
     // 3) System page: Open Folder / Copy Path on data dir, native file chooser import entry,
     // and Reveal in Finder / Copy Path on exported diagnostic notice.
@@ -7978,9 +8088,10 @@ fn sidebar_spacing_home_proxy_gap_and_helper_uninstall_entry(cx: &mut TestAppCon
     // Incompatible shows Install/Repair AND Uninstall side by side at uniform 28px height.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.state.helper_status = Some(HelperStatus::Incompatible {
-                message: "protocol mismatch".into(),
-            });
+            v.state.helper_status = Some(HelperStatus::incompatible(
+                Some(crate::domain::HelperIncompatibilityReason::ProtocolMismatch),
+                "protocol mismatch",
+            ));
             cx.notify();
         });
     });
@@ -7995,12 +8106,33 @@ fn sidebar_spacing_home_proxy_gap_and_helper_uninstall_entry(cx: &mut TestAppCon
     assert!((f32::from(uninstall_btn.size.height) - metrics::TOOLBAR_CONTROL_HEIGHT).abs() <= 0.5);
     assert!(install_btn.right() <= uninstall_btn.left());
 
-    // Ready hides install-helper and shows uninstall-helper; clicking opens confirmation dialog.
+    // Ready with optional upgrade shows Upgrade (install-helper) AND Uninstall side by side.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.helper_status = Some(HelperStatus::Ready {
                 protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
+                helper_version: Some("0.0.9".into()),
+                bundled_version: Some("0.1.0".into()),
+                upgrade_available: true,
             });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let upgrade_btn = cx
+        .debug_bounds("install-helper")
+        .expect("Ready with upgrade_available must render install-helper upgrade button");
+    let uninstall_btn = cx
+        .debug_bounds("uninstall-helper")
+        .expect("Ready with upgrade_available must render uninstall-helper");
+    assert!(upgrade_btn.right() <= uninstall_btn.left());
+
+    // Ready hides install-helper and shows uninstall-helper; clicking opens confirmation dialog.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.helper_status = Some(HelperStatus::ready(
+                verge_helper_protocol::PROTOCOL_VERSION,
+            ));
             cx.notify();
         });
     });

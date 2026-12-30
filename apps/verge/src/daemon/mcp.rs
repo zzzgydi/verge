@@ -1295,7 +1295,6 @@ pub(super) fn handle_task(
             let app_version = super::current_app_version();
             let data_directory = backend.config.data_dir.display().to_string();
             let external_controller = external_controller_summary(core_network.as_ref());
-            let helper_socket = backend.config.helper_socket.clone();
             let sensitive = backend.sensitive_values();
             let secret = backend.config.secret.clone();
             thread::spawn(move || {
@@ -1314,7 +1313,7 @@ pub(super) fn handle_task(
                         }
                     }
                     let helper_status = format_helper_status(
-                        probe_helper_status(&helper_socket),
+                        super::tun::helper_status_for_config(&config),
                         &secret,
                         &sensitive,
                     );
@@ -3633,12 +3632,15 @@ pub(super) fn handle_task(
             let snapshot = backend.settings_snapshot();
             let core_network = backend.profiles.network_settings().ok();
             let external_controller = external_controller_summary(core_network.as_ref());
-            let helper_socket = backend.config.helper_socket.clone();
+            let helper_config = backend.config.clone();
             let sensitive = backend.sensitive_values();
             let secret = backend.config.secret.clone();
             thread::spawn(move || {
-                let helper_status =
-                    format_helper_status(probe_helper_status(&helper_socket), &secret, &sensitive);
+                let helper_status = format_helper_status(
+                    super::tun::helper_status_for_config(&helper_config),
+                    &secret,
+                    &sensitive,
+                );
                 let out = build_app_settings_output(snapshot, helper_status, external_controller);
                 let _ = reply.send(Ok(out));
             });
@@ -6529,36 +6531,6 @@ fn select_fastest_candidate_blocking(
     Ok((best.0, best.1, candidates_considered))
 }
 
-fn probe_helper_status(socket: &std::path::Path) -> HelperStatus {
-    let client = super::MacHelperClient::new(socket);
-    match client.status() {
-        status @ HelperStatus::Ready { protocol_version }
-            if protocol_version == verge_helper_protocol::PROTOCOL_VERSION =>
-        {
-            match client.capabilities() {
-                Ok(c)
-                    if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                        && c.supports_platform_tun() =>
-                {
-                    status
-                }
-                _ => HelperStatus::Incompatible {
-                    message:
-                        "Repair the helper to upgrade protocol and enable TUN descriptor leases"
-                            .into(),
-                },
-            }
-        }
-        HelperStatus::Ready { protocol_version } => HelperStatus::Incompatible {
-            message: format!(
-                "helper protocol version {protocol_version} is outdated (expected {}); repair to upgrade",
-                verge_helper_protocol::PROTOCOL_VERSION
-            ),
-        },
-        status => status,
-    }
-}
-
 fn format_helper_status(
     status: HelperStatus,
     secret: &str,
@@ -6566,8 +6538,20 @@ fn format_helper_status(
 ) -> McpHelperStatus {
     match status {
         HelperStatus::NotInstalled => McpHelperStatus::NotInstalled,
-        HelperStatus::Ready { protocol_version } => McpHelperStatus::Ready { protocol_version },
-        HelperStatus::Incompatible { message } => {
+        HelperStatus::Ready {
+            protocol_version,
+            helper_version,
+            bundled_version,
+            upgrade_available,
+        } => McpHelperStatus::Ready {
+            protocol_version,
+            helper_version,
+            bundled_version,
+            upgrade_available,
+        },
+        HelperStatus::Incompatible {
+            message, reason, ..
+        } => {
             let refs: Vec<&str> = sensitive
                 .iter()
                 .filter(|v| !v.is_empty())
@@ -6576,6 +6560,7 @@ fn format_helper_status(
             McpHelperStatus::Incompatible {
                 message: crate::application::redact_sensitive_text(&message, secret, &refs)
                     .into_owned(),
+                reason: reason.map(|r| r.as_str().to_owned()),
             }
         }
     }
@@ -8258,7 +8243,7 @@ fn handle_update_app_settings(
         let external_controller = external_controller_summary(core_network.as_ref());
         let sensitive = backend.sensitive_values();
         let helper_status = format_helper_status(
-            probe_helper_status(&backend.config.helper_socket),
+            super::tun::helper_status_for_config(&backend.config),
             &backend.config.secret,
             &sensitive,
         );

@@ -348,6 +348,7 @@ fn handle_request(
         HelperRequest::GetCapabilities => match try_lock_tun_until(tun, deadline) {
             Ok(backend) => HelperResponse::Capabilities {
                 protocol_version: PROTOCOL_VERSION,
+                helper_version: Some(crate::HELPER_VERSION.to_owned()),
                 tun_lifecycle: backend.tun_lifecycle_supported(),
                 tun_fd_lease: backend.tun_fd_lease_supported(),
                 system_proxy: backend.system_proxy_supported(),
@@ -1590,6 +1591,7 @@ mod tests {
             exchange(&HelperRequest::GetCapabilities, uid, &unsupported.tun),
             HelperResponse::Capabilities {
                 protocol_version: PROTOCOL_VERSION,
+                helper_version: Some(crate::HELPER_VERSION.to_owned()),
                 tun_lifecycle: false,
                 tun_fd_lease: false,
                 system_proxy: false,
@@ -1602,6 +1604,7 @@ mod tests {
             exchange(&HelperRequest::GetCapabilities, uid, &supported.tun),
             HelperResponse::Capabilities {
                 protocol_version: PROTOCOL_VERSION,
+                helper_version: Some(crate::HELPER_VERSION.to_owned()),
                 tun_lifecycle: true,
                 tun_fd_lease: false,
                 system_proxy: true,
@@ -1751,6 +1754,28 @@ mod tests {
             HelperResponse::Error { code, message }
                 if code == "tun_not_managed" && message == "operation not permitted"
         ));
+    }
+
+    #[test]
+    fn unknown_self_update_requests_are_rejected() {
+        for raw in [
+            b"{\"type\":\"self_update\"}\n".as_slice(),
+            b"{\"type\":\"update_helper\",\"binary\":\"/tmp/evil\"}\n".as_slice(),
+        ] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let fixture = fake_backend(true);
+            let uid = current_uid();
+            let tun = fixture.tun.clone();
+            let handle = std::thread::spawn(move || serve_connection(server, uid, &tun).unwrap());
+            client.write_all(raw).unwrap();
+            let mut response = String::new();
+            BufReader::new(client).read_line(&mut response).unwrap();
+            handle.join().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<HelperResponse>(&response).unwrap(),
+                HelperResponse::Error { code, .. } if code == "invalid_request"
+            ));
+        }
     }
 
     #[test]

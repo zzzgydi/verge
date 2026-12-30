@@ -13,9 +13,17 @@ use verge_helper::{
 
 #[cfg(unix)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = env::args().skip(1);
+    let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        println!("verge-helper {}", verge_helper::HELPER_VERSION);
+        return Ok(());
+    }
+    let mut arguments = args.into_iter();
     if arguments.next().as_deref() != Some("--socket") {
-        return Err("usage: verge-helper --socket /var/run/verge-helper.sock --uid UID".into());
+        return Err(
+            "usage: verge-helper [--version | --socket /var/run/verge-helper.sock --uid UID]"
+                .into(),
+        );
     }
     let socket = PathBuf::from(arguments.next().ok_or("missing socket path")?);
     if arguments.next().as_deref() != Some("--uid") {

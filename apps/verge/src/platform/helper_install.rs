@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use super::{CommandRunner, OSASCRIPT};
 
 pub const HELPER_LABEL: &str = "com.zzzgydi.verge.helper";
+pub const BUNDLED_HELPER_VERSION: &str = env!("VERGE_HELPER_VERSION");
 #[cfg(unix)]
 pub const HELPER_SOCKET_PATH: &str = "/var/run/verge-helper.sock";
 #[cfg(windows)]
@@ -158,7 +159,7 @@ pub fn current_uid() -> u32 {
     }
 }
 
-/// 安装器：全部特权动作经注入的 runner 执行（osascript 提权）。
+/// 安装器：全部特权动作经注入的 runner 执行（macOS osascript / Linux pkexec / Windows UAC）。
 pub struct MacHelperInstaller<R> {
     #[cfg_attr(windows, allow(dead_code))]
     runner: R,
@@ -168,6 +169,7 @@ pub struct MacHelperInstaller<R> {
     socket_path: Option<PathBuf>,
     ready_timeout: Duration,
     poll_interval: Duration,
+    expected_helper_version: Option<String>,
     #[cfg(windows)]
     windows_core: Option<(PathBuf, String, PathBuf)>,
 }
@@ -194,6 +196,7 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
             socket_path,
             ready_timeout: HELPER_READY_TIMEOUT,
             poll_interval: HELPER_READY_POLL_INTERVAL,
+            expected_helper_version: Some(BUNDLED_HELPER_VERSION.to_owned()),
             #[cfg(windows)]
             windows_core: None,
         })
@@ -237,6 +240,7 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
                     timeout,
                     self.poll_interval,
                     Some((core_sha256.as_str(), data_dir.as_path())),
+                    self.expected_helper_version.as_deref(),
                 )?;
             }
             Ok(())
@@ -245,20 +249,15 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
         {
             let script =
                 linux_install_script(&self.layout, &bundle.binary, &expected_sha256, self.uid)?;
-            if let Err(cause) = run_pkexec_script(&mut self.runner, &script) {
-                if is_user_canceled(&cause) {
-                    return Err(AppError::new(
-                        ErrorCode::PermissionDenied,
-                        format!("helper install canceled by user: {cause}"),
-                    ));
-                }
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    format!("helper install failed: {cause}"),
-                ));
-            }
+            run_pkexec_script(&mut self.runner, "install", &script)?;
             if let Some(socket) = &self.socket_path {
-                wait_for_helper_ready(socket, self.ready_timeout, self.poll_interval)?;
+                wait_for_helper_ready_with_expected(
+                    socket,
+                    self.ready_timeout,
+                    self.poll_interval,
+                    None,
+                    self.expected_helper_version.as_deref(),
+                )?;
             }
             Ok(())
         }
@@ -279,7 +278,13 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
                 ));
             }
             if let Some(socket) = &self.socket_path {
-                wait_for_helper_ready(socket, self.ready_timeout, self.poll_interval)?;
+                wait_for_helper_ready_with_expected(
+                    socket,
+                    self.ready_timeout,
+                    self.poll_interval,
+                    None,
+                    self.expected_helper_version.as_deref(),
+                )?;
             }
             Ok(())
         }
@@ -294,19 +299,7 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
         #[cfg(target_os = "linux")]
         {
             let script = linux_uninstall_script(&self.layout)?;
-            if let Err(cause) = run_pkexec_script(&mut self.runner, &script) {
-                if is_user_canceled(&cause) {
-                    return Err(AppError::new(
-                        ErrorCode::PermissionDenied,
-                        format!("helper uninstall canceled by user: {cause}"),
-                    ));
-                }
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    format!("helper uninstall failed: {cause}"),
-                ));
-            }
-            Ok(())
+            run_pkexec_script(&mut self.runner, "uninstall", &script)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -584,6 +577,7 @@ fn probe_helper_ready(
     socket: &Path,
     deadline: Instant,
     windows_expected: Option<(&str, &Path)>,
+    expected_helper_version: Option<&str>,
 ) -> ProbeOutcome {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -591,44 +585,46 @@ fn probe_helper_ready(
     }
     let client =
         super::MacHelperClient::new(socket).with_timeout(HELPER_READY_PROBE_TIMEOUT.min(remaining));
-    if let Some((expected_sha, expected_dir)) = windows_expected {
-        match client.capabilities() {
-            Ok(caps)
-                if caps.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                    && caps.supports_platform_tun()
-                    && caps
-                        .managed_core_sha256
-                        .as_deref()
-                        .is_some_and(|sha| sha.eq_ignore_ascii_case(expected_sha))
-                    && super::windows_data_dirs_match(
-                        expected_dir,
-                        caps.managed_data_dir.as_deref(),
-                    ) => {}
-            Ok(_) => {
-                return ProbeOutcome::Pending(
-                    "helper capabilities do not match installed core or authorized data directory"
-                        .into(),
-                );
+    match client.capabilities() {
+        Ok(caps) => {
+            if caps.protocol_version != verge_helper_protocol::PROTOCOL_VERSION
+                || !caps.supports_platform_tun()
+            {
+                return ProbeOutcome::Pending("helper reported incompatible capabilities".into());
             }
-            Err(_) => {
+            if let Some((expected_sha, expected_dir)) = windows_expected {
+                let sha_ok = caps
+                    .managed_core_sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(expected_sha));
+                if !sha_ok {
+                    return ProbeOutcome::Pending(
+                        "helper managed core SHA-256 does not match installed core".into(),
+                    );
+                }
+                if !super::windows_data_dirs_match(expected_dir, caps.managed_data_dir.as_deref()) {
+                    return ProbeOutcome::Pending(
+                        "helper authorized data directory does not match active directory".into(),
+                    );
+                }
+            }
+            if let Some(expected_version) = expected_helper_version
+                && verge_helper_protocol::helper_version_is_older(
+                    caps.helper_version.as_deref(),
+                    expected_version,
+                )
+            {
                 return ProbeOutcome::Pending(format!(
-                    "helper socket {} not ready yet",
-                    socket.display()
+                    "helper version {} is older than expected {expected_version}",
+                    caps.helper_version.as_deref().unwrap_or("unknown")
                 ));
             }
         }
-    } else {
-        match client.tun_lease_readiness() {
-            super::HelperTunReadiness::Ready => {}
-            super::HelperTunReadiness::NotInstalled => {
-                return ProbeOutcome::Pending(format!(
-                    "helper socket {} not ready yet",
-                    socket.display()
-                ));
-            }
-            super::HelperTunReadiness::Incompatible => {
-                return ProbeOutcome::Pending("helper reported incompatible capabilities".into());
-            }
+        Err(_) => {
+            return ProbeOutcome::Pending(format!(
+                "helper socket {} not ready yet",
+                socket.display()
+            ));
         }
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -642,19 +638,10 @@ fn probe_helper_ready(
         crate::domain::HelperStatus::NotInstalled => {
             ProbeOutcome::Pending(format!("helper socket {} not installed", socket.display()))
         }
-        crate::domain::HelperStatus::Incompatible { message } => {
+        crate::domain::HelperStatus::Incompatible { message, .. } => {
             ProbeOutcome::Pending(format!("helper incompatible: {message}"))
         }
     }
-}
-
-#[cfg(not(windows))]
-fn wait_for_helper_ready(
-    socket: &Path,
-    timeout: Duration,
-    poll_interval: Duration,
-) -> Result<(), AppError> {
-    wait_for_helper_ready_with_expected(socket, timeout, poll_interval, None)
 }
 
 fn wait_for_helper_ready_with_expected(
@@ -662,11 +649,12 @@ fn wait_for_helper_ready_with_expected(
     timeout: Duration,
     poll_interval: Duration,
     windows_expected: Option<(&str, &Path)>,
+    expected_helper_version: Option<&str>,
 ) -> Result<(), AppError> {
     let deadline = Instant::now() + timeout;
     let mut last_reason = format!("helper socket {} did not become ready", socket.display());
     loop {
-        match probe_helper_ready(socket, deadline, windows_expected) {
+        match probe_helper_ready(socket, deadline, windows_expected, expected_helper_version) {
             ProbeOutcome::Ready => return Ok(()),
             ProbeOutcome::Pending(reason) => last_reason = reason,
             ProbeOutcome::DeadlineExceeded => {
@@ -881,17 +869,66 @@ fn linux_uninstall_script(layout: &HelperInstallLayout) -> Result<String, AppErr
     ))
 }
 
-#[cfg(target_os = "linux")]
-fn run_pkexec_script<R: CommandRunner>(runner: &mut R, script: &str) -> Result<(), AppError> {
+#[cfg(any(target_os = "linux", all(test, unix)))]
+const PKEXEC_CANCELED_EXIT_CODE: i32 = 126;
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn is_pkexec_cancel_text(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("request dismissed")
+        || lower.contains("user canceled")
+        || lower.contains("user cancelled")
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn run_pkexec_script<R: CommandRunner>(
+    runner: &mut R,
+    action: &str,
+    script: &str,
+) -> Result<(), AppError> {
     if script.contains('\n') || script.contains('\r') {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "privileged helper script must be a single line",
         ));
     }
-    runner
-        .run("pkexec", &["/bin/sh".into(), "-c".into(), script.to_owned()])
-        .map(|_| ())
+    let output = runner
+        .run_status("pkexec", &["/bin/sh".into(), "-c".into(), script.to_owned()])
+        .map_err(|cause| {
+            AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("helper {action} failed to invoke pkexec: {}", cause.message),
+            )
+        })?;
+    if output.exit_code == Some(0) {
+        return Ok(());
+    }
+    let stderr = output.stderr.trim();
+    let stdout = output.stdout.trim();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    if output.exit_code == Some(PKEXEC_CANCELED_EXIT_CODE)
+        || (output.exit_code.is_none() && is_pkexec_cancel_text(detail))
+    {
+        let suffix = if detail.is_empty() {
+            format!("pkexec exited with code {PKEXEC_CANCELED_EXIT_CODE}")
+        } else {
+            format!("pkexec exited with code {PKEXEC_CANCELED_EXIT_CODE}: {detail}")
+        };
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            format!("helper {action} canceled by user: {suffix}"),
+        ));
+    }
+    let reason = match (output.exit_code, detail.is_empty()) {
+        (Some(code), false) => format!("pkexec exited with code {code}: {detail}"),
+        (Some(code), true) => format!("pkexec exited with code {code}"),
+        (None, false) => detail.to_owned(),
+        (None, true) => "pkexec terminated unexpectedly".to_owned(),
+    };
+    Err(AppError::new(
+        ErrorCode::PlatformFailed,
+        format!("helper {action} failed: {reason}"),
+    ))
 }
 
 #[cfg(windows)]
@@ -1550,6 +1587,7 @@ mod tests {
                 let response = match request {
                     HelperRequest::GetCapabilities => HelperResponse::Capabilities {
                         protocol_version: PROTOCOL_VERSION,
+                        helper_version: Some(BUNDLED_HELPER_VERSION.to_owned()),
                         tun_lifecycle: true,
                         tun_fd_lease: true,
                         system_proxy: true,
@@ -1642,6 +1680,7 @@ mod tests {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let mut line = String::new();
                         if BufReader::new(stream.try_clone().unwrap())
                             .read_line(&mut line)
@@ -1649,6 +1688,7 @@ mod tests {
                         {
                             let response = HelperResponse::Capabilities {
                                 protocol_version: PROTOCOL_VERSION,
+                                helper_version: Some(BUNDLED_HELPER_VERSION.to_owned()),
                                 tun_lifecycle: true,
                                 tun_fd_lease: false,
                                 system_proxy: true,
@@ -1669,7 +1709,7 @@ mod tests {
         });
         let mut installer = make_installer(FakeRunner::default(), &dir).with_readiness_probe(
             socket,
-            Duration::from_millis(120),
+            Duration::from_millis(300),
             Duration::from_millis(20),
         );
 
@@ -1789,6 +1829,211 @@ mod tests {
         let uninstall = linux_uninstall_script(&layout).unwrap();
         assert!(!uninstall.contains('\n'));
         assert!(uninstall.contains("systemctl disable --now verge-helper.service"));
+    }
+
+    #[test]
+    fn linux_pkexec_preserves_exit_code_126_quiet_cancel_and_failure_reasons() {
+        use super::super::CommandOutput;
+
+        #[derive(Default)]
+        struct StatusRunner {
+            responses: VecDeque<Result<CommandOutput, AppError>>,
+            calls: Vec<Vec<String>>,
+        }
+
+        impl CommandRunner for StatusRunner {
+            fn run(&mut self, _program: &str, _args: &[String]) -> Result<String, AppError> {
+                unreachable!("pkexec must invoke run_status to preserve exit codes")
+            }
+
+            fn run_status(
+                &mut self,
+                program: &str,
+                args: &[String],
+            ) -> Result<CommandOutput, AppError> {
+                let mut call = vec![program.to_owned()];
+                call.extend_from_slice(args);
+                self.calls.push(call);
+                self.responses.pop_front().unwrap()
+            }
+        }
+
+        let mut runner = StatusRunner::default();
+        // 1) Success (exit 0)
+        runner.responses.push_back(Ok(CommandOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        }));
+        run_pkexec_script(&mut runner, "install", "true").unwrap();
+        assert_eq!(runner.calls[0], ["pkexec", "/bin/sh", "-c", "true"]);
+
+        // 2) Cancel (exit 126) with empty stderr (e.g. non-English or silent polkit cancel)
+        runner.responses.push_back(Ok(CommandOutput {
+            exit_code: Some(126),
+            stdout: String::new(),
+            stderr: String::new(),
+        }));
+        let cancel_empty = run_pkexec_script(&mut runner, "install", "true").unwrap_err();
+        assert_eq!(cancel_empty.code, ErrorCode::PermissionDenied);
+        assert!(cancel_empty.message.contains("126"));
+        assert!(crate::ui::is_helper_user_canceled(
+            &crate::ui::UiRequest::Profile(crate::domain::AppCommand::InstallHelper),
+            &cancel_empty,
+        ));
+
+        // 3) Cancel (exit 126) with localized stderr on uninstall
+        runner.responses.push_back(Ok(CommandOutput {
+            exit_code: Some(126),
+            stdout: String::new(),
+            stderr: "Error executing command as another user: 请求已取消\n".into(),
+        }));
+        let cancel_localized = run_pkexec_script(&mut runner, "uninstall", "true").unwrap_err();
+        assert_eq!(cancel_localized.code, ErrorCode::PermissionDenied);
+        assert!(cancel_localized.message.contains("126"));
+        assert!(crate::ui::is_helper_user_canceled(
+            &crate::ui::UiRequest::Profile(crate::domain::AppCommand::UninstallHelper),
+            &cancel_localized,
+        ));
+
+        // 4) Auth failure (exit 127) must NOT be treated as user cancel and preserves code + stderr
+        runner.responses.push_back(Ok(CommandOutput {
+            exit_code: Some(127),
+            stdout: String::new(),
+            stderr: "Error executing command as another user: Not authorized\n".into(),
+        }));
+        let auth_failed = run_pkexec_script(&mut runner, "install", "true").unwrap_err();
+        assert_eq!(auth_failed.code, ErrorCode::PlatformFailed);
+        assert!(auth_failed.message.contains("127"));
+        assert!(auth_failed.message.contains("Not authorized"));
+        assert!(!crate::ui::is_helper_user_canceled(
+            &crate::ui::UiRequest::Profile(crate::domain::AppCommand::InstallHelper),
+            &auth_failed,
+        ));
+
+        // 5) Script failure (exit 1) preserves exit code and stderr reason
+        runner.responses.push_back(Ok(CommandOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "Failed to enable unit: Unit file verge-helper.service does not exist\n".into(),
+        }));
+        let script_failed = run_pkexec_script(&mut runner, "install", "true").unwrap_err();
+        assert_eq!(script_failed.code, ErrorCode::PlatformFailed);
+        assert!(script_failed.message.contains("code 1"));
+        assert!(script_failed.message.contains("Failed to enable unit"));
+
+        // 6) Missing pkexec binary preserves spawn error
+        runner.responses.push_back(Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            "No such file or directory (os error 2)",
+        )));
+        let missing = run_pkexec_script(&mut runner, "install", "true").unwrap_err();
+        assert_eq!(missing.code, ErrorCode::PlatformFailed);
+        assert!(missing.message.contains("pkexec"));
+        assert!(missing.message.contains("No such file or directory"));
+    }
+
+    #[test]
+    fn install_waits_for_upgraded_helper_version_and_rejects_stale_older_version() {
+        let dir = TestDir::new();
+        let bundle = bundle_in(&dir, b"verge-helper-binary");
+
+        // Case 1: First probe sees older version 0.0.9, second sees BUNDLED_HELPER_VERSION -> Ready.
+        let socket = dir.0.join("upgrade-ok.sock");
+        let server_socket = socket.clone();
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&server_socket).unwrap();
+            let mut caps_served = 0usize;
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: HelperRequest = serde_json::from_str(&line).unwrap();
+                let response = match request {
+                    HelperRequest::GetCapabilities => {
+                        caps_served += 1;
+                        let version = if caps_served == 1 {
+                            "0.0.9"
+                        } else {
+                            BUNDLED_HELPER_VERSION
+                        };
+                        HelperResponse::Capabilities {
+                            protocol_version: PROTOCOL_VERSION,
+                            helper_version: Some(version.to_owned()),
+                            tun_lifecycle: true,
+                            tun_fd_lease: true,
+                            system_proxy: true,
+                            managed_core_tun: false,
+                            managed_core_sha256: None,
+                            managed_data_dir: None,
+                        }
+                    }
+                    HelperRequest::Ping { protocol_version } => {
+                        HelperResponse::Pong { protocol_version }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                serde_json::to_writer(&mut stream, &response).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+        let mut installer = make_installer(FakeRunner::default(), &dir).with_readiness_probe(
+            socket,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+        );
+        installer.install(&bundle).unwrap();
+        server.join().unwrap();
+
+        // Case 2: Helper keeps reporting older version past deadline -> fails with version detail.
+        let stale_socket = dir.0.join("upgrade-stale.sock");
+        let listener = UnixListener::bind(&stale_socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let stale_server = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        if BufReader::new(stream.try_clone().unwrap())
+                            .read_line(&mut line)
+                            .is_ok()
+                        {
+                            let response = HelperResponse::Capabilities {
+                                protocol_version: PROTOCOL_VERSION,
+                                helper_version: Some("0.0.9".into()),
+                                tun_lifecycle: true,
+                                tun_fd_lease: true,
+                                system_proxy: true,
+                                managed_core_tun: false,
+                                managed_core_sha256: None,
+                                managed_data_dir: None,
+                            };
+                            let _ = serde_json::to_writer(&mut stream, &response);
+                            let _ = stream.write_all(b"\n");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut stale_installer = make_installer(FakeRunner::default(), &dir).with_readiness_probe(
+            stale_socket,
+            Duration::from_millis(300),
+            Duration::from_millis(20),
+        );
+        let error = stale_installer.install(&bundle).unwrap_err();
+        stop.store(true, Ordering::Relaxed);
+        stale_server.join().unwrap();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains("older than expected"));
     }
 
     #[test]

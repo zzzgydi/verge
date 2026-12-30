@@ -1,5 +1,5 @@
 use crate::{
-    domain::{AppError, ErrorCode, SettingsScope},
+    domain::{AppError, ErrorCode, HelperStatus, SettingsScope},
     i18n::{self, tr},
     ui::UiAction,
     view::MainView,
@@ -13,7 +13,71 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 impl MainView {
-    /// 卸载特权 Helper 的确认弹窗（移除系统级 LaunchDaemon 与二进制，TUN 将不可用）。
+    /// 切换 TUN 模式：开启前若 Helper 未安装或不兼容，先弹窗说明具体原因并引导安装/修复，
+    /// 取消或拒绝授权时保留当前普通代理；兼容的旧版本 Helper 不阻塞 TUN 开启。
+    pub fn request_tun_toggle(
+        &mut self,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if enable
+            && !crate::identity::AppChannel::current().is_dev()
+            && self
+                .state
+                .helper_status
+                .as_ref()
+                .is_some_and(HelperStatus::needs_install_or_repair)
+        {
+            self.confirm_helper_before_tun(window, cx);
+            return;
+        }
+        if let Some(mut settings) = self.state.network_settings.clone() {
+            settings.tun_enabled = enable;
+            self.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
+        }
+    }
+
+    /// 开启 TUN 前的 Helper 安装/修复引导弹窗（保留普通代理作为取消选项）。
+    pub fn confirm_helper_before_tun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let (title, description, ok_label) = match self.state.helper_status.as_ref() {
+            Some(HelperStatus::Incompatible {
+                reason, message, ..
+            }) => (
+                tr(lang, "dialog.helper_before_tun.repair.title").to_owned(),
+                i18n::fmt_helper_repair_before_tun(lang, *reason, message),
+                tr(lang, "settings.network.tun.repair_helper"),
+            ),
+            _ => (
+                tr(lang, "dialog.helper_before_tun.install.title").to_owned(),
+                tr(lang, "dialog.helper_before_tun.install.desc").to_owned(),
+                tr(lang, "settings.network.tun.install_helper"),
+            ),
+        };
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .confirm()
+                .title(title.clone())
+                .description(description.clone())
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(ok_label)
+                        .cancel_text(tr(lang, "dialog.helper_before_tun.keep_proxy"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.dispatch(UiAction::InstallHelper, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 卸载特权 Helper 的确认弹窗（移除系统级特权服务与二进制，TUN 将不可用）。
     pub fn confirm_uninstall_helper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
         let view = cx.entity();

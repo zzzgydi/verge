@@ -16,12 +16,28 @@ pub struct McpActiveProfileSummary {
     pub name: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum McpHelperStatus {
     NotInstalled,
-    Ready { protocol_version: u32 },
-    Incompatible { message: String },
+    Ready {
+        protocol_version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        helper_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundled_version: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        upgrade_available: bool,
+    },
+    Incompatible {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

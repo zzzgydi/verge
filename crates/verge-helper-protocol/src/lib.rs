@@ -131,6 +131,49 @@ pub enum HelperRequest {
     StopCore,
 }
 
+/// Parse a numeric `major.minor[.patch]` helper version string (optional leading `v`/`V`).
+pub fn parse_helper_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    let mut parts = trimmed.split('.');
+    let major = parse_version_part(parts.next()?)?;
+    let minor = parse_version_part(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(part) => parse_version_part(part)?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_version_part(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+/// Returns `true` when the installed helper program version is missing/empty or
+/// older than the bundled helper version. Newer installed versions return `false`.
+pub fn helper_version_is_older(installed: Option<&str>, bundled: &str) -> bool {
+    let bundled = bundled.trim();
+    if bundled.is_empty() {
+        return false;
+    }
+    let Some(installed) = installed.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    match (
+        parse_helper_version(installed),
+        parse_helper_version(bundled),
+    ) {
+        (Some(installed_ver), Some(bundled_ver)) => installed_ver < bundled_ver,
+        _ => installed != bundled,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HelperResponse {
@@ -139,6 +182,8 @@ pub enum HelperResponse {
     },
     Capabilities {
         protocol_version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        helper_version: Option<String>,
         tun_lifecycle: bool,
         #[serde(default)]
         tun_fd_lease: bool,
@@ -249,6 +294,21 @@ mod tests {
             parsed,
             HelperResponse::Capabilities {
                 protocol_version: 2,
+                helper_version: None,
+                tun_lifecycle: true,
+                tun_fd_lease: true,
+                system_proxy: true,
+                managed_core_tun: false,
+                managed_core_sha256: None,
+                managed_data_dir: None,
+            }
+        );
+        let legacy_v3 = br#"{"type":"capabilities","protocol_version":3,"tun_lifecycle":true,"tun_fd_lease":true,"system_proxy":true}"#;
+        assert_eq!(
+            serde_json::from_slice::<HelperResponse>(legacy_v3).unwrap(),
+            HelperResponse::Capabilities {
+                protocol_version: 3,
+                helper_version: None,
                 tun_lifecycle: true,
                 tun_fd_lease: true,
                 system_proxy: true,
@@ -259,6 +319,7 @@ mod tests {
         );
         let windows_caps = HelperResponse::Capabilities {
             protocol_version: PROTOCOL_VERSION,
+            helper_version: Some("0.1.0".into()),
             tun_lifecycle: false,
             tun_fd_lease: false,
             system_proxy: false,
@@ -299,6 +360,33 @@ mod tests {
     #[test]
     fn protocol_version_is_v3() {
         assert_eq!(PROTOCOL_VERSION, 3);
+    }
+
+    #[test]
+    fn helper_version_parsing_and_older_comparison() {
+        assert_eq!(parse_helper_version("0.1.0"), Some((0, 1, 0)));
+        assert_eq!(parse_helper_version("v0.2"), Some((0, 2, 0)));
+        assert_eq!(parse_helper_version("V1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_helper_version("0.1.0-beta.1"), None);
+        assert_eq!(parse_helper_version(""), None);
+        assert_eq!(parse_helper_version("1"), None);
+        assert_eq!(parse_helper_version("1.2.3.4"), None);
+
+        // Missing or empty installed version is treated as older (legacy v3 helper).
+        assert!(helper_version_is_older(None, "0.1.0"));
+        assert!(helper_version_is_older(Some("   "), "0.1.0"));
+
+        // Strictly older semver prompts optional upgrade; equal or newer does not.
+        assert!(helper_version_is_older(Some("0.0.9"), "0.1.0"));
+        assert!(helper_version_is_older(Some("0.1.0"), "0.2.0"));
+        assert!(!helper_version_is_older(Some("0.1.0"), "0.1.0"));
+        assert!(!helper_version_is_older(Some("v0.1.0"), "0.1.0"));
+        assert!(!helper_version_is_older(Some("0.2.0"), "0.1.0"));
+        assert!(!helper_version_is_older(Some("0.1.0"), ""));
+
+        // Unparseable custom versions prompt upgrade only when different from bundled.
+        assert!(helper_version_is_older(Some("0.1.0-dev"), "0.1.0"));
+        assert!(!helper_version_is_older(Some("0.1.0-dev"), "0.1.0-dev"));
     }
 
     #[test]

@@ -43,7 +43,49 @@ fn main() {
     );
     println!("cargo:rustc-env=VERGE_BUILD_CHANNEL={channel}");
 
-    generate_locales(&PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("locales"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let helper_version = read_helper_version(&manifest_dir);
+    println!("cargo:rustc-env=VERGE_HELPER_VERSION={helper_version}");
+
+    generate_locales(&manifest_dir.join("locales"));
+}
+
+fn read_helper_version(app_manifest_dir: &Path) -> String {
+    let helper_toml = app_manifest_dir
+        .parent()
+        .expect("apps directory")
+        .join("verge-helper")
+        .join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", helper_toml.display());
+    let content = fs::read_to_string(&helper_toml)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", helper_toml.display()));
+    let mut in_package = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = line.strip_prefix("version")
+            && let Some(rhs) = rest.trim_start().strip_prefix('=')
+        {
+            let value = rhs.trim();
+            let unquoted = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .expect("verge-helper Cargo.toml version must be a quoted string");
+            assert!(
+                !unquoted.is_empty(),
+                "verge-helper Cargo.toml version must not be empty"
+            );
+            return unquoted.to_owned();
+        }
+    }
+    panic!(
+        "could not find [package] version in {}",
+        helper_toml.display()
+    );
 }
 
 fn generate_locales(directory: &Path) {

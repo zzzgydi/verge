@@ -7,6 +7,57 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn helper_status_new_fields_are_additive_for_legacy_wire_readers() {
+    use crate::domain::{HelperIncompatibilityReason, HelperStatus};
+
+    let legacy_ready = json!({"state": "ready", "protocol_version": 3});
+    assert_eq!(
+        serde_json::from_value::<HelperStatus>(legacy_ready).unwrap(),
+        HelperStatus::Ready {
+            protocol_version: 3,
+            helper_version: None,
+            bundled_version: None,
+            upgrade_available: false,
+        }
+    );
+
+    let legacy_incompat = json!({"state": "incompatible", "message": "old helper"});
+    assert_eq!(
+        serde_json::from_value::<HelperStatus>(legacy_incompat).unwrap(),
+        HelperStatus::Incompatible {
+            message: "old helper".into(),
+            reason: None,
+            protocol_version: None,
+            helper_version: None,
+        }
+    );
+
+    let rich_ready = HelperStatus::Ready {
+        protocol_version: 3,
+        helper_version: Some("0.0.9".into()),
+        bundled_version: Some("0.1.0".into()),
+        upgrade_available: true,
+    };
+    let wire_ready = serde_json::to_value(&rich_ready).unwrap();
+    assert_eq!(
+        serde_json::from_value::<HelperStatus>(wire_ready).unwrap(),
+        rich_ready
+    );
+
+    let rich_incompat = HelperStatus::Incompatible {
+        message: "dir mismatch".into(),
+        reason: Some(HelperIncompatibilityReason::DataDirMismatch),
+        protocol_version: Some(3),
+        helper_version: Some("0.1.0".into()),
+    };
+    let wire_incompat = serde_json::to_value(&rich_incompat).unwrap();
+    assert_eq!(
+        serde_json::from_value::<HelperStatus>(wire_incompat).unwrap(),
+        rich_incompat
+    );
+}
+
+#[test]
 fn log_source_is_additive_for_existing_clients_and_daemons() {
     use crate::domain::{LogEvent, LogSource};
     let legacy = json!({"type":"info","payload":"ready"});
