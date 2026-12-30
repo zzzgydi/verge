@@ -801,8 +801,43 @@ pub fn run() {
                                             result: Err(_),
                                         }
                                     );
+                                    let had_pinned_rule = view.state.last_pinned_rule.is_some();
+                                    let pinned_rule_toast = match &envelope.response {
+                                        UiResponse::Profile {
+                                            request: AppCommand::PinConnectionRule { .. },
+                                            result: Ok(cmd_result),
+                                        } => match &cmd_result.output {
+                                            AppCommandOutput::PinnedRule { rule, enabled, .. } => {
+                                                let kind = if *enabled == Some(false) {
+                                                    crate::pages::connections::pin::PinnedRuleNoticeKind::MergeDisabled
+                                                } else if cmd_result
+                                                    .summary
+                                                    .contains(crate::domain::SCRIPT_PRECEDENCE_NOTE)
+                                                {
+                                                    crate::pages::connections::pin::PinnedRuleNoticeKind::ScriptPrecedence
+                                                } else {
+                                                    crate::pages::connections::pin::PinnedRuleNoticeKind::Normal
+                                                };
+                                                Some((rule.clone(), kind))
+                                            }
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    };
                                     let response_request_id = envelope.request_id;
                                     view.state.apply_response_envelope(*envelope);
+                                    if let Some((rule, kind)) = pinned_rule_toast
+                                        && view.state.last_pinned_rule.as_deref()
+                                            == Some(rule.as_str())
+                                    {
+                                        view.push_pinned_rule_notification(rule, kind, window, cx);
+                                    } else if had_pinned_rule
+                                        && view.state.last_pinned_rule.is_none()
+                                    {
+                                        crate::pages::connections::pin::clear_pinned_rule_notification(
+                                            window, cx,
+                                        );
+                                    }
                                     if let Some((target, automatic, true)) = check {
                                         view.update_check_finished(target, automatic, window, cx);
                                     }
@@ -1534,25 +1569,9 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                         None
                     }
                     AppCommand::PinConnectionRule { .. }
-                        if matches!(
-                            cmd_result.output,
-                            AppCommandOutput::PinnedRule {
-                                enabled: Some(false),
-                                ..
-                            }
-                        ) =>
+                        if matches!(cmd_result.output, AppCommandOutput::PinnedRule { .. }) =>
                     {
-                        Some(Notification::warning(tr(lang, "toast.rule_saved_disabled")))
-                    }
-                    AppCommand::PinConnectionRule { .. }
-                        if cmd_result
-                            .summary
-                            .contains(crate::domain::SCRIPT_PRECEDENCE_NOTE) =>
-                    {
-                        Some(Notification::warning(tr(
-                            lang,
-                            "toast.rule_pinned_script_note",
-                        )))
+                        None
                     }
                     _ => success.map(ok),
                 },

@@ -1536,6 +1536,7 @@ impl MainView {
         self.state.daemon_capabilities = initial.capabilities;
         self.state.last_pinned_rule = None;
         self.state.last_pinned_profile = None;
+        pages::connections::pin::clear_pinned_rule_notification(window, cx);
         self.state.authoritative_profile_merge.clear();
         self.state.profile_merge_externally_changed.clear();
         self.script_reconnected(cx);

@@ -37,7 +37,7 @@ use crate::ui::Page;
 
 mod cards;
 mod inspector;
-mod pin;
+pub(crate) mod pin;
 
 use cards::{
     CardListItem, card_sizes, chain_pill, connection_chain_label, connection_rule,
@@ -1606,8 +1606,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     } else {
         view.connections_inspector.progress()
     };
-    let inspector_open =
-        !narrow && !list_empty && view.connections_inspector.is_effectively_open();
+    let inspector_open = !narrow && !list_empty && view.connections_inspector.is_effectively_open();
 
     let header_action = if tab == ConnectionTab::Active {
         let close_all_disabled = view.state.connection_notice.is_some()
@@ -1797,10 +1796,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .w_full()
         .bg(cx.theme().background)
         .child(topbar)
-        .when_some(
-            pin::render_pinned_rule_banner(view, lang, cx),
-            |el, banner| el.child(banner),
-        )
         .child(summary_band)
         .child(secondary_band)
         .child(

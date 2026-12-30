@@ -457,9 +457,20 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
     ));
     while rx.try_recv().is_ok() {}
 
-    // 2) Applying PinnedRule response shows Undo banner, and clicking Undo dispatches UndoLastPinnedRule.
-    cx.update(|_, cx| {
+    // 2) Applying PinnedRule response shows floating Undo notification with zero layout shift,
+    //    and clicking Undo dispatches UndoLastPinnedRule.
+    let baseline_summary = cx
+        .debug_bounds("connections-summary-strip")
+        .expect("summary strip before pin");
+    let baseline_filters = cx
+        .debug_bounds("connections-filters")
+        .expect("filters before pin");
+    let baseline_table = cx
+        .debug_bounds("connections-table-view")
+        .expect("table before pin");
+    cx.update(|window, cx| {
         view.update(cx, |v, cx| {
+            let rule = "DOMAIN-SUFFIX,github.com,DIRECT".to_owned();
             v.state.apply_profile(
                 &crate::domain::AppCommand::PinConnectionRule {
                     request: crate::domain::PinRuleRequest {
@@ -470,21 +481,44 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
                 },
                 crate::domain::AppCommandResult {
                     output: crate::domain::AppCommandOutput::PinnedRule {
-                        rule: "DOMAIN-SUFFIX,github.com,DIRECT".into(),
+                        rule: rule.clone(),
                         profile_id: None,
                         enabled: Some(true),
                     },
                     summary: "Pinned".into(),
                 },
             );
+            v.push_pinned_rule_notification(
+                rule,
+                super::pin::PinnedRuleNoticeKind::Normal,
+                window,
+                cx,
+            );
             cx.notify();
         });
     });
     cx.run_until_parked();
 
+    assert!(
+        cx.debug_bounds("connections-pin-banner").is_none(),
+        "pinning must not insert an inline banner that shifts Connections layout"
+    );
+    assert_eq!(
+        cx.debug_bounds("connections-summary-strip").unwrap(),
+        baseline_summary
+    );
+    assert_eq!(
+        cx.debug_bounds("connections-filters").unwrap(),
+        baseline_filters
+    );
+    assert_eq!(
+        cx.debug_bounds("connections-table-view").unwrap(),
+        baseline_table
+    );
+
     let undo_btn = cx
         .debug_bounds("connections-undo-pin-rule")
-        .expect("undo banner button must be visible after pinning");
+        .expect("undo action button must be visible in floating notification after pinning");
     cx.simulate_click(undo_btn.center(), Modifiers::default());
     cx.run_until_parked();
 

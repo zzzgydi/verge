@@ -9,7 +9,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    notification::Notification,
+    v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -48,80 +50,101 @@ pub(super) fn collect_pin_targets(view: &MainView) -> Vec<String> {
     targets
 }
 
-pub(super) fn render_pinned_rule_banner(
-    view: &MainView,
-    lang: Lang,
-    cx: &mut Context<MainView>,
-) -> Option<AnyElement> {
-    let rule = view.state.last_pinned_rule.as_ref()?;
-    let pending = view.is_pending(&["profile_write"]) || view.state.connection_notice.is_some();
-    let dark = cx.theme().is_dark();
-    Some(
-        h_flex()
-            .debug_selector(|| "connections-pin-banner".into())
-            .w_full()
-            .flex_shrink_0()
-            .px(px(20.))
-            .py(px(8.))
-            .gap_2()
-            .items_center()
-            .justify_between()
-            .bg(cx.theme().primary.opacity(if dark { 0.1 } else { 0.06 }))
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex().flex_1().min_w_0().gap_2().items_center().child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_medium()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().foreground)
-                        .child(i18n::fmt(
-                            lang,
-                            "connections.pin_route.banner",
-                            &[("rule", rule.as_str())],
-                        )),
-                ),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        Button::new("connections-undo-pin-rule")
-                            .debug_selector(|| "connections-undo-pin-rule".into())
-                            .label(tr(lang, "connections.pin_route.undo"))
-                            .icon(IconName::ArrowLeft)
-                            .xsmall()
-                            .outline()
-                            .disabled(pending)
-                            .when(!pending, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.dispatch(UiAction::UndoLastPinnedRule, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("connections-dismiss-pin-banner")
-                            .debug_selector(|| "connections-dismiss-pin-banner".into())
-                            .icon(IconName::Close)
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.state.last_pinned_rule = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element(),
-    )
+pub(crate) struct PinnedRuleToast;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PinnedRuleNoticeKind {
+    Normal,
+    MergeDisabled,
+    ScriptPrecedence,
+}
+
+pub(crate) fn clear_pinned_rule_notification(window: &mut Window, cx: &mut App) {
+    if window
+        .root::<gpui_kit::component::Root>()
+        .flatten()
+        .is_some()
+    {
+        window.remove_notification::<PinnedRuleToast>(cx);
+    }
 }
 
 impl MainView {
+    /// Consolidate pinned-rule feedback + Undo into a single top-right floating notification
+    /// (zero layout shift on the Connections page).
+    pub(crate) fn push_pinned_rule_notification(
+        &mut self,
+        rule: String,
+        kind: PinnedRuleNoticeKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let title = match kind {
+            PinnedRuleNoticeKind::Normal => tr(lang, "toast.rule_pinned"),
+            PinnedRuleNoticeKind::MergeDisabled => tr(lang, "toast.rule_saved_disabled"),
+            PinnedRuleNoticeKind::ScriptPrecedence => tr(lang, "toast.rule_pinned_script_note"),
+        };
+        let message = i18n::fmt(lang, "connections.pin_route.banner", &[("rule", &rule)]);
+        let view_for_action = cx.entity().downgrade();
+        let view_for_close = cx.entity().downgrade();
+        let rule_for_action = rule.clone();
+        let rule_for_close = rule;
+        let base = match kind {
+            PinnedRuleNoticeKind::Normal => Notification::success(message),
+            PinnedRuleNoticeKind::MergeDisabled | PinnedRuleNoticeKind::ScriptPrecedence => {
+                Notification::warning(message)
+            }
+        };
+        let note = base
+            .id::<PinnedRuleToast>()
+            .title(title)
+            .action(move |_note, _window, cx| {
+                let pending = view_for_action.upgrade().is_none_or(|entity| {
+                    let v = entity.read(cx);
+                    v.is_pending(&["profile_write"])
+                        || v.state.connection_notice.is_some()
+                        || v.state.last_pinned_rule.as_deref() != Some(rule_for_action.as_str())
+                });
+                let view_for_click = view_for_action.clone();
+                let rule_for_click = rule_for_action.clone();
+                Button::new("connections-undo-pin-rule")
+                    .debug_selector(|| "connections-undo-pin-rule".into())
+                    .label(tr(lang, "connections.pin_route.undo"))
+                    .icon(IconName::ArrowLeft)
+                    .outline()
+                    .disabled(pending)
+                    .when(!pending, |b| b.cursor_pointer())
+                    .on_click(cx.listener(move |note, _, window, cx| {
+                        let dispatched = view_for_click
+                            .update(cx, |v, cx| {
+                                let busy = v.is_pending(&["profile_write"])
+                                    || v.state.connection_notice.is_some()
+                                    || v.state.last_pinned_rule.as_deref()
+                                        != Some(rule_for_click.as_str());
+                                if busy {
+                                    return false;
+                                }
+                                v.dispatch(UiAction::UndoLastPinnedRule, cx);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if dispatched {
+                            note.dismiss(window, cx);
+                        }
+                    }))
+            })
+            .on_close(move |_, cx| {
+                let _ = view_for_close.update(cx, |v, cx| {
+                    if v.state.last_pinned_rule.as_deref() == Some(rule_for_close.as_str()) {
+                        v.state.last_pinned_rule = None;
+                        cx.notify();
+                    }
+                });
+            });
+        window.push_notification(note, cx);
+    }
+
     pub(crate) fn open_pin_route_dialog(
         &mut self,
         connection: Connection,
