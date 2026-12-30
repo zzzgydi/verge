@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2]
   pull_request:
   workflow_dispatch:
 
@@ -19,10 +19,13 @@ jobs:
     runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
+      VERGE_UPDATE_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_PUBLIC_KEY }}
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
@@ -48,12 +51,15 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Check packaging script syntax
-        run: bash -n scripts/build-dmg.sh scripts/build-linux-release.sh scripts/dev.sh scripts/ensure-mihomo.sh scripts/ensure-tapd.sh scripts/release-size.sh apps/verge/scripts/build-macos-app.sh
-
-      - name: Run sidecar release script unit tests
         run: |
-          python3 -m unittest scripts/test_mihomo_release.py
-          python3 -m unittest scripts/test_tap_release.py
+          for script in scripts/*.sh apps/verge/scripts/build-macos-app.sh; do
+            bash -n "$script"
+          done
+
+      - name: Run packaging and signing tests
+        run: |
+          python3 -m pip install --only-binary=:all: cryptography==51.0.1
+          python3 -m unittest scripts/test_*.py
 
       - name: Verify headless DMG layout
         run: |
@@ -69,142 +75,7 @@ jobs:
       - name: Run Rust workspace tests and clippy
         run: ./scripts/check-rust-workspaces.sh
 
-  linux:
-    name: Linux (x86_64)
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Linux GPUI build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            cmake \
-            libasound2-dev \
-            libfreetype-dev \
-            libfontconfig1-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libvulkan-dev \
-            libssl-dev
-
-      - name: Install Rust stable with rustfmt and clippy
-        run: |
-          rustup toolchain install stable --component rustfmt --component clippy
-          rustup default stable
-          rustc --version
-          cargo --version
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Run sidecar release script unit tests
-        run: |
-          python3 -m unittest scripts/test_mihomo_release.py
-          python3 -m unittest scripts/test_tap_release.py
-
-      - name: Run Clippy on Linux
-        run: cargo clippy -p verge -p verge-helper -p verge-helper-protocol --all-targets --locked -- -D warnings
-
-      - name: Run unit tests on Linux
-        run: |
-          cargo test -p verge-helper-protocol -p verge-helper --locked
-          cargo test -p verge --lib --locked -- --test-threads=4
-
-      - name: Build Linux release package
-        run: ./scripts/build-linux-release.sh
-
-      - name: Upload Linux CI artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: verge-linux-x86_64
-          path: |
-            dist/Verge-linux-x86_64.tar.gz
-            dist/Verge-linux-x86_64.tar.gz.sha256
-
-  windows:
-    name: Windows (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: windows-latest
-            target: x86_64-pc-windows-msvc
-          - arch: arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
-    env:
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
-      CARGO_TERM_COLOR: always
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust stable with rustfmt and clippy
-        shell: pwsh
-        run: |
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --component rustfmt --component clippy
-          if ($LASTEXITCODE -ne 0) { throw "Failed to install $env:RUSTUP_TOOLCHAIN" }
-          $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
-          if ($hostTriple -ne '${{ matrix.target }}') { throw "Unexpected Rust host: $hostTriple" }
-          rustc --version
-          cargo --version
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.arch }}-cargo-
-
-      - name: Run sidecar release script unit tests
-        shell: pwsh
-        run: |
-          python -m unittest scripts/test_mihomo_release.py
-          python -m unittest scripts/test_tap_release.py
-
-      - name: Run Clippy on Windows
-        shell: pwsh
-        run: cargo clippy -p verge -p verge-helper -p verge-helper-protocol --all-targets --locked -- -D warnings
-
-      - name: Run unit tests on Windows
-        shell: pwsh
-        run: |
-          cargo test -p verge-helper-protocol -p verge-helper --locked
-          cargo test -p verge --lib --locked -- --test-threads=4
-
-      - name: Build Windows release package
-        shell: pwsh
-        run: ./scripts/build-windows-release.ps1 -Target ${{ matrix.target }}
-
-      - name: Upload Windows CI artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: verge-windows-${{ matrix.arch }}
-          path: |
-            dist/Verge-windows-${{ matrix.arch }}.zip
-            dist/Verge-windows-${{ matrix.arch }}.zip.sha256
+  desktop:
+    uses: ./.github/workflows/desktop.yml
+    with:
+      test: true

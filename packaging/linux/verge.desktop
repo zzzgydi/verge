@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Verge
+Comment=Manage proxy profiles and connections
+Exec=/opt/Verge/verge-gpui
+Icon=verge
+Terminal=false
+Categories=Network;

@@ -1,0 +1,250 @@
+name: Windows and Linux packages
+
+on:
+  workflow_call:
+    inputs:
+      test:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  VERGE_UPDATE_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_PUBLIC_KEY }}
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install GPUI build dependencies
+        run: ./scripts/install-linux-build-deps.sh
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --component rustfmt --component clippy
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.runner }}-cargo-${{ inputs.test }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ matrix.runner }}-cargo-${{ inputs.test }}-
+
+      - name: Test Linux and run Clippy
+        if: inputs.test
+        run: |
+          python3 -m unittest scripts/test_mihomo_release.py scripts/test_tap_release.py
+          cargo clippy -p verge -p verge-helper -p verge-helper-protocol --all-targets --locked -- -D warnings
+          cargo test -p verge-helper-protocol -p verge-helper --locked
+          cargo test -p verge --lib --locked -- --test-threads=4
+
+      - name: Build and verify native Linux archive
+        env:
+          VERGE_MAX_GLIBC: '2.39'
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          ./scripts/build-linux-release.sh
+          (cd dist && sha256sum -c Verge-linux-${{ matrix.arch }}.tar.gz.sha256)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verge-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          path: dist/Verge-linux-${{ matrix.arch }}.tar.gz*
+
+  linux-compatibility:
+    name: Ubuntu 26.04 user install (${{ matrix.arch }})
+    needs: linux
+    if: inputs.test
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: verge-linux-${{ matrix.arch }}
+          path: dist
+      - name: Verify 24.04 archive and exercise CLI and user installation
+        working-directory: dist
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb1 libxkbcommon-x11-0 desktop-file-utils
+          name=Verge-linux-${{ matrix.arch }}
+          sha256sum -c "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz"
+          export HOME="$RUNNER_TEMP/Verge test home"
+          mkdir -m 700 "$HOME"
+          "./$name/verge-gpui" cli --help | grep 'Usage: verge-gpui cli'
+          "./$name/verge-gpui" --install-for-user
+          root="$HOME/.local/opt/Verge"
+          cli="$HOME/.local/bin/verge"
+          menu="$HOME/.local/share/applications/verge.desktop"
+          icon="$HOME/.local/share/icons/hicolor/scalable/apps/verge.svg"
+          test "$(readlink "$cli")" = "$root/verge-gpui"
+          cmp "$name/verge-gpui" "$root/verge-gpui"
+          cmp "$name/verge.svg" "$icon"
+          desktop-file-validate "$menu"
+          grep -Fx "Exec=\"$cli\"" "$menu"
+          "$cli" cli --help | grep 'Usage: verge-gpui cli'
+          echo 'preserve' > "$root/user-data.txt"
+          "$cli" --uninstall-for-user
+          test ! -L "$cli"
+          test ! -e "$root/verge-gpui"
+          test ! -e "$menu"
+          test ! -e "$icon"
+          grep -Fx 'preserve' "$root/user-data.txt"
+
+  linux-packages:
+    name: Optional ${{ matrix.format }} (${{ matrix.arch }})
+    needs: linux
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        format: [deb, rpm, arch, AppImage]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - format: arch
+            extension: pkg.tar.zst
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: verge-linux-${{ matrix.arch }}
+          path: dist
+      - name: Package and verify ${{ matrix.format }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libxcb1 libxkbcommon-x11-0
+          case "${{ matrix.format }}" in
+            rpm) sudo apt-get install -y rpm libarchive-tools ;;
+            arch) sudo apt-get install -y libarchive-tools ;;
+            AppImage) sudo apt-get install -y squashfs-tools ;;
+          esac
+          ./scripts/package-linux.sh ${{ matrix.format }}
+      - name: Exercise Debian install and removal
+        if: matrix.format == 'deb'
+        run: |
+          sudo apt-get install -y --no-install-recommends ./dist/Verge-linux-${{ matrix.arch }}.deb
+          test "$(readlink /usr/bin/verge)" = /opt/Verge/verge-gpui
+          test "$(cat /opt/Verge/.verge-package)" = deb
+          /usr/bin/verge cli --help | grep 'Usage: verge-gpui cli'
+          sudo apt-get remove -y verge
+          test ! -L /usr/bin/verge
+          test ! -e /opt/Verge/verge-gpui
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verge-linux-${{ matrix.arch }}-${{ matrix.format }}
+          if-no-files-found: error
+          path: dist/Verge-linux-${{ matrix.arch }}.${{ matrix.extension || matrix.format }}*
+      - name: Report optional package failure
+        if: failure()
+        run: |
+          echo "::warning::Skipping ${{ matrix.arch }} ${{ matrix.format }} package. See the failed step."
+          echo "Failed to package ${{ matrix.arch }} ${{ matrix.format }}. Core downloads are unaffected." >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native Rust stable
+        shell: pwsh
+        run: |
+          if ('${{ matrix.arch }}' -eq 'arm64' -and -not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+            $bin = Join-Path $vs 'VC\Tools\Llvm\ARM64\bin'
+            if (-not (Test-Path "$bin\clang.exe")) { throw 'ARM64 builds require Clang for ring' }
+            Add-Content $env:GITHUB_PATH $bin
+          }
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install $env:RUSTUP_TOOLCHAIN" }
+          $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+          if ($hostTriple -ne '${{ matrix.target }}') { throw "Unexpected Rust host: $hostTriple" }
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.runner }}-cargo-${{ inputs.test }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ matrix.runner }}-cargo-${{ inputs.test }}-
+
+      - name: Test Windows and run Clippy
+        if: inputs.test
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m unittest scripts/test_mihomo_release.py scripts/test_tap_release.py
+          cargo clippy -p verge -p verge-helper -p verge-helper-protocol --all-targets --locked -- -D warnings
+          cargo test -p verge-helper-protocol -p verge-helper --locked
+          cargo test -p verge --lib --locked -- --test-threads=4
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: ./scripts/install-inno-setup.ps1
+
+      - name: Build Windows ZIP and per-user installer
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
+          ./scripts/build-windows-release.ps1 -Target ${{ matrix.target }}
+
+      - name: Verify ZIP, installation, upgrade and uninstall
+        shell: pwsh
+        run: ./scripts/test-windows-setup.ps1 -Arch ${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verge-windows-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/Verge-windows-${{ matrix.arch }}.zip*
+            dist/Verge-windows-${{ matrix.arch }}-setup.exe*

@@ -1,0 +1,56 @@
+name: verge
+arch: ${VERGE_ARCH}
+platform: linux
+version: ${VERGE_VERSION}
+version_schema: none
+release: "1"
+section: net
+priority: optional
+maintainer: Verge contributors
+description: Desktop proxy client with Mihomo and Verge Tap
+homepage: https://github.com/zzzgydi/verge
+license: GPL-3.0-or-later
+contents:
+  - src: payload
+    dst: /opt/Verge
+    type: tree
+  - src: /opt/Verge/verge-gpui
+    dst: /usr/bin/verge
+    type: symlink
+    file_info:
+      mode: 0777
+  - src: verge.desktop
+    dst: /usr/share/applications/verge.desktop
+  - src: payload/verge.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/verge.svg
+overrides:
+  deb:
+    depends:
+      - libc6 (>= ${VERGE_GLIBC})
+      - libgcc-s1
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+      - libfontconfig1
+      - libvulkan1
+  rpm:
+    depends:
+      - glibc >= ${VERGE_GLIBC}
+      - libgcc
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libwayland-client
+      - fontconfig
+      - vulkan-loader
+  archlinux:
+    depends:
+      - glibc>=${VERGE_GLIBC}
+      - gcc-libs
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland
+      - fontconfig
+      - vulkan-icd-loader

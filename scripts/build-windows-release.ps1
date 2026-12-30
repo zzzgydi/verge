@@ -11,14 +11,19 @@ if (-not $Target) {
     $Target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
 }
 switch ($Target) {
-    'x86_64-pc-windows-msvc' { $StageName = 'Verge-windows-x86_64'; $Machine = 0x8664 }
-    'aarch64-pc-windows-msvc' { $StageName = 'Verge-windows-arm64'; $Machine = 0xAA64 }
+    'x86_64-pc-windows-msvc' { $StageName = 'Verge-windows-x86_64'; $Machine = 0x8664; $SetupArch = 'x64os' }
+    'aarch64-pc-windows-msvc' { $StageName = 'Verge-windows-arm64'; $Machine = 0xAA64; $SetupArch = 'arm64' }
     default { throw "Unsupported Windows target: $Target" }
 }
 $StageDir = Join-Path $DistDir $StageName
 $ArchiveName = "$StageName.zip"
 $ArchivePath = Join-Path $DistDir $ArchiveName
-$ChecksumPath = "$ArchivePath.sha256"
+$SetupPath = Join-Path $DistDir "$StageName-setup.exe"
+$Version = (Select-String -Path "$RepoDir\apps\verge\Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$Compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $Compiler) {
+    throw 'Inno Setup 6.3+ is required. Add its ISCC.exe directory to PATH.'
+}
 
 $PythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) {
     'python'
@@ -71,7 +76,7 @@ New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 if (Test-Path -LiteralPath $StageDir) {
     Remove-Item -LiteralPath $StageDir -Recurse -Force
 }
-foreach ($OldFile in @($ArchivePath, $ChecksumPath)) {
+foreach ($OldFile in @($ArchivePath, "$ArchivePath.sha256", $SetupPath, "$SetupPath.sha256")) {
     if (Test-Path -LiteralPath $OldFile) {
         Remove-Item -LiteralPath $OldFile -Force
     }
@@ -85,19 +90,14 @@ $HelperDir = Join-Path $StageDir 'helper'
 New-Item -ItemType Directory -Path $HelperDir -Force | Out-Null
 $StagedHelper = Join-Path $HelperDir 'verge-helper.exe'
 Copy-Item -LiteralPath $HelperBinaryPath -Destination $StagedHelper
-$HelperHash = (Get-FileHash -LiteralPath $StagedHelper -Algorithm SHA256).Hash.ToLowerInvariant()
-$HelperUtf8 = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText((Join-Path $HelperDir 'verge-helper.sha256'), "$HelperHash`n", $HelperUtf8)
 Copy-Item -LiteralPath $MihomoBin -Destination (Join-Path $SidecarDir 'verge-mihomo.exe')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'assets\mihomo\manifest.json') -Destination (Join-Path $SidecarDir 'manifest.json')
-if ($TapdBin) {
-    if (-not (Test-Path -LiteralPath $TapdBin -PathType Leaf)) {
-        throw "Resolved verge-tapd sidecar not found: $TapdBin"
-    }
-    $BinDir = Join-Path $StageDir 'bin'
-    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-    Copy-Item -LiteralPath $TapdBin -Destination (Join-Path $BinDir 'verge-tapd.exe')
+if (-not $TapdBin -or -not (Test-Path -LiteralPath $TapdBin -PathType Leaf)) {
+    throw "Resolved verge-tapd sidecar not found: $TapdBin"
 }
+$BinDir = Join-Path $StageDir 'bin'
+New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+Copy-Item -LiteralPath $TapdBin -Destination (Join-Path $BinDir 'verge-tapd.exe')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'LICENSE') -Destination (Join-Path $StageDir 'LICENSE')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $StageDir 'THIRD_PARTY_NOTICES.md')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'README.md') -Destination (Join-Path $StageDir 'README.md')
@@ -116,14 +116,25 @@ foreach ($Exe in Get-ChildItem -LiteralPath $StageDir -Recurse -File -Filter '*.
     }
 }
 
+& $PythonCmd (Join-Path $RepoDir 'scripts\verify-payload.py') $StageDir $Target
+if ($LASTEXITCODE -ne 0) { throw "Invalid Windows payload for $Target" }
 Compress-Archive -Path $StageDir -DestinationPath $ArchivePath -Force
-if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
-    throw "Release archive was not created: $ArchivePath"
+
+& $Compiler.Source '/Qp' "/DVergeVersion=$Version" "/DVergeArch=$SetupArch" `
+    "/DVergeStage=$StageDir" "/DVergeDist=$DistDir" "/DVergeName=$StageName" `
+    (Join-Path $RepoDir 'packaging\windows\verge.iss')
+if ($LASTEXITCODE -ne 0) {
+    throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
 }
 
-$Hash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($ChecksumPath, "$Hash  $ArchiveName`n", $Utf8NoBom)
-
-Write-Output $ArchivePath
-Write-Output $ChecksumPath
+foreach ($Asset in @($ArchivePath, $SetupPath)) {
+    if ((Get-Item -LiteralPath $Asset).Length -eq 0) {
+        throw "Empty release asset: $Asset"
+    }
+    $Hash = (Get-FileHash -LiteralPath $Asset -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Name = Split-Path -Leaf $Asset
+    [System.IO.File]::WriteAllText("$Asset.sha256", "$Hash  $Name`n", $Utf8NoBom)
+    Write-Output $Asset
+    Write-Output "$Asset.sha256"
+}

@@ -12,7 +12,10 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  VERGE_UPDATE_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_PUBLIC_KEY }}
 
 jobs:
   build-macos-arm64:
@@ -20,7 +23,7 @@ jobs:
     runs-on: macos-15
     outputs:
       tag: ${{ steps.version.outputs.tag }}
-      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
       has_signing: ${{ steps.apple.outputs.has_signing }}
       has_notary: ${{ steps.apple.outputs.has_notary }}
     env:
@@ -58,33 +61,7 @@ jobs:
         id: version
         env:
           INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/verge/Cargo.toml | head -1)
-          if [ -z "$cargo_version" ]; then
-            echo "Failed to read version from apps/verge/Cargo.toml" >&2
-            exit 1
-          fi
-          if ! printf '%s' "$cargo_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Cargo.toml version '$cargo_version' must match major.minor.patch" >&2
-            exit 1
-          fi
-
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [ -n "${INPUT_TAG}" ]; then
-            tag="${INPUT_TAG}"
-          else
-            tag="v${cargo_version}"
-          fi
-
-          tag_version="${tag#v}"
-          if [ "$tag_version" != "$cargo_version" ]; then
-            echo "Tag '$tag' (version '$tag_version') does not match apps/verge/Cargo.toml version '$cargo_version'" >&2
-            exit 1
-          fi
-
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/release_assets.py >> "$GITHUB_OUTPUT"
 
       - name: Detect Apple signing and notarization configuration
         id: apple
@@ -176,6 +153,9 @@ jobs:
 
       - name: Verify release asset contract and checksums
         run: |
+          for binary in MacOS/verge-gpui Resources/helper/verge-helper Resources/bin/{verge-mihomo,verge-tapd}; do
+            lipo "dist/Verge.app/Contents/$binary" -verify_arch arm64
+          done
           for asset in \
             dist/Verge-macos-arm64.zip \
             dist/Verge-macos-arm64.zip.sha256 \
@@ -198,296 +178,119 @@ jobs:
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: verge-macos-arm64-${{ steps.version.outputs.tag }}
+          name: verge-macos-arm64
+          if-no-files-found: error
           path: |
             dist/Verge-macos-arm64.zip
             dist/Verge-macos-arm64.zip.sha256
             dist/Verge-macos-arm64.dmg
             dist/Verge-macos-arm64.dmg.sha256
 
-  build-linux-x86_64:
-    name: Build Linux (x86_64)
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
-      CI: "true"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Linux GPUI build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            cmake \
-            libasound2-dev \
-            libfreetype-dev \
-            libfontconfig1-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libvulkan-dev \
-            libssl-dev
-
-      - name: Install Rust stable with rustfmt and clippy
-        run: |
-          rustup toolchain install stable --component rustfmt --component clippy
-          rustup default stable
-          rustc --version
-          cargo --version
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-release-cargo-
-
-      - name: Verify version matches release tag
-        id: version
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/verge/Cargo.toml | head -1)
-          if [ -z "$cargo_version" ]; then
-            echo "Failed to read version from apps/verge/Cargo.toml" >&2
-            exit 1
-          fi
-          if ! printf '%s' "$cargo_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Cargo.toml version '$cargo_version' must match major.minor.patch" >&2
-            exit 1
-          fi
-
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [ -n "${INPUT_TAG}" ]; then
-            tag="${INPUT_TAG}"
-          else
-            tag="v${cargo_version}"
-          fi
-
-          tag_version="${tag#v}"
-          if [ "$tag_version" != "$cargo_version" ]; then
-            echo "Tag '$tag' (version '$tag_version') does not match apps/verge/Cargo.toml version '$cargo_version'" >&2
-            exit 1
-          fi
-
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
-
-      - name: Build Linux release archive
-        run: |
-          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
-          ./scripts/build-linux-release.sh
-
-      - name: Verify release asset contract and checksums
-        run: |
-          for asset in \
-            dist/Verge-linux-x86_64.tar.gz \
-            dist/Verge-linux-x86_64.tar.gz.sha256; do
-            test -s "$asset"
-          done
-          (cd dist && sha256sum -c Verge-linux-x86_64.tar.gz.sha256)
-
-      - name: Upload workflow build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: verge-linux-x86_64-${{ steps.version.outputs.tag }}
-          path: |
-            dist/Verge-linux-x86_64.tar.gz
-            dist/Verge-linux-x86_64.tar.gz.sha256
-
-  build-windows:
-    name: Build Windows (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: windows-latest
-            target: x86_64-pc-windows-msvc
-          - arch: arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
-    env:
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
-      CARGO_TERM_COLOR: always
-      CI: "true"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust stable with rustfmt and clippy
-        shell: pwsh
-        run: |
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --component rustfmt --component clippy
-          if ($LASTEXITCODE -ne 0) { throw "Failed to install $env:RUSTUP_TOOLCHAIN" }
-          $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
-          if ($hostTriple -ne '${{ matrix.target }}') { throw "Unexpected Rust host: $hostTriple" }
-          rustc --version
-          cargo --version
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-${{ matrix.arch }}-release-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.arch }}-release-cargo-
-
-      - name: Verify version matches release tag
-        id: version
-        shell: pwsh
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          $match = Select-String -Path 'apps/verge/Cargo.toml' -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1
-          if (-not $match) {
-            throw 'Failed to read major.minor.patch version from apps/verge/Cargo.toml'
-          }
-          $cargoVersion = $match.Matches.Groups[1].Value
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $tag = $env:GITHUB_REF_NAME
-          } elseif ($env:INPUT_TAG) {
-            $tag = $env:INPUT_TAG
-          } else {
-            $tag = "v$cargoVersion"
-          }
-          $tagVersion = $tag.TrimStart('v')
-          if ($tagVersion -ne $cargoVersion) {
-            throw "Tag '$tag' (version '$tagVersion') does not match apps/verge/Cargo.toml version '$cargoVersion'"
-          }
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$cargoVersion"
-
-      - name: Build Windows release archive
-        shell: pwsh
-        run: |
-          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
-          ./scripts/build-windows-release.ps1 -Target ${{ matrix.target }}
-
-      - name: Verify release asset contract and checksums
-        shell: pwsh
-        run: |
-          $archive = 'dist/Verge-windows-${{ matrix.arch }}.zip'
-          foreach ($asset in @($archive, "$archive.sha256")) {
-            if (-not (Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -eq 0) {
-              throw "Missing or empty release asset: $asset"
-            }
-          }
-          $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
-          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw "Checksum mismatch: expected $expected, got $actual"
-          }
-
-      - name: Upload workflow build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: verge-windows-${{ matrix.arch }}-${{ steps.version.outputs.tag }}
-          path: |
-            dist/Verge-windows-${{ matrix.arch }}.zip
-            dist/Verge-windows-${{ matrix.arch }}.zip.sha256
+  desktop:
+    uses: ./.github/workflows/desktop.yml
 
   publish-release:
-    name: Publish Multi-Platform GitHub Release
-    needs: [build-macos-arm64, build-linux-x86_64, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    name: Sign updates and create a draft release
+    needs: [build-macos-arm64, desktop]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      actions: read
+      contents: write
     env:
-      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.build-macos-arm64.outputs.tag }}
+      CHANNEL: ${{ needs.build-macos-arm64.outputs.channel }}
     steps:
-      - name: Download all platform release artifacts
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Download only the core platform archives and installers
         uses: actions/download-artifact@v8
         with:
-          path: release-assets
+          pattern: verge-*-*64
+          path: downloaded
           merge-multiple: true
 
-      - name: Verify all platform release assets and checksums
+      - name: Verify all required downloads and test the release scripts
         run: |
-          cd release-assets
-          for asset in \
-            Verge-macos-arm64.dmg \
-            Verge-macos-arm64.dmg.sha256 \
-            Verge-macos-arm64.zip \
-            Verge-macos-arm64.zip.sha256 \
-            Verge-linux-x86_64.tar.gz \
-            Verge-linux-x86_64.tar.gz.sha256 \
-            Verge-windows-x86_64.zip \
-            Verge-windows-x86_64.zip.sha256 \
-            Verge-windows-arm64.zip \
-            Verge-windows-arm64.zip.sha256; do
-            test -s "$asset"
-          done
-          sha256sum -c Verge-macos-arm64.dmg.sha256
-          sha256sum -c Verge-macos-arm64.zip.sha256
-          sha256sum -c Verge-linux-x86_64.tar.gz.sha256
-          sha256sum -c Verge-windows-x86_64.zip.sha256
-          sha256sum -c Verge-windows-arm64.zip.sha256
+          python3 scripts/release_assets.py --collect-core downloaded
+          python3 -m pip install --only-binary=:all: cryptography==51.0.1
+          python3 -m unittest scripts/test_release_assets.py scripts/test_sign_update.py
 
-      - name: Create GitHub Release
+      - name: Create an unpublished draft for this tag
+        id: draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.build-macos-arm64.outputs.tag }}
           HAS_SIGNING: ${{ needs.build-macos-arm64.outputs.has_signing }}
           HAS_NOTARY: ${{ needs.build-macos-arm64.outputs.has_notary }}
         run: |
-          notes_file="${RUNNER_TEMP}/release-notes.md"
+          gh api "repos/{owner}/{repo}/git/ref/tags/$TAG" --silent
+          prerelease=false
+          if [[ "$CHANNEL" == beta ]]; then prerelease=true; fi
+          notes_file="$RUNNER_TEMP/release-notes.md"
           {
             echo '## macOS (Apple Silicon, macOS 15+)'
             echo
-            echo 'Download the DMG and drag **Verge.app** to Applications. The ZIP is for in-app updates.'
-            echo
-            if [ "$HAS_NOTARY" = "true" ]; then
+            echo 'Drag Verge.app from the DMG to Applications. The ZIP is for in-app updates.'
+            if [[ "$HAS_NOTARY" == true ]]; then
               echo 'Signed with Developer ID and notarized by Apple.'
-            elif [ "$HAS_SIGNING" = "true" ]; then
-              echo 'Signed with Developer ID. This build has not been notarized by Apple.'
+            elif [[ "$HAS_SIGNING" == true ]]; then
+              echo 'Signed with Developer ID. Apple has not notarized this build.'
             else
               echo 'This build is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block it.'
             fi
             echo
-            echo '## Windows (x86_64 and ARM64) and Linux (x86_64)'
+            echo '## Windows and Linux (x86_64 and ARM64)'
             echo
-            echo 'Choose `Verge-windows-arm64.zip` for Windows on ARM and `Verge-windows-x86_64.zip` for Intel or AMD PCs.'
+            echo 'Choose x86_64 for Intel or AMD PCs, or arm64 for ARM devices.'
+            echo 'On Windows, use the per-user Setup or extract the ZIP. On Linux, extract the tar.gz or choose an available package for your distribution.'
+            echo 'Keep the extracted folders together and launch verge-gpui or verge-gpui.exe.'
+            echo 'All packages include Mihomo and Verge Tap. Helper installation requires separate authorization.'
             echo
-            echo 'Extract the entire archive and launch `verge-gpui` or `verge-gpui.exe`. Keep the included folders together.'
-            echo
-            echo 'All packages include Mihomo and the on-demand Verge Tap capture engine.'
-            echo
-            echo '### SHA-256 checksums'
+            echo '### Core package SHA-256 checksums'
             echo
             echo '```text'
             cat release-assets/*.sha256
             echo '```'
           } > "$notes_file"
+          draft=$(gh api 'repos/{owner}/{repo}/releases' --method POST \
+            -f tag_name="$TAG" -f name="Verge $TAG" -F draft=true -F prerelease="$prerelease" \
+            -F body=@"$notes_file" --jq '.id')
+          [[ "$draft" =~ ^[0-9]+$ ]]
+          echo "id=$draft" >> "$GITHUB_OUTPUT"
 
-          gh release create "$TAG" \
-            --repo "$GH_REPO" \
-            --draft \
-            --title "Verge ${TAG}" \
-            --notes-file "$notes_file" \
-            --verify-tag \
-            release-assets/Verge-macos-arm64.dmg \
-            release-assets/Verge-macos-arm64.dmg.sha256 \
-            release-assets/Verge-macos-arm64.zip \
-            release-assets/Verge-macos-arm64.zip.sha256 \
-            release-assets/Verge-linux-x86_64.tar.gz \
-            release-assets/Verge-linux-x86_64.tar.gz.sha256 \
-            release-assets/Verge-windows-x86_64.zip \
-            release-assets/Verge-windows-x86_64.zip.sha256 \
-            release-assets/Verge-windows-arm64.zip \
-            release-assets/Verge-windows-arm64.zip.sha256
+      - name: Upload core files and process each optional Linux package separately
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT: ${{ steps.draft.outputs.id }}
+        run: python3 scripts/release_assets.py --attach-packages "$DRAFT"
+
+      - name: Sign the successfully uploaded update assets
+        env:
+          VERGE_UPDATE_PRIVATE_KEY: ${{ secrets.VERGE_UPDATE_PRIVATE_KEY }}
+        run: python3 scripts/sign-update.py --dir release-assets --tag "$TAG"
+
+      - name: Attach the signature and manifest to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT: ${{ steps.draft.outputs.id }}
+        run: python3 scripts/release_assets.py --attach-manifest "$DRAFT"
+
+      - name: Remove this run's incomplete draft on failure
+        if: (failure() || cancelled()) && steps.draft.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT: ${{ steps.draft.outputs.id }}
+        run: |
+          endpoint="repos/{owner}/{repo}/releases/$DRAFT"
+          state=$(gh api "$endpoint" --jq '[.draft, .tag_name] | @tsv')
+          if [[ "$state" == $'true\t'"$TAG" ]]; then
+            gh api "$endpoint" --method DELETE
+          else
+            echo "::error::Refusing to delete a release that is no longer the expected draft"
+            exit 1
+          fi

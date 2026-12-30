@@ -1,84 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(cd "$(dirname "$0")" && pwd)"
-repo_dir="$(cd "$script_dir/.." && pwd)"
+repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 dist_dir="${VERGE_DIST_DIR:-$repo_dir/dist}"
-stage_name="Verge-linux-x86_64"
-stage_dir="$dist_dir/$stage_name"
-archive_name="${stage_name}.tar.gz"
-archive_path="$dist_dir/$archive_name"
-checksum_path="${archive_path}.sha256"
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) arch=x86_64; target=x86_64-unknown-linux-gnu; machine="Advanced Micro Devices X86-64" ;;
+    Linux-aarch64) arch=arm64; target=aarch64-unknown-linux-gnu; machine=AArch64 ;;
+    *) echo "A native Linux x86_64 or aarch64 host is required" >&2; exit 1 ;;
+esac
+export LC_ALL=C
+test "$(rustc -vV | sed -n 's/^host: //p')" = "$target"
+name="Verge-linux-$arch"
+stage="$dist_dir/$name"
+archive="$name.tar.gz"
 
-sha256_write() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1"
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1"
-    else
-        echo "error: sha256sum or shasum is required" >&2
-        exit 1
-    fi
-}
-
-sha256_check() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -c "$1"
-    else
-        shasum -a 256 -c "$1"
-    fi
-}
-
-mihomo_bin="$(python3 "$repo_dir/scripts/mihomo-release.py" fetch --platform linux-amd64)"
-test -f "$mihomo_bin"
-tapd_bin="$("$repo_dir/scripts/ensure-tapd.sh" --platform linux-amd64)"
+mihomo_bin="$(python3 "$repo_dir/scripts/mihomo-release.py" fetch --platform "$target")"
+tapd_bin="$("$repo_dir/scripts/ensure-tapd.sh" --platform "$target")"
 
 VERGE_BUILD_CHANNEL=stable cargo build \
-    --manifest-path "$repo_dir/Cargo.toml" \
-    --release \
-    --locked \
-    -p verge \
-    --bin verge-gpui \
-    -p verge-helper \
-    --bin verge-helper
+    --manifest-path "$repo_dir/Cargo.toml" --target "$target" --release --locked \
+    -p verge --bin verge-gpui -p verge-helper --bin verge-helper
 
 target_dir="$(
     cargo metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 \
         | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
 )"
-binary_path="$target_dir/release/verge-gpui"
-helper_path="$target_dir/release/verge-helper"
-test -f "$binary_path"
-test -f "$helper_path"
 
-mkdir -p "$dist_dir"
-rm -rf "$stage_dir" "$archive_path" "$checksum_path"
-mkdir -p "$stage_dir/sidecar"
+rm -rf "$stage"
+mkdir -p "$stage"/{sidecar,bin,helper}
+install -m755 "$target_dir/$target/release/verge-gpui" "$stage/verge-gpui"
+install -m755 "$target_dir/$target/release/verge-helper" "$stage/helper/verge-helper"
+install -m755 "$mihomo_bin" "$stage/sidecar/verge-mihomo"
+install -m755 "$tapd_bin" "$stage/bin/verge-tapd"
+cp "$repo_dir/assets/mihomo/manifest.json" "$stage/sidecar/manifest.json"
+cp "$repo_dir/assets/branding/app-icon.svg" "$stage/verge.svg"
+cp "$repo_dir"/{LICENSE,THIRD_PARTY_NOTICES.md,README.md} "$stage/"
 
-cp "$binary_path" "$stage_dir/verge-gpui"
-mkdir -p "$stage_dir/helper"
-cp "$helper_path" "$stage_dir/helper/verge-helper"
-chmod 755 "$stage_dir/helper/verge-helper"
-sha256_write "$stage_dir/helper/verge-helper" | awk '{print $1}' > "$stage_dir/helper/verge-helper.sha256"
-cp "$mihomo_bin" "$stage_dir/sidecar/verge-mihomo"
-cp "$repo_dir/assets/mihomo/manifest.json" "$stage_dir/sidecar/manifest.json"
-cp "$repo_dir/LICENSE" "$stage_dir/LICENSE"
-cp "$repo_dir/THIRD_PARTY_NOTICES.md" "$stage_dir/THIRD_PARTY_NOTICES.md"
-cp "$repo_dir/README.md" "$stage_dir/README.md"
-chmod 755 "$stage_dir/verge-gpui" "$stage_dir/sidecar/verge-mihomo"
-if [ -n "$tapd_bin" ]; then
-    test -f "$tapd_bin"
-    mkdir -p "$stage_dir/bin"
-    cp "$tapd_bin" "$stage_dir/bin/verge-tapd"
-    chmod 755 "$stage_dir/bin/verge-tapd"
+python3 "$repo_dir/scripts/verify-payload.py" "$stage" "$target"
+for binary in verge-gpui helper/verge-helper sidecar/verge-mihomo bin/verge-tapd; do
+    header=$(readelf -h "$stage/$binary")
+    grep -Eq 'Class: +ELF64$' <<< "$header"
+    grep -Eq "Machine: +$machine$" <<< "$header" || { echo "Wrong architecture: $binary" >&2; exit 1; }
+    if readelf -d "$stage/$binary" | grep 'NEEDED'; then
+        deps=$(ldd "$stage/$binary")
+        if grep 'not found' <<< "$deps"; then exit 1; fi
+    fi
+done
+glibc=$("$repo_dir/scripts/linux-glibc.sh" "$stage")
+echo "$name requires glibc >= $glibc" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+if [[ -n "${VERGE_MAX_GLIBC:-}" ]] && ! dpkg --compare-versions "$glibc" le "$VERGE_MAX_GLIBC"; then
+    echo "glibc $glibc exceeds the release baseline $VERGE_MAX_GLIBC" >&2
+    exit 1
 fi
+"$stage/verge-gpui" cli --help | grep 'Usage: verge-gpui cli'
 
-tar -C "$dist_dir" -czf "$archive_path" "$stage_name"
 (
     cd "$dist_dir"
-    sha256_write "$archive_name" > "$archive_name.sha256"
-    sha256_check "$archive_name.sha256"
+    tar --owner=0 --group=0 --numeric-owner -czf "$archive" "$name"
+    sha256sum "$archive" > "$archive.sha256"
+    sha256sum -c "$archive.sha256"
 )
-
-echo "$archive_path"
-echo "$checksum_path"
+echo "$dist_dir/$archive"
+echo "$dist_dir/$archive.sha256"
