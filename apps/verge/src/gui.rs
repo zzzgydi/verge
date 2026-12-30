@@ -801,11 +801,11 @@ pub fn run() {
                                             result: Err(_),
                                         }
                                     );
-                                    let is_optimization_response = matches!(
+                                    let opt_error_action = optimization_error_toast_action(
                                         &envelope.response,
-                                        UiResponse::Optimization { .. }
+                                        &view.state.optimization,
+                                        view.optimization_overlay.is_open(),
                                     );
-                                    let prev_opt_error = view.state.optimization.error.clone();
                                     let had_pinned_rule = view.state.last_pinned_rule.is_some();
                                     let pinned_rule_toast = match &envelope.response {
                                         UiResponse::Profile {
@@ -893,25 +893,21 @@ pub fn run() {
                                             window, cx,
                                         );
                                     }
-                                    if is_optimization_response {
-                                        if let Some(err_code) =
-                                            view.state.optimization.error.as_deref()
-                                        {
-                                            if prev_opt_error.as_deref() != Some(err_code)
-                                                && !view.optimization_overlay.is_open()
-                                            {
-                                                crate::pages::home::optimization::push_optimization_error_notification(
-                                                    view.lang(),
-                                                    err_code,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        } else if prev_opt_error.is_some() {
+                                    match opt_error_action {
+                                        OptimizationErrorToastAction::Push(err_code) => {
+                                            crate::pages::home::optimization::push_optimization_error_notification(
+                                                view.lang(),
+                                                &err_code,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        OptimizationErrorToastAction::Clear => {
                                             crate::pages::home::optimization::clear_optimization_error_notification(
                                                 window, cx,
                                             );
                                         }
+                                        OptimizationErrorToastAction::None => {}
                                     }
                                     if let Some((target, automatic, true)) = check {
                                         view.update_check_finished(target, automatic, window, cx);
@@ -1563,6 +1559,50 @@ fn toast_error_message(lang: Lang, error: &crate::domain::AppError) -> String {
     i18n::fmt_toast_error(lang, &error.message, recovery_hint(lang, error))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OptimizationErrorToastAction {
+    Push(String),
+    Clear,
+    None,
+}
+
+fn optimization_error_toast_action(
+    response: &UiResponse,
+    prev: &crate::optimization::Snapshot,
+    overlay_open: bool,
+) -> OptimizationErrorToastAction {
+    let UiResponse::Optimization { result, .. } = response else {
+        return OptimizationErrorToastAction::None;
+    };
+    match result {
+        Err(error) => {
+            if overlay_open {
+                OptimizationErrorToastAction::None
+            } else {
+                // Always surface a fresh failed command response (replacing any visible toast
+                // via its fixed NotificationId) so retrying a failing action after dismissing
+                // the previous toast still gives immediate feedback.
+                OptimizationErrorToastAction::Push(error.message.clone())
+            }
+        }
+        Ok(snapshot) if snapshot.revision >= prev.revision => match snapshot.error.as_deref() {
+            Some(err_code) => {
+                let is_new_snapshot_error = snapshot.revision > prev.revision
+                    && (prev.error.as_deref() != Some(err_code)
+                        || prev.phase != crate::optimization::Phase::Idle);
+                if is_new_snapshot_error && !overlay_open {
+                    OptimizationErrorToastAction::Push(err_code.to_owned())
+                } else {
+                    OptimizationErrorToastAction::None
+                }
+            }
+            None if prev.error.is_some() => OptimizationErrorToastAction::Clear,
+            None => OptimizationErrorToastAction::None,
+        },
+        Ok(_) => OptimizationErrorToastAction::None,
+    }
+}
+
 /// 应用内 toast：结果不可见的写操作成功给成功提示（自动隐藏），失败给错误提示并附恢复指引（不自动隐藏）。
 /// 结果在界面上直接可见的操作（切换模式、切换节点、开关网络设置等）不再弹成功 toast。
 fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
@@ -2065,5 +2105,82 @@ mod tests {
             super::format_fatal_startup_dialog(Lang::ZhCn, "PermissionDenied", Some(logs));
         assert_eq!(title_zh, tr(Lang::ZhCn, "startup.fatal.title"));
         assert!(body_zh.contains("日志目录：/tmp/verge/runtime/logs"));
+    }
+
+    #[test]
+    fn optimization_error_toast_re_pushes_repeated_command_errors_but_skips_repeated_snapshots() {
+        use super::{OptimizationErrorToastAction, optimization_error_toast_action};
+        use crate::optimization::{Command, Phase, Snapshot};
+
+        let existing_err = Snapshot {
+            revision: 4,
+            phase: Phase::Idle,
+            error: Some("optimization.storage_failed".into()),
+            ..Default::default()
+        };
+
+        // Retrying a failing command that yields the exact same error code must re-push
+        // so dismissing the first toast does not silence subsequent attempts.
+        let repeated_cmd_err = UiResponse::Optimization {
+            command: Command::SetActiveProbes { enabled: true },
+            result: Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                "optimization.storage_failed",
+            )),
+        };
+        assert_eq!(
+            optimization_error_toast_action(&repeated_cmd_err, &existing_err, false),
+            OptimizationErrorToastAction::Push("optimization.storage_failed".into())
+        );
+        assert_eq!(
+            optimization_error_toast_action(&repeated_cmd_err, &existing_err, true),
+            OptimizationErrorToastAction::None
+        );
+
+        // Background GetState snapshot with unchanged revision/error must NOT re-push.
+        let repeated_poll = UiResponse::Optimization {
+            command: Command::GetState,
+            result: Ok(existing_err.clone()),
+        };
+        assert_eq!(
+            optimization_error_toast_action(&repeated_poll, &existing_err, false),
+            OptimizationErrorToastAction::None
+        );
+
+        // A new revision transitioning out of Checking with an error pushes once.
+        let prev_checking = Snapshot {
+            revision: 4,
+            phase: Phase::Checking,
+            error: Some("optimization.failed".into()),
+            ..Default::default()
+        };
+        let finished_err = UiResponse::Optimization {
+            command: Command::GetState,
+            result: Ok(Snapshot {
+                revision: 5,
+                phase: Phase::Idle,
+                error: Some("optimization.failed".into()),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            optimization_error_toast_action(&finished_err, &prev_checking, false),
+            OptimizationErrorToastAction::Push("optimization.failed".into())
+        );
+
+        // Clearing the error in a newer snapshot requests toast removal.
+        let cleared = UiResponse::Optimization {
+            command: Command::ClearHistory,
+            result: Ok(Snapshot {
+                revision: 6,
+                phase: Phase::Idle,
+                error: None,
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            optimization_error_toast_action(&cleared, &existing_err, false),
+            OptimizationErrorToastAction::Clear
+        );
     }
 }
