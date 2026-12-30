@@ -22,7 +22,8 @@ pub(crate) mod quarantine;
 pub mod rulesets;
 pub use composed::{
     ComposedGroupSpec, ComposedNode, ComposedRecipe, ComposedRoute, ComposedRouting,
-    ComposedYamlOutput, compose_profile_yaml,
+    ComposedYamlOutput, RESERVED_COMPOSED_MERGE_KEYS, compose_profile_yaml,
+    parse_composed_verge_merge_yaml, validate_agent_composed_recipe, validate_composed_verge_merge,
 };
 pub use lock::{
     PROFILE_LOCK_VERSION, ProfileLock, RenamedProxy, SelectorReselection, SubscriptionDiff,

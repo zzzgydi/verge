@@ -2492,6 +2492,9 @@ impl Backend {
                 });
             }
             AppCommand::ComposeProfile { id, name, recipe } => {
+                if command_context.actor == crate::domain::CommandActor::Agent {
+                    crate::config::validate_agent_composed_recipe(recipe)?;
+                }
                 return self.execute_compose_profile(
                     id.clone(),
                     name.clone(),

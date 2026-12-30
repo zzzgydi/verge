@@ -1585,6 +1585,7 @@ impl ComposerState {
                     rules,
                     fallback,
                 },
+                verge_merge: None,
             },
         ))
     }

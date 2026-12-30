@@ -449,6 +449,17 @@ pub struct ComposedRecipe {
     pub groups: Vec<ComposedGroupSpec>,
     #[serde(rename = "verge-routing")]
     pub routing: ComposedRouting,
+    /// Optional top-level Clash/Mihomo YAML overrides merged into the generated root mapping
+    /// (for example `sniffer`, `hosts`, `tcp-concurrent`, `global-client-fingerprint`, or `mode`).
+    /// Reserved keys managed by the composer (`proxies`, `proxy-groups`, `rules`, `rule-providers`)
+    /// are rejected. Over MCP, protected network/inbound/control-plane keys (such as `dns`, `tun`,
+    /// `listeners`, `external-controller`, `secret`, `mixed-port`) are also rejected.
+    #[serde(
+        rename = "verge-merge",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verge_merge: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Default for ComposedRecipe {
@@ -458,6 +469,7 @@ impl Default for ComposedRecipe {
             nodes: Vec::new(),
             groups: Vec::new(),
             routing: ComposedRouting::default(),
+            verge_merge: None,
         }
     }
 }

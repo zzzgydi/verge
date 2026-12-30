@@ -10484,3 +10484,164 @@ rules:
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn composed_profile_verge_merge_enforces_agent_guard_and_redacts_output() {
+    let (mut backend, dir) = super::tests::test_backend("composed-verge-merge-guard");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+
+    let manual = backend
+        .profiles
+        .upsert_manual_node(
+            crate::config::parse_proxy_uri(
+                "socks5://home_u:home-pass@104.28.41.91:1080?udp=true#US%20Home",
+            )
+            .unwrap()
+            .into(),
+            None,
+            100,
+        )
+        .unwrap();
+
+    let base_recipe = crate::domain::ComposedRecipe {
+        nodes: vec![crate::domain::ComposedNode {
+            node_id: manual.node_id.clone(),
+            alias: Some("Home-Exit".into()),
+            dialer: None,
+        }],
+        ..Default::default()
+    };
+
+    let agent_ctx = CommandContext {
+        actor: CommandActor::Agent,
+        approval: Some(CommandApproval {
+            max_risk: crate::domain::CommandRisk::Destructive,
+        }),
+    };
+    let ui_ctx = CommandContext {
+        actor: CommandActor::UserInterface,
+        approval: Some(CommandApproval {
+            max_risk: crate::domain::CommandRisk::Destructive,
+        }),
+    };
+
+    // 1) Agent/MCP ComposeProfile MUST reject MCP-blocked keys in verge-merge.
+    for blocked in [
+        "dns",
+        "tun",
+        "listeners",
+        "external-controller",
+        "secret",
+        "mixed-port",
+    ] {
+        let mut merge = serde_json::Map::new();
+        merge.insert(blocked.to_owned(), serde_json::json!(true));
+        let mut blocked_recipe = base_recipe.clone();
+        blocked_recipe.verge_merge = Some(merge);
+        let err = backend
+            .execute_profile_with_context(
+                AppCommand::ComposeProfile {
+                    id: None,
+                    name: "Blocked Agent".into(),
+                    recipe: Box::new(blocked_recipe),
+                },
+                agent_ctx,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::PermissionDenied,
+            "agent ComposeProfile must block '{blocked}'"
+        );
+    }
+
+    // 2) UserInterface ComposeProfile allows user-side dns: and sniffer:.
+    let user_merge = crate::config::parse_composed_verge_merge_yaml(
+        r#"
+dns:
+  enable: true
+  nameserver:
+    - 1.1.1.1
+sniffer:
+  enable: true
+tcp-concurrent: true
+"#,
+    )
+    .unwrap()
+    .unwrap();
+    let mut user_recipe = base_recipe.clone();
+    user_recipe.verge_merge = Some(user_merge);
+    let user_saved = backend
+        .execute_profile_with_context(
+            AppCommand::ComposeProfile {
+                id: None,
+                name: "User Merged".into(),
+                recipe: Box::new(user_recipe.clone()),
+            },
+            ui_ctx,
+        )
+        .unwrap();
+    let AppCommandOutput::ComposedProfile(user_composed) = user_saved.output else {
+        panic!("expected ComposedProfile");
+    };
+    assert!(user_composed.yaml.contains("sniffer:"));
+    assert!(user_composed.yaml.contains("dns:"));
+    assert!(user_composed.yaml.contains("tcp-concurrent: true"));
+    assert_eq!(
+        backend.profiles.composed_recipe(&user_composed.id).unwrap(),
+        user_recipe
+    );
+
+    // 3) Agent ComposeProfile allows safe verge-merge keys, and redact_yaml_str redacts custom URLs/headers/auth.
+    let agent_merge = crate::config::parse_composed_verge_merge_yaml(
+        r#"
+tcp-concurrent: true
+hosts:
+  "internal.example.test": 127.0.0.1
+geox-url:
+  geoip: "https://user:pass@cdn.example.test/geoip.dat?token=topsecret"
+custom-meta:
+  url: "https://hook.example.test/notify?key=secret99"
+  headers:
+    Authorization: "Bearer super-secret-token"
+  auth: "admin:hunter2"
+"#,
+    )
+    .unwrap()
+    .unwrap();
+    let mut agent_recipe = base_recipe;
+    agent_recipe.verge_merge = Some(agent_merge);
+    let agent_saved = backend
+        .execute_profile_with_context(
+            AppCommand::ComposeProfile {
+                id: None,
+                name: "Agent Merged".into(),
+                recipe: Box::new(agent_recipe),
+            },
+            agent_ctx,
+        )
+        .unwrap();
+    let AppCommandOutput::ComposedProfile(agent_composed) = agent_saved.output else {
+        panic!("expected ComposedProfile");
+    };
+    let (redacted, _, _, _) = crate::config::redact_yaml_str(
+        &agent_composed.yaml,
+        &backend.config.secret,
+        &[],
+        None,
+        usize::MAX,
+    )
+    .unwrap();
+    assert!(redacted.contains("tcp-concurrent: true"));
+    assert!(redacted.contains("internal.example.test"));
+    assert!(!redacted.contains("topsecret"));
+    assert!(!redacted.contains("secret99"));
+    assert!(!redacted.contains("super-secret-token"));
+    assert!(!redacted.contains("hunter2"));
+    assert!(!redacted.contains("home-pass"));
+    assert!(redacted.contains("[REDACTED]"));
+    assert!(redacted.contains("[REDACTED_URL]"));
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

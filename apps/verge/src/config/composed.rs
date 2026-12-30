@@ -24,6 +24,122 @@ const DEFAULT_GROUP_URL: &str = "https://www.gstatic.com/generate_204";
 const DEFAULT_GROUP_INTERVAL: u64 = 300;
 const DEFAULT_SELECT_GROUP: &str = "Proxy";
 
+/// Top-level Mihomo keys exclusively managed by the Composed Profile generator.
+/// `verge-merge` must never override these keys.
+pub const RESERVED_COMPOSED_MERGE_KEYS: [&str; 4] =
+    ["proxies", "proxy-groups", "rules", "rule-providers"];
+
+/// Validate a `verge-merge` top-level override map for general (user or agent) use:
+/// rejects empty keys, duplicate normalized keys, and the 4 keys exclusively managed
+/// by the Composed Profile generator (`proxies`, `proxy-groups`, `rules`, `rule-providers`).
+pub fn validate_composed_verge_merge(
+    merge: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AppError> {
+    let mut seen_lower = HashSet::with_capacity(merge.len());
+    for raw_key in merge.keys() {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "verge-merge contains an empty top-level key",
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if RESERVED_COMPOSED_MERGE_KEYS.contains(&lower.as_str()) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "verge-merge cannot override reserved composer key '{trimmed}' (proxies, proxy-groups, rules, and rule-providers are managed by the recipe)"
+                ),
+            ));
+        }
+        if !seen_lower.insert(lower) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("verge-merge contains duplicate top-level key '{trimmed}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse raw YAML text from the UI/editor into a validated optional `verge-merge` map.
+/// Empty or comment-only YAML resolves to `Ok(None)`. Non-mapping roots, non-string keys,
+/// or reserved composer keys return `ErrorCode::InvalidInput`.
+pub fn parse_composed_verge_merge_yaml(
+    raw: &str,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, AppError> {
+    let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if cleaned.trim().is_empty() {
+        return Ok(None);
+    }
+    let yaml_value: Value = serde_yaml::from_str(cleaned).map_err(|error| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid verge-merge YAML: {error}"),
+        )
+    })?;
+    if yaml_value.is_null() {
+        return Ok(None);
+    }
+    if !yaml_value.is_mapping() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "verge-merge must be a YAML mapping of top-level keys",
+        ));
+    }
+    let json_value = serde_json::to_value(&yaml_value).map_err(|error| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("verge-merge must use string keys and valid scalar/list/map values: {error}"),
+        )
+    })?;
+    let serde_json::Value::Object(map) = json_value else {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "verge-merge must be a YAML mapping of top-level keys",
+        ));
+    };
+    if map.is_empty() {
+        return Ok(None);
+    }
+    validate_composed_verge_merge(&map)?;
+    Ok(Some(map))
+}
+
+fn is_agent_blocked_composed_merge_key(lower_key: &str) -> bool {
+    super::RESERVED_PIPELINE_KEYS.contains(&lower_key)
+        || super::DANGEROUS_AGENT_INBOUND_CONTROL_KEYS.contains(&lower_key)
+        || super::PROTECTED_AGENT_NETWORK_KEYS.contains(&lower_key)
+        || matches!(lower_key, "external-controller-cors" | "iptables")
+}
+
+/// Enforce Agent/MCP security policy on `ComposedRecipe.verge_merge`:
+/// runs reserved-key validation and blocks protected control-plane, inbound, and network keys
+/// (matching the protected key guard enforced for `verge_merge_apply` / `verge_pipeline_upsert_step`).
+pub fn validate_agent_composed_recipe(recipe: &ComposedRecipe) -> Result<(), AppError> {
+    let Some(merge) = recipe.verge_merge.as_ref() else {
+        return Ok(());
+    };
+    if merge.is_empty() {
+        return Ok(());
+    }
+    validate_composed_verge_merge(merge)?;
+    for raw_key in merge.keys() {
+        let trimmed = raw_key.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if is_agent_blocked_composed_merge_key(&lower) {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "agent composed profile writes cannot set protected key '{trimmed}' in verge-merge"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComposedYamlOutput {
     pub yaml: String,
@@ -434,6 +550,9 @@ pub fn compose_profile_yaml(
             ),
         ));
     }
+    if let Some(merge) = recipe.verge_merge.as_ref() {
+        validate_composed_verge_merge(merge)?;
+    }
 
     let explicit_groups = if recipe.groups.is_empty() {
         None
@@ -638,6 +757,23 @@ pub fn compose_profile_yaml(
     crate::config::rulesets::apply_routing(&mut root, &routing, &paths)?;
 
     debug_assert!(!root.contains_key(yaml_key("dns")));
+    if let Some(merge) = recipe.verge_merge.as_ref().filter(|map| !map.is_empty()) {
+        for (raw_key, json_val) in merge {
+            let trimmed = raw_key.trim();
+            let yaml_val = serde_yaml::to_value(json_val).map_err(|error| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid verge-merge value for key '{trimmed}': {error}"),
+                )
+            })?;
+            let target_key = if trimmed.eq_ignore_ascii_case("mode") {
+                yaml_key("mode")
+            } else {
+                yaml_key(trimmed)
+            };
+            root.insert(target_key, yaml_val);
+        }
+    }
     let yaml = serde_yaml::to_string(&Value::Mapping(root))
         .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
 
@@ -1074,6 +1210,7 @@ mod tests {
                 rules: Vec::new(),
                 fallback: fallback.to_owned(),
             },
+            verge_merge: None,
         }
     }
 
@@ -1808,5 +1945,264 @@ rules:
             &v2_profile
         );
         assert_eq!(store.composed_recipe(&id).unwrap(), recipe_v2);
+    }
+
+    #[test]
+    fn verge_merge_empty_or_none_keeps_output_identical_and_omits_dns() {
+        let (_dir, mut store) = store("verge-merge-empty");
+        add_manual(&mut store, "Exit-A", 1080);
+        let id_a = pool_id_by_name(&store, "Exit-A");
+
+        let base = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
+        let base_out = compose_profile_yaml(&base, store.nodes(), &store).unwrap();
+        let base_val = parsed_composed(&base_out.yaml);
+        assert_eq!(base_val.get("mode").and_then(Value::as_str), Some("rule"));
+        assert!(base_val.get("dns").is_none());
+
+        let mut with_empty_map = base.clone();
+        with_empty_map.verge_merge = Some(serde_json::Map::new());
+        let empty_out = compose_profile_yaml(&with_empty_map, store.nodes(), &store).unwrap();
+        assert_eq!(empty_out.yaml, base_out.yaml);
+        assert!(
+            parse_composed_verge_merge_yaml("   \n# comment only\n")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn verge_merge_applies_top_level_overrides_including_mode_and_user_dns_and_sniffer() {
+        let (_dir, mut store) = store("verge-merge-apply");
+        add_manual(&mut store, "Exit-A", 1080);
+        let id_a = pool_id_by_name(&store, "Exit-A");
+
+        let merge = parse_composed_verge_merge_yaml(
+            r#"
+mode: global
+tcp-concurrent: true
+global-client-fingerprint: chrome
+hosts:
+  "*.lan.test": 127.0.0.1
+sniffer:
+  enable: true
+  sniff:
+    TLS:
+      ports: [443, 8443]
+dns:
+  enable: true
+  nameserver:
+    - 1.1.1.1
+"#,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut spec = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
+        spec.verge_merge = Some(merge);
+
+        // User-side compose allows dns:, sniffer:, hosts:, tcp-concurrent:, and mode override.
+        let out = compose_profile_yaml(&spec, store.nodes(), &store).unwrap();
+        let value = parsed_composed(&out.yaml);
+        assert_eq!(value.get("mode").and_then(Value::as_str), Some("global"));
+        assert_eq!(
+            value.get("tcp-concurrent").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            value
+                .get("global-client-fingerprint")
+                .and_then(Value::as_str),
+            Some("chrome")
+        );
+        assert_eq!(
+            value
+                .get("hosts")
+                .and_then(|h| h.get("*.lan.test"))
+                .and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            value
+                .get("sniffer")
+                .and_then(|sn| sn.get("enable"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            value
+                .get("dns")
+                .and_then(|d| d.get("enable"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(proxy_names(&value), vec!["Exit-A"]);
+        assert_eq!(group_names(&value), vec!["Proxy"]);
+    }
+
+    #[test]
+    fn verge_merge_rejects_reserved_composer_keys_and_non_mappings() {
+        let (_dir, mut store) = store("verge-merge-reserved");
+        add_manual(&mut store, "Exit-A", 1080);
+        let id_a = pool_id_by_name(&store, "Exit-A");
+
+        for bad_raw in [
+            "- item1\n- item2\n",
+            "just-a-scalar\n",
+            "proxies:\n  - name: evil\n",
+            "proxy-groups:\n  - name: evil\n",
+            "rules:\n  - MATCH,DIRECT\n",
+            "rule-providers: {}\n",
+            "  PROXY-GROUPS :\n  - name: evil\n",
+            "Rules:\n  - MATCH,DIRECT\n",
+        ] {
+            let err = parse_composed_verge_merge_yaml(bad_raw).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidInput,
+                "expected InvalidInput for: {bad_raw}"
+            );
+        }
+
+        // Also validate direct struct injection into compose_profile_yaml (case-insensitive & trimmed).
+        for reserved in [
+            "proxies",
+            "proxy-groups",
+            "rules",
+            "rule-providers",
+            "  Proxies ",
+            "RULE-PROVIDERS",
+        ] {
+            let mut map = serde_json::Map::new();
+            map.insert(reserved.to_owned(), serde_json::json!([]));
+            let mut spec = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
+            spec.verge_merge = Some(map);
+            let err = compose_profile_yaml(&spec, store.nodes(), &store).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidInput,
+                "expected InvalidInput for reserved key '{reserved}'"
+            );
+        }
+    }
+
+    #[test]
+    fn verge_merge_persists_verbatim_across_regenerate() {
+        let (_dir, mut store) = store("verge-merge-regenerate");
+        add_manual(&mut store, "Exit-A", 1080);
+        let id_a = pool_id_by_name(&store, "Exit-A");
+
+        let merge = parse_composed_verge_merge_yaml(
+            r#"
+tcp-concurrent: true
+hosts:
+  "app.internal": 10.0.0.2
+sniffer:
+  enable: true
+"#,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut initial = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
+        initial.verge_merge = Some(merge.clone());
+
+        let profile_id = ProfileId::parse("composed-merge-regen").unwrap();
+        store
+            .compose_profile(profile_id.clone(), "Merged".into(), initial.clone(), 100)
+            .unwrap();
+        assert_eq!(store.composed_recipe(&profile_id).unwrap(), initial);
+
+        let regen = store.regenerate_composed_profile(&profile_id, 200).unwrap();
+        assert_eq!(store.composed_recipe(&profile_id).unwrap(), initial);
+        assert_eq!(
+            store.composed_recipe(&profile_id).unwrap().verge_merge,
+            Some(merge)
+        );
+        let regen_val = parsed_composed(&regen.yaml);
+        assert_eq!(
+            regen_val.get("tcp-concurrent").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            regen_val
+                .get("hosts")
+                .and_then(|h| h.get("app.internal"))
+                .and_then(Value::as_str),
+            Some("10.0.0.2")
+        );
+        assert_eq!(
+            regen_val
+                .get("sniffer")
+                .and_then(|sn| sn.get("enable"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn agent_guard_rejects_mcp_blocked_keys_and_allows_safe_verge_merge_keys() {
+        let base = recipe(
+            vec![node("nd_1", Some("Exit-A"), None)],
+            Vec::new(),
+            "Proxy",
+        );
+        validate_agent_composed_recipe(&base).unwrap();
+
+        for blocked_key in [
+            "dns",
+            "tun",
+            "listeners",
+            "external-controller",
+            "external-controller-unix",
+            "external-controller-pipe",
+            "external-controller-tls",
+            "external-controller-cors",
+            "secret",
+            "mixed-port",
+            "port",
+            "socks-port",
+            "redir-port",
+            "tproxy-port",
+            "allow-lan",
+            "bind-address",
+            "authentication",
+            "skip-auth-prefixes",
+            "lan-allowed-ips",
+            "lan-disallowed-ips",
+            "ebpf",
+            "iptables",
+            "routing-mark",
+            "interface-name",
+            "sniffer",
+            "  DNS ",
+            "Secret",
+        ] {
+            let mut map = serde_json::Map::new();
+            map.insert(blocked_key.to_owned(), serde_json::json!(true));
+            let mut candidate = base.clone();
+            candidate.verge_merge = Some(map);
+            let err = validate_agent_composed_recipe(&candidate).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::PermissionDenied,
+                "agent guard must reject protected key '{blocked_key}'"
+            );
+        }
+
+        // Safe keys pass agent guard.
+        let safe_merge = parse_composed_verge_merge_yaml(
+            r#"
+mode: rule
+tcp-concurrent: true
+unified-delay: true
+hosts:
+  "api.example.test": 127.0.0.1
+"#,
+        )
+        .unwrap()
+        .unwrap();
+        let mut safe_recipe = base;
+        safe_recipe.verge_merge = Some(safe_merge);
+        validate_agent_composed_recipe(&safe_recipe).unwrap();
     }
 }

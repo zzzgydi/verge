@@ -6197,6 +6197,7 @@ fn composer_wizard_edit_mode_alias_rename_sync_and_error_preserves_form(cx: &mut
             ],
             fallback: "Main".into(),
         },
+        verge_merge: None,
     };
 
     cx.update(|window, cx| {
@@ -6467,6 +6468,7 @@ fn composer_wizard_missing_node_replace_and_shared_alias_edit_preserves_refs(
             ],
             fallback: "Auto".into(),
         },
+        verge_merge: None,
     };
 
     cx.update(|window, cx| {

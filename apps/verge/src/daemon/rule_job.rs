@@ -174,7 +174,12 @@ fn prepare(
             id: Some(id),
             name,
             recipe,
-        } => (id, name.clone(), recipe.clone()),
+        } => {
+            if context.actor == crate::domain::CommandActor::Agent {
+                crate::config::validate_agent_composed_recipe(recipe)?;
+            }
+            (id, name.clone(), recipe.clone())
+        }
         AppCommand::RegenerateComposedProfile { id } => {
             let profile = profiles
                 .list()

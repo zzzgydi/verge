@@ -2552,6 +2552,7 @@ pub(super) fn handle_task(
         } => {
             let result = (|| {
                 backend.mcp.shared_state().revalidate_write(&auth)?;
+                crate::config::validate_agent_composed_recipe(&recipe)?;
                 let trimmed_name = name.trim().to_owned();
                 if trimmed_name.is_empty() {
                     return Err(AppError::new(
