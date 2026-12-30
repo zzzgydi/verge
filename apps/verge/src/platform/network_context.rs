@@ -154,7 +154,6 @@ fn read_macos_network_context() -> NetworkContext {
     }
 }
 
-
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn run_command_with_timeout(
     mut command: std::process::Command,
@@ -221,11 +220,7 @@ fn cached_wifi_ssid(
             && guard
                 .at
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
-        let cached = if same_iface {
-            guard.ssid.clone()
-        } else {
-            None
-        };
+        let cached = if same_iface { guard.ssid.clone() } else { None };
         if !fresh && !guard.refreshing {
             guard.refreshing = true;
             (cached, true)
@@ -322,8 +317,8 @@ fn parse_windows_netsh_ssid(output: &str, expected_adapter: Option<&str>) -> Opt
         let key = key.trim();
         if key.eq_ignore_ascii_case("Name") || key == "名称" {
             let name = value.trim();
-            current_adapter_matches = expected_adapter
-                .is_none_or(|expected| name.eq_ignore_ascii_case(expected));
+            current_adapter_matches =
+                expected_adapter.is_none_or(|expected| name.eq_ignore_ascii_case(expected));
             continue;
         }
         if current_adapter_matches
@@ -387,9 +382,7 @@ fn read_windows_network_context() -> NetworkContext {
     while !cursor.is_null() {
         let adapter = unsafe { &*cursor };
         cursor = adapter.Next;
-        if adapter.OperStatus != IF_OPER_STATUS_UP
-            || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK
-        {
+        if adapter.OperStatus != IF_OPER_STATUS_UP || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
             continue;
         }
         let has_gateway = !adapter.FirstGatewayAddress.is_null();
@@ -453,6 +446,330 @@ fn wide_ptr_to_string(ptr: *const u16) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const NETWORK_WATCH_TRAILING_DEBOUNCE: std::time::Duration =
+    std::time::Duration::from_millis(400);
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const NETWORK_WATCH_MAX_COALESCE_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(1200);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkChangeReason {
+    DynamicStore,
+    SystemWake,
+}
+
+/// Lock-free dirty flags shared between macOS main RunLoop callbacks and the daemon backend loop.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+pub struct NetworkWatchSignal {
+    network_dirty: std::sync::atomic::AtomicBool,
+    wake_dirty: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl NetworkWatchSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mark_network_dirty(&self) {
+        self.network_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn mark_wake_dirty(&self) {
+        self.wake_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Atomically drain newly observed `(network_dirty, wake_dirty)` flags.
+    pub fn take(&self) -> (bool, bool) {
+        let network = self
+            .network_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let wake = self
+            .wake_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        (network, wake)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug)]
+struct PendingNetworkChange {
+    reason: NetworkChangeReason,
+    first_dirty_at: std::time::Instant,
+    last_dirty_at: std::time::Instant,
+}
+
+/// Trailing-debounce (400ms) + max-cap (1200ms) coalescer driven by the daemon's 100ms tick.
+/// Pending state is cleared only when consumed via `take_ready`, and `SystemWake` always
+/// takes priority over `DynamicStore` within the same coalesce window.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+pub struct NetworkChangeCoalescer {
+    pending: Option<PendingNetworkChange>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl NetworkChangeCoalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe(&mut self, now: std::time::Instant, network_dirty: bool, wake_dirty: bool) {
+        if !network_dirty && !wake_dirty {
+            return;
+        }
+        let incoming = if wake_dirty {
+            NetworkChangeReason::SystemWake
+        } else {
+            NetworkChangeReason::DynamicStore
+        };
+        match &mut self.pending {
+            Some(pending) => {
+                pending.last_dirty_at = pending.last_dirty_at.max(now);
+                if incoming == NetworkChangeReason::SystemWake {
+                    pending.reason = NetworkChangeReason::SystemWake;
+                }
+            }
+            None => {
+                self.pending = Some(PendingNetworkChange {
+                    reason: incoming,
+                    first_dirty_at: now,
+                    last_dirty_at: now,
+                });
+            }
+        }
+    }
+
+    pub fn ingest(&mut self, now: std::time::Instant, signal: &NetworkWatchSignal) {
+        let (network_dirty, wake_dirty) = signal.take();
+        self.observe(now, network_dirty, wake_dirty);
+    }
+
+    pub fn is_ready(&self, now: std::time::Instant) -> bool {
+        let Some(pending) = self.pending else {
+            return false;
+        };
+        let trailing_deadline = pending.last_dirty_at + NETWORK_WATCH_TRAILING_DEBOUNCE;
+        let cap_deadline = pending.first_dirty_at + NETWORK_WATCH_MAX_COALESCE_WINDOW;
+        now >= trailing_deadline.min(cap_deadline)
+    }
+
+    pub fn take_ready(&mut self, now: std::time::Instant) -> Option<NetworkChangeReason> {
+        if !self.is_ready(now) {
+            return None;
+        }
+        self.pending.take().map(|pending| pending.reason)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_relevant_dynamic_store_key(key: &str) -> bool {
+    if matches!(
+        key,
+        "State:/Network/Global/IPv4"
+            | "State:/Network/Global/IPv6"
+            | "State:/Network/Global/DNS"
+            | "State:/Network/Interface"
+    ) {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("State:/Network/Interface/") else {
+        return false;
+    };
+    let Some((iface, suffix)) = rest.split_once('/') else {
+        return false;
+    };
+    if iface.is_empty() || !matches!(suffix, "AirPort" | "Link" | "IPv4" | "IPv6") {
+        return false;
+    }
+    const IGNORED_PREFIXES: &[&str] = &["lo", "awdl", "llw", "anpi", "XHC", "gif", "stf"];
+    !IGNORED_PREFIXES
+        .iter()
+        .any(|prefix| iface.starts_with(prefix))
+}
+
+/// Evaluate whether an `SCDynamicStore` callback's `changedKeys` should mark network state dirty.
+///
+/// Per Apple's `SCDynamicStore.h` contract, an empty `changedKeys` array signals that `configd`
+/// restarted / reconnected and all monitored keys must be re-read.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn should_trigger_dynamic_store_change<I, S>(changed_keys: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut saw_any = false;
+    for key in changed_keys {
+        saw_any = true;
+        if is_relevant_dynamic_store_key(key.as_ref()) {
+            return true;
+        }
+    }
+    !saw_any
+}
+
+#[cfg(target_os = "macos")]
+struct DynamicStoreRegistration {
+    run_loop: core_foundation::runloop::CFRunLoop,
+    source: core_foundation::runloop::CFRunLoopSource,
+    _store: system_configuration::dynamic_store::SCDynamicStore,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DynamicStoreRegistration {
+    fn drop(&mut self) {
+        // Remove from the exact mode used at registration before dropping source then store.
+        // Never call CFRunLoopStop here because this shares the AppKit main RunLoop.
+        let mode = unsafe { core_foundation::runloop::kCFRunLoopCommonModes };
+        self.run_loop.remove_source(&self.source, mode);
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct WakeObserver(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+);
+
+#[cfg(target_os = "macos")]
+impl Drop for WakeObserver {
+    fn drop(&mut self) {
+        unsafe {
+            objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .removeObserver((*self.0).as_ref());
+        }
+    }
+}
+
+/// Main-RunLoop macOS watcher combining `SCDynamicStore` network notifications and
+/// `NSWorkspaceDidWakeNotification` without spawning extra RunLoop threads.
+#[cfg(target_os = "macos")]
+pub struct MacNetworkWatcher {
+    dynamic_store: Option<DynamicStoreRegistration>,
+    _wake_observer: WakeObserver,
+}
+
+#[cfg(target_os = "macos")]
+impl MacNetworkWatcher {
+    pub fn register_on_main_runloop(
+        signal: std::sync::Arc<NetworkWatchSignal>,
+        _mtm: objc2::MainThreadMarker,
+    ) -> Self {
+        let dynamic_store = register_dynamic_store_on_main_runloop(std::sync::Arc::clone(&signal));
+        if dynamic_store.is_none() {
+            eprintln!(
+                "[verge] [warning] macOS SCDynamicStore network watcher unavailable; falling back to 2s scene polling"
+            );
+        }
+        let wake_observer = register_wake_observer(signal);
+        Self {
+            dynamic_store,
+            _wake_observer: wake_observer,
+        }
+    }
+
+    pub fn is_dynamic_store_active(&self) -> bool {
+        self.dynamic_store.is_some()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dynamic_store_callout(
+    _store: system_configuration::dynamic_store::SCDynamicStore,
+    changed_keys: core_foundation::array::CFArray<core_foundation::string::CFString>,
+    signal: &mut std::sync::Arc<NetworkWatchSignal>,
+) {
+    if should_trigger_dynamic_store_change(changed_keys.iter().map(|key| key.to_string())) {
+        signal.mark_network_dirty();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn register_dynamic_store_on_main_runloop(
+    signal: std::sync::Arc<NetworkWatchSignal>,
+) -> Option<DynamicStoreRegistration> {
+    use core_foundation::{
+        array::CFArray,
+        runloop::{CFRunLoop, kCFRunLoopCommonModes},
+        string::CFString,
+    };
+    use system_configuration::dynamic_store::{
+        SCDynamicStoreBuilder, SCDynamicStoreCallBackContext,
+    };
+
+    const WATCHED_KEYS: &[&str] = &[
+        "State:/Network/Global/IPv4",
+        "State:/Network/Global/IPv6",
+        "State:/Network/Global/DNS",
+        "State:/Network/Interface",
+    ];
+    const WATCHED_PATTERNS: &[&str] = &[
+        "State:/Network/Interface/.*/AirPort",
+        "State:/Network/Interface/.*/Link",
+        "State:/Network/Interface/.*/IPv4",
+        "State:/Network/Interface/.*/IPv6",
+    ];
+
+    let context = SCDynamicStoreCallBackContext {
+        callout: dynamic_store_callout,
+        info: signal,
+    };
+    let store = SCDynamicStoreBuilder::new("Verge network watcher")
+        .callback_context(context)
+        .build()?;
+
+    let keys: Vec<CFString> = WATCHED_KEYS.iter().copied().map(CFString::new).collect();
+    let patterns: Vec<CFString> = WATCHED_PATTERNS
+        .iter()
+        .copied()
+        .map(CFString::new)
+        .collect();
+    let cf_keys = CFArray::from_CFTypes(&keys);
+    let cf_patterns = CFArray::from_CFTypes(&patterns);
+    if !store.set_notification_keys(&cf_keys, &cf_patterns) {
+        return None;
+    }
+
+    let source = store.create_run_loop_source()?;
+    let run_loop = CFRunLoop::get_main();
+    let mode = unsafe { kCFRunLoopCommonModes };
+    run_loop.add_source(&source, mode);
+
+    Some(DynamicStoreRegistration {
+        run_loop,
+        source,
+        _store: store,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn register_wake_observer(signal: std::sync::Arc<NetworkWatchSignal>) -> WakeObserver {
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};
+    use objc2_foundation::{NSNotification, NSOperationQueue};
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    let block = block2::RcBlock::new(move |_notification: std::ptr::NonNull<NSNotification>| {
+        signal.mark_wake_dirty();
+    });
+    let main_queue = NSOperationQueue::mainQueue();
+    let observer = unsafe {
+        workspace
+            .notificationCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+                Some(&main_queue),
+                &block,
+            )
+    };
+    WakeObserver(observer)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -494,6 +811,125 @@ wlan0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000\n";
         assert_eq!(
             sanitize_ssid(Some("Office ".into())),
             Some("Office ".into())
+        );
+    }
+
+    #[test]
+    fn dynamic_store_key_filter_and_empty_changed_keys_handling() {
+        // Empty changedKeys indicates configd restarted and must always trigger a refresh.
+        assert!(should_trigger_dynamic_store_change(
+            std::iter::empty::<&str>()
+        ));
+
+        // Watched global and interface keys trigger refresh.
+        for key in [
+            "State:/Network/Global/IPv4",
+            "State:/Network/Global/IPv6",
+            "State:/Network/Global/DNS",
+            "State:/Network/Interface",
+            "State:/Network/Interface/en0/AirPort",
+            "State:/Network/Interface/en0/Link",
+            "State:/Network/Interface/en0/IPv4",
+            "State:/Network/Interface/utun4/IPv4",
+            "State:/Network/Interface/utun4/IPv6",
+            "State:/Network/Interface/ipsec0/Link",
+        ] {
+            assert!(
+                is_relevant_dynamic_store_key(key),
+                "expected relevant: {key}"
+            );
+            assert!(should_trigger_dynamic_store_change([key]));
+        }
+
+        // Noisy Apple internal interfaces and unrelated keys are ignored when non-empty.
+        let ignored = [
+            "State:/Network/Interface/lo0/IPv4",
+            "State:/Network/Interface/awdl0/Link",
+            "State:/Network/Interface/llw0/IPv6",
+            "State:/Network/Interface/anpi0/Link",
+            "State:/Network/Interface/XHC0/IPv4",
+            "State:/Network/Interface/gif0/IPv4",
+            "State:/Network/Interface/stf0/IPv6",
+            "State:/Network/Interface/en0/DHCP",
+            "Setup:/Network/Global/IPv4",
+        ];
+        for key in ignored {
+            assert!(
+                !is_relevant_dynamic_store_key(key),
+                "expected ignored: {key}"
+            );
+        }
+        assert!(!should_trigger_dynamic_store_change(ignored));
+        assert!(should_trigger_dynamic_store_change([
+            "State:/Network/Interface/awdl0/Link",
+            "State:/Network/Interface/utun4/IPv4",
+        ]));
+    }
+
+    #[test]
+    fn coalescer_respects_trailing_debounce_and_max_cap_window() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut coalescer = NetworkChangeCoalescer::new();
+        assert!(!coalescer.is_ready(t0));
+        assert_eq!(coalescer.take_ready(t0), None);
+
+        // Single change fires after 400ms trailing debounce.
+        coalescer.observe(t0, true, false);
+        assert!(!coalescer.is_ready(t0 + Duration::from_millis(399)));
+        assert_eq!(coalescer.take_ready(t0 + Duration::from_millis(399)), None);
+        assert!(coalescer.is_ready(t0 + Duration::from_millis(400)));
+        // is_ready does not consume pending state until take_ready is called.
+        assert!(coalescer.is_ready(t0 + Duration::from_millis(400)));
+        assert_eq!(
+            coalescer.take_ready(t0 + Duration::from_millis(400)),
+            Some(NetworkChangeReason::DynamicStore)
+        );
+        assert_eq!(coalescer.take_ready(t0 + Duration::from_millis(500)), None);
+
+        // Continuous burst every 200ms is capped at 1200ms from first dirty event.
+        for step in [0_u64, 200, 400, 600, 800, 1000] {
+            coalescer.observe(t0 + Duration::from_millis(step), true, false);
+            assert!(
+                !coalescer.is_ready(t0 + Duration::from_millis(step + 150)),
+                "unexpected early trigger at step {step}"
+            );
+        }
+        assert!(!coalescer.is_ready(t0 + Duration::from_millis(1199)));
+        assert_eq!(
+            coalescer.take_ready(t0 + Duration::from_millis(1200)),
+            Some(NetworkChangeReason::DynamicStore)
+        );
+    }
+
+    #[test]
+    fn coalescer_prioritizes_system_wake_over_dynamic_store() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let signal = NetworkWatchSignal::new();
+        let mut coalescer = NetworkChangeCoalescer::new();
+
+        // DynamicStore followed by SystemWake upgrades to SystemWake.
+        signal.mark_network_dirty();
+        coalescer.ingest(t0, &signal);
+        assert_eq!(signal.take(), (false, false));
+        signal.mark_wake_dirty();
+        coalescer.ingest(t0 + Duration::from_millis(100), &signal);
+        assert_eq!(
+            coalescer.take_ready(t0 + Duration::from_millis(500)),
+            Some(NetworkChangeReason::SystemWake)
+        );
+
+        // SystemWake followed by DynamicStore retains SystemWake priority.
+        signal.mark_wake_dirty();
+        coalescer.ingest(t0 + Duration::from_millis(600), &signal);
+        signal.mark_network_dirty();
+        coalescer.ingest(t0 + Duration::from_millis(750), &signal);
+        assert_eq!(
+            coalescer.take_ready(t0 + Duration::from_millis(1150)),
+            Some(NetworkChangeReason::SystemWake)
         );
     }
 }

@@ -14,7 +14,11 @@ pub(crate) use proxy_watch::proxy_watch_main;
 pub(crate) use proxy_watch::spawn_linux_termination_watcher;
 #[cfg(target_os = "macos")]
 mod proxy_snapshot;
+#[cfg(target_os = "macos")]
+pub use network_context::MacNetworkWatcher;
 pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
+#[cfg(any(target_os = "macos", test))]
+pub use network_context::{NetworkChangeCoalescer, NetworkChangeReason, NetworkWatchSignal};
 #[cfg(unix)]
 mod rotating_log;
 pub use pac::PacServer;

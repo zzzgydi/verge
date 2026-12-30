@@ -316,6 +316,8 @@ struct Backend {
     network_context: Box<dyn crate::platform::NetworkContextProvider>,
     scene_engine: scenes::SceneEngine,
     last_scene_poll: Instant,
+    network_watcher_active: bool,
+    force_network_scene_poll: bool,
     config: BackendConfig,
     explicit_services: bool,
     profiles: FileProfileStore,
@@ -490,6 +492,8 @@ impl Backend {
                 scenes::DEFAULT_SCENE_DEBOUNCE,
             ),
             last_scene_poll: Instant::now() - Duration::from_secs(5),
+            network_watcher_active: false,
+            force_network_scene_poll: false,
             config,
             explicit_services,
             profiles,
@@ -842,18 +846,40 @@ impl Backend {
         })
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn mark_network_change_triggered(&mut self, reason: crate::platform::NetworkChangeReason) {
+        self.force_network_scene_poll = true;
+        if reason == crate::platform::NetworkChangeReason::SystemWake {
+            self.log_app("info", "检测到系统休眠唤醒，已安排网络状态刷新");
+            if self.proxy_session.target.is_some() {
+                self.proxy_session.last_guard = None;
+            }
+        }
+    }
+
     fn poll_network_scenes(&mut self) -> ScenePollOutcome {
+        self.poll_network_scenes_at(Instant::now())
+    }
+
+    fn poll_network_scenes_at(&mut self, now: Instant) -> ScenePollOutcome {
         if self.optimization.verifying() || self.proxy_job_running {
             return ScenePollOutcome::default();
         }
-        if self.last_scene_poll.elapsed() < Duration::from_secs(2) {
+        if !scene_poll_due(
+            now,
+            self.last_scene_poll,
+            self.force_network_scene_poll,
+            self.network_watcher_active,
+            self.scene_engine.pending_confirmation_deadline(),
+        ) {
             return ScenePollOutcome::default();
         }
-        self.last_scene_poll = Instant::now();
+        self.force_network_scene_poll = false;
+        self.last_scene_poll = now;
         let before = self.scene_engine.status();
         let context = self.network_context.current();
         let rules = self.settings.get().network_scenes.clone();
-        let Some(matched) = self.scene_engine.poll(Instant::now(), context, &rules) else {
+        let Some(matched) = self.scene_engine.poll(now, context, &rules) else {
             return ScenePollOutcome {
                 status_changed: self.scene_engine.status() != before,
                 applied: false,
@@ -5093,52 +5119,69 @@ pub fn run_daemon() {
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     #[cfg(target_os = "macos")]
     let (released, wait_release) = mpsc::channel();
-    let backend_thread = std::thread::spawn(move || {
-        run_daemon_backend(
-            config,
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
-            proxy_watch,
-            server,
-            server_events,
-            tray_rx,
-            tray_updates_tx,
-            hotkey_sync_tx,
-            #[cfg(target_os = "linux")]
-            linux_hotkey_rx,
-            move |restart, installed| {
-                #[cfg(target_os = "macos")]
-                if installed.is_some() || restart {
-                    let _ = wait_release.recv_timeout(Duration::from_secs(3));
-                }
-                drop(single_instance);
-                if let Some(installed) = installed {
-                    if let Err(error) = installed.relaunch() {
-                        eprintln!("Verge update restart failed: {}", error.message);
-                    }
-                } else if restart {
-                    // The socket and primary GUI must be gone before starting the replacement.
-                    // Otherwise it handshakes with this daemon and exits as a duplicate.
-                    if let Err(error) = spawn_gui_process() {
-                        eprintln!("failed to restart Verge: {error}");
-                    }
-                }
-                if let Some(log) = stderr_log {
-                    // Never let a stuck disk or another process's log lock block quit.
-                    // Do not report failure through the same possibly stalled stderr.
-                    let _ = log.flush(Duration::from_millis(200));
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let (lock, cvar) = &*windows_shutdown_done;
-                    *lock.lock().unwrap() = true;
-                    cvar.notify_all();
-                }
-                if restart {
-                    std::process::exit(0);
-                }
-                let _ = shutdown_tx.send(());
-            },
+    #[cfg(target_os = "macos")]
+    let network_watch = {
+        let marker =
+            objc2::MainThreadMarker::new().expect("daemon main must run on the main thread");
+        let signal = Arc::new(crate::platform::NetworkWatchSignal::new());
+        let watcher = crate::platform::MacNetworkWatcher::register_on_main_runloop(
+            Arc::clone(&signal),
+            marker,
         );
+        let watcher_active = watcher.is_dynamic_store_active();
+        MacNetworkWatchBridge {
+            signal,
+            watcher_active,
+            watcher: Some(dispatch2::MainThreadBound::new(watcher, marker)),
+        }
+    };
+    let backend_io = DaemonBackendIo {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        proxy_watch,
+        server,
+        server_events,
+        tray_rx,
+        tray_updates: tray_updates_tx,
+        hotkey_sync: hotkey_sync_tx,
+        #[cfg(target_os = "linux")]
+        linux_hotkey_events: linux_hotkey_rx,
+        #[cfg(target_os = "macos")]
+        network_watch,
+    };
+    let backend_thread = std::thread::spawn(move || {
+        run_daemon_backend(config, backend_io, move |restart, installed| {
+            #[cfg(target_os = "macos")]
+            if installed.is_some() || restart {
+                let _ = wait_release.recv_timeout(Duration::from_secs(3));
+            }
+            drop(single_instance);
+            if let Some(installed) = installed {
+                if let Err(error) = installed.relaunch() {
+                    eprintln!("Verge update restart failed: {}", error.message);
+                }
+            } else if restart {
+                // The socket and primary GUI must be gone before starting the replacement.
+                // Otherwise it handshakes with this daemon and exits as a duplicate.
+                if let Err(error) = spawn_gui_process() {
+                    eprintln!("failed to restart Verge: {error}");
+                }
+            }
+            if let Some(log) = stderr_log {
+                // Never let a stuck disk or another process's log lock block quit.
+                // Do not report failure through the same possibly stalled stderr.
+                let _ = log.flush(Duration::from_millis(200));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let (lock, cvar) = &*windows_shutdown_done;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            if restart {
+                std::process::exit(0);
+            }
+            let _ = shutdown_tx.send(());
+        });
     });
     #[cfg(target_os = "linux")]
     run_daemon_appkit(tray, hotkey_sync_rx, linux_hotkey_tx, shutdown_rx);
@@ -5231,24 +5274,75 @@ fn follows_queued_write(
     })
 }
 
-/// backend 事件循环：所有事件源投递到统一队列，单线程阻塞消费。
-#[cfg_attr(
-    any(target_os = "windows", target_os = "linux"),
-    allow(clippy::too_many_arguments)
-)]
-fn run_daemon_backend(
-    config: BackendConfig,
-    #[cfg(any(target_os = "windows", target_os = "linux"))] proxy_watch: Option<
-        Arc<crate::platform::ProxyWatchController>,
-    >,
+const SCENE_POLL_INTERVAL_POLLING: Duration = Duration::from_secs(2);
+const SCENE_POLL_INTERVAL_WATCHER_FALLBACK: Duration = Duration::from_secs(30);
+
+fn scene_poll_due(
+    now: Instant,
+    last_poll: Instant,
+    force: bool,
+    watcher_active: bool,
+    pending_deadline: Option<Instant>,
+) -> bool {
+    if force {
+        return true;
+    }
+    if !watcher_active {
+        return now.saturating_duration_since(last_poll) >= SCENE_POLL_INTERVAL_POLLING;
+    }
+    if let Some(deadline) = pending_deadline {
+        return now >= deadline;
+    }
+    now.saturating_duration_since(last_poll) >= SCENE_POLL_INTERVAL_WATCHER_FALLBACK
+}
+
+#[cfg(target_os = "macos")]
+struct MacNetworkWatchBridge {
+    signal: Arc<crate::platform::NetworkWatchSignal>,
+    watcher_active: bool,
+    watcher: Option<dispatch2::MainThreadBound<crate::platform::MacNetworkWatcher>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacNetworkWatchBridge {
+    fn release(&mut self) {
+        self.watcher = None;
+    }
+}
+
+struct DaemonBackendIo {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    proxy_watch: Option<Arc<crate::platform::ProxyWatchController>>,
     server: Arc<IpcServer>,
     server_events: Receiver<IpcServerEvent>,
     tray_rx: Receiver<TrayCommand>,
     tray_updates: TrayUpdateSender,
     hotkey_sync: Sender<Option<String>>,
-    #[cfg(target_os = "linux")] linux_hotkey_events: Receiver<LinuxHotkeyEvent>,
+    #[cfg(target_os = "linux")]
+    linux_hotkey_events: Receiver<LinuxHotkeyEvent>,
+    #[cfg(target_os = "macos")]
+    network_watch: MacNetworkWatchBridge,
+}
+
+/// backend 事件循环：所有事件源投递到统一队列，单线程阻塞消费。
+fn run_daemon_backend(
+    config: BackendConfig,
+    io: DaemonBackendIo,
     finish_shutdown: impl FnOnce(bool, Option<updates::Installed>),
 ) {
+    let DaemonBackendIo {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        proxy_watch,
+        server,
+        server_events,
+        tray_rx,
+        tray_updates,
+        hotkey_sync,
+        #[cfg(target_os = "linux")]
+        linux_hotkey_events,
+        #[cfg(target_os = "macos")]
+        mut network_watch,
+    } = io;
     let mut backend = match Backend::init(
         config,
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -5260,6 +5354,17 @@ fn run_daemon_backend(
             std::process::exit(1);
         }
     };
+    #[cfg(target_os = "macos")]
+    let mut network_coalescer = crate::platform::NetworkChangeCoalescer::new();
+    #[cfg(target_os = "macos")]
+    {
+        backend.network_watcher_active = network_watch.watcher_active;
+        // Perform one initial reconcile after watcher registration so changes between
+        // `Backend::init` and RunLoop watcher registration are never missed.
+        if network_watch.watcher_active {
+            backend.force_network_scene_poll = true;
+        }
+    }
     backend.hotkey_sync = Some(hotkey_sync);
     // 启动即按已持久化设置同步一次全局快捷键注册。
     backend.queue_hotkey_sync(backend.settings.get().global_hotkey.as_deref());
@@ -6151,6 +6256,20 @@ fn run_daemon_backend(
                 }
             }
             DaemonEvent::RealtimeTick => {
+                #[cfg(target_os = "macos")]
+                {
+                    let now = Instant::now();
+                    network_coalescer.ingest(now, &network_watch.signal);
+                    if !serialized
+                        && !quit
+                        && !backend.quit_requested
+                        && !backend.restart_requested
+                        && let Some(reason) = network_coalescer.take_ready(now)
+                    {
+                        backend.mark_network_change_triggered(reason);
+                        let _ = event_tx.send(DaemonEvent::PollTick);
+                    }
+                }
                 let revision = backend.optimization.revision();
                 for (&conn, seen) in &mut backend.optimization_connections {
                     if *seen != revision {
@@ -6308,6 +6427,8 @@ fn run_daemon_backend(
         ),
     );
     backend.hotkey_sync.take();
+    #[cfg(target_os = "macos")]
+    network_watch.release();
     let installed = backend
         .pending_install
         .take()
@@ -10320,6 +10441,180 @@ mod tests {
         ));
 
         drop(reopened);
+        drop(backend);
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn scene_poll_due_uses_30s_fallback_with_watcher_and_2s_without_watcher() {
+        let t0 = Instant::now();
+
+        // Without native watcher (Linux/Windows or fallback): 2s cadence, ignores pending deadline.
+        assert!(!scene_poll_due(
+            t0 + Duration::from_secs(1),
+            t0,
+            false,
+            false,
+            Some(t0 + Duration::from_millis(500)),
+        ));
+        assert!(scene_poll_due(
+            t0 + Duration::from_secs(2),
+            t0,
+            false,
+            false,
+            None,
+        ));
+
+        // With active macOS watcher and no pending confirmation: 30s fallback cadence.
+        assert!(!scene_poll_due(
+            t0 + Duration::from_secs(2),
+            t0,
+            false,
+            true,
+            None,
+        ));
+        assert!(!scene_poll_due(
+            t0 + Duration::from_secs(29),
+            t0,
+            false,
+            true,
+            None,
+        ));
+        assert!(scene_poll_due(
+            t0 + Duration::from_secs(30),
+            t0,
+            false,
+            true,
+            None,
+        ));
+
+        // With active macOS watcher and pending confirmation deadline: confirms at deadline.
+        let pending_deadline = Some(t0 + Duration::from_secs(3));
+        assert!(!scene_poll_due(
+            t0 + Duration::from_secs(2),
+            t0,
+            false,
+            true,
+            pending_deadline,
+        ));
+        assert!(scene_poll_due(
+            t0 + Duration::from_secs(3),
+            t0,
+            false,
+            true,
+            pending_deadline,
+        ));
+
+        // Force always triggers immediately.
+        assert!(scene_poll_due(t0, t0, true, true, None));
+        assert!(scene_poll_due(t0, t0, true, false, None));
+    }
+
+    #[test]
+    fn wake_trigger_sets_forced_scene_refresh_and_resets_armed_proxy_guard() {
+        let (mut backend, data_dir) = test_backend("wake-trigger");
+        let guard_time = Instant::now();
+        backend.proxy_session.last_guard = Some(guard_time);
+        backend.proxy_session.target = None;
+
+        // DynamicStore marks forced refresh without touching proxy guard.
+        backend.mark_network_change_triggered(crate::platform::NetworkChangeReason::DynamicStore);
+        assert!(backend.force_network_scene_poll);
+        assert_eq!(backend.proxy_session.last_guard, Some(guard_time));
+
+        // Wake when system proxy is NOT armed leaves last_guard untouched.
+        backend.force_network_scene_poll = false;
+        backend.mark_network_change_triggered(crate::platform::NetworkChangeReason::SystemWake);
+        assert!(backend.force_network_scene_poll);
+        assert_eq!(backend.proxy_session.last_guard, Some(guard_time));
+
+        // Wake when system proxy IS armed clears last_guard so PollTick immediately checks it.
+        backend.force_network_scene_poll = false;
+        backend.proxy_session.target = Some(crate::domain::SystemProxyTarget::Manual {
+            endpoint: crate::domain::ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: 7890,
+            },
+            bypass: Vec::new(),
+        });
+        backend.mark_network_change_triggered(crate::platform::NetworkChangeReason::SystemWake);
+        assert!(backend.force_network_scene_poll);
+        assert_eq!(backend.proxy_session.last_guard, None);
+
+        drop(backend);
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn forced_scene_refresh_is_retained_while_busy_and_confirms_after_pending_deadline() {
+        struct CountingContextProvider {
+            current: Arc<std::sync::Mutex<crate::domain::NetworkContext>>,
+            reads: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl crate::platform::NetworkContextProvider for CountingContextProvider {
+            fn current(&self) -> crate::domain::NetworkContext {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.current.lock().unwrap().clone()
+            }
+        }
+
+        let (mut backend, data_dir) = test_backend("scene-forced-retention");
+        let initial = crate::domain::NetworkContext {
+            primary_service: Some("Wi-Fi".into()),
+            primary_interface: Some("en0".into()),
+            wifi_ssid: Some("Home-5G".into()),
+        };
+        let next = crate::domain::NetworkContext {
+            primary_service: Some("Wi-Fi".into()),
+            primary_interface: Some("en0".into()),
+            wifi_ssid: Some("Office-5G".into()),
+        };
+        let current = Arc::new(std::sync::Mutex::new(initial.clone()));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        backend.network_context = Box::new(CountingContextProvider {
+            current: Arc::clone(&current),
+            reads: Arc::clone(&reads),
+        });
+        backend.scene_engine = scenes::SceneEngine::new(initial, scenes::DEFAULT_SCENE_DEBOUNCE);
+        let t0 = Instant::now();
+        backend.last_scene_poll = t0;
+        backend.network_watcher_active = true;
+
+        // Watcher-driven change arrives while a proxy job is running -> forced flag retained.
+        *current.lock().unwrap() = next;
+        backend.proxy_job_running = true;
+        backend.mark_network_change_triggered(crate::platform::NetworkChangeReason::DynamicStore);
+        let skipped = backend.poll_network_scenes_at(t0 + Duration::from_secs(1));
+        assert!(!skipped.status_changed);
+        assert!(backend.force_network_scene_poll);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Once runnable, forced poll reads immediately and arms the 3s pending confirmation deadline.
+        backend.proxy_job_running = false;
+        let first = backend.poll_network_scenes_at(t0 + Duration::from_secs(1));
+        assert!(first.status_changed);
+        assert!(!backend.force_network_scene_poll);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            backend.scene_engine.pending_confirmation_deadline(),
+            Some(t0 + Duration::from_secs(4))
+        );
+
+        // Before deadline, no redundant read occurs.
+        backend.poll_network_scenes_at(t0 + Duration::from_secs(3));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // At deadline (t0 + 4s), confirmation read runs and clears pending deadline.
+        backend.poll_network_scenes_at(t0 + Duration::from_secs(4));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(backend.scene_engine.pending_confirmation_deadline(), None);
+
+        // In steady state with active watcher, no read occurs at +20s, but fallback runs at +30s.
+        backend.poll_network_scenes_at(t0 + Duration::from_secs(24));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        backend.poll_network_scenes_at(t0 + Duration::from_secs(34));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+
         drop(backend);
         let _ = fs::remove_dir_all(data_dir);
     }

@@ -77,6 +77,12 @@ impl SceneEngine {
         self.status.last_error = error;
     }
 
+    /// Deadline at which a newly observed context change finishes its debounce window
+    /// and should be re-read to confirm the scene transition.
+    pub fn pending_confirmation_deadline(&self) -> Option<Instant> {
+        self.pending_since.map(|since| since + self.debounce)
+    }
+
     pub fn status(&self) -> NetworkSceneStatus {
         self.status.clone()
     }
@@ -273,5 +279,51 @@ mod tests {
         let note = apply_scene_action(&mut dev, &action);
         assert!(note.is_some());
         assert_eq!(dev.calls, vec!["mode:Direct", "select:PROXY:HK-01"]);
+    }
+
+    #[test]
+    fn pending_confirmation_deadline_tracks_transition_window() {
+        let rules = vec![office_rule()];
+        let start = Instant::now();
+        let mut engine = SceneEngine::new(ctx("Wi-Fi", Some("Home-5G")), Duration::from_secs(3));
+        assert_eq!(engine.pending_confirmation_deadline(), None);
+
+        assert!(
+            engine
+                .poll(
+                    start + Duration::from_secs(2),
+                    ctx("Wi-Fi", Some("Office-5G")),
+                    &rules,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            engine.pending_confirmation_deadline(),
+            Some(start + Duration::from_secs(5))
+        );
+
+        // Before deadline expires, deadline remains unchanged.
+        assert!(
+            engine
+                .poll(
+                    start + Duration::from_secs(4),
+                    ctx("Wi-Fi", Some("Office-5G")),
+                    &rules,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            engine.pending_confirmation_deadline(),
+            Some(start + Duration::from_secs(5))
+        );
+
+        // Confirming at deadline clears pending confirmation state.
+        let matched = engine.poll(
+            start + Duration::from_secs(5),
+            ctx("Wi-Fi", Some("Office-5G")),
+            &rules,
+        );
+        assert!(matched.is_some());
+        assert_eq!(engine.pending_confirmation_deadline(), None);
     }
 }
