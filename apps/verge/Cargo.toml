@@ -1,6 +1,6 @@
 [package]
 name = "verge"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 edition = "2024"
 rust-version.workspace = true
 license.workspace = true
@@ -37,13 +37,16 @@ markdown = "1.0.0"
 percent-encoding = "2.3.2"
 ipnet = { version = "2.12.1", features = ["serde"] }
 regex = "1.13.1"
+ring = "0.17.14"
 rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"
+semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 serde_yaml = "0.9.34"
 sha2 = "0.11.0"
 subtle = "2.6"
+tempfile = "3.27.0"
 tokio = { version = "1.53.2", features = ["rt", "rt-multi-thread", "time", "macros", "sync", "net"] }
 tokio-util = "0.7"
 tungstenite = "0.30.0"
@@ -74,6 +77,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["blocking"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -101,6 +105,7 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", features = ["blocking"] }
+tar = { version = "0.4.47", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", features = ["test-support"] }
