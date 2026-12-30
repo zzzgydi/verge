@@ -25,6 +25,18 @@ function Test-VergePayload([string]$Root) {
     }
 }
 Test-VergePayload (Join-Path $Temp $Name)
+# Both ZIP and Setup launch the same GUI executable. A console subsystem
+# creates a terminal before any Rust startup code can hide it.
+$Exe = Join-Path $Temp "$Name\verge-gpui.exe"
+$Bytes = [IO.File]::ReadAllBytes($Exe)
+$PeOffset = [BitConverter]::ToInt32($Bytes, 0x3c)
+if ([BitConverter]::ToUInt16($Bytes, $PeOffset + 24 + 68) -ne 2) {
+    throw 'Expected IMAGE_SUBSYSTEM_WINDOWS_GUI'
+}
+$HelpText = & $Exe cli --help | Out-String
+if ($LASTEXITCODE -ne 0 -or $HelpText -notmatch 'Usage: verge-gpui cli') {
+    throw 'Redirected CLI output is unavailable'
+}
 $Run = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run'
 $Approved = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 $Start = Join-Path ([Environment]::GetFolderPath('Programs')) 'Verge.lnk'
