@@ -1200,6 +1200,7 @@ fn sync_tap_config_to_runtime_resets_stale_runtime_rules_when_config_missing() {
 
     super::rules::sync_tap_config_to_runtime(&data_dir).expect("sync without config rules");
 
+    #[cfg(unix)]
     let runtime_rules_path = super::rules::rules_file_path(&runtime_dir);
     let synced = super::rules::read_offline_rules(&runtime_dir).expect("read reset runtime rules");
     assert_eq!(synced, TapRuleset::default());
