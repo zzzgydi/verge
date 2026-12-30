@@ -39,7 +39,7 @@ impl TunLease {
                 fd,
                 cleaned: false,
             }),
-            (HelperResponse::Error { code, message }, _) => Err(helper_call_error(&code, &message)),
+            (HelperResponse::Error { code, message }, _) => Err(tun_helper_error(&code, &message)),
             _ => Err(platform_error("Invalid TUN lease response")),
         }
     }
@@ -52,7 +52,7 @@ impl TunLease {
                     read_response(&mut self.stream),
                     Ok(HelperResponse::TunDisabled)
                 );
-                Err(helper_call_error(&code, &message))
+                Err(tun_helper_error(&code, &message))
             }
             _ => Err(platform_error("Invalid TUN readiness response")),
         }
@@ -89,10 +89,39 @@ impl TunLease {
     }
 }
 #[cfg(unix)]
+const TUN_ROUTE_CONFLICT_HELPER_CODE: &str = "tun_route_conflict";
+const TUN_ROUTE_CONFLICT_PREFIX: &str = "TUN_ROUTE_CONFLICT:";
+
+#[cfg(unix)]
+fn tun_helper_error(code: &str, message: &str) -> AppError {
+    if code == TUN_ROUTE_CONFLICT_HELPER_CODE {
+        let detail = message
+            .strip_prefix(TUN_ROUTE_CONFLICT_PREFIX)
+            .unwrap_or(message);
+        return AppError::new(
+            ErrorCode::Conflict,
+            format!("{TUN_ROUTE_CONFLICT_PREFIX}{detail}"),
+        );
+    }
+    helper_call_error(code, message)
+}
+
 fn valid_name(name: &str) -> bool {
     name.strip_prefix("utun").is_some_and(|n| {
         !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
     })
+}
+
+fn valid_conflict_interface(name: &str) -> bool {
+    if name.starts_with("utun") {
+        return valid_name(name);
+    }
+    let bytes = name.as_bytes();
+    (1..=15).contains(&bytes.len())
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
 }
 #[cfg(unix)]
 fn read_response(stream: &mut UnixStream) -> Result<HelperResponse, AppError> {
@@ -133,11 +162,11 @@ impl TunLease {
         working_dir: &Path,
         config_path: &Path,
     ) -> Result<Self, AppError> {
-        use std::io::Write as _;
         use super::{
             HelperRequest, HelperResponse, MacHelperClient, PROTOCOL_VERSION, helper_call_error,
             open_windows_helper_pipe, platform_io_error, read_windows_pipe_line,
         };
+        use std::io::Write as _;
 
         let capabilities = MacHelperClient::new(pipe_path).capabilities()?;
         if capabilities.protocol_version != PROTOCOL_VERSION || !capabilities.managed_core_tun {
@@ -175,8 +204,8 @@ impl TunLease {
     }
 
     pub fn release(mut self) -> Result<(), AppError> {
-        use std::io::Write as _;
         use super::{HelperResponse, helper_call_error, platform_io_error, read_windows_pipe_line};
+        use std::io::Write as _;
 
         let Some(mut pipe) = self.pipe.take() else {
             return Ok(());
@@ -235,6 +264,93 @@ impl TunLease {
 
     pub fn connected(&self) -> bool {
         false
+    }
+}
+
+impl TunLease {
+    /// Parses a dedicated helper route-conflict error (`ErrorCode::Conflict` + `TUN_ROUTE_CONFLICT:`
+    /// prefix). Returns `None` for ordinary `Conflict` errors so unrelated flows stay unchanged.
+    /// Returns `Some(Some(iface))` when a validated interface token is present, or `Some(None)` to
+    /// fall back to generic route-conflict wording.
+    pub(crate) fn parse_route_conflict_error(error: &super::AppError) -> Option<Option<&str>> {
+        if error.code != super::ErrorCode::Conflict {
+            return None;
+        }
+        let payload = error.message.strip_prefix(TUN_ROUTE_CONFLICT_PREFIX)?;
+        let candidate = payload
+            .split_once(':')
+            .map_or(payload, |(iface, _)| iface)
+            .trim();
+        Some(valid_conflict_interface(candidate).then_some(candidate))
+    }
+}
+
+#[cfg(test)]
+mod conflict_parse_tests {
+    use super::{TUN_ROUTE_CONFLICT_PREFIX, TunLease};
+    use crate::domain::{AppError, ErrorCode};
+
+    #[test]
+    fn parses_only_dedicated_route_conflict_errors_and_validates_interface_tokens() {
+        let with_utun = AppError::new(
+            ErrorCode::Conflict,
+            format!("{TUN_ROUTE_CONFLICT_PREFIX}utun4:0.0.0.0/1,128.0.0.0/1"),
+        );
+        assert_eq!(
+            TunLease::parse_route_conflict_error(&with_utun),
+            Some(Some("utun4"))
+        );
+
+        let with_en0 = AppError::new(
+            ErrorCode::Conflict,
+            format!("{TUN_ROUTE_CONFLICT_PREFIX}en0:0.0.0.0/1"),
+        );
+        assert_eq!(
+            TunLease::parse_route_conflict_error(&with_en0),
+            Some(Some("en0"))
+        );
+
+        for fallback_payload in [
+            "0.0.0.0/1",
+            "::/1",
+            "utun:0.0.0.0/1",
+            "utunX:0.0.0.0/1",
+            "utun4 (extra):0.0.0.0/1",
+            "",
+        ] {
+            let err = AppError::new(
+                ErrorCode::Conflict,
+                format!("{TUN_ROUTE_CONFLICT_PREFIX}{fallback_payload}"),
+            );
+            assert_eq!(
+                TunLease::parse_route_conflict_error(&err),
+                Some(None),
+                "expected fallback for payload {fallback_payload:?}"
+            );
+        }
+
+        // Wrong error code with matching prefix must NOT be classified as route conflict.
+        let wrong_code = AppError::new(
+            ErrorCode::PlatformFailed,
+            format!("{TUN_ROUTE_CONFLICT_PREFIX}utun4:0.0.0.0/1"),
+        );
+        assert_eq!(TunLease::parse_route_conflict_error(&wrong_code), None);
+
+        // Ordinary Conflict errors must remain untouched.
+        for ordinary in [
+            "Runtime changed",
+            "Cancelled",
+            "Save DNS and IPv6 settings before enabling TUN",
+            "Disable TUN before changing DNS or IPv6",
+            "helper: utun4",
+        ] {
+            let err = AppError::new(ErrorCode::Conflict, ordinary);
+            assert_eq!(
+                TunLease::parse_route_conflict_error(&err),
+                None,
+                "ordinary conflict {ordinary:?} must not match"
+            );
+        }
     }
 }
 
@@ -336,6 +452,72 @@ mod tests {
                 .contains("repair")
         );
         worker.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn activate_maps_tun_route_conflict_and_marks_lease_cleaned() {
+        struct ConflictTun {
+            calls: Arc<Mutex<Vec<String>>>,
+            fd: OwnedFd,
+        }
+        impl verge_helper::TunBackend for ConflictTun {
+            fn tun_lifecycle_supported(&self) -> bool {
+                true
+            }
+            fn tun_fd_lease_supported(&self) -> bool {
+                true
+            }
+            fn descriptor(&self, _: &str) -> Result<OwnedFd, verge_helper::HelperFailure> {
+                Ok(self.fd.as_fd().try_clone_to_owned().unwrap())
+            }
+            fn enable_tun(
+                &mut self,
+                _: &verge_helper::ValidatedTun,
+            ) -> Result<String, verge_helper::HelperFailure> {
+                self.calls.lock().unwrap().push("prepare".into());
+                Ok("utun9".into())
+            }
+            fn activate(&mut self, _: &str, _: bool) -> Result<(), verge_helper::HelperFailure> {
+                self.calls.lock().unwrap().push("activate".into());
+                Err(verge_helper::HelperFailure::new(
+                    TUN_ROUTE_CONFLICT_HELPER_CODE,
+                    format!("{TUN_ROUTE_CONFLICT_PREFIX}utun4:0.0.0.0/1"),
+                ))
+            }
+            fn disable_tun(&mut self, _: Option<&str>) -> Result<(), verge_helper::HelperFailure> {
+                self.calls.lock().unwrap().push("release".into());
+                Ok(())
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("verge-tun-conflict-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (source, _peer) = UnixStream::pair().unwrap();
+        let backend = verge_helper::shared_tun_backend(ConflictTun {
+            calls: calls.clone(),
+            fd: source.into(),
+        });
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                verge_helper::serve_connection(stream, verge_helper::current_uid(), &backend)
+                    .unwrap();
+            }
+        });
+        let mut lease = TunLease::prepare(&path, false).unwrap();
+        let error = lease.activate().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            TunLease::parse_route_conflict_error(&error),
+            Some(Some("utun4"))
+        );
+        lease.release().unwrap();
+        worker.join().unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
         std::fs::remove_file(path).unwrap();
     }
 }

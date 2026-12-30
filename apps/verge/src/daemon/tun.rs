@@ -139,6 +139,23 @@ fn localize_tun_config_error(lang: crate::i18n::Lang, error: AppError) -> AppErr
     error
 }
 
+fn localize_tun_route_conflict_error(lang: crate::i18n::Lang, rollback_verified: bool) -> String {
+    let key = if rollback_verified {
+        "tun.error.route_conflict"
+    } else {
+        "tun.error.route_conflict_rollback_incomplete"
+    };
+    crate::i18n::tr(lang, key).to_owned()
+}
+
+fn format_tun_route_conflict_detail(lang: crate::i18n::Lang, interface: Option<&str>) -> String {
+    let base = crate::i18n::tr(lang, "tun.error.route_conflict");
+    match interface {
+        Some(iface) => format!("{base} ({iface})"),
+        None => base.to_owned(),
+    }
+}
+
 fn sanitize_single_line(text: &str) -> String {
     let cleaned: String = text
         .chars()
@@ -1004,6 +1021,23 @@ impl Backend {
                         redacted_error
                     ),
                 );
+                if let Some(iface) = crate::platform::TunLease::parse_route_conflict_error(&error) {
+                    let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+                    let mut active = self
+                        .tun_recovery
+                        .take()
+                        .expect("checked active recovery above");
+                    active.reason = TunFailureReason::RouteConflict;
+                    active.last_error =
+                        sanitize_single_line(&format_tun_route_conflict_detail(lang, iface));
+                    self.tun_session = None;
+                    let completed_count =
+                        (completion.attempt_index + 1).min(TUN_RECOVERY_BACKOFFS.len());
+                    return self.finalize_tun_recovery_failure(
+                        active,
+                        &TUN_RECOVERY_BACKOFFS[..completed_count],
+                    );
+                }
                 let next_index = completion.attempt_index + 1;
                 if next_index < TUN_RECOVERY_BACKOFFS.len() {
                     let delay = TUN_RECOVERY_BACKOFFS[next_index];
@@ -1031,13 +1065,17 @@ impl Backend {
                         .expect("checked active recovery above");
                     active.last_error = redacted_error;
                     self.tun_session = None;
-                    self.finalize_tun_recovery_failure(active)
+                    self.finalize_tun_recovery_failure(active, &TUN_RECOVERY_BACKOFFS)
                 }
             }
         }
     }
 
-    fn finalize_tun_recovery_failure(&mut self, active: ActiveTunRecovery) -> TunRecoveryOutcome {
+    fn finalize_tun_recovery_failure(
+        &mut self,
+        active: ActiveTunRecovery,
+        backoffs: &[Duration],
+    ) -> TunRecoveryOutcome {
         self.optimization.invalidate();
         self.profiles.set_tun_device(None);
         if let Some(engine) = &mut self.engine {
@@ -1070,7 +1108,7 @@ impl Backend {
             active.reason,
             &active.initial_detail,
             &active.last_error,
-            &TUN_RECOVERY_BACKOFFS,
+            backoffs,
             redacted_fallback_error.as_deref(),
         );
         self.tun_failure_alert = Some(alert.clone());
@@ -1480,7 +1518,14 @@ impl Backend {
             let mut lease = crate::platform::TunLease::prepare(
                 &self.config.helper_socket,
                 settings.ipv6_enabled,
-            )?;
+            )
+            .map_err(|cause| {
+                if crate::platform::TunLease::parse_route_conflict_error(&cause).is_some() {
+                    self.format_manual_tun_enable_error(lang, cause, true)
+                } else {
+                    cause
+                }
+            })?;
             let fd = lease.fd.try_clone().map_err(|_| {
                 AppError::new(ErrorCode::PlatformFailed, "Cannot inherit TUN descriptor")
             })?;
@@ -1529,18 +1574,8 @@ impl Backend {
                 core.health()?;
                 restore_selections(engine, &baseline)
             })();
-            return Err(AppError::new(
-                cause.code,
-                format!(
-                    "TUN enable failed: {}; recovery {}",
-                    cause.message,
-                    if stopped.is_ok() && released.is_ok() && restored.is_ok() {
-                        "verified"
-                    } else {
-                        "incomplete; check helper and core"
-                    }
-                ),
-            ));
+            let rollback_verified = stopped.is_ok() && released.is_ok() && restored.is_ok();
+            return Err(self.format_manual_tun_enable_error(lang, cause, rollback_verified));
         }
         let device = lease.device.clone();
         self.tun_lease = Some(lease);
@@ -1554,6 +1589,40 @@ impl Backend {
             device,
         });
         Ok(())
+    }
+
+    fn format_manual_tun_enable_error(
+        &mut self,
+        lang: crate::i18n::Lang,
+        cause: AppError,
+        rollback_verified: bool,
+    ) -> AppError {
+        if let Some(iface) = crate::platform::TunLease::parse_route_conflict_error(&cause) {
+            let sanitized = sanitize_single_line(&self.redact_tun_text(&cause.message));
+            match iface {
+                Some(iface) => self.log_app(
+                    "warning",
+                    format!("开启 TUN 时检测到冲突路由 ({iface}): {sanitized}"),
+                ),
+                None => self.log_app("warning", format!("开启 TUN 时检测到冲突路由: {sanitized}")),
+            }
+            return AppError::new(
+                ErrorCode::Conflict,
+                localize_tun_route_conflict_error(lang, rollback_verified),
+            );
+        }
+        AppError::new(
+            cause.code,
+            format!(
+                "TUN enable failed: {}; recovery {}",
+                cause.message,
+                if rollback_verified {
+                    "verified"
+                } else {
+                    "incomplete; check helper and core"
+                }
+            ),
+        )
     }
 
     fn disable_tun(&mut self) -> Result<(), AppError> {
@@ -2759,6 +2828,213 @@ mod tests {
         assert_eq!(
             backend.poll_at(cursor + Duration::from_secs(30)).unwrap(),
             TunPollAction::None
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn route_conflict_short_circuits_recovery_on_first_attempt_while_ordinary_conflict_retries() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-route-conflict-recovery");
+        let t0 = Instant::now();
+        backend.tun_session = Some(TunSessionContext {
+            settings: NetworkSettings {
+                tun_enabled: true,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            },
+            baseline: None,
+            device: "utun7".into(),
+        });
+        backend.begin_tun_recovery(
+            TunFailureReason::HelperDisconnected,
+            "helper disconnected".into(),
+            t0,
+        );
+
+        // Ordinary Conflict errors (such as "Runtime changed") must keep retrying normally.
+        let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+        assert_eq!(attempt_index, 0);
+        let ordinary_outcome = backend.finish_tun_recovery_attempt(
+            TunRecoveryCompletion {
+                generation,
+                attempt_index,
+                engine: None,
+                result: Err(AppError::new(ErrorCode::Conflict, "Runtime changed")),
+            },
+            t0 + TUN_RECOVERY_BACKOFFS[0],
+        );
+        assert!(matches!(
+            ordinary_outcome,
+            TunRecoveryOutcome::RetryScheduled
+        ));
+        assert!(backend.tun_recovery_active());
+        assert!(backend.tun_failure_alert.is_none());
+
+        // Dedicated route-conflict error on attempt 1 (index 0) short-circuits immediately with
+        // attempts == 1 and backoff_seconds == [1], never reporting 3 attempts.
+        backend.cancel_tun_recovery();
+        backend.tun_session = Some(TunSessionContext {
+            settings: NetworkSettings {
+                tun_enabled: true,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            },
+            baseline: None,
+            device: "utun7".into(),
+        });
+        backend.begin_tun_recovery(
+            TunFailureReason::HelperDisconnected,
+            "helper disconnected".into(),
+            t0,
+        );
+        let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+        assert_eq!(attempt_index, 0);
+        let outcome = backend.finish_tun_recovery_attempt(
+            TunRecoveryCompletion {
+                generation,
+                attempt_index,
+                engine: None,
+                result: Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "TUN_ROUTE_CONFLICT:utun4:0.0.0.0/1,128.0.0.0/1",
+                )),
+            },
+            t0 + TUN_RECOVERY_BACKOFFS[0],
+        );
+        let TunRecoveryOutcome::Exhausted { alert, .. } = outcome else {
+            panic!("expected Exhausted on dedicated route conflict");
+        };
+        assert!(!backend.tun_recovery_active());
+        assert!(backend.tun_session.is_none());
+        assert_eq!(alert.reason, TunFailureReason::RouteConflict);
+        assert_eq!(alert.attempts, 1);
+        assert_eq!(alert.backoff_seconds, vec![1]);
+        assert!(alert.last_error.contains("(utun4)"));
+        assert!(!alert.last_error.contains("TUN_ROUTE_CONFLICT:"));
+        assert!(!alert.last_error.contains("0.0.0.0/1"));
+        assert!(alert.diagnostics.contains("reason: route_conflict"));
+        assert!(
+            alert
+                .diagnostics
+                .contains("recovery_attempts: 1 (backoff_seconds: 1)")
+        );
+
+        let (_, en_body) = format_tun_failure_notification("en", &alert);
+        let (_, zh_body) = format_tun_failure_notification("zh-CN", &alert);
+        assert!(en_body.contains("1"));
+        assert!(zh_body.contains("1"));
+
+        // Pure CIDR payload falls back to generic localized wording without appending raw CIDR.
+        backend.begin_tun_recovery(
+            TunFailureReason::HelperDisconnected,
+            "helper disconnected".into(),
+            t0,
+        );
+        let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+        let fallback_outcome = backend.finish_tun_recovery_attempt(
+            TunRecoveryCompletion {
+                generation,
+                attempt_index,
+                engine: None,
+                result: Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "TUN_ROUTE_CONFLICT:0.0.0.0/1",
+                )),
+            },
+            t0 + TUN_RECOVERY_BACKOFFS[0],
+        );
+        let TunRecoveryOutcome::Exhausted {
+            alert: fallback_alert,
+            ..
+        } = fallback_outcome
+        else {
+            panic!("expected Exhausted for fallback route conflict");
+        };
+        assert_eq!(fallback_alert.reason, TunFailureReason::RouteConflict);
+        assert_eq!(fallback_alert.attempts, 1);
+        assert!(!fallback_alert.last_error.contains("0.0.0.0/1"));
+
+        // Stale completion with dedicated route conflict must still be ignored.
+        let stale_outcome = backend.finish_tun_recovery_attempt(
+            TunRecoveryCompletion {
+                generation: generation.wrapping_add(99),
+                attempt_index: 0,
+                engine: None,
+                result: Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "TUN_ROUTE_CONFLICT:utun4:0.0.0.0/1",
+                )),
+            },
+            t0 + TUN_RECOVERY_BACKOFFS[0],
+        );
+        assert!(matches!(stale_outcome, TunRecoveryOutcome::None));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manual_tun_enable_localizes_route_conflict_and_preserves_rollback_and_ordinary_conflicts() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-manual-route-conflict");
+        let dedicated = AppError::new(
+            ErrorCode::Conflict,
+            "TUN_ROUTE_CONFLICT:utun4:0.0.0.0/1\nsecret-line",
+        );
+
+        let zh_ok = backend.format_manual_tun_enable_error(
+            crate::i18n::Lang::ZhCn,
+            dedicated.clone(),
+            true,
+        );
+        assert_eq!(zh_ok.code, ErrorCode::Conflict);
+        assert_eq!(
+            zh_ok.message,
+            crate::i18n::tr(crate::i18n::Lang::ZhCn, "tun.error.route_conflict")
+        );
+        assert!(!zh_ok.message.contains("utun4"));
+        assert!(!zh_ok.message.contains("0.0.0.0/1"));
+
+        let zh_incomplete = backend.format_manual_tun_enable_error(
+            crate::i18n::Lang::ZhCn,
+            dedicated.clone(),
+            false,
+        );
+        assert_eq!(zh_incomplete.code, ErrorCode::Conflict);
+        assert_eq!(
+            zh_incomplete.message,
+            crate::i18n::tr(
+                crate::i18n::Lang::ZhCn,
+                "tun.error.route_conflict_rollback_incomplete"
+            )
+        );
+
+        let en_ok =
+            backend.format_manual_tun_enable_error(crate::i18n::Lang::En, dedicated.clone(), true);
+        assert_eq!(
+            en_ok.message,
+            crate::i18n::tr(crate::i18n::Lang::En, "tun.error.route_conflict")
+        );
+
+        let en_incomplete =
+            backend.format_manual_tun_enable_error(crate::i18n::Lang::En, dedicated, false);
+        assert_eq!(
+            en_incomplete.message,
+            crate::i18n::tr(
+                crate::i18n::Lang::En,
+                "tun.error.route_conflict_rollback_incomplete"
+            )
+        );
+
+        // Ordinary Conflict must keep its existing error wrapper untouched.
+        let ordinary = backend.format_manual_tun_enable_error(
+            crate::i18n::Lang::ZhCn,
+            AppError::new(ErrorCode::Conflict, "Runtime changed"),
+            true,
+        );
+        assert_eq!(ordinary.code, ErrorCode::Conflict);
+        assert_eq!(
+            ordinary.message,
+            "TUN enable failed: Runtime changed; recovery verified"
         );
 
         let _ = fs::remove_dir_all(dir);

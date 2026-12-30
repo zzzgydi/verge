@@ -196,6 +196,7 @@ pub enum TunFailureReason {
     HelperDisconnected,
     ManagedCoreExited,
     StateVerificationFailed,
+    RouteConflict,
     #[default]
     #[serde(other)]
     Unknown,
@@ -207,6 +208,7 @@ impl TunFailureReason {
             Self::HelperDisconnected => "helper_disconnected",
             Self::ManagedCoreExited => "managed_core_exited",
             Self::StateVerificationFailed => "state_verification_failed",
+            Self::RouteConflict => "route_conflict",
             Self::Unknown => "unknown",
         }
     }
@@ -216,6 +218,7 @@ impl TunFailureReason {
             Self::HelperDisconnected => "tun.alert.reason.helper_disconnected",
             Self::ManagedCoreExited => "tun.alert.reason.managed_core_exited",
             Self::StateVerificationFailed => "tun.alert.reason.state_verification_failed",
+            Self::RouteConflict => "tun.alert.reason.route_conflict",
             Self::Unknown => "tun.alert.reason.unknown",
         }
     }
@@ -225,6 +228,7 @@ impl TunFailureReason {
             Self::HelperDisconnected => "tun.alert.suggestion.helper_disconnected",
             Self::ManagedCoreExited => "tun.alert.suggestion.managed_core_exited",
             Self::StateVerificationFailed => "tun.alert.suggestion.state_verification_failed",
+            Self::RouteConflict => "tun.alert.suggestion.route_conflict",
             Self::Unknown => "tun.alert.suggestion.unknown",
         }
     }
@@ -390,5 +394,28 @@ mod tests {
             };
             assert!(settings.validate().is_err());
         }
+    }
+
+    #[test]
+    fn tun_failure_reason_route_conflict_round_trips_and_preserves_unknown_fallback() {
+        let json = serde_json::to_string(&TunFailureReason::RouteConflict).unwrap();
+        assert_eq!(json, r#""route_conflict""#);
+        assert_eq!(
+            serde_json::from_str::<TunFailureReason>(&json).unwrap(),
+            TunFailureReason::RouteConflict
+        );
+        assert_eq!(TunFailureReason::RouteConflict.as_str(), "route_conflict");
+        assert_eq!(
+            TunFailureReason::RouteConflict.label_key(),
+            "tun.alert.reason.route_conflict"
+        );
+        assert_eq!(
+            TunFailureReason::RouteConflict.suggestion_key(),
+            "tun.alert.suggestion.route_conflict"
+        );
+        assert_eq!(
+            serde_json::from_str::<TunFailureReason>(r#""future_reason""#).unwrap(),
+            TunFailureReason::Unknown
+        );
     }
 }
