@@ -141,6 +141,17 @@ struct DesktopRecoveryRecord {
     owner_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_target: Option<SystemProxyTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_linux: Option<LinuxProxySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_target: Option<SystemProxyTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_linux: Option<LinuxProxySnapshot>,
+}
+
+// The watcher can outlive the daemon and cannot update its settings store.
+pub(crate) fn proxy_resume_block_path(recovery_path: &Path) -> PathBuf {
+    recovery_path.with_extension("resume-blocked")
 }
 
 fn recovery_lock_path(recovery_path: &Path) -> PathBuf {
@@ -352,6 +363,9 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             linux_snapshot: snap.linux_snapshot,
             owner_id: None,
             applied_target: None,
+            applied_linux: None,
+            pending_target: None,
+            pending_linux: None,
         })
     }
 
@@ -400,14 +414,6 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
 
         let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
         let previous = self.read_record(services, None)?;
-        let created_record = !self.recovery_path.exists();
-        if created_record {
-            let mut initial = previous.clone();
-            initial.owner_id = self.owner_id.clone();
-            initial.applied_target = Some(effective_target.clone());
-            write_desktop_recovery(&self.recovery_path, &initial)?;
-        }
-
         let service_name = services
             .first()
             .cloned()
@@ -462,43 +468,86 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             linux_snapshot: None,
         };
 
-        let apply_result = (|| -> Result<SystemProxyState, AppError> {
-            self.backend.write_service(&desired_snapshot)?;
-            let updated = self
-                .read_record(services, previous.linux_backend.as_deref())?
-                .state;
-            if !effective_target.matches(&updated) {
+        let updated = self.apply_recorded(&previous, desired_snapshot, effective_target)?;
+        Ok((previous.state, updated))
+    }
+
+    // Called under RecoveryFileLock. Keep the original snapshot across rewrites,
+    // and journal both sides of the native write until readback has succeeded.
+    fn apply_recorded(
+        &mut self,
+        previous: &DesktopRecoveryRecord,
+        mut desired: DesktopServiceSnapshot,
+        target: SystemProxyTarget,
+    ) -> Result<SystemProxyState, AppError> {
+        let prior = if self
+            .recovery_path
+            .try_exists()
+            .map_err(super::storage_error)?
+        {
+            Some(read_desktop_recovery(&self.recovery_path)?)
+        } else {
+            None
+        };
+        let mut saved = prior.as_ref().unwrap_or(previous).clone();
+        if saved.linux_backend != previous.linux_backend {
+            return Err(platform_error(
+                "desktop proxy backend changed during ownership",
+            ));
+        }
+        saved.merge_linux_changes(previous);
+        saved.owner_id = self.owner_id.clone();
+        saved.applied_linux = previous.linux_snapshot.clone();
+        saved.pending_target = Some(target.clone());
+        #[cfg(any(target_os = "linux", test))]
+        if let (Some(raw), Some(before)) =
+            (&previous.linux_snapshot, previous.state.services.first())
+        {
+            saved.pending_linux = Some(linux_backend::planned_snapshot(
+                raw,
+                before,
+                &desired.service,
+            ));
+        }
+        desired.linux_snapshot.clone_from(&saved.pending_linux);
+        write_desktop_recovery(&self.recovery_path, &saved)?;
+
+        let result = (|| {
+            self.backend.write_service(&desired)?;
+            let updated = self.read_record(
+                std::slice::from_ref(&desired.service.service),
+                previous.linux_backend.as_deref(),
+            )?;
+            if !target.matches(&updated.state) {
                 return Err(platform_error(
                     "system proxy did not match the requested configuration after applying it",
                 ));
             }
-            Ok(updated)
+            saved.applied_target = saved.pending_target.take();
+            saved.applied_linux = updated.linux_snapshot;
+            saved.pending_linux = None;
+            write_desktop_recovery(&self.recovery_path, &saved)?;
+            if previous.linux_backend.is_some() && prior.is_none() {
+                let block = proxy_resume_block_path(&self.recovery_path);
+                if block.try_exists().map_err(super::storage_error)? {
+                    remove_recovery(&block)?;
+                }
+            }
+            Ok(updated.state)
         })();
 
-        match apply_result {
-            Ok(updated) => {
-                if !created_record
-                    && let Ok(mut saved) = read_desktop_recovery(&self.recovery_path)
-                {
-                    saved.owner_id = self.owner_id.clone();
-                    saved.applied_target = Some(effective_target.clone());
-                    let _ = write_desktop_recovery(&self.recovery_path, &saved);
-                }
-                Ok((previous.state, updated))
+        result.map_err(|cause| {
+            let rollback = self
+                .restore_record_and_verify(previous)
+                .and_then(|()| match prior {
+                    Some(record) => write_desktop_recovery(&self.recovery_path, &record),
+                    None => remove_recovery(&self.recovery_path),
+                });
+            match rollback {
+                Ok(()) => cause,
+                Err(error) => platform_error(format!("{cause}; rollback also failed: {error}")),
             }
-            Err(cause) => {
-                let rollback = self.restore_record_and_verify(&previous);
-                if rollback.is_ok() && created_record {
-                    let _ = remove_recovery(&self.recovery_path);
-                }
-                Err(match rollback {
-                    Ok(()) => cause,
-                    Err(rollback_err) => platform_error(format!(
-                        "{cause}; rollback also failed: {rollback_err}"
-                    )),
-                })
-            }
-        }
+        })
     }
 
     pub fn disable(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
@@ -589,7 +638,16 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             ));
         }
         let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
-        let saved = read_desktop_recovery(&self.recovery_path)?;
+        let mut saved = read_desktop_recovery(&self.recovery_path)?;
+        if saved.applied_linux.is_some()
+            && let Some(service) = saved.state.services.first()
+        {
+            let live = self.read_record(
+                std::slice::from_ref(&service.service),
+                saved.linux_backend.as_deref(),
+            )?;
+            saved.merge_linux_changes(&live);
+        }
         self.restore_record_and_verify(&saved)?;
         remove_recovery(&self.recovery_path)?;
         let services: Vec<String> = saved
@@ -627,7 +685,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         expected_owner: Option<&str>,
         expected_target: Option<&SystemProxyTarget>,
     ) -> Result<OwnedRecoveryOutcome, AppError> {
-        let saved = match read_desktop_recovery(&self.recovery_path) {
+        let mut saved = match read_desktop_recovery(&self.recovery_path) {
             Ok(saved) => saved,
             Err(error) if error.code == crate::domain::ErrorCode::NotFound => {
                 return Ok(OwnedRecoveryOutcome::NoPendingRecord);
@@ -648,28 +706,38 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             .collect();
         let current = self.read_record(&services, saved.linux_backend.as_deref())?;
 
-        let mut owned_targets: Vec<SystemProxyTarget> = Vec::new();
-        if let Some(target) = expected_target {
-            owned_targets.push(normalize_target_for_match(target));
-        }
-        if let Some(target) = &saved.applied_target {
-            let normalized = normalize_target_for_match(target);
-            if !owned_targets.contains(&normalized) {
-                owned_targets.push(normalized);
-            }
-        }
-
-        if !owned_targets.is_empty()
-            && !owned_targets
-                .iter()
-                .any(|target| target.matches(&current.state))
+        // A queued watcher message may refer to a previous mode. The record
+        // under the lock is authoritative once the transaction has committed.
+        let applied = saved.applied_target.as_ref().or(expected_target);
+        let target_matches = applied
+            .into_iter()
+            .chain(saved.pending_target.as_ref())
+            .any(|target| normalize_target_for_match(target).matches(&current.state));
+        let interrupted_write = saved.merge_linux_changes(&current);
+        if (saved.applied_target.is_some()
+            || expected_target.is_some()
+            || saved.pending_target.is_some())
+            && !target_matches
+            && !interrupted_write
         {
+            if saved.linux_backend.is_some() {
+                fs::write(proxy_resume_block_path(&self.recovery_path), [])
+                    .map_err(super::storage_error)?;
+            }
             remove_recovery(&self.recovery_path)?;
             let mut state = current.state;
             state.recovery_pending = false;
             return Ok(OwnedRecoveryOutcome::SkippedUserModified(state));
         }
 
+        if saved.applied_linux.is_some() {
+            // A failed restore can also leave a mix of values. A retry should
+            // finish that restore instead of treating it as a user takeover.
+            saved.applied_linux = current.linux_snapshot;
+            saved.pending_linux.clone_from(&saved.linux_snapshot);
+            saved.pending_target = None;
+            write_desktop_recovery(&self.recovery_path, &saved)?;
+        }
         self.restore_record_and_verify(&saved)?;
         remove_recovery(&self.recovery_path)?;
         let restored = self
@@ -712,20 +780,19 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         // Preserve the current live WPAD/backend flags rather than reading the
         // initial pre-Verge recovery record, so mid-session settings-save rollbacks
         // never resurrect WPAD while Verge still owns system proxy.
-        let live = self.backend.read_service(&target.service, None).ok();
-        self.backend.write_service(&DesktopServiceSnapshot {
+        let live = self.read_record(std::slice::from_ref(&target.service), None)?;
+        let desired = DesktopServiceSnapshot {
             service: target.clone(),
-            auto_detect: live.as_ref().and_then(|snap| snap.auto_detect),
-            linux_backend: live.and_then(|snap| snap.linux_backend),
+            auto_detect: live.windows_auto_detect,
+            linux_backend: live.linux_backend.clone(),
             linux_snapshot: None,
-        })?;
-        if self.recovery_path.is_file()
-            && let Some(restored_target) = infer_target_from_service(target)
-            && let Ok(mut saved) = read_desktop_recovery(&self.recovery_path)
-            && (self.owner_id.is_none() || saved.owner_id == self.owner_id)
+        };
+        if self.recovery_pending()
+            && let Some(restored) = infer_target_from_service(target)
         {
-            saved.applied_target = Some(restored_target);
-            let _ = write_desktop_recovery(&self.recovery_path, &saved);
+            self.apply_recorded(&live, desired, restored)?;
+        } else {
+            self.backend.write_service(&desired)?;
         }
         Ok(())
     }
@@ -762,7 +829,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         }
         let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
         let current = self.read_record(services, None)?;
-        let Some(mut service) = current.state.services.into_iter().next() else {
+        let Some(mut service) = current.state.services.first().cloned() else {
             return Ok(());
         };
         let mut changed = false;
@@ -780,20 +847,18 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             changed = true;
         }
         if changed {
-            self.backend.write_service(&DesktopServiceSnapshot {
+            let desired = DesktopServiceSnapshot {
                 service,
                 auto_detect: current.windows_auto_detect,
-                linux_backend: current.linux_backend,
+                linux_backend: current.linux_backend.clone(),
                 linux_snapshot: None,
-            })?;
-            if self.recovery_path.is_file()
-                && let Ok(mut saved) = read_desktop_recovery(&self.recovery_path)
-                && let Some(SystemProxyTarget::Manual { endpoint, .. }) =
-                    saved.applied_target.as_mut()
-                && endpoint == old_http
+            };
+            if self.recovery_pending()
+                && let Some(target) = infer_target_from_service(&desired.service)
             {
-                *endpoint = new.clone();
-                let _ = write_desktop_recovery(&self.recovery_path, &saved);
+                self.apply_recorded(&current, desired, target)?;
+            } else {
+                self.backend.write_service(&desired)?;
             }
         }
         Ok(())
@@ -1381,6 +1446,72 @@ fn gnome_key_matches(expected: &GnomeKeySnapshot, actual: &GnomeKeySnapshot) -> 
     }
 }
 
+impl DesktopRecoveryRecord {
+    /// Carry user edits into the original snapshot, including edits made before
+    /// another Verge write. A partial write may contain any mix of old and new
+    /// keys, but a third value cannot establish ownership of a changed proxy.
+    fn merge_linux_changes(&mut self, current: &Self) -> bool {
+        let (Some(original), Some(applied), Some(live)) = (
+            self.linux_snapshot.as_mut(),
+            self.applied_linux.as_ref(),
+            current.linux_snapshot.as_ref(),
+        ) else {
+            return false;
+        };
+        let pending = self.pending_linux.as_ref();
+        let mut interrupted = pending.is_some();
+        macro_rules! merge_keys {
+            ($original:ident, $applied:ident, $pending:ident, $live:ident, $matches:path, $($field:ident),+) => {
+                $(if !$matches(&$applied.$field, &$live.$field)
+                    && !$matches(&$pending.$field, &$live.$field)
+                {
+                    $original.$field.clone_from(&$live.$field);
+                    interrupted = false;
+                })+
+            };
+        }
+        use LinuxProxySnapshot::{Gnome, Kde};
+        match (original, applied, pending.unwrap_or(applied), live) {
+            (Gnome(old), Gnome(before), Gnome(after), Gnome(now)) => {
+                merge_keys!(
+                    old,
+                    before,
+                    after,
+                    now,
+                    gnome_key_matches,
+                    mode,
+                    ignore_hosts,
+                    autoconfig_url,
+                    http_host,
+                    http_port,
+                    https_host,
+                    https_port,
+                    socks_host,
+                    socks_port
+                );
+            }
+            (Kde(old), Kde(before), Kde(after), Kde(now)) => {
+                merge_keys!(
+                    old,
+                    before,
+                    after,
+                    now,
+                    PartialEq::eq,
+                    proxy_type,
+                    http_proxy,
+                    https_proxy,
+                    socks_proxy,
+                    no_proxy_for,
+                    proxy_config_script,
+                    reversed_exception
+                );
+            }
+            _ => return false,
+        }
+        interrupted
+    }
+}
+
 fn linux_snapshots_match(expected: &LinuxProxySnapshot, actual: &LinuxProxySnapshot) -> bool {
     match (expected, actual) {
         (LinuxProxySnapshot::Gnome(exp), LinuxProxySnapshot::Gnome(act)) => {
@@ -1430,12 +1561,14 @@ fn verify_restored_record(
     let bypass_ok = exp.bypass == act.bypass;
     let auto_detect_ok = expected.windows_auto_detect.is_none()
         || expected.windows_auto_detect == actual.windows_auto_detect;
-    let linux_snapshot_ok = match (&expected.linux_snapshot, &actual.linux_snapshot) {
+    // A native snapshot contains every managed Linux key. The normalized
+    // service still describes the original values before any merged user edits.
+    let matches = match (&expected.linux_snapshot, &actual.linux_snapshot) {
         (Some(exp_linux), Some(act_linux)) => linux_snapshots_match(exp_linux, act_linux),
         (Some(_), None) => false,
-        (None, _) => true,
+        (None, _) => manual_ok && pac_ok && bypass_ok,
     };
-    if manual_ok && pac_ok && bypass_ok && auto_detect_ok && linux_snapshot_ok {
+    if matches && auto_detect_ok {
         Ok(())
     } else {
         Err(platform_error(
@@ -1852,6 +1985,79 @@ mod linux_backend {
         })
     }
 
+    // Generate the very same raw keys we will write, so recovery can recognize
+    // a crash between two gsettings/kwriteconfig calls. Keep inactive keys intact.
+    pub(super) fn planned_snapshot(
+        original: &LinuxProxySnapshot,
+        before: &SystemProxyServiceState,
+        state: &SystemProxyServiceState,
+    ) -> LinuxProxySnapshot {
+        // A settings-save rollback may also need to put back inactive values.
+        let pac = state.auto_proxy.enabled;
+        let write_url = pac || state.auto_proxy.url != before.auto_proxy.url;
+        let write_manual = !pac
+            || state.web.endpoint != before.web.endpoint
+            || state.secure_web.endpoint != before.secure_web.endpoint
+            || state.socks.endpoint != before.socks.endpoint
+            || state.bypass != before.bypass;
+        let mut next = original.clone();
+        match &mut next {
+            LinuxProxySnapshot::Gnome(raw) => {
+                let set = |value| GnomeKeySnapshot {
+                    value,
+                    explicit: Some(true),
+                };
+                raw.mode = set(if pac { "'auto'" } else { "'manual'" }.into());
+                if write_url {
+                    raw.autoconfig_url = set(format_gsettings_string(
+                        state.auto_proxy.url.as_deref().unwrap_or_default(),
+                    ));
+                }
+                if write_manual {
+                    raw.ignore_hosts = set(format_gsettings_bypass(&state.bypass));
+                    for (host, port, endpoint) in [
+                        (&mut raw.http_host, &mut raw.http_port, &state.web.endpoint),
+                        (
+                            &mut raw.https_host,
+                            &mut raw.https_port,
+                            &state.secure_web.endpoint,
+                        ),
+                        (
+                            &mut raw.socks_host,
+                            &mut raw.socks_port,
+                            &state.socks.endpoint,
+                        ),
+                    ] {
+                        *host = set(format_gsettings_string(&endpoint.host));
+                        *port = set(endpoint.port.to_string());
+                    }
+                }
+            }
+            LinuxProxySnapshot::Kde(raw) => {
+                raw.file_existed = true;
+                raw.proxy_type = Some(if pac { "2" } else { "1" }.into());
+                if write_url {
+                    raw.proxy_config_script.clone_from(&state.auto_proxy.url);
+                }
+                if write_manual {
+                    raw.http_proxy = Some(format_kde_proxy("http", &state.web.endpoint));
+                    raw.https_proxy = Some(format_kde_proxy("http", &state.secure_web.endpoint));
+                    raw.socks_proxy = Some(format_kde_proxy("socks", &state.socks.endpoint));
+                    raw.no_proxy_for = Some(format_bypass(&state.bypass, ','));
+                    if !pac
+                        && raw
+                            .reversed_exception
+                            .as_deref()
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                    {
+                        raw.reversed_exception = Some("false".into());
+                    }
+                }
+            }
+        }
+        next
+    }
+
     pub fn write_gnome(
         store: &mut impl GnomeStore,
         snapshot: &DesktopServiceSnapshot,
@@ -2073,7 +2279,7 @@ mod linux_backend {
                 return Ok(());
             }
             if let Some(parent) = config.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent).map_err(platform_error)?;
             }
             let restoring_disabled = raw
                 .proxy_type
@@ -2103,17 +2309,15 @@ mod linux_backend {
             }
             if !raw.file_existed
                 && config.is_file()
-                && fs::read_to_string(&config)
-                    .ok()
-                    .is_some_and(|content| kde_config_has_no_entries(&content))
+                && kde_config_has_no_entries(&fs::read_to_string(&config).map_err(platform_error)?)
             {
-                let _ = fs::remove_file(&config);
+                fs::remove_file(&config).map_err(platform_error)?;
             }
             return Ok(());
         }
 
         if let Some(parent) = config.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent).map_err(platform_error)?;
         }
         let state = &snapshot.service;
         let manual_on = state.web.enabled || state.secure_web.enabled || state.socks.enabled;
@@ -2492,6 +2696,7 @@ mod tests {
         snapshot: Option<DesktopServiceSnapshot>,
         fail_writes: usize,
         ignore_writes: bool,
+        block_commit: Option<PathBuf>,
     }
 
     impl FakeBackend {
@@ -2500,6 +2705,7 @@ mod tests {
                 snapshot: Some(snapshot),
                 fail_writes: 0,
                 ignore_writes: false,
+                block_commit: None,
             }
         }
     }
@@ -2538,6 +2744,15 @@ mod tests {
             if self.fail_writes > 0 {
                 self.fail_writes -= 1;
                 return Err(platform_error("simulated write failure"));
+            }
+            if let Some(tmp) = &self.block_commit {
+                if tmp.is_dir() {
+                    // Unblock writing the old record on rollback.
+                    fs::remove_dir(tmp).unwrap();
+                    self.block_commit = None;
+                } else {
+                    fs::create_dir(tmp).unwrap();
+                }
             }
             if !self.ignore_writes {
                 self.snapshot = Some(snapshot.clone());
@@ -2646,6 +2861,32 @@ mod tests {
     }
 
     #[test]
+    fn recovery_commit_failure_rolls_back_native_state_and_previous_journal() {
+        let dir = TempDir::new("recovery-commit-failure");
+        let path = dir.0.join("recovery.json");
+        let mut proxy = DesktopSystemProxy::new(FakeBackend::default(), &path);
+        let services = proxy.list_network_services().unwrap();
+        let target = SystemProxyTarget::Pac {
+            url: "http://localhost/verge.pac".into(),
+        };
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        proxy.backend.block_commit = Some(tmp.clone());
+        assert!(proxy.configure(&services, &target).is_err());
+        assert!(!proxy.state(&services).unwrap().unified_enabled());
+        assert!(!path.exists());
+
+        proxy.configure(&services, &target).unwrap();
+        let saved = fs::read(&path).unwrap();
+        proxy.backend.block_commit = Some(tmp);
+        let next = SystemProxyTarget::Pac {
+            url: "http://localhost/next.pac".into(),
+        };
+        assert!(proxy.configure(&services, &next).is_err());
+        assert!(target.matches(&proxy.state(&services).unwrap()));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+
+    #[test]
     fn failed_apply_rolls_back_and_keeps_recovery_file_if_auto_detect_verification_fails() {
         let dir = TempDir::new("rollback");
         let backend = FakeBackend {
@@ -2691,6 +2932,9 @@ mod tests {
             linux_snapshot: None,
             owner_id: None,
             applied_target: None,
+            applied_linux: None,
+            pending_target: None,
+            pending_linux: None,
         };
         write_desktop_recovery(&dir.0.join("recovery.json"), &saved).unwrap();
         assert!(proxy.recover_pending().is_err());
@@ -3121,6 +3365,7 @@ mod tests {
         dconf_available: bool,
         resets: Vec<(String, String)>,
         sets: Vec<(String, String, String)>,
+        crash_after_sets: Option<usize>,
     }
 
     impl FakeGnomeStore {
@@ -3169,6 +3414,7 @@ mod tests {
                 dconf_available,
                 resets: Vec::new(),
                 sets: Vec::new(),
+                crash_after_sets: None,
             }
         }
 
@@ -3204,6 +3450,10 @@ mod tests {
                 .push((schema.to_owned(), key.to_owned(), stored.clone()));
             self.overrides
                 .insert((schema.to_owned(), key.to_owned()), stored);
+            if self.crash_after_sets == Some(self.sets.len()) {
+                self.crash_after_sets = None;
+                panic!("simulated daemon crash during a native write");
+            }
             Ok(())
         }
 
@@ -3236,6 +3486,161 @@ mod tests {
         fn write_service(&mut self, snapshot: &DesktopServiceSnapshot) -> Result<(), AppError> {
             linux_backend::write_gnome(&mut self.0, snapshot)
         }
+    }
+
+    #[test]
+    fn linux_recovery_merges_user_edits_across_mode_changes_and_rewrites() {
+        let dir = TempDir::new("linux-edits");
+        let mut proxy = DesktopSystemProxy::new(
+            GnomeTestBackend(FakeGnomeStore::fresh(true)),
+            dir.0.join("recovery.json"),
+        );
+        let services = proxy.list_network_services().unwrap();
+        let pac = SystemProxyTarget::Pac {
+            url: "http://localhost/verge.pac".into(),
+        };
+        let manual = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec!["localhost".into()],
+        };
+        let key = |name: &str| {
+            (
+                linux_backend::GNOME_PROXY_SCHEMA.to_owned(),
+                name.to_owned(),
+            )
+        };
+        proxy.configure(&services, &pac).unwrap();
+        proxy
+            .backend
+            .0
+            .overrides
+            .insert(key("ignore-hosts"), "['example.test']".into());
+        proxy.backend.0.overrides.insert(
+            ("org.gnome.system.proxy.http".into(), "port".into()),
+            "3128".into(),
+        );
+        proxy.configure(&services, &manual).unwrap();
+        proxy.backend.0.overrides.insert(
+            key("autoconfig-url"),
+            "'http://example.test/user.pac'".into(),
+        );
+        proxy
+            .remap_endpoints(
+                &services,
+                &ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+                None,
+                &ProxyEndpoint::new("127.0.0.1", 7898).unwrap(),
+            )
+            .unwrap();
+        let restored = proxy.recover_stale_on_startup().unwrap();
+        let service = &restored.services[0];
+        assert!(!service.web.enabled && !service.auto_proxy.enabled);
+        assert_eq!(service.web.endpoint.port, 3128);
+        assert_eq!(service.bypass, ["example.test"]);
+        assert_eq!(
+            service.auto_proxy.url.as_deref(),
+            Some("http://example.test/user.pac")
+        );
+        assert_eq!(proxy.backend.0.overrides.len(), 3);
+    }
+
+    #[test]
+    fn linux_settings_rollback_restores_inactive_values_when_switching_modes() {
+        let dir = TempDir::new("linux-rollback");
+        let mut proxy = DesktopSystemProxy::new(
+            GnomeTestBackend(FakeGnomeStore::fresh(true)),
+            dir.0.join("recovery.json"),
+        );
+        let services = proxy.list_network_services().unwrap();
+        let pac = SystemProxyTarget::Pac {
+            url: "http://localhost/verge.pac".into(),
+        };
+        let manual = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec!["localhost".into()],
+        };
+        for (first, next) in [(&manual, &pac), (&pac, &manual)] {
+            let previous = proxy.configure(&services, first).unwrap();
+            proxy.configure(&services, next).unwrap();
+            proxy.restore_snapshot(&previous).unwrap();
+            assert_eq!(proxy.state(&services).unwrap(), previous);
+            proxy.disable(&services).unwrap();
+            assert!(proxy.backend.0.overrides.is_empty());
+        }
+    }
+
+    #[test]
+    fn interrupted_first_enable_and_port_rewrite_restore_partial_native_writes() {
+        for rewrite in [false, true] {
+            let dir = TempDir::new("linux-interrupted");
+            let path = dir.0.join("recovery.json");
+            let mut proxy =
+                DesktopSystemProxy::new(GnomeTestBackend(FakeGnomeStore::fresh(true)), &path);
+            let services = proxy.list_network_services().unwrap();
+            let manual = |port| SystemProxyTarget::Manual {
+                endpoint: ProxyEndpoint::new("127.0.0.1", port).unwrap(),
+                bypass: vec!["localhost".into()],
+            };
+            if rewrite {
+                proxy.configure(&services, &manual(7897)).unwrap();
+            }
+            proxy.backend.0.crash_after_sets = Some(proxy.backend.0.sets.len() + 2);
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                proxy.configure(&services, &manual(7898))
+            }));
+            assert!(crash.is_err());
+            let record = read_desktop_recovery(&path).unwrap();
+            assert_eq!(record.pending_target, Some(manual(7898)));
+            let live = proxy.state(&services).unwrap();
+            assert_eq!(live.services[0].web.endpoint.port, 7898);
+            assert_ne!(live.services[0].secure_web.endpoint.port, 7898);
+            assert!(matches!(
+                proxy.recover_pending_if_owned(None, None).unwrap(),
+                OwnedRecoveryOutcome::Restored(_)
+            ));
+            assert!(proxy.backend.0.overrides.is_empty());
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn linux_user_takeover_blocks_resume_until_successful_explicit_enable() {
+        let dir = TempDir::new("linux-takeover");
+        let path = dir.0.join("recovery.json");
+        let block = proxy_resume_block_path(&path);
+        let mut proxy =
+            DesktopSystemProxy::new(GnomeTestBackend(FakeGnomeStore::fresh(true)), &path);
+        let services = proxy.list_network_services().unwrap();
+        let old = SystemProxyTarget::Pac {
+            url: "http://localhost/old.pac".into(),
+        };
+        let new = SystemProxyTarget::Pac {
+            url: "http://localhost/new.pac".into(),
+        };
+        proxy.configure(&services, &old).unwrap();
+        proxy.configure(&services, &new).unwrap();
+        proxy.backend.0.overrides.insert(
+            (
+                linux_backend::GNOME_PROXY_SCHEMA.into(),
+                "autoconfig-url".into(),
+            ),
+            "'http://localhost/old.pac'".into(),
+        );
+        // Even a stale watcher still armed for the old URL cannot claim it.
+        assert!(matches!(
+            proxy.recover_pending_if_owned(None, Some(&old)).unwrap(),
+            OwnedRecoveryOutcome::SkippedUserModified(_)
+        ));
+        assert!(old.matches(&proxy.state(&services).unwrap()));
+        assert!(block.is_file() && !path.exists());
+        fs::write(&path, "malformed").unwrap();
+        assert!(proxy.configure(&services, &new).is_err());
+        assert!(old.matches(&proxy.state(&services).unwrap()));
+        assert!(block.is_file());
+        fs::remove_file(&path).unwrap();
+        proxy.configure(&services, &new).unwrap();
+        assert!(!block.exists());
+        assert!(old.matches(&proxy.disable(&services).unwrap()));
     }
 
     #[test]
@@ -3485,6 +3890,38 @@ mod tests {
         fn write_service(&mut self, snapshot: &DesktopServiceSnapshot) -> Result<(), AppError> {
             linux_backend::write_kde(&mut self.0, snapshot)
         }
+    }
+
+    #[test]
+    fn kde_keeps_user_reversed_exception_and_inactive_keys_on_disable() {
+        use linux_backend::KdeStore;
+        let dir = TempDir::new("kde-edits");
+        let path = dir.0.join("kioslaverc");
+        let mut proxy = DesktopSystemProxy::new(
+            KdeTestBackend(FakeKdeStore { path: path.clone() }),
+            dir.0.join("recovery.json"),
+        );
+        let services = proxy.list_network_services().unwrap();
+        let target = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec![],
+        };
+        proxy.configure(&services, &target).unwrap();
+        proxy
+            .backend
+            .0
+            .write_key(&path, "ReversedException", "true")
+            .unwrap();
+        proxy
+            .backend
+            .0
+            .write_key(&path, "Proxy Config Script", "http://example.test/user.pac")
+            .unwrap();
+        proxy.disable(&services).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("ReversedException=true"));
+        assert!(content.contains("Proxy Config Script=http://example.test/user.pac"));
+        assert!(!content.contains("ProxyType=") && !content.contains("httpProxy="));
     }
 
     #[test]

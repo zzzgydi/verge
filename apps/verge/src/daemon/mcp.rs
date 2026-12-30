@@ -6877,7 +6877,7 @@ pub(super) fn apply_system_proxy_worker<P: crate::platform::SystemProxyPlatform>
             }
             return Err(err);
         }
-        match super::system_proxy::enable_and_remember(proxy, settings_store, &target) {
+        match session.enable_and_remember(proxy, settings_store, &target) {
             Ok(_) => {
                 session.target = Some(target);
                 session.sync_recovery_watcher();

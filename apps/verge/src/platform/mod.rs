@@ -2,6 +2,8 @@ mod tun;
 pub(crate) use tun::TunLease;
 #[cfg(any(not(target_os = "macos"), test))]
 mod desktop_proxy;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use desktop_proxy::proxy_resume_block_path;
 mod network_context;
 mod pac;
 mod proxy_watch;

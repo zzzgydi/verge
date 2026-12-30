@@ -64,10 +64,9 @@ pub(super) fn start(
             match &transaction {
                 SystemProxyCommand::SetEnabled { enabled: true } => {
                     let target = target.expect("enable target prepared");
-                    match system_proxy::enable_and_remember(&mut proxy, settings, &target) {
+                    match session.enable_and_remember(&mut proxy, settings, &target) {
                         Ok(state) => {
                             session.target = Some(target);
-                            session.sync_recovery_watcher();
                             Ok(state)
                         }
                         Err(error) => {

@@ -13,17 +13,51 @@ pub(super) struct ProxySession {
 }
 
 impl ProxySession {
+    pub(super) fn enable_and_remember<P: crate::platform::SystemProxyPlatform>(
+        &self,
+        proxy: &mut PlatformSystemProxy<P>,
+        settings: &mut FileSettingsStore,
+        target: &SystemProxyTarget,
+    ) -> Result<crate::domain::SystemProxyState, AppError> {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if let Some(watcher) = &self.recovery_watcher {
+            watcher.arm(target).map_err(|error| {
+                AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("could not arm proxy recovery watcher: {error}"),
+                )
+            })?;
+        }
+        let result = enable_and_remember(proxy, settings, target);
+        if result.is_err() {
+            if !proxy.recovery_pending() {
+                self.disarm_recovery_watcher();
+            } else if self.target.is_some() {
+                self.sync_recovery_watcher();
+            }
+            // A failed first rollback still needs its newly armed watcher.
+        }
+        result
+    }
+
     pub(super) fn sync_recovery_watcher(&self) {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(watcher) = &self.recovery_watcher {
-            watcher.sync_target(self.target.as_ref());
+            match &self.target {
+                Some(target) => {
+                    if let Err(error) = watcher.arm(target) {
+                        eprintln!("[verge] failed to update proxy recovery watcher: {error}");
+                    }
+                }
+                None => watcher.disarm(),
+            }
         }
     }
 
     pub(super) fn disarm_recovery_watcher(&self) {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(watcher) = &self.recovery_watcher {
-            watcher.sync_target(None);
+            watcher.disarm();
         }
     }
 }
@@ -44,6 +78,21 @@ impl Backend {
         }
     }
 
+    pub(super) fn automatic_proxy_allowed(&mut self) -> Result<bool, AppError> {
+        #[cfg(any(target_os = "linux", test))]
+        if !self.config.channel.is_dev()
+            && crate::platform::proxy_resume_block_path(&self.config.recovery_path)
+                .try_exists()
+                .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?
+        {
+            // The watcher may have detected the user change after the daemon died.
+            // Keep the marker until a new explicit enable succeeds.
+            self.settings.set_system_proxy_enabled(false)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Called only after the selected core has passed startup and health checks.
     pub(super) fn resume_system_proxy(&mut self) {
         if !should_resume_proxy(
@@ -53,6 +102,17 @@ impl Backend {
             self.proxy_session.target.is_some(),
         ) {
             return;
+        }
+        match self.automatic_proxy_allowed() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.log_app(
+                    "error",
+                    format!("检查系统代理恢复状态失败: {}", error.message),
+                );
+                return;
+            }
         }
         if let Err(error) =
             self.execute_system_proxy(SystemProxyCommand::SetEnabled { enabled: true })
@@ -155,7 +215,7 @@ impl Backend {
                 self.refresh_managed_services();
                 let settings = self.settings.get().system_proxy.clone();
                 let target = self.proxy_target(&settings)?;
-                let state = match enable_and_remember(
+                let state = match self.proxy_session.enable_and_remember(
                     &mut self.system_proxy,
                     &mut self.settings,
                     &target,
@@ -169,7 +229,6 @@ impl Backend {
                     }
                 };
                 self.proxy_session.target = Some(target);
-                self.proxy_session.sync_recovery_watcher();
                 self.refresh_pac_script();
                 state
             }
@@ -477,7 +536,7 @@ fn should_resume_proxy(
     !channel.is_dev() && enabled && running && !owned
 }
 
-pub(super) fn enable_and_remember<P: crate::platform::SystemProxyPlatform>(
+fn enable_and_remember<P: crate::platform::SystemProxyPlatform>(
     proxy: &mut PlatformSystemProxy<P>,
     settings: &mut FileSettingsStore,
     target: &SystemProxyTarget,
@@ -842,6 +901,46 @@ mod tests {
             Err(PreferenceFailure::RecoveryFailed(_))
         ));
         assert!(proxy.recovery_pending());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn watcher_arm_failure_prevents_first_native_write() {
+        let dir = crate::config::tests::TestDir::new("proxy-arm-failure");
+        let mut settings = FileSettingsStore::open(&dir.0).unwrap();
+        let (mut proxy, _) = fake_proxy();
+        let watcher = crate::platform::ProxyWatchController::new(dir.0.join("absent.json"));
+        // No record exists. Ending the session makes arm fail without spawning a child.
+        watcher.handle_session_end();
+        let session = ProxySession {
+            recovery_watcher: Some(Arc::new(watcher)),
+            ..Default::default()
+        };
+        let target = SystemProxyTarget::Pac {
+            url: "http://localhost/verge.pac".into(),
+        };
+        assert!(
+            session
+                .enable_and_remember(&mut proxy, &mut settings, &target)
+                .is_err()
+        );
+        assert!(!proxy.recovery_pending());
+        assert!(!settings.system_proxy_enabled());
+    }
+
+    #[test]
+    fn user_takeover_overrides_saved_enable_across_restarts() {
+        let (mut backend, directory) = super::super::tests::test_backend("proxy-takeover");
+        backend.settings.set_system_proxy_enabled(true).unwrap();
+        let marker = crate::platform::proxy_resume_block_path(&backend.config.recovery_path);
+        fs::write(&marker, []).unwrap();
+        assert!(!backend.automatic_proxy_allowed().unwrap());
+        backend.settings = FileSettingsStore::open(&directory).unwrap();
+        assert!(!backend.settings.system_proxy_enabled());
+        assert!(!backend.automatic_proxy_allowed().unwrap());
+        fs::remove_file(marker).unwrap();
+        assert!(backend.automatic_proxy_allowed().unwrap());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

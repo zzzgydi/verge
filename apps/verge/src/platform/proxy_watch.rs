@@ -332,57 +332,40 @@ mod controller_impl {
             }
         }
 
-        pub(crate) fn sync_target(&self, target: Option<&SystemProxyTarget>) {
+        pub(crate) fn arm(&self, target: &SystemProxyTarget) -> io::Result<()> {
             let mut inner = self.inner.lock().expect("proxy watch controller poisoned");
-            match target {
-                Some(target) => {
-                    if inner.session_ending {
-                        return;
-                    }
-                    inner.armed_target = Some(target.clone());
-                    let command = ProxyWatchCommand::Arm {
-                        target: target.clone(),
-                    };
-                    if let Some(watcher) = inner.watcher.as_mut()
-                        && watcher.is_alive()
-                        && watcher.send(&command).is_ok()
-                    {
-                        return;
-                    }
-                    if let Some(mut stale) = inner.watcher.take() {
-                        let _ = stale.child.try_wait();
-                    }
-                    if self.executable.as_os_str().is_empty() {
-                        return;
-                    }
-                    match ProxyWatchChild::spawn(
-                        &self.executable,
-                        &self.recovery_path,
-                        &self.owner_id,
-                    ) {
-                        Ok(mut child) => {
-                            if let Err(error) = child.send(&command) {
-                                eprintln!(
-                                    "[verge] failed to arm proxy recovery watcher: {error}"
-                                );
-                                child.disarm();
-                            } else {
-                                inner.watcher = Some(child);
-                            }
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "[verge] failed to spawn proxy recovery watcher: {error}"
-                            );
-                        }
-                    }
-                }
-                None => {
-                    inner.armed_target = None;
-                    if let Some(watcher) = inner.watcher.take() {
-                        watcher.disarm();
-                    }
-                }
+            if inner.session_ending {
+                return Err(io::Error::other("desktop session is ending"));
+            }
+            let command = ProxyWatchCommand::Arm {
+                target: target.clone(),
+            };
+            if let Some(watcher) = inner.watcher.as_mut()
+                && watcher.is_alive()
+                && watcher.send(&command).is_ok()
+            {
+                inner.armed_target = Some(target.clone());
+                return Ok(());
+            }
+            if let Some(stale) = inner.watcher.take() {
+                stale.disarm();
+            }
+            let mut child =
+                ProxyWatchChild::spawn(&self.executable, &self.recovery_path, &self.owner_id)?;
+            if let Err(error) = child.send(&command) {
+                child.disarm();
+                return Err(error);
+            }
+            inner.watcher = Some(child);
+            inner.armed_target = Some(target.clone());
+            Ok(())
+        }
+
+        pub(crate) fn disarm(&self) {
+            let mut inner = self.inner.lock().expect("proxy watch controller poisoned");
+            inner.armed_target = None;
+            if let Some(watcher) = inner.watcher.take() {
+                watcher.disarm();
             }
         }
 

@@ -7556,6 +7556,9 @@ impl scenes::SceneActionTarget for Backend {
     }
 
     fn set_system_proxy(&mut self, enabled: bool) -> Result<(), AppError> {
+        if enabled && !self.automatic_proxy_allowed()? {
+            return Ok(());
+        }
         if !enabled && self.proxy_session.target.is_none() && !self.system_proxy.recovery_pending()
         {
             return Ok(());
