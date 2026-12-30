@@ -513,6 +513,17 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
     assert!(plan.yaml.contains("dialer-proxy: Relay-JP"));
     assert!(plan.yaml.contains("listen: 127.0.0.1"));
     assert!(plan.yaml.contains("users:"));
+    let parsed_probe: serde_yaml::Value =
+        serde_yaml::from_str(&plan.yaml).expect("probe YAML must parse");
+    assert_eq!(parsed_probe["log-level"].as_str(), Some("warning"));
+    assert_eq!(parsed_probe["ipv6"].as_bool(), Some(true));
+    assert_eq!(parsed_probe["dns"]["enable"].as_bool(), Some(true));
+    assert_eq!(
+        parsed_probe["dns"]["enhanced-mode"].as_str(),
+        Some("redir-host")
+    );
+    assert_eq!(parsed_probe["dns"]["ipv6"].as_bool(), Some(false));
+    assert!(parsed_probe["dns"].get("listen").is_none());
 
     let dir = TestDir::new();
     let probe_yaml_path = dir.0.join("probe.yaml");

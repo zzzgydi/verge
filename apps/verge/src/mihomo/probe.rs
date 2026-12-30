@@ -444,8 +444,34 @@ fn build_ephemeral_probe_yaml_with(
         });
     }
 
+    let yaml_strings = |items: &[&str]| {
+        serde_yaml::Value::Sequence(
+            items
+                .iter()
+                .map(|item| serde_yaml::Value::String((*item).to_owned()))
+                .collect(),
+        )
+    };
     let mut dns = serde_yaml::Mapping::new();
-    dns.insert(yaml_key("enable"), serde_yaml::Value::Bool(false));
+    dns.insert(yaml_key("enable"), serde_yaml::Value::Bool(true));
+    dns.insert(
+        yaml_key("enhanced-mode"),
+        serde_yaml::Value::String("redir-host".to_owned()),
+    );
+    dns.insert(yaml_key("ipv6"), serde_yaml::Value::Bool(false));
+    dns.insert(
+        yaml_key("default-nameserver"),
+        yaml_strings(&["system", "223.5.5.5", "119.29.29.29", "1.1.1.1"]),
+    );
+    dns.insert(
+        yaml_key("nameserver"),
+        yaml_strings(&[
+            "system",
+            "https://223.5.5.5/dns-query",
+            "https://doh.pub/dns-query",
+            "1.1.1.1",
+        ]),
+    );
 
     let mut root = serde_yaml::Mapping::new();
     root.insert(
@@ -455,7 +481,7 @@ fn build_ephemeral_probe_yaml_with(
     root.insert(yaml_key("allow-lan"), serde_yaml::Value::Bool(false));
     root.insert(
         yaml_key("log-level"),
-        serde_yaml::Value::String("silent".to_owned()),
+        serde_yaml::Value::String("warning".to_owned()),
     );
     root.insert(yaml_key("ipv6"), serde_yaml::Value::Bool(true));
     root.insert(yaml_key("geodata-mode"), serde_yaml::Value::Bool(false));
@@ -497,6 +523,7 @@ pub struct EphemeralProbeCore {
     child: Option<Child>,
     #[cfg(windows)]
     child_job: Option<super::WindowsProcessJob>,
+    stdout_reader: Option<thread::JoinHandle<Vec<u8>>>,
     stderr_reader: Option<thread::JoinHandle<Vec<u8>>>,
     tmp_dir: PathBuf,
     endpoints: Vec<ProbeEndpoint>,
@@ -545,6 +572,7 @@ impl EphemeralProbeCore {
             child: None,
             #[cfg(windows)]
             child_job: None,
+            stdout_reader: None,
             stderr_reader: None,
             tmp_dir,
             endpoints: plan.endpoints,
@@ -570,7 +598,7 @@ impl EphemeralProbeCore {
         }
         command
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
         {
@@ -600,8 +628,10 @@ impl EphemeralProbeCore {
             core.child_job = Some(job);
         }
 
+        let stdout = child.stdout.take().expect("piped ephemeral probe stdout");
         let stderr = child.stderr.take().expect("piped ephemeral probe stderr");
-        core.stderr_reader = Some(spawn_bounded_stderr_reader(stderr));
+        core.stdout_reader = Some(spawn_bounded_output_reader(stdout));
+        core.stderr_reader = Some(spawn_bounded_output_reader(stderr));
         core.child = Some(child);
 
         core.wait_for_ports_ready(
@@ -629,11 +659,7 @@ impl EphemeralProbeCore {
         self.child.as_ref().map(Child::id)
     }
 
-    /// Kills and reaps the ephemeral `verge-mihomo` child, joins the stderr
-    /// reader thread, and deletes the temporary working directory.
-    ///
-    /// Idempotent and invoked automatically by [`Drop`].
-    pub fn shutdown(&mut self) {
+    fn kill_and_reap_child(&mut self) {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -649,6 +675,42 @@ impl EphemeralProbeCore {
         #[cfg(windows)]
         {
             self.child_job = None;
+        }
+    }
+
+    fn collect_redacted_output(
+        &mut self,
+        session_user: &str,
+        session_pass: &str,
+        proxy_secrets: &[String],
+    ) -> String {
+        let stdout_bytes = self
+            .stdout_reader
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = self
+            .stderr_reader
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        redact_probe_output(
+            &stdout_bytes,
+            &stderr_bytes,
+            session_user,
+            session_pass,
+            proxy_secrets,
+        )
+    }
+
+    /// Kills and reaps the ephemeral `verge-mihomo` child, joins the stdout/stderr
+    /// reader threads, and deletes the temporary working directory.
+    ///
+    /// Idempotent and invoked automatically by [`Drop`].
+    pub fn shutdown(&mut self) {
+        self.kill_and_reap_child();
+        if let Some(reader) = self.stdout_reader.take() {
+            let _ = reader.join();
         }
         if let Some(reader) = self.stderr_reader.take() {
             let _ = reader.join();
@@ -678,13 +740,8 @@ impl EphemeralProbeCore {
                 // `try_wait` already reaped the child; clear handle so `Drop`
                 // never signals a potentially recycled PID.
                 self.child = None;
-                let stderr_bytes = self
-                    .stderr_reader
-                    .take()
-                    .and_then(|reader| reader.join().ok())
-                    .unwrap_or_default();
                 let detail =
-                    redact_stderr(&stderr_bytes, session_user, session_pass, proxy_secrets);
+                    self.collect_redacted_output(session_user, session_pass, proxy_secrets);
                 let message = if detail.is_empty() {
                     format!("ephemeral probe core exited prematurely ({status})")
                 } else {
@@ -698,11 +755,23 @@ impl EphemeralProbeCore {
             }
 
             if Instant::now() >= deadline {
-                return Err(core_error(format!(
-                    "ephemeral probe core timed out waiting for {} loopback listener(s) after {}ms",
-                    ports.len(),
-                    timeout.as_millis()
-                )));
+                self.kill_and_reap_child();
+                let detail =
+                    self.collect_redacted_output(session_user, session_pass, proxy_secrets);
+                let message = if detail.is_empty() {
+                    format!(
+                        "ephemeral probe core timed out waiting for {} loopback listener(s) after {}ms",
+                        ports.len(),
+                        timeout.as_millis()
+                    )
+                } else {
+                    format!(
+                        "ephemeral probe core timed out waiting for {} loopback listener(s) after {}ms: {detail}",
+                        ports.len(),
+                        timeout.as_millis()
+                    )
+                };
+                return Err(core_error(message));
             }
 
             for (idx, &port) in ports.iter().enumerate() {
@@ -1192,17 +1261,17 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-fn spawn_bounded_stderr_reader<R>(mut stderr: R) -> thread::JoinHandle<Vec<u8>>
+fn spawn_bounded_output_reader<R>(mut stream: R) -> thread::JoinHandle<Vec<u8>>
 where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stderr
+        let _ = stream
             .by_ref()
             .take(MAX_STDERR_BYTES as u64)
             .read_to_end(&mut bytes);
-        let _ = io::copy(&mut stderr, &mut io::sink());
+        let _ = io::copy(&mut stream, &mut io::sink());
         bytes
     })
 }
@@ -1232,23 +1301,38 @@ fn collect_proxy_secrets(targets: &[ProbeTargetSpec]) -> Vec<String> {
     secrets
 }
 
-fn redact_stderr(
-    bytes: &[u8],
+fn redact_probe_output(
+    stdout_bytes: &[u8],
+    stderr_bytes: &[u8],
     session_user: &str,
     session_pass: &str,
     proxy_secrets: &[String],
 ) -> String {
-    let raw = String::from_utf8_lossy(bytes);
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
+    let stdout_raw = String::from_utf8_lossy(stdout_bytes);
+    let stderr_raw = String::from_utf8_lossy(stderr_bytes);
+    let stdout_trimmed = stdout_raw.trim();
+    let stderr_trimmed = stderr_raw.trim();
+    let combined = match (stdout_trimmed.is_empty(), stderr_trimmed.is_empty()) {
+        (true, true) => return String::new(),
+        (false, true) => stdout_trimmed.to_owned(),
+        (true, false) => stderr_trimmed.to_owned(),
+        (false, false) => format!("{stdout_trimmed}\n{stderr_trimmed}"),
+    };
+    let bounded = if combined.len() > MAX_STDERR_BYTES {
+        let mut end = MAX_STDERR_BYTES;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        &combined[..end]
+    } else {
+        combined.as_str()
+    };
     let mut sensitive: Vec<&str> = Vec::with_capacity(proxy_secrets.len() + 1);
     sensitive.push(session_user);
     for secret in proxy_secrets {
         sensitive.push(secret.as_str());
     }
-    crate::application::redact_sensitive_text(trimmed, session_pass, &sensitive).into_owned()
+    crate::application::redact_sensitive_text(bounded, session_pass, &sensitive).into_owned()
 }
 
 #[cfg(unix)]
@@ -1413,10 +1497,38 @@ mod tests {
         let doc: serde_yaml::Value = serde_yaml::from_str(&plan.yaml).unwrap();
         assert_eq!(doc["mode"].as_str(), Some("rule"));
         assert_eq!(doc["allow-lan"].as_bool(), Some(false));
-        assert_eq!(doc["log-level"].as_str(), Some("silent"));
+        assert_eq!(doc["log-level"].as_str(), Some("warning"));
         assert_eq!(doc["ipv6"].as_bool(), Some(true));
         assert_eq!(doc["geodata-mode"].as_bool(), Some(false));
-        assert_eq!(doc["dns"]["enable"].as_bool(), Some(false));
+        assert_eq!(doc["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert!(doc["dns"].get("listen").is_none());
+        let default_ns: Vec<&str> = doc["dns"]["default-nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            default_ns,
+            vec!["system", "223.5.5.5", "119.29.29.29", "1.1.1.1"]
+        );
+        let ns: Vec<&str> = doc["dns"]["nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ns,
+            vec![
+                "system",
+                "https://223.5.5.5/dns-query",
+                "https://doh.pub/dns-query",
+                "1.1.1.1"
+            ]
+        );
 
         // Forbidden keys MUST NOT be present.
         assert!(doc.get("tun").is_none());
@@ -1707,6 +1819,7 @@ mod tests {
             let pid = child.id() as libc::pid_t;
             let core = EphemeralProbeCore {
                 child: Some(child),
+                stdout_reader: None,
                 stderr_reader: None,
                 tmp_dir: tmp_dir.clone(),
                 endpoints: Vec::new(),
@@ -1729,6 +1842,7 @@ mod tests {
                 child: None,
                 #[cfg(windows)]
                 child_job: None,
+                stdout_reader: None,
                 stderr_reader: None,
                 tmp_dir: tmp_dir.clone(),
                 endpoints: Vec::new(),
@@ -1844,6 +1958,48 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert!(leftover.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn spawn_captures_and_redacts_stdout_logs_on_premature_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new("premature-exit-stdout");
+        let compiled = root.0.join("compiled");
+        let script = root.0.join("fake-mihomo-stdout.sh");
+        // Mihomo Meta v1.19+ writes structured logs to stdout with empty stderr.
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'level=fatal msg=\"parse config failed: super-secret-stdout-pw\"\\n'\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = ProbeTargetSpec {
+            id: "manual:nd_stdout".to_owned(),
+            target_proxy_name: "Node-Stdout".to_owned(),
+            proxies: vec![socks5_proxy(
+                "Node-Stdout",
+                "203.0.113.1",
+                1080,
+                "super-secret-stdout-pw",
+                None,
+            )],
+        };
+
+        let err = EphemeralProbeCore::spawn_with_timeout(
+            &script,
+            &compiled,
+            &[target],
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CoreUnavailable);
+        assert!(err.message.contains("exited prematurely"));
+        assert!(err.message.contains("parse config failed"));
+        assert!(!err.message.contains("super-secret-stdout-pw"));
+        assert!(err.message.contains("[REDACTED]"));
     }
 
     #[test]
