@@ -198,7 +198,10 @@ pub(crate) struct PortalSessionStateMachine<P> {
 #[cfg(test)]
 pub(crate) trait FakePortalApi {
     fn create_session(&mut self) -> Result<String, PortalErrorKind>;
-    fn list_shortcuts(&mut self, session: &str) -> Result<Vec<PortalBoundShortcut>, PortalErrorKind>;
+    fn list_shortcuts(
+        &mut self,
+        session: &str,
+    ) -> Result<Vec<PortalBoundShortcut>, PortalErrorKind>;
     fn bind_shortcuts(
         &mut self,
         session: &str,
@@ -390,11 +393,6 @@ mod linux_portal {
         Shutdown,
     }
 
-    enum BindSelect {
-        Completed(Result<ashpd::desktop::Request<ashpd::desktop::global_shortcuts::BindShortcuts>, ashpd::Error>),
-        Interrupted(PortalCommand),
-    }
-
     enum ActiveSessionExit {
         NextCommand(PortalCommand),
         ClosedByCompositor,
@@ -506,8 +504,8 @@ mod linux_portal {
 
     async fn run_portal_async(
         mut cmd_rx: tokio_mpsc::UnboundedReceiver<PortalCommand>,
-        on_pressed: &(dyn Fn()),
-        on_status: &(dyn Fn(GlobalHotkeyStatus)),
+        on_pressed: &dyn Fn(),
+        on_status: &dyn Fn(GlobalHotkeyStatus),
     ) {
         let mut startup_pending = true;
         let mut pending_cmd: Option<PortalCommand> = None;
@@ -613,31 +611,25 @@ mod linux_portal {
             if active_trigger.is_none() {
                 let shortcut = NewShortcut::new(PORTAL_SHORTCUT_ID, shortcut_description())
                     .preferred_trigger(preferred_trigger.as_str());
-                let bind_fut = portal.bind_shortcuts(
-                    &session,
-                    &[shortcut],
-                    None,
-                    BindShortcutsOptions::default(),
-                );
-                tokio::pin!(bind_fut);
-                let bind_outcome = tokio::select! {
-                    result = &mut bind_fut => BindSelect::Completed(result),
-                    next_cmd = cmd_rx.recv() => {
-                        BindSelect::Interrupted(next_cmd.unwrap_or(PortalCommand::Shutdown))
+                let bind_outcome = {
+                    let shortcuts = [shortcut];
+                    tokio::select! {
+                        result = portal.bind_shortcuts(&session, &shortcuts, None, BindShortcutsOptions::default()) => Ok(result),
+                        next_cmd = cmd_rx.recv() => Err(next_cmd.unwrap_or(PortalCommand::Shutdown)),
                     }
                 };
                 match bind_outcome {
-                    BindSelect::Interrupted(next_cmd) => {
+                    Err(next_cmd) => {
                         close_session_bounded(session).await;
                         pending_cmd = Some(next_cmd);
                         continue;
                     }
-                    BindSelect::Completed(Err(error)) => {
+                    Ok(Err(error)) => {
                         close_session_bounded(session).await;
                         on_status(status_from_portal_error(classify_ashpd_error(&error)));
                         continue;
                     }
-                    BindSelect::Completed(Ok(request)) => match request.response() {
+                    Ok(Ok(request)) => match request.response() {
                         Ok(bound_resp) => {
                             let bound = convert_shortcuts(bound_resp.shortcuts());
                             match extract_bound_trigger(&bound) {
@@ -833,7 +825,10 @@ mod tests {
                 return Err(err);
             }
             self.next_id += 1;
-            Ok(format!("/org/freedesktop/portal/desktop/session/test/{}", self.next_id))
+            Ok(format!(
+                "/org/freedesktop/portal/desktop/session/test/{}",
+                self.next_id
+            ))
         }
 
         fn list_shortcuts(
@@ -945,10 +940,9 @@ mod tests {
         let disabled = sm.sync(None);
         assert_eq!(disabled.state, GlobalHotkeyState::Disabled);
         assert!(
-            sm.portal
-                .calls
-                .last()
-                .is_some_and(|c| c == "close_session:/org/freedesktop/portal/desktop/session/test/2")
+            sm.portal.calls.last().is_some_and(
+                |c| c == "close_session:/org/freedesktop/portal/desktop/session/test/2"
+            )
         );
     }
 

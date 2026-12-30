@@ -561,7 +561,7 @@ fn build_install_script(
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn is_user_canceled(error: &AppError) -> bool {
     let lower = error.message.to_ascii_lowercase();
     lower.contains("user canceled") || lower.contains("user cancelled") || lower.contains("-128")

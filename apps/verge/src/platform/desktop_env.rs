@@ -159,13 +159,15 @@ pub fn detect_linux_capabilities_from_env(
 pub fn detect_desktop_capabilities() -> DesktopCapabilities {
     #[cfg(target_os = "linux")]
     {
-        detect_linux_capabilities_from_env(
+        let mut caps = detect_linux_capabilities_from_env(
             env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
             env::var("XDG_SESSION_DESKTOP").ok().as_deref(),
             env::var("DESKTOP_SESSION").ok().as_deref(),
             env::var("XDG_SESSION_TYPE").ok().as_deref(),
             env::var("WAYLAND_DISPLAY").ok().as_deref(),
-        )
+        );
+        caps.system_proxy_supported = super::system_proxy_support().supported;
+        caps
     }
     #[cfg(not(target_os = "linux"))]
     {
