@@ -25,15 +25,15 @@ use crate::mihomo::{
 use crate::platform::SystemProxyPlatform;
 
 pub mod app_update;
-#[cfg(any(windows, target_os = "linux"))]
-pub mod portable_update;
-pub mod signed_update;
+pub mod geodata;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_trial;
-pub mod geodata;
 mod network;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod portable_update;
 #[cfg(test)]
 mod shutdown_tests;
+pub mod signed_update;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CommandPolicy;
@@ -3202,6 +3202,7 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::RestartApplication
             | AppCommand::QuitApplication
             | AppCommand::DismissTunFailureAlert
+            | AppCommand::DismissStartupConfigQuarantine
             | AppCommand::GetNodeYaml { .. }
             | AppCommand::ListNodes { .. }
             | AppCommand::UpsertManualNode { .. }

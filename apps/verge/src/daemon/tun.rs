@@ -291,6 +291,7 @@ pub(super) fn deferred_while_in_flight(event: &DaemonEvent) -> bool {
             UiRequest::Profile(
                 AppCommand::QuitApplication
                     | AppCommand::DismissTunFailureAlert
+                    | AppCommand::DismissStartupConfigQuarantine
                     | AppCommand::GetRecentLogs { .. }
                     | AppCommand::GetApplicationSettings
                     | AppCommand::GetHelperStatus

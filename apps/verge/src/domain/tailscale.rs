@@ -57,7 +57,7 @@ pub fn apply_tailscale_exit_nodes(
 
 /// Local overrides only. The tsnet identity belongs to Mihomo's private state directory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TailscaleSettings {
     pub enabled: bool,
     pub hostname: String,

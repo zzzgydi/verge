@@ -59,6 +59,12 @@ impl StderrLog {
     }
 }
 
+impl Drop for StderrLog {
+    fn drop(&mut self) {
+        let _ = self.flush(Duration::from_millis(200));
+    }
+}
+
 fn private_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()

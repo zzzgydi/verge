@@ -502,7 +502,9 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
                 | RuntimeCommand::UpdateProvider { .. }
         ),
         UiRequest::Profile(
-            AppCommand::SaveNetworkTestCache { .. } | AppCommand::DismissTunFailureAlert,
+            AppCommand::SaveNetworkTestCache { .. }
+            | AppCommand::DismissTunFailureAlert
+            | AppCommand::DismissStartupConfigQuarantine,
         ) => false,
         UiRequest::Profile(command) => command.risk() != crate::domain::CommandRisk::ReadOnly,
         UiRequest::Tap(command) => matches!(

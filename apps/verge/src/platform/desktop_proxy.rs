@@ -226,8 +226,12 @@ fn read_desktop_recovery(path: &Path) -> Result<DesktopRecoveryRecord, AppError>
             platform_error(format!("failed to read proxy recovery: {error}"))
         }
     })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| platform_error(format!("failed to decode proxy recovery: {error}")))
+    serde_json::from_slice(&bytes).map_err(|error| {
+        platform_error(crate::config::format_serde_json_error(
+            "system-proxy-recovery.json",
+            &error,
+        ))
+    })
 }
 
 /// Narrow abstraction over the native Windows/Linux proxy store so all

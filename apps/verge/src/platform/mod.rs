@@ -116,7 +116,7 @@ pub(crate) mod window_drag;
 pub use daemon::finish_gui_window_activation;
 pub use daemon::{
     StderrLog, daemon_socket_path, redirect_stderr, redirect_stderr_to_log, restore_gui_windows,
-    run_accessory_appkit_loop, spawn_daemon,
+    run_accessory_appkit_loop, spawn_daemon, spawn_daemon_child,
 };
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -937,10 +937,16 @@ impl SingleInstance {
             .open(path)
             .map_err(platform_io_error)?;
         lock.try_lock_exclusive().map_err(|error| {
-            AppError::new(
-                ErrorCode::Conflict,
-                format!("another Verge instance is already running: {error}"),
-            )
+            if error.kind() == io::ErrorKind::WouldBlock
+                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+            {
+                AppError::new(
+                    ErrorCode::Conflict,
+                    format!("another Verge instance is already running: {error}"),
+                )
+            } else {
+                platform_io_error(error)
+            }
         })?;
         Ok(Self { _lock: lock })
     }
@@ -2443,7 +2449,13 @@ fn read_recovery(path: &Path) -> Result<SystemProxyState, AppError> {
             "no pending system proxy recovery record",
         ));
     }
-    serde_json::from_slice(&fs::read(path).map_err(storage_error)?).map_err(storage_error)
+    let bytes = fs::read(path).map_err(storage_error)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        storage_error(crate::config::format_serde_json_error(
+            "system-proxy-recovery.json",
+            &error,
+        ))
+    })
 }
 
 #[cfg(target_os = "macos")]

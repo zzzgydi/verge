@@ -2,13 +2,16 @@
 //! fingerprinting, YAML/URI importers, all-origin hidden state, and pipeline
 //! delete reference guard.
 
-use std::{collections::HashSet, io, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     DataPaths, atomic_write_private, ensure_no_redacted_placeholders,
-    pipeline::redact::validate_proxy_placeholder_restore_binding, read_bounded, redact_yaml_value,
+    pipeline::redact::validate_proxy_placeholder_restore_binding, redact_yaml_value,
     restore_redacted_yaml_value, storage_error,
 };
 use crate::domain::{AppError, ErrorCode, ProfileId};
@@ -35,7 +38,6 @@ const MAX_NODE_REF_LEN: usize = 256;
 
 /// On-disk JSON schema for `profiles/nodes.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodesFile {
     pub version: u32,
     pub revision: u64,
@@ -107,7 +109,6 @@ pub struct ManualNodeRecord {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PersistedManualNodeRecord {
     node_id: String,
     #[serde(default)]
@@ -232,28 +233,55 @@ pub struct NodeStore {
 impl NodeStore {
     /// Open `profiles/nodes.json` under `paths`. If the file does not exist yet,
     /// returns an empty in-memory store at revision `0` without writing to disk.
+    fn load_file_typed(path: &Path) -> Result<NodesFile, super::ConfigLoadError> {
+        #[derive(Deserialize)]
+        struct NodesVersionHeader {
+            version: u32,
+        }
+        let Some(bytes) = super::read_bounded_config(path, MAX_NODES_FILE_BYTES)? else {
+            return Ok(NodesFile::default());
+        };
+        let header: NodesVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+            super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+                "nodes.json",
+                &error,
+            )))
+        })?;
+        if header.version != NODES_FILE_VERSION {
+            return Err(super::ConfigLoadError::Incompatible(AppError::new(
+                ErrorCode::StorageFailed,
+                format!(
+                    "unsupported nodes.json version {} (expected {NODES_FILE_VERSION})",
+                    header.version
+                ),
+            )));
+        }
+        let parsed: NodesFile = serde_json::from_slice(&bytes).map_err(|error| {
+            super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+                "nodes.json",
+                &error,
+            )))
+        })?;
+        validate_loaded_nodes_file(&parsed).map_err(super::ConfigLoadError::Incompatible)?;
+        Ok(parsed)
+    }
+
     pub fn open(paths: &DataPaths) -> Result<Self, AppError> {
         let dir = paths.profiles_dir();
         let path = paths.nodes_file();
-        let bytes = match read_bounded(&path, MAX_NODES_FILE_BYTES) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    dir,
-                    path,
-                    file: NodesFile::default(),
-                });
-            }
-            Err(error) => return Err(storage_error(error)),
-        };
+        let file = Self::load_file_typed(&path).map_err(super::ConfigLoadError::into_app_error)?;
+        Ok(Self { dir, path, file })
+    }
 
-        let parsed: NodesFile = serde_json::from_slice(&bytes).map_err(storage_error)?;
-        validate_loaded_nodes_file(&parsed)?;
-        Ok(Self {
-            dir,
-            path,
-            file: parsed,
-        })
+    pub(crate) fn open_with_quarantine(
+        paths: &DataPaths,
+        quarantine: &mut super::StartupQuarantineSession,
+    ) -> Result<Self, AppError> {
+        let dir = paths.profiles_dir();
+        let path = paths.nodes_file();
+        let file =
+            quarantine.load_or_quarantine(&path, Self::load_file_typed, NodesFile::default)?;
+        Ok(Self { dir, path, file })
     }
 
     pub fn revision(&self) -> u64 {

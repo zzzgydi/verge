@@ -19,8 +19,8 @@ use crate::application::{
     SystemProxyCommandHandler, SystemProxyControl, download_mihomo_candidate,
 };
 use crate::config::{
-    DataPaths, FileProfileStore, FileSettingsStore, ProfileUpdateJob, UpdateScheduler,
-    UpdateTrigger,
+    DataPaths, FileProfileStore, FileSettingsStore, ProfileUpdateJob, StartupQuarantineSession,
+    UpdateScheduler, UpdateTrigger,
 };
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, ApplicationSettings,
@@ -44,8 +44,8 @@ use crate::platform::{
     discover_bundled_helper,
 };
 use crate::platform::{
-    LoginItemService, MacHelperClient, MacSystemProxy, ProcessRunner, SingleInstance, TrayCommand,
-    TrayService, TrayUpdateSender, daemon_socket_path, default_login_item_service,
+    LoginItemService, MacHelperClient, MacSystemProxy, ProcessRunner, SingleInstance, StderrLog,
+    TrayCommand, TrayService, TrayUpdateSender, daemon_socket_path, default_login_item_service,
     redirect_stderr_to_log,
 };
 use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse, UiResponseEnvelope};
@@ -312,6 +312,7 @@ struct Backend {
     tun_recovery_generation: u64,
     tun_alert_seq: u64,
     tun_failure_alert: Option<crate::domain::TunFailureAlert>,
+    startup_config_quarantine: Option<crate::domain::StartupConfigQuarantineNotice>,
     last_pinned_rule: Option<PinnedRuleUndo>,
     network_context: Box<dyn crate::platform::NetworkContextProvider>,
     scene_engine: scenes::SceneEngine,
@@ -396,10 +397,19 @@ impl Backend {
         >,
     ) -> Result<Self, AppError> {
         let paths = config.paths();
+        let mut quarantine = StartupQuarantineSession::new(&config.data_dir);
         #[cfg(unix)]
-        let mut profiles = FileProfileStore::open_for_channel(&config.data_dir, config.channel)?;
+        let mut profiles = FileProfileStore::open_for_channel_with_quarantine(
+            &config.data_dir,
+            config.channel,
+            &mut quarantine,
+        )?;
         #[cfg(not(unix))]
-        let profiles = FileProfileStore::open_for_channel(&config.data_dir, config.channel)?;
+        let profiles = FileProfileStore::open_for_channel_with_quarantine(
+            &config.data_dir,
+            config.channel,
+            &mut quarantine,
+        )?;
         paths
             .ensure_private_runtime_dir()
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
@@ -413,26 +423,23 @@ impl Backend {
         {
             profiles.set_internal_socket(config.internal_socket());
         }
-        let settings = FileSettingsStore::open(&config.data_dir)?;
-        let mcp_store = crate::config::FileMcpStore::open(&config.data_dir)?;
-        let network_test_sites =
-            crate::config::network_test::load_custom_sites_from(&paths.network_test_sites_file())
-                .unwrap_or_else(|error| {
-                    eprintln!(
-                        "[verge] failed to load custom network test sites: {}",
-                        error.message
-                    );
-                    Vec::new()
-                });
+        let settings = FileSettingsStore::open_with_quarantine(&config.data_dir, &mut quarantine)?;
+        let mcp_store =
+            crate::config::FileMcpStore::open_with_quarantine(&config.data_dir, &mut quarantine)?;
+        let network_test_sites = crate::config::network_test::load_custom_sites_with_quarantine(
+            &paths.network_test_sites_file(),
+            &mut quarantine,
+        )?;
         let ip_provider_settings =
-            crate::config::network_test::load_ip_provider_settings_from(&paths.ip_provider_file())
-                .unwrap_or_else(|error| {
-                    eprintln!(
-                        "[verge] failed to load IP provider settings: {}",
-                        error.message
-                    );
-                    IpProviderSettings::default()
-                });
+            crate::config::network_test::load_ip_provider_settings_with_quarantine(
+                &paths.ip_provider_file(),
+                &mut quarantine,
+            )?;
+        let optimization = crate::optimization::Service::new_with_quarantine(
+            config.data_dir.clone(),
+            &mut quarantine,
+        )?;
+        let startup_config_quarantine = quarantine.into_notice();
         let (proxy_log_tx, proxy_log_rx) = mpsc::sync_channel(DAEMON_LOG_WINDOW_CAPACITY);
         let mut platform = MacSystemProxy::system_with_helper(
             config.recovery_path.clone(),
@@ -470,7 +477,7 @@ impl Backend {
         let mut backend = Self {
             probes: Default::default(),
             active_node_delay_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            optimization: crate::optimization::Service::new(config.data_dir.clone()),
+            optimization,
             optimization_connections: Default::default(),
             agent_connections: Default::default(),
             mcp: crate::mcp::McpServerHandle::new(mcp_store, None, None, None),
@@ -485,6 +492,7 @@ impl Backend {
             tun_recovery_generation: 0,
             tun_alert_seq: 0,
             tun_failure_alert: None,
+            startup_config_quarantine,
             last_pinned_rule: None,
             network_context,
             scene_engine: scenes::SceneEngine::new(
@@ -554,6 +562,16 @@ impl Backend {
             }
         } else if backend.profiles.selected().is_none() {
             backend.clear_update_resume();
+        }
+        if let Some(notice) = &backend.startup_config_quarantine {
+            backend.log_app(
+                "warn",
+                format!(
+                    "已隔离 {} 个不兼容配置文件至备份目录: {}",
+                    notice.files.len(),
+                    notice.files.join(", ")
+                ),
+            );
         }
         backend.log_app("info", "守护进程后端就绪");
         Ok(backend)
@@ -2604,6 +2622,13 @@ impl Backend {
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::None,
                     summary: "TUN failure alert dismissed".into(),
+                });
+            }
+            AppCommand::DismissStartupConfigQuarantine => {
+                self.startup_config_quarantine = None;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::None,
+                    summary: "Startup config quarantine notice dismissed".into(),
                 });
             }
             AppCommand::ListProfiles => {
@@ -4947,6 +4972,7 @@ impl Backend {
             closed_connections: self.closed_connections.iter().cloned().collect(),
             recent_logs: self.recent_logs.iter().cloned().collect(),
             tun_failure_alert: self.tun_failure_alert.clone(),
+            startup_config_quarantine: self.startup_config_quarantine.clone(),
             desktop_capabilities: self.desktop_capabilities.clone(),
             global_hotkey_status: self.global_hotkey_status.clone(),
             network_test_sites: self.network_test_sites.clone(),
@@ -5002,10 +5028,69 @@ impl Backend {
 ///   通过 GCD 主队列定时器消费托盘状态更新（事件驱动，非轮询）；
 /// - backend 线程：消费统一事件队列（IPC 请求、worker 结果、托盘命令、
 ///   实时聚合 tick、健康/调度 tick），阻塞等待，零忙等。
+const DAEMON_STARTUP_ERROR_LIMIT: usize = 2048;
+const STDERR_EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub(crate) fn record_daemon_startup_error(data_dir: &std::path::Path, message: &str) {
+    let paths = DataPaths::new(data_dir);
+    if paths.ensure_private_runtime_dir().is_err() {
+        return;
+    }
+    let sanitized = crate::config::quarantine::sanitize_log_reason(message);
+    let _ = crate::config::atomic_write_private(
+        &paths.daemon_startup_error_file(),
+        sanitized.as_bytes(),
+    );
+}
+
+pub(crate) fn clear_daemon_startup_error(data_dir: &std::path::Path) {
+    let _ = fs::remove_file(DataPaths::new(data_dir).daemon_startup_error_file());
+}
+
+pub(crate) fn read_daemon_startup_error(data_dir: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let path = DataPaths::new(data_dir).daemon_startup_error_file();
+    let file = crate::config::open_regular_file_nonblocking(&path).ok()??;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() > DAEMON_STARTUP_ERROR_LIMIT as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(DAEMON_STARTUP_ERROR_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > DAEMON_STARTUP_ERROR_LIMIT {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn flush_stderr_and_exit(stderr_log: Option<StderrLog>, code: i32) -> ! {
+    if let Some(log) = stderr_log {
+        let _ = log.flush(STDERR_EXIT_FLUSH_TIMEOUT);
+    }
+    std::process::exit(code);
+}
+
+fn flush_shared_stderr(stderr_log: &Arc<std::sync::Mutex<Option<StderrLog>>>, timeout: Duration) {
+    if let Ok(mut guard) = stderr_log.lock()
+        && let Some(log) = guard.take()
+    {
+        // Never let a stuck disk or another process's log lock block quit.
+        // Do not report failure through the same possibly stalled stderr.
+        let _ = log.flush(timeout);
+    }
+}
+
 pub fn run_daemon() {
     let config = match BackendConfig::from_env() {
         Ok(config) => config,
         Err(error) => {
+            if let Ok(dir) = data_directory() {
+                record_daemon_startup_error(&dir, &error.message);
+            }
             eprintln!(
                 "Verge daemon failed to resolve configuration: {}",
                 error.message
@@ -5028,20 +5113,30 @@ pub fn run_daemon() {
     let socket = daemon_socket_path(&config.data_dir);
     let single_instance = match SingleInstance::acquire(&config.data_dir) {
         Ok(instance) => instance,
-        Err(error) => {
+        Err(error) if error.code == ErrorCode::Conflict => {
             eprintln!("Verge daemon is already running: {}", error.message);
-            std::process::exit(1);
+            flush_stderr_and_exit(stderr_log, 1);
+        }
+        Err(error) => {
+            let safe = crate::config::quarantine::sanitize_log_reason(&error.message);
+            let reason = format!("Verge daemon failed to acquire instance lock: {safe}");
+            record_daemon_startup_error(&config.data_dir, &reason);
+            eprintln!("{reason}");
+            flush_stderr_and_exit(stderr_log, 1);
         }
     };
+    clear_daemon_startup_error(&config.data_dir);
     let (server, server_events) = match IpcServer::bind(&socket) {
         Ok(pair) => pair,
         Err(ServerError::AlreadyRunning) => {
             eprintln!("Verge daemon is already running (IPC socket in use)");
-            std::process::exit(1);
+            flush_stderr_and_exit(stderr_log, 1);
         }
         Err(ServerError::Io(error)) => {
-            eprintln!("Verge daemon failed to bind IPC socket: {error}");
-            std::process::exit(1);
+            let reason = format!("Verge daemon failed to bind IPC socket: {error}");
+            record_daemon_startup_error(&config.data_dir, &reason);
+            eprintln!("{reason}");
+            flush_stderr_and_exit(stderr_log, 1);
         }
     };
     server.spawn_accept();
@@ -5061,8 +5156,12 @@ pub fn run_daemon() {
     let tray = match TrayService::new() {
         Ok(tray) => tray,
         Err(error) => {
-            eprintln!("Verge daemon failed to initialize tray: {}", error.message);
-            std::process::exit(1);
+            let reason = format!("Verge daemon failed to initialize tray: {}", error.message);
+            record_daemon_startup_error(&config.data_dir, &reason);
+            eprintln!("{reason}");
+            drop(server);
+            drop(single_instance);
+            flush_stderr_and_exit(stderr_log, 1);
         }
     };
     #[cfg(target_os = "windows")]
@@ -5135,6 +5234,8 @@ pub fn run_daemon() {
             watcher: Some(dispatch2::MainThreadBound::new(watcher, marker)),
         }
     };
+    let shared_stderr_log = Arc::new(std::sync::Mutex::new(stderr_log));
+    let shutdown_stderr_log = Arc::clone(&shared_stderr_log);
     let backend_io = DaemonBackendIo {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         proxy_watch,
@@ -5147,6 +5248,7 @@ pub fn run_daemon() {
         linux_hotkey_events: linux_hotkey_rx,
         #[cfg(target_os = "macos")]
         network_watch,
+        stderr_log: shared_stderr_log,
     };
     let backend_thread = std::thread::spawn(move || {
         run_daemon_backend(config, backend_io, move |restart, installed| {
@@ -5166,11 +5268,7 @@ pub fn run_daemon() {
                     eprintln!("failed to restart Verge: {error}");
                 }
             }
-            if let Some(log) = stderr_log {
-                // Never let a stuck disk or another process's log lock block quit.
-                // Do not report failure through the same possibly stalled stderr.
-                let _ = log.flush(Duration::from_millis(200));
-            }
+            flush_shared_stderr(&shutdown_stderr_log, Duration::from_millis(200));
             #[cfg(target_os = "windows")]
             {
                 let (lock, cvar) = &*windows_shutdown_done;
@@ -5322,6 +5420,7 @@ struct DaemonBackendIo {
     linux_hotkey_events: Receiver<LinuxHotkeyEvent>,
     #[cfg(target_os = "macos")]
     network_watch: MacNetworkWatchBridge,
+    stderr_log: Arc<std::sync::Mutex<Option<StderrLog>>>,
 }
 
 /// backend 事件循环：所有事件源投递到统一队列，单线程阻塞消费。
@@ -5342,15 +5441,24 @@ fn run_daemon_backend(
         linux_hotkey_events,
         #[cfg(target_os = "macos")]
         mut network_watch,
+        stderr_log,
     } = io;
+    let startup_data_dir = config.data_dir.clone();
     let mut backend = match Backend::init(
         config,
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         proxy_watch,
     ) {
-        Ok(backend) => backend,
+        Ok(backend) => {
+            clear_daemon_startup_error(&startup_data_dir);
+            backend
+        }
         Err(error) => {
-            eprintln!("Verge daemon backend failed to start: {}", error.message);
+            let safe = crate::config::quarantine::sanitize_log_reason(&error.message);
+            record_daemon_startup_error(&startup_data_dir, &safe);
+            eprintln!("Verge daemon backend failed to start: {safe}");
+            drop(server);
+            flush_shared_stderr(&stderr_log, STDERR_EXIT_FLUSH_TIMEOUT);
             std::process::exit(1);
         }
     };

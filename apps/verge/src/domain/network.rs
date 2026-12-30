@@ -95,7 +95,7 @@ impl TunConfigSettings {
 
 /// User overrides are separate from subscription YAML and temporary TUN state.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct CoreNetworkSettings {
     pub tailscale: Box<super::TailscaleSettings>,
     pub allow_lan: bool,
@@ -111,7 +111,7 @@ pub struct CoreNetworkSettings {
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ExternalControllerSettings {
     pub enabled: bool,
     pub address: String,

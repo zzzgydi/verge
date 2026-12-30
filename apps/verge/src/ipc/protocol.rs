@@ -7,7 +7,7 @@
 use crate::domain::{
     ApplicationSettingsSnapshot, ClosedConnectionEntry, DesktopCapabilities, GlobalHotkeyStatus,
     IpProviderSettings, LogEvent, NetworkTestSite, Profile, ProfileId, RealtimeEvent,
-    RuntimeSettings, TrafficEvent, TunFailureAlert,
+    RuntimeSettings, StartupConfigQuarantineNotice, TrafficEvent, TunFailureAlert,
 };
 use crate::ui::{UiRequestEnvelope, UiResponseEnvelope};
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,8 @@ pub struct InitialSnapshot {
     #[serde(default)]
     pub tun_failure_alert: Option<TunFailureAlert>,
     #[serde(default)]
+    pub startup_config_quarantine: Option<StartupConfigQuarantineNotice>,
+    #[serde(default)]
     pub desktop_capabilities: DesktopCapabilities,
     #[serde(default)]
     pub global_hotkey_status: GlobalHotkeyStatus,
@@ -162,6 +164,7 @@ impl Default for InitialSnapshot {
             closed_connections: Vec::new(),
             recent_logs: Vec::new(),
             tun_failure_alert: None,
+            startup_config_quarantine: None,
             desktop_capabilities: DesktopCapabilities::default(),
             global_hotkey_status: GlobalHotkeyStatus::default(),
             network_test_sites: Vec::new(),

@@ -82,7 +82,7 @@ pub(crate) const RESERVED_PROXY_NAMES: [&str; 9] = [
 
 /// Top-level `pipeline.yaml` v1 document (`global-pipeline.yaml` or `<profile_id>/pipeline.yaml`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct PipelineConfig {
     pub version: u32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -302,7 +302,7 @@ impl<'de> Deserialize<'de> for ProxyNodeTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct ProxyNodeOp {
     pub target: ProxyNodeTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,7 +351,7 @@ impl ProxyNodeOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct ChainProviderOp {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,7 +403,7 @@ impl ChainProviderOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct UpsertGroupOp {
     pub group: String,
     #[serde(rename = "type")]
@@ -481,7 +481,7 @@ impl UpsertGroupOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct FilterGroupOp {
     pub group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,7 +545,7 @@ impl FilterGroupOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct PrependRulesOp {
     pub rules: Vec<String>,
 }
@@ -560,7 +560,7 @@ impl PrependRulesOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct AppendRulesOp {
     pub rules: Vec<String>,
 }
@@ -575,7 +575,7 @@ impl AppendRulesOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct RemoveRulesOp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<String>>,
@@ -615,7 +615,7 @@ impl RemoveRulesOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct RawYamlOp {
     pub yaml: String,
 }
@@ -662,7 +662,7 @@ impl RawYamlOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct JsOp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -743,7 +743,7 @@ pub fn parse_pipeline_yaml(raw: &str) -> Result<PipelineConfig, AppError> {
     let value: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(|error| {
         AppError::new(
             ErrorCode::ValidationFailed,
-            format!("invalid pipeline.yaml: {error}"),
+            super::quarantine::format_serde_yaml_error("pipeline.yaml", &error),
         )
     })?;
     if value.is_null() {
@@ -755,23 +755,38 @@ pub fn parse_pipeline_yaml(raw: &str) -> Result<PipelineConfig, AppError> {
             "invalid pipeline.yaml: root must be a YAML mapping",
         ));
     };
+    // Check schema version first before full deserialization so unsupported versions
+    // always fail deterministically regardless of unknown fields.
+    match root_map
+        .get(serde_yaml::Value::String("version".into()))
+        .and_then(serde_yaml::Value::as_u64)
+    {
+        Some(v) if v == u64::from(PIPELINE_SCHEMA_VERSION) => {}
+        Some(other) => {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "unsupported pipeline.yaml version {other} (expected {PIPELINE_SCHEMA_VERSION})"
+                ),
+            ));
+        }
+        None => {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "invalid pipeline.yaml: missing or invalid integer 'version'",
+            ));
+        }
+    }
     if let Some(steps_val) = root_map.get(serde_yaml::Value::String("steps".into()))
         && let Some(steps_seq) = steps_val.as_sequence()
     {
-        const ALLOWED_STEP_KEYS: [&str; 6] = ["id", "name", "enabled", "on-missing", "op", "with"];
         for (idx, step_val) in steps_seq.iter().enumerate() {
             if let Some(step_map) = step_val.as_mapping() {
                 for raw_key in step_map.keys() {
-                    let Some(key) = raw_key.as_str() else {
+                    if raw_key.as_str().is_none() {
                         return Err(AppError::new(
                             ErrorCode::ValidationFailed,
                             format!("invalid pipeline.yaml: step[{idx}] keys must be strings"),
-                        ));
-                    };
-                    if !ALLOWED_STEP_KEYS.contains(&key) {
-                        return Err(AppError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("invalid pipeline.yaml: unknown field '{key}' in step[{idx}]"),
                         ));
                     }
                 }
@@ -781,7 +796,7 @@ pub fn parse_pipeline_yaml(raw: &str) -> Result<PipelineConfig, AppError> {
     let config: PipelineConfig = serde_yaml::from_value(value).map_err(|error| {
         AppError::new(
             ErrorCode::ValidationFailed,
-            format!("invalid pipeline.yaml: {error}"),
+            super::quarantine::format_serde_yaml_error("pipeline.yaml", &error),
         )
     })?;
     config.validate()?;

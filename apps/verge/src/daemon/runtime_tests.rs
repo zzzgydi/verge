@@ -1250,3 +1250,337 @@ fn slow_rule_download_keeps_old_runtime_and_ipc_available() {
     backend.shutdown();
     server.shutdown();
 }
+
+#[test]
+fn backend_init_quarantines_incompatible_profiles_manifest_without_touching_siblings_or_legacy() {
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    fs::create_dir_all(paths.profile_dir("alpha")).unwrap();
+    fs::write(
+        paths.profiles_manifest_file(),
+        r#"{"version":1,"selected":"alpha","profiles":[]}"#,
+    )
+    .unwrap();
+    let sibling_source = paths.profile_source_file("alpha");
+    fs::write(&sibling_source, "proxies: []\nrules: []\n").unwrap();
+    let legacy_profiles_yaml = config.data_dir.join("profiles.yaml");
+    fs::write(&legacy_profiles_yaml, "legacy: profiles\n").unwrap();
+    let legacy_manifest = config.data_dir.join("manifest.json");
+    fs::write(&legacy_manifest, r#"{"legacy":true}"#).unwrap();
+
+    let mut backend = Backend::new(config.clone()).expect("backend should quarantine and start");
+    assert!(backend.profiles.list().is_empty());
+    assert!(backend.profiles.selected().is_none());
+
+    let notice = backend
+        .initial_snapshot()
+        .startup_config_quarantine
+        .expect("quarantine notice should be recorded");
+    assert_eq!(notice.files, vec!["profiles/profiles.json".to_string()]);
+    let backup_root = PathBuf::from(&notice.backup_dir);
+    assert!(backup_root.starts_with(paths.backups_dir()));
+    assert_eq!(
+        fs::read_to_string(backup_root.join("profiles/profiles.json")).unwrap(),
+        r#"{"version":1,"selected":"alpha","profiles":[]}"#
+    );
+    assert!(!paths.profiles_manifest_file().exists());
+    // Sibling profile source and non-conflicting legacy root files remain untouched.
+    assert_eq!(
+        fs::read_to_string(&sibling_source).unwrap(),
+        "proxies: []\nrules: []\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_profiles_yaml).unwrap(),
+        "legacy: profiles\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_manifest).unwrap(),
+        r#"{"legacy":true}"#
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn backend_init_tolerates_unknown_extra_fields_on_recognized_versions_without_quarantine() {
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    fs::create_dir_all(paths.profiles_dir()).unwrap();
+    fs::create_dir_all(paths.runtime_dir()).unwrap();
+
+    fs::write(
+        paths.profiles_manifest_file(),
+        r#"{"version":2,"selected":null,"profiles":[],"future_manifest_flag":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        paths.nodes_file(),
+        r#"{"version":1,"revision":3,"future_root_field":"ignored","nodes":[{"node_id":"1a2b3c4d","display_name":"HK","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"content_fp":"sha256:stale","auto_name":"SOCKS5","extra_node_meta":42,"created_at":10,"updated_at":20}],"hidden_refs":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        paths.node_metrics_file(),
+        r#"{"version":1,"extra_metrics_root":true,"entries":[{"node_id":"1a2b3c4d","revision":"rev1","delay_ms":42,"probed_at":100,"extra_entry":true,"ipv4":{"ip":"1.1.1.1","probed_at":100,"provider_id":"ipwho","extra_ip":"ignored"}}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        paths.settings_file(),
+        r#"{"version":1,"extra_settings_root":1,"settings":{"language":"zh-CN","future_ui_flag":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        paths.network_settings_file(),
+        r#"{"version":1,"extra_net_root":true,"settings":{"allow_lan":true,"future_net_flag":true,"tailscale":{"enabled":false,"future_ts_flag":true},"external_controller":{"enabled":false,"future_ec_flag":true}}}"#,
+    )
+    .unwrap();
+
+    let mut backend =
+        Backend::new(config).expect("extra unknown fields on known versions must load");
+    assert!(
+        backend
+            .initial_snapshot()
+            .startup_config_quarantine
+            .is_none(),
+        "unknown extra fields on recognized versions must NOT trigger quarantine"
+    );
+    assert!(
+        !paths.backups_dir().exists(),
+        "backups dir must not be created when no file was quarantined"
+    );
+    assert_eq!(backend.settings.get().language, "zh-CN");
+    let nodes = backend.profiles.nodes().list();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].node_id, "1a2b3c4d");
+    assert!(nodes[0].content_fp.starts_with("sha256:"));
+    assert_ne!(nodes[0].content_fp, "sha256:stale");
+    assert!(backend.profiles.network_override().unwrap().allow_lan);
+    backend.shutdown();
+}
+
+#[test]
+fn backend_init_quarantines_only_invalid_nodes_json_preserving_profiles_and_settings() {
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    fs::create_dir_all(paths.profiles_dir()).unwrap();
+
+    // Healthy v2 manifest with one profile (not selected so Mihomo is not launched).
+    fs::write(
+        paths.profiles_manifest_file(),
+        r#"{"version":2,"selected":null,"profiles":[{"id":"daily","name":"Daily","source":{"type":"local"},"updated_at":100,"update_policy":{"type":"manual"}}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        paths.settings_file(),
+        r#"{"version":1,"settings":{"language":"zh-CN"}}"#,
+    )
+    .unwrap();
+    // Invalid node_id in nodes.json.
+    let bad_nodes = r#"{"version":1,"revision":1,"nodes":[{"node_id":"nd_legacy_id","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"created_at":1,"updated_at":1}],"hidden_refs":[]}"#;
+    fs::write(paths.nodes_file(), bad_nodes).unwrap();
+
+    let mut backend = Backend::new(config).expect("backend should quarantine only nodes.json");
+    let notice = backend
+        .initial_snapshot()
+        .startup_config_quarantine
+        .expect("quarantine notice");
+    assert_eq!(notice.files, vec!["profiles/nodes.json".to_string()]);
+    assert_eq!(
+        fs::read_to_string(PathBuf::from(&notice.backup_dir).join("profiles/nodes.json")).unwrap(),
+        bad_nodes
+    );
+    assert!(!paths.nodes_file().exists());
+    // Healthy profiles.json and settings.json preserved intact!
+    assert_eq!(backend.profiles.list().len(), 1);
+    assert_eq!(backend.profiles.list()[0].name, "Daily");
+    assert_eq!(backend.settings.get().language, "zh-CN");
+    assert!(backend.profiles.nodes().list().is_empty());
+    backend.shutdown();
+}
+
+#[test]
+fn backend_init_quarantines_corrupt_config_json_stores_and_supports_dismiss() {
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    fs::create_dir_all(paths.runtime_dir()).unwrap();
+
+    fs::write(paths.settings_file(), "{not-json").unwrap();
+    fs::write(
+        paths.network_test_sites_file(),
+        r#"{"version":99,"sites":[]}"#,
+    )
+    .unwrap();
+    fs::write(paths.automation_file(), "corrupt automation").unwrap();
+    fs::write(paths.mcp_state_file(), r#"{"version":99}"#).unwrap();
+    let healthy_ip =
+        r#"{"version":1,"settings":{"preferred_provider_id":null,"enabled_providers":[]}}"#;
+    fs::write(paths.ip_provider_file(), healthy_ip).unwrap();
+
+    let mut backend = Backend::new(config).expect("backend should quarantine corrupt json stores");
+    let notice = backend
+        .initial_snapshot()
+        .startup_config_quarantine
+        .expect("quarantine notice");
+    assert_eq!(
+        notice.files,
+        vec![
+            "config/settings.json".to_string(),
+            "runtime/mcp-state.json".to_string(),
+            "config/test-sites.json".to_string(),
+            "config/automation.json".to_string(),
+        ]
+    );
+    let backup_root = PathBuf::from(&notice.backup_dir);
+    for rel in &notice.files {
+        assert!(backup_root.join(rel).is_file(), "missing backup for {rel}");
+    }
+    // Healthy sibling config file untouched!
+    assert_eq!(
+        fs::read_to_string(paths.ip_provider_file()).unwrap(),
+        healthy_ip
+    );
+
+    // Dismissing clears the startup notice for subsequent snapshots.
+    let result = backend
+        .execute_profile_with_context(
+            AppCommand::DismissStartupConfigQuarantine,
+            crate::domain::CommandContext {
+                actor: crate::domain::CommandActor::UserInterface,
+                approval: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(result.output, AppCommandOutput::None);
+    assert!(
+        backend
+            .initial_snapshot()
+            .startup_config_quarantine
+            .is_none()
+    );
+    backend.shutdown();
+}
+
+#[test]
+#[cfg(unix)]
+fn backend_init_never_quarantines_on_permission_denied_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    let settings = paths.settings_file();
+    fs::write(
+        &settings,
+        r#"{"version":1,"settings":{"language":"zh-CN"}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = Backend::new(config);
+    // Restore permissions before asserting so TempDir cleanup always succeeds.
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(result.is_err(), "PermissionDenied must return fatal error");
+    assert!(
+        settings.is_file(),
+        "PermissionDenied must NEVER move or delete user config file"
+    );
+    assert!(
+        !paths.backups_dir().exists(),
+        "PermissionDenied must NEVER create backups directory"
+    );
+}
+
+#[test]
+fn daemon_startup_error_file_round_trips_and_redacts_secrets() {
+    let (dir, _config) = fixture();
+    assert_eq!(read_daemon_startup_error(&dir.0), None);
+    record_daemon_startup_error(
+        &dir.0,
+        "failed loading https://user:pass@example.com/sub?token=xyz\nPermissionDenied",
+    );
+    let read_back = read_daemon_startup_error(&dir.0).expect("startup error stored");
+    assert!(!read_back.contains("example.com"));
+    assert!(!read_back.contains('\n'));
+    assert!(read_back.contains("PermissionDenied"));
+    clear_daemon_startup_error(&dir.0);
+    assert_eq!(read_daemon_startup_error(&dir.0), None);
+}
+
+#[test]
+fn backend_init_quarantines_empty_secret_account_in_network_settings() {
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    let bad_net = r#"{"version":1,"secret_account":"","settings":{"allow_lan":true}}"#;
+    fs::write(paths.network_settings_file(), bad_net).unwrap();
+
+    let mut backend = Backend::new(config).expect("empty secret_account must be quarantined");
+    let notice = backend
+        .initial_snapshot()
+        .startup_config_quarantine
+        .expect("quarantine notice");
+    assert_eq!(
+        notice.files,
+        vec!["config/settings-network.json".to_string()]
+    );
+    assert!(!paths.network_settings_file().exists());
+    assert!(backend.profiles.network_override().is_none());
+    backend.shutdown();
+}
+
+#[test]
+fn backend_init_tolerates_unknown_fields_in_pipeline_rulesets_lock_and_large_pipeline() {
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    fs::create_dir_all(paths.profiles_dir()).unwrap();
+
+    // Valid v1 global-pipeline.yaml with unknown root field AND >4 MiB of comments (writer-aligned).
+    let mut big_pipeline = String::from("version: 1\nui-metadata: true\nsteps: []\n");
+    let comment_line = "# ".to_owned() + &"x".repeat(1020) + "\n";
+    while big_pipeline.len() < 4 * 1024 * 1024 + 64 * 1024 {
+        big_pipeline.push_str(&comment_line);
+    }
+    fs::write(paths.global_pipeline_file(), &big_pipeline).unwrap();
+
+    // Valid v1 custom rulesets.json with extra fields at root and entry level.
+    fs::write(
+        paths.config_dir().join("rulesets.json"),
+        r#"{"version":1,"extra_catalog_flag":true,"rulesets":[{"id":"custom-extra","name":"Custom","source":"inline","behavior":"classical","format":"yaml","payload":["DOMAIN,example.com"],"extra_entry_meta":123}]}"#,
+    )
+    .unwrap();
+    let loaded_rulesets = crate::config::rulesets::load(&paths)
+        .expect("custom ruleset entry with extra unknown fields must load cleanly");
+    assert!(loaded_rulesets.iter().any(|r| r.id == "custom-extra"));
+
+    let mut backend = Backend::new(config)
+        .expect("valid large v1 pipeline with extra fields must not quarantine");
+    assert!(
+        backend
+            .initial_snapshot()
+            .startup_config_quarantine
+            .is_none(),
+        "valid large pipeline with extra fields must NOT be quarantined"
+    );
+    assert!(paths.global_pipeline_file().is_file());
+    backend.shutdown();
+}
+
+#[test]
+fn single_instance_lock_distinguishes_io_error_from_contention() {
+    let (dir, _config) = fixture();
+    let paths = DataPaths::new(&dir.0);
+    fs::create_dir_all(paths.daemon_lock()).unwrap();
+    // Putting a directory at `runtime/verge.lock` triggers an I/O failure, NOT Conflict!
+    let err = SingleInstance::acquire(&dir.0).expect_err("directory at lock path must fail");
+    assert_ne!(
+        err.code,
+        ErrorCode::Conflict,
+        "lock I/O failure must not be misclassified as AlreadyRunning Conflict"
+    );
+}

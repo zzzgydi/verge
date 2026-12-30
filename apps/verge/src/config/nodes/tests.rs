@@ -902,15 +902,26 @@ fn node_store_rejects_unsupported_version_and_invalid_hidden_refs() {
     let version_err = NodeStore::open(&paths).expect_err("version != 1 must fail");
     assert_eq!(version_err.code, ErrorCode::StorageFailed);
 
-    // Reject legacy prefixed IDs and persisted `content_fp`/`auto_name` fields on disk.
-    for bad_disk_json in [
+    // Reject legacy prefixed IDs on disk.
+    fs::write(
+        paths.nodes_file(),
         r#"{"version":1,"revision":1,"nodes":[{"node_id":"nd_12345678","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"created_at":1,"updated_at":1}],"hidden_refs":[]}"#,
-        r#"{"version":1,"revision":1,"nodes":[{"node_id":"1a2b3c4d","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"content_fp":"sha256:abc","created_at":1,"updated_at":1}],"hidden_refs":[]}"#,
+    )
+    .expect("write invalid nodes.json");
+    let err = NodeStore::open(&paths).expect_err("invalid persisted node_id must fail");
+    assert_eq!(err.code, ErrorCode::StorageFailed);
+
+    // Recognized version 1 tolerantly ignores unknown/extra fields such as `content_fp` or `auto_name`.
+    for tolerant_json in [
+        r#"{"version":1,"revision":1,"extra_root":true,"nodes":[{"node_id":"1a2b3c4d","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"content_fp":"sha256:stale","created_at":1,"updated_at":1}],"hidden_refs":[]}"#,
         r#"{"version":1,"revision":1,"nodes":[{"node_id":"1a2b3c4d","auto_name":"SOCKS5","proxy":{"type":"socks5","server":"1.2.3.4","port":1080},"created_at":1,"updated_at":1}],"hidden_refs":[]}"#,
     ] {
-        fs::write(paths.nodes_file(), bad_disk_json).expect("write invalid nodes.json");
-        let err = NodeStore::open(&paths).expect_err("invalid persisted record must fail");
-        assert_eq!(err.code, ErrorCode::StorageFailed);
+        fs::write(paths.nodes_file(), tolerant_json).expect("write tolerant nodes.json");
+        let loaded = NodeStore::open(&paths).expect("unknown fields on v1 must be ignored");
+        assert_eq!(loaded.list().len(), 1);
+        assert_eq!(loaded.list()[0].node_id, "1a2b3c4d");
+        assert!(loaded.list()[0].content_fp.starts_with("sha256:"));
+        assert_ne!(loaded.list()[0].content_fp, "sha256:stale");
     }
 }
 

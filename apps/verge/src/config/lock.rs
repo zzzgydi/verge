@@ -28,7 +28,6 @@ pub const PROFILE_LOCK_FILE_LIMIT: usize = 2 * 1024 * 1024;
 /// (`proxy name -> 8-char lowercase hex ID`) mapping here; Composed profiles leave
 /// `node_ids` empty (omitted from disk).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProfileLock {
     pub version: u32,
     pub source_sha256: String,
@@ -107,10 +106,29 @@ fn validate_profile_lock(lock: &ProfileLock) -> Result<(), AppError> {
 }
 
 pub(crate) fn parse_profile_lock_bytes(bytes: &[u8]) -> Result<ProfileLock, AppError> {
+    #[derive(Deserialize)]
+    struct ProfileLockVersionHeader {
+        version: u32,
+    }
+    let header: ProfileLockVersionHeader = serde_json::from_slice(bytes).map_err(|error| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            super::format_serde_json_error("lock.json", &error),
+        )
+    })?;
+    if header.version != PROFILE_LOCK_VERSION {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "unsupported profile lock version {} (expected {})",
+                header.version, PROFILE_LOCK_VERSION
+            ),
+        ));
+    }
     let lock: ProfileLock = serde_json::from_slice(bytes).map_err(|error| {
         AppError::new(
             ErrorCode::ValidationFailed,
-            format!("invalid profile lock JSON: {error}"),
+            super::format_serde_json_error("lock.json", &error),
         )
     })?;
     validate_profile_lock(&lock)?;
@@ -681,16 +699,18 @@ mod tests {
         );
         assert!(!unsaved_path.exists());
 
+        // Recognized v1 lock.json tolerantly ignores unknown extra fields.
         let unknown_field_path = dir.0.join("unknown-field.json");
         fs::write(
             &unknown_field_path,
-            r#"{"version": 1, "source_sha256": "abcd", "refreshed_at": 100, "nodes": []}"#,
+            r#"{"version": 1, "source_sha256": "abcd", "refreshed_at": 100, "nodes": [], "extra_meta": true}"#,
         )
         .unwrap();
-        assert_eq!(
-            load_profile_lock(&unknown_field_path).unwrap_err().code,
-            ErrorCode::ValidationFailed
-        );
+        let loaded = load_profile_lock(&unknown_field_path)
+            .unwrap()
+            .expect("v1 lock.json with unknown extra fields must load cleanly");
+        assert_eq!(loaded.source_sha256, "abcd");
+        assert_eq!(loaded.refreshed_at, 100);
 
         let oversized_path = dir.0.join("oversized.json");
         let oversized_payload = vec![b' '; PROFILE_LOCK_FILE_LIMIT + 1];

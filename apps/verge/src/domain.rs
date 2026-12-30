@@ -338,6 +338,7 @@ pub enum AppCommand {
         snapshot: Box<NetworkTestCacheSnapshot>,
     },
     DismissTunFailureAlert,
+    DismissStartupConfigQuarantine,
     GetNodeYaml {
         node_ref: String,
         name: String,
@@ -517,7 +518,7 @@ pub struct ComposedRoute {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct RuleSet {
     pub id: String,
     pub name: String,
@@ -551,7 +552,7 @@ pub struct ComposedProfileResult {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProfileSource {
     Local,
     Remote { url: String },
@@ -1296,6 +1297,15 @@ pub struct ApplicationSettingsSnapshot {
     /// 最近一次网络上下文探测与场景命中状态。
     #[serde(default)]
     pub network_scene_status: NetworkSceneStatus,
+}
+
+/// Startup notice emitted when one or more persisted files failed version/schema/parse
+/// validation and were quarantined into `<data_dir>/backups/incompatible-<timestamp>/`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StartupConfigQuarantineNotice {
+    pub backup_dir: String,
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
@@ -2070,6 +2080,7 @@ impl AppCommand {
             | Self::ResolveMcpAuthRequest { .. }
             | Self::SaveNetworkTestCache { .. }
             | Self::DismissTunFailureAlert
+            | Self::DismissStartupConfigQuarantine
             | Self::UpsertManualNode { .. }
             | Self::SetNodeHidden { .. }
             | Self::DeleteManualNode { .. }

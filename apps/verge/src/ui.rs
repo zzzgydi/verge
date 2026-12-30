@@ -11,9 +11,9 @@ use crate::domain::{
     NetworkTestSite, Profile, ProfileId, ProfileSource, ProviderKind, ProviderSummary,
     ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode, RuntimeCommand,
     RuntimeCommandOutput, RuntimeCommandResult, RuntimeSettings, SettingsImportPreview,
-    SettingsScope, SystemProxyCommand, SystemProxyCommandResult, SystemProxyState,
-    TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapSessionStatus, TrafficEvent,
-    TunFailureAlert, UpdatePolicy, UpdateTarget,
+    SettingsScope, StartupConfigQuarantineNotice, SystemProxyCommand, SystemProxyCommandResult,
+    SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapSessionStatus,
+    TrafficEvent, TunFailureAlert, UpdatePolicy, UpdateTarget,
 };
 #[cfg(test)]
 use crate::tap::TapLogEntry;
@@ -451,6 +451,7 @@ pub enum UiAction {
     RevokeMcpClient(String),
     ClearMcpAuditLog,
     DismissTunFailureAlert,
+    DismissStartupConfigQuarantine,
     ResolveMcpAuthRequest {
         request_id: String,
         approved: bool,
@@ -890,6 +891,11 @@ impl UiAction {
             Self::DismissTunFailureAlert => {
                 vec![UiRequest::Profile(AppCommand::DismissTunFailureAlert)]
             }
+            Self::DismissStartupConfigQuarantine => {
+                vec![UiRequest::Profile(
+                    AppCommand::DismissStartupConfigQuarantine,
+                )]
+            }
             Self::ResolveMcpAuthRequest {
                 request_id,
                 approved,
@@ -1153,6 +1159,8 @@ pub struct UiState {
     /// Persistent TUN auto-recovery failure alert; stays visible across pages and window reopens
     /// until explicitly dismissed or TUN is toggled.
     pub tun_failure_alert: Option<TunFailureAlert>,
+    /// Notice shown when incompatible persisted config files were quarantined on startup.
+    pub startup_config_quarantine: Option<StartupConfigQuarantineNotice>,
     /// Platform desktop capabilities reported by the daemon (Linux GNOME/KDE/unknown detection).
     pub desktop_capabilities: DesktopCapabilities,
     /// Live global hotkey registration/authorization status reported by the daemon.
@@ -2005,6 +2013,9 @@ impl UiState {
                 if matches!(request, AppCommand::DismissTunFailureAlert) {
                     self.tun_failure_alert = None;
                 }
+                if matches!(request, AppCommand::DismissStartupConfigQuarantine) {
+                    self.startup_config_quarantine = None;
+                }
                 // SelectProfile 本身已经是事务提交点；不要依赖后续 ListProfiles
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
                 if let AppCommand::SelectProfile { id } = request {
@@ -2537,6 +2548,9 @@ fn request_key(request: &UiRequest) -> &'static str {
             "helper_write"
         }
         UiRequest::Profile(AppCommand::DismissTunFailureAlert) => "tun_alert_write",
+        UiRequest::Profile(AppCommand::DismissStartupConfigQuarantine) => {
+            "startup_quarantine_write"
+        }
         UiRequest::Profile(
             AppCommand::UpdateApplicationSettings { .. }
             | AppCommand::UpdateSystemProxySettings { .. }
@@ -4662,5 +4676,30 @@ mod tests {
         assert!(state.node_delay_pending.contains(&manual_ref));
         state.disconnect("Disconnected".into());
         assert!(state.node_delay_pending.is_empty());
+    }
+
+    #[test]
+    fn dismiss_startup_config_quarantine_maps_and_clears_state() {
+        let mut state = UiState {
+            startup_config_quarantine: Some(StartupConfigQuarantineNotice {
+                backup_dir: "/tmp/verge/backups/incompatible-20261230-120000".into(),
+                files: vec!["profiles/profiles.json".into()],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            UiAction::DismissStartupConfigQuarantine.requests(),
+            vec![UiRequest::Profile(
+                AppCommand::DismissStartupConfigQuarantine
+            )]
+        );
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::DismissStartupConfigQuarantine,
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "Startup config quarantine notice dismissed".into(),
+            }),
+        });
+        assert!(state.startup_config_quarantine.is_none());
     }
 }

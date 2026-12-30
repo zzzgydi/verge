@@ -18,6 +18,7 @@ pub mod nodes;
 pub mod paths;
 pub mod pipeline;
 mod preview;
+pub(crate) mod quarantine;
 pub mod rulesets;
 pub use composed::{
     ComposedGroupSpec, ComposedNode, ComposedRecipe, ComposedRoute, ComposedRouting,
@@ -50,6 +51,10 @@ mod tailscale;
 mod tap;
 pub use preview::ConfigPreview;
 pub(crate) use preview::read_bounded;
+pub(crate) use quarantine::{
+    ConfigLoadError, StartupQuarantineSession, format_serde_json_error,
+    open_regular_file_nonblocking, read_bounded_config, read_config_file,
+};
 use scripts::CompileMode;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -985,25 +990,36 @@ impl Default for SettingsFile {
     }
 }
 
+#[derive(Deserialize)]
+struct SettingsVersionHeader {
+    version: u32,
+}
+
 impl SettingsFile {
-    fn load(path: &Path) -> Result<Self, AppError> {
-        let bytes = match read_bounded(path, SETTINGS_FILE_LIMIT) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(_) => return Err(storage_error("Cannot read application settings")),
+    fn load_typed(path: &Path) -> Result<Self, ConfigLoadError> {
+        let Some(bytes) = read_bounded_config(path, SETTINGS_FILE_LIMIT)? else {
+            return Ok(Self::default());
         };
-        let file: Self = serde_json::from_slice(&bytes)
-            .map_err(|_| storage_error("Invalid application settings file"))?;
-        if file.version != SETTINGS_VERSION {
-            return Err(AppError::new(
+        let header: SettingsVersionHeader = serde_json::from_slice(&bytes).map_err(|_| {
+            ConfigLoadError::Incompatible(storage_error("Invalid application settings file"))
+        })?;
+        if header.version != SETTINGS_VERSION {
+            return Err(ConfigLoadError::Incompatible(AppError::new(
                 ErrorCode::ValidationFailed,
-                format!("unsupported settings version {}", file.version),
-            ));
+                format!("unsupported settings version {}", header.version),
+            )));
         }
-        file.settings.validate()?;
+        let file: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            ConfigLoadError::Incompatible(storage_error("Invalid application settings file"))
+        })?;
+        file.settings
+            .validate()
+            .map_err(ConfigLoadError::Incompatible)?;
         Ok(file)
+    }
+
+    fn load(path: &Path) -> Result<Self, AppError> {
+        Self::load_typed(path).map_err(ConfigLoadError::into_app_error)
     }
 
     pub(crate) fn persist(&self, path: &Path) -> Result<(), AppError> {
@@ -1079,6 +1095,24 @@ impl FileSettingsStore {
         })
     }
 
+    pub(crate) fn open_with_quarantine(
+        data_directory: impl AsRef<Path>,
+        quarantine: &mut StartupQuarantineSession,
+    ) -> Result<Self, AppError> {
+        let data_dir = data_directory.as_ref().to_path_buf();
+        let path = DataPaths::new(&data_dir).settings_file();
+        let file = quarantine.load_or_quarantine(
+            &path,
+            SettingsFile::load_typed,
+            SettingsFile::default,
+        )?;
+        Ok(Self {
+            data_dir,
+            settings: file.settings,
+            system_proxy_enabled: file.system_proxy_enabled.unwrap_or(false),
+        })
+    }
+
     pub fn get(&self) -> &ApplicationSettings {
         &self.settings
     }
@@ -1110,7 +1144,6 @@ impl FileSettingsStore {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
     selected: Option<ProfileId>,
@@ -1305,20 +1338,64 @@ pub struct FileProfileStore {
     next_profile_instance: u64,
 }
 
+fn load_manifest_typed(path: &Path) -> Result<Manifest, ConfigLoadError> {
+    let Some(bytes) = read_config_file(path, None)? else {
+        return Ok(Manifest::default());
+    };
+    parse_manifest(&bytes).map_err(ConfigLoadError::Incompatible)
+}
+
+fn load_pipeline_typed(
+    path: &Path,
+    label: &str,
+) -> Result<Option<(PipelineConfig, String)>, ConfigLoadError> {
+    let Some(bytes) = read_config_file(path, None)? else {
+        return Ok(None);
+    };
+    let raw = String::from_utf8(bytes).map_err(|error| {
+        ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            format!("invalid {label} config: {error}"),
+        ))
+    })?;
+    let (parsed, _) = parse_pipeline_or_clash_yaml(&raw).map_err(|error| {
+        ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            format!("invalid {label} config: {}", error.message),
+        ))
+    })?;
+    Ok(Some((parsed, raw)))
+}
+
 impl FileProfileStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, AppError> {
-        Self::open_inner(root.into(), None)
+        Self::open_inner(root.into(), None, None)
     }
 
     pub fn open_with_keychain(root: impl Into<PathBuf>) -> Result<Self, AppError> {
-        Self::open_inner(root.into(), Some("com.zzzgydi.verge.network".into()))
+        Self::open_inner(root.into(), Some("com.zzzgydi.verge.network".into()), None)
     }
 
     pub fn open_for_channel(
         root: impl Into<PathBuf>,
         channel: crate::identity::AppChannel,
     ) -> Result<Self, AppError> {
-        let mut store = Self::open_inner(root.into(), Some(channel.network_service().into()))?;
+        let mut store =
+            Self::open_inner(root.into(), Some(channel.network_service().into()), None)?;
+        store.dev_mode = channel.is_dev();
+        Ok(store)
+    }
+
+    pub(crate) fn open_for_channel_with_quarantine(
+        root: impl Into<PathBuf>,
+        channel: crate::identity::AppChannel,
+        quarantine: &mut StartupQuarantineSession,
+    ) -> Result<Self, AppError> {
+        let mut store = Self::open_inner(
+            root.into(),
+            Some(channel.network_service().into()),
+            Some(quarantine),
+        )?;
         store.dev_mode = channel.is_dev();
         Ok(store)
     }
@@ -1327,30 +1404,36 @@ impl FileProfileStore {
         DataPaths::new(&self.root)
     }
 
-    fn open_inner(root: PathBuf, keychain_service: Option<String>) -> Result<Self, AppError> {
+    fn open_inner(
+        root: PathBuf,
+        keychain_service: Option<String>,
+        mut quarantine: Option<&mut StartupQuarantineSession>,
+    ) -> Result<Self, AppError> {
         let paths = DataPaths::new(&root);
         DataPaths::ensure_private_dir(&paths.config_dir()).map_err(storage_error)?;
         DataPaths::ensure_private_dir(&paths.profiles_dir()).map_err(storage_error)?;
         DataPaths::ensure_private_dir(&paths.compiled_dir()).map_err(storage_error)?;
         let path = paths.profiles_manifest_file();
-        let manifest = match fs::read(&path) {
-            Ok(bytes) => parse_manifest(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Manifest::default(),
-            Err(error) => return Err(storage_error(error)),
+        let manifest = match quarantine.as_deref_mut() {
+            Some(session) => {
+                session.load_or_quarantine(&path, load_manifest_typed, Manifest::default)?
+            }
+            None => load_manifest_typed(&path).map_err(ConfigLoadError::into_app_error)?,
         };
         pipeline::ensure_pipeline_schema_file(&paths.profiles_dir())?;
         let global_pipeline_path = paths.global_pipeline_file();
-        let (merge_draft, merge_raw) = if global_pipeline_path.exists() {
-            let raw = fs::read_to_string(&global_pipeline_path).map_err(storage_error)?;
-            let (parsed, _) = parse_pipeline_or_clash_yaml(&raw).map_err(|error| {
-                AppError::new(
-                    ErrorCode::StorageFailed,
-                    format!("invalid global pipeline config: {}", error.message),
-                )
-            })?;
-            (parsed, Some(raw))
-        } else {
-            (PipelineConfig::default(), None)
+        let global_loaded = match quarantine.as_deref_mut() {
+            Some(session) => session.load_or_quarantine(
+                &global_pipeline_path,
+                |p| load_pipeline_typed(p, "global pipeline"),
+                || None,
+            )?,
+            None => load_pipeline_typed(&global_pipeline_path, "global pipeline")
+                .map_err(ConfigLoadError::into_app_error)?,
+        };
+        let (merge_draft, merge_raw) = match global_loaded {
+            Some((parsed, raw)) => (parsed, Some(raw)),
+            None => (PipelineConfig::default(), None),
         };
         let global_enabled = manifest
             .global_pipeline_enabled
@@ -1369,15 +1452,16 @@ impl FileProfileStore {
                 pipeline::ensure_pipeline_schema_file(&profile_dir)?;
             }
             let pipeline_file = paths.profile_pipeline_file(profile.id.as_str());
-            if pipeline_file.exists() {
-                let content = fs::read_to_string(&pipeline_file).map_err(storage_error)?;
-                let (profile_pipeline, _) =
-                    parse_pipeline_or_clash_yaml(&content).map_err(|error| {
-                        AppError::new(
-                            ErrorCode::StorageFailed,
-                            format!("invalid profile pipeline config: {}", error.message),
-                        )
-                    })?;
+            let loaded = match quarantine.as_deref_mut() {
+                Some(session) => session.load_or_quarantine(
+                    &pipeline_file,
+                    |p| load_pipeline_typed(p, "profile pipeline"),
+                    || None,
+                )?,
+                None => load_pipeline_typed(&pipeline_file, "profile pipeline")
+                    .map_err(ConfigLoadError::into_app_error)?,
+            };
+            if let Some((profile_pipeline, content)) = loaded {
                 let key = profile.id.as_str().to_owned();
                 if !profile_pipeline.steps.is_empty() {
                     let enabled = manifest
@@ -1393,9 +1477,20 @@ impl FileProfileStore {
                 profile_merge_raws.insert(key, content);
             }
         }
-        let nodes = NodeStore::open(&paths)?;
-        let metrics = NodeMetricsStore::open(&paths)?;
-        let network = network::load(&root, keychain_service.as_deref())?;
+        let nodes = match quarantine.as_deref_mut() {
+            Some(session) => NodeStore::open_with_quarantine(&paths, session)?,
+            None => NodeStore::open(&paths)?,
+        };
+        let metrics = match quarantine.as_deref_mut() {
+            Some(session) => NodeMetricsStore::open_with_quarantine(&paths, session)?,
+            None => NodeMetricsStore::open(&paths)?,
+        };
+        let network = match quarantine {
+            Some(session) => {
+                network::load_with_quarantine(&root, keychain_service.as_deref(), session)?
+            }
+            None => network::load(&root, keychain_service.as_deref())?,
+        };
         let mut profile_instances = BTreeMap::new();
         let mut next_profile_instance = 0u64;
         for profile in &manifest.profiles {
@@ -4200,11 +4295,22 @@ fn unsupported_manifest_version_error(version: u32) -> AppError {
 }
 
 fn parse_manifest(bytes: &[u8]) -> Result<Manifest, AppError> {
-    let header: ManifestVersionHeader = serde_json::from_slice(bytes).map_err(storage_error)?;
+    let header: ManifestVersionHeader = serde_json::from_slice(bytes)
+        .map_err(|error| storage_error(format_serde_json_error("profiles.json", &error)))?;
     if header.version != MANIFEST_VERSION {
         return Err(unsupported_manifest_version_error(header.version));
     }
-    let manifest: Manifest = serde_json::from_slice(bytes).map_err(storage_error)?;
+    let manifest: Manifest = serde_json::from_slice(bytes).map_err(|error| {
+        if error.to_string().starts_with("profile id ") {
+            storage_error(format!(
+                "profiles.json: invalid profile id at line {}, column {}",
+                error.line(),
+                error.column()
+            ))
+        } else {
+            storage_error(format_serde_json_error("profiles.json", &error))
+        }
+    })?;
     validate_manifest(&manifest)?;
     Ok(manifest)
 }
@@ -4358,7 +4464,7 @@ fn render_runtime_yaml(
     serde_yaml::to_string(&value).map_err(storage_error)
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic(path, bytes, true)
 }
 
@@ -6418,14 +6524,15 @@ proxy-groups:
                 .contains("unsupported profile manifest version: 99")
         );
 
-        // v2 manifest must reject removed legacy aliases (`global_merge_enabled` / `profile_merge_enabled`).
-        for legacy_alias_json in [
+        // Recognized v2 manifest tolerantly ignores unknown/removed fields (without migrating them).
+        for extra_field_json in [
             r#"{ "version": 2, "selected": null, "profiles": [], "global_merge_enabled": true }"#,
             r#"{ "version": 2, "selected": null, "profiles": [], "profile_merge_enabled": { "daily": false } }"#,
         ] {
-            fs::write(&v1_path, legacy_alias_json).unwrap();
-            let err = FileProfileStore::open(&v1_dir.0).unwrap_err();
-            assert_eq!(err.code, ErrorCode::StorageFailed);
+            fs::write(&v1_path, extra_field_json).unwrap();
+            let store = FileProfileStore::open(&v1_dir.0).unwrap();
+            assert!(store.manifest.global_pipeline_enabled.is_none());
+            assert!(store.manifest.profile_pipeline_enabled.is_empty());
         }
 
         // Legacy root-level files/directories are NOT scanned or migrated when profiles/profiles.json is absent.

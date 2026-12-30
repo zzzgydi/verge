@@ -19,8 +19,9 @@ pub struct StderrLog {
 impl StderrLog {
     pub fn flush(&self, _timeout: std::time::Duration) -> io::Result<()> {
         #[cfg(windows)]
-        if let Some(file) = &self._file {
-            let _ = file.sync_data();
+        if let Some(mut file) = self._file.as_ref() {
+            use std::io::Write as _;
+            file.flush()?;
         }
         Ok(())
     }
@@ -102,7 +103,7 @@ fn redirect_stderr_windows(path: &Path) -> io::Result<StderrLog> {
 /// 拉起守护进程：以 `--daemon` 参数重新执行当前可执行文件，并使其
 /// 完全脱离当前进程（新进程组、stdio 重定向），保证 GUI
 /// 进程退出或被杀时守护进程不受信号波及。
-pub fn spawn_daemon() -> io::Result<()> {
+pub fn spawn_daemon_child() -> io::Result<std::process::Child> {
     let executable = std::env::current_exe()?;
     #[cfg(unix)]
     {
@@ -113,8 +114,7 @@ pub fn spawn_daemon() -> io::Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
-            .spawn()?;
-        Ok(())
+            .spawn()
     }
     #[cfg(not(unix))]
     {
@@ -129,8 +129,7 @@ pub fn spawn_daemon() -> io::Result<()> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-                .spawn()?;
-            Ok(())
+                .spawn()
         }
         #[cfg(not(windows))]
         {
@@ -141,6 +140,10 @@ pub fn spawn_daemon() -> io::Result<()> {
             ))
         }
     }
+}
+
+pub fn spawn_daemon() -> io::Result<()> {
+    spawn_daemon_child().map(|_| ())
 }
 
 /// 在主线程运行无窗口 AppKit 事件循环，激活策略设为 `.accessory`

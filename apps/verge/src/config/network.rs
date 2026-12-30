@@ -10,7 +10,6 @@ const fn default_network_settings_version() -> u32 {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NetworkFile {
     #[serde(default = "default_network_settings_version")]
     pub version: u32,
@@ -22,37 +21,73 @@ pub struct NetworkFile {
     pub listeners: Vec<serde_json::Value>,
 }
 
+#[derive(serde::Deserialize)]
+struct NetworkVersionHeader {
+    #[serde(default = "default_network_settings_version")]
+    version: u32,
+}
+
+fn load_typed(
+    path: &Path,
+    keychain_service: Option<&str>,
+) -> Result<Option<CoreNetworkSettings>, super::ConfigLoadError> {
+    let Some(bytes) = super::read_bounded_config(path, NETWORK_SETTINGS_FILE_LIMIT)? else {
+        return Ok(None);
+    };
+    let invalid = |_| {
+        super::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            "invalid network settings file",
+        ))
+    };
+    let header: NetworkVersionHeader = serde_json::from_slice(&bytes).map_err(invalid)?;
+    if header.version != NETWORK_SETTINGS_VERSION {
+        return Err(super::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            "unsupported network settings file version",
+        )));
+    }
+    let mut file: NetworkFile = serde_json::from_slice(&bytes).map_err(invalid)?;
+    if let Some(account) = file.secret_account {
+        if account.is_empty() || account.chars().any(char::is_control) {
+            return Err(super::ConfigLoadError::Incompatible(AppError::new(
+                ErrorCode::StorageFailed,
+                "invalid secret_account in settings-network.json",
+            )));
+        }
+        let service = keychain_service.ok_or_else(|| {
+            super::ConfigLoadError::Fatal(AppError::new(
+                ErrorCode::StorageFailed,
+                "network settings require the system keychain",
+            ))
+        })?;
+        file.settings.external_controller.secret =
+            crate::platform::MacKeychain::new(crate::platform::ProcessRunner, service)
+                .map_err(super::ConfigLoadError::Fatal)?
+                .get(&account)
+                .map_err(super::ConfigLoadError::Fatal)?;
+    }
+    file.settings
+        .validate()
+        .map_err(super::ConfigLoadError::Incompatible)?;
+    Ok(Some(file.settings))
+}
+
 pub(super) fn load(
     root: &Path,
     keychain_service: Option<&str>,
 ) -> Result<Option<CoreNetworkSettings>, AppError> {
     let path = DataPaths::new(root).network_settings_file();
-    let bytes = match read_bounded(&path, NETWORK_SETTINGS_FILE_LIMIT) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(storage_error(error)),
-    };
-    let invalid = |_| AppError::new(ErrorCode::StorageFailed, "invalid network settings file");
-    let mut file: NetworkFile = serde_json::from_slice(&bytes).map_err(invalid)?;
-    if file.version != NETWORK_SETTINGS_VERSION {
-        return Err(AppError::new(
-            ErrorCode::StorageFailed,
-            "unsupported network settings file version",
-        ));
-    }
-    if let Some(account) = file.secret_account {
-        let service = keychain_service.ok_or_else(|| {
-            AppError::new(
-                ErrorCode::StorageFailed,
-                "network settings require the system keychain",
-            )
-        })?;
-        file.settings.external_controller.secret =
-            crate::platform::MacKeychain::new(crate::platform::ProcessRunner, service)?
-                .get(&account)?;
-    }
-    file.settings.validate()?;
-    Ok(Some(file.settings))
+    load_typed(&path, keychain_service).map_err(super::ConfigLoadError::into_app_error)
+}
+
+pub(super) fn load_with_quarantine(
+    root: &Path,
+    keychain_service: Option<&str>,
+    quarantine: &mut super::StartupQuarantineSession,
+) -> Result<Option<CoreNetworkSettings>, AppError> {
+    let path = DataPaths::new(root).network_settings_file();
+    quarantine.load_or_quarantine(&path, |p| load_typed(p, keychain_service), || None)
 }
 
 impl FileProfileStore {
@@ -1084,7 +1119,7 @@ rules:
         let loaded = load(&directory.0, None).unwrap().unwrap();
         assert_eq!(loaded, settings);
 
-        // Unknown fields and unsupported versions are rejected.
+        // Unsupported versions are rejected; unknown fields on recognized v1 are tolerantly ignored.
         let mut bad_version = raw.clone();
         bad_version["version"] = 2.into();
         fs::write(&json_path, serde_json::to_vec(&bad_version).unwrap()).unwrap();
@@ -1093,13 +1128,10 @@ rules:
             ErrorCode::StorageFailed
         );
 
-        let mut bad_field = raw;
-        bad_field["unexpected"] = true.into();
-        fs::write(&json_path, serde_json::to_vec(&bad_field).unwrap()).unwrap();
-        assert_eq!(
-            load(&directory.0, None).unwrap_err().code,
-            ErrorCode::StorageFailed
-        );
+        let mut extra_field = raw;
+        extra_field["unexpected"] = true.into();
+        fs::write(&json_path, serde_json::to_vec(&extra_field).unwrap()).unwrap();
+        assert!(load(&directory.0, None).unwrap().is_some());
     }
 
     #[test]

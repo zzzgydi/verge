@@ -35,7 +35,6 @@ const DEFAULT_PRIMARY_GROUP: &str = "Proxy";
 const BUILTIN_CATALOG_JSON: &str = include_str!("../../../../assets/rulesets/catalog.json");
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct StoredRuleSets {
     version: u32,
     rulesets: Vec<RuleSet>,
@@ -524,18 +523,28 @@ fn load_custom_rulesets(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(storage_error(error)),
     };
+    #[derive(Deserialize)]
+    struct RuleSetsVersionHeader {
+        version: u32,
+    }
+    let header: RuleSetsVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+        AppError::new(
+            ErrorCode::StorageFailed,
+            format!("failed to parse {}: {error}", RULESETS_FILENAME),
+        )
+    })?;
+    if header.version != RULESETS_STORE_VERSION {
+        return Err(AppError::new(
+            ErrorCode::StorageFailed,
+            format!("Unsupported rule set catalog version {}", header.version),
+        ));
+    }
     let parsed: StoredRuleSets = serde_json::from_slice(&bytes).map_err(|error| {
         AppError::new(
             ErrorCode::StorageFailed,
             format!("failed to parse {}: {error}", RULESETS_FILENAME),
         )
     })?;
-    if parsed.version != RULESETS_STORE_VERSION {
-        return Err(AppError::new(
-            ErrorCode::StorageFailed,
-            format!("Unsupported rule set catalog version {}", parsed.version),
-        ));
-    }
     let raw_list = parsed.rulesets;
     let mut custom = Vec::with_capacity(raw_list.len());
     let mut seen_ids = HashSet::new();

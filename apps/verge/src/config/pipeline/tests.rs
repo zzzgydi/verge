@@ -82,39 +82,27 @@ steps:
     .unwrap_err();
     assert_eq!(duplicate_id.code, ErrorCode::InvalidInput);
 
-    let unknown_step_field = parse_pipeline_yaml(
+    // Recognized version 1 tolerantly ignores unknown extra fields at root, step, and with levels.
+    let tolerant = parse_pipeline_yaml(
         r#"
 version: 1
+ui-metadata: true
 steps:
   - id: stp-1
-    name: Unknown field
+    name: Tolerant extra fields
     enabled: true
-    bogus: 123
+    extra-step-meta: 123
     op: prepend-rules
     with:
       rules:
         - DOMAIN,a.com,DIRECT
+      extra-with-flag: true
 "#,
     )
-    .unwrap_err();
-    assert_eq!(unknown_step_field.code, ErrorCode::ValidationFailed);
-
-    let unknown_with_field = parse_pipeline_yaml(
-        r#"
-version: 1
-steps:
-  - id: stp-1
-    name: Unknown with field
-    enabled: true
-    op: prepend-rules
-    with:
-      rules:
-        - DOMAIN,a.com,DIRECT
-      extra-flag: true
-"#,
-    )
-    .unwrap_err();
-    assert_eq!(unknown_with_field.code, ErrorCode::ValidationFailed);
+    .expect("unknown extra fields on v1 pipeline.yaml must be ignored");
+    assert_eq!(tolerant.version, 1);
+    assert_eq!(tolerant.steps.len(), 1);
+    assert_eq!(tolerant.steps[0].id, "stp-1");
 }
 
 #[test]

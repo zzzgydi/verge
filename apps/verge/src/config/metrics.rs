@@ -16,7 +16,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
 };
@@ -24,7 +23,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{DataPaths, atomic_write_private, read_bounded, storage_error};
+use super::{DataPaths, atomic_write_private, storage_error};
 use crate::domain::{AppError, ErrorCode};
 
 pub const NODE_METRICS_VERSION: u32 = 1;
@@ -87,7 +86,6 @@ pub struct NodeMetricsKey {
 
 /// Exit IP/ASN observation for a single IP address family (IPv4 or IPv6).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IpFamilyObservation {
     pub ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,7 +108,6 @@ pub struct IpFamilyObservation {
 
 /// Permanent cached node metrics record keyed by `(node_id, dialers)`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeMetricsEntry {
     pub node_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -147,7 +144,6 @@ impl NodeMetricsEntry {
 
 /// On-disk JSON schema for `profiles/node-metrics.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeMetricsFile {
     pub version: u32,
     #[serde(default)]
@@ -173,39 +169,76 @@ pub struct NodeMetricsStore {
 }
 
 impl NodeMetricsStore {
+    fn load_file_typed(path: &Path) -> Result<NodeMetricsFile, super::ConfigLoadError> {
+        #[derive(Deserialize)]
+        struct NodeMetricsVersionHeader {
+            version: u32,
+        }
+        let Some(bytes) = super::read_bounded_config(path, MAX_NODE_METRICS_FILE_BYTES)? else {
+            return Ok(NodeMetricsFile::default());
+        };
+        let header: NodeMetricsVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+            super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+                "node-metrics.json",
+                &error,
+            )))
+        })?;
+        if header.version != NODE_METRICS_VERSION {
+            return Err(super::ConfigLoadError::Incompatible(AppError::new(
+                ErrorCode::StorageFailed,
+                format!(
+                    "unsupported node-metrics.json version {} (expected {NODE_METRICS_VERSION})",
+                    header.version
+                ),
+            )));
+        }
+        let mut parsed: NodeMetricsFile = serde_json::from_slice(&bytes).map_err(|error| {
+            super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+                "node-metrics.json",
+                &error,
+            )))
+        })?;
+        validate_and_normalize_loaded_file(&mut parsed)
+            .map_err(super::ConfigLoadError::Incompatible)?;
+        Ok(parsed)
+    }
+
     /// Open `profiles/node-metrics.json` under `paths`. If the file does not
     /// exist yet, returns an empty in-memory store without writing to disk.
     pub fn open(paths: &DataPaths) -> Result<Self, AppError> {
         Self::open_at(paths.node_metrics_file())
     }
 
-    /// Open a node metrics store at an explicit file path.
-    pub fn open_at(path: impl Into<PathBuf>) -> Result<Self, AppError> {
-        let path = path.into();
-        let dir = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(PathBuf::new);
-        let bytes = match read_bounded(&path, MAX_NODE_METRICS_FILE_BYTES) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    dir,
-                    path,
-                    file: NodeMetricsFile::default(),
-                    by_node_id: HashMap::new(),
-                });
-            }
-            Err(error) => return Err(storage_error(error)),
-        };
-
-        let mut parsed: NodeMetricsFile = serde_json::from_slice(&bytes).map_err(storage_error)?;
-        validate_and_normalize_loaded_file(&mut parsed)?;
-        let by_node_id = build_node_index(&parsed.entries);
+    pub(crate) fn open_with_quarantine(
+        paths: &DataPaths,
+        quarantine: &mut super::StartupQuarantineSession,
+    ) -> Result<Self, AppError> {
+        let path = paths.node_metrics_file();
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let file = quarantine.load_or_quarantine(
+            &path,
+            Self::load_file_typed,
+            NodeMetricsFile::default,
+        )?;
+        let by_node_id = build_node_index(&file.entries);
         Ok(Self {
             dir,
             path,
-            file: parsed,
+            file,
+            by_node_id,
+        })
+    }
+
+    /// Open a node metrics store at an explicit file path.
+    pub fn open_at(path: impl Into<PathBuf>) -> Result<Self, AppError> {
+        let path = path.into();
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let file = Self::load_file_typed(&path).map_err(super::ConfigLoadError::into_app_error)?;
+        let by_node_id = build_node_index(&file.entries);
+        Ok(Self {
+            dir,
+            path,
+            file,
             by_node_id,
         })
     }

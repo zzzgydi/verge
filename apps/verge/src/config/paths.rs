@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const BACKUPS_DIR: &str = "backups";
 const CONFIG_DIR: &str = "config";
 const PROFILES_DIR: &str = "profiles";
 const RUNTIME_DIR: &str = "runtime";
@@ -40,6 +41,10 @@ impl DataPaths {
 
     pub fn runtime_dir(&self) -> PathBuf {
         self.root.join(RUNTIME_DIR)
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join(BACKUPS_DIR)
     }
 
     /// Create `runtime/` and enforce `0700` on Unix before spawning Mihomo.
@@ -228,6 +233,10 @@ impl DataPaths {
     pub fn daemon_lock(&self) -> PathBuf {
         self.runtime_dir().join("verge.lock")
     }
+
+    pub fn daemon_startup_error_file(&self) -> PathBuf {
+        self.runtime_dir().join("daemon-startup-error.txt")
+    }
 }
 
 #[cfg(test)]
@@ -353,7 +362,12 @@ mod tests {
             root.join("runtime/mihomo.sock")
         );
         assert_eq!(paths.daemon_socket(), root.join("runtime/daemon.sock"));
+        assert_eq!(paths.backups_dir(), root.join("backups"));
         assert_eq!(paths.daemon_lock(), root.join("runtime/verge.lock"));
+        assert_eq!(
+            paths.daemon_startup_error_file(),
+            root.join("runtime/daemon-startup-error.txt")
+        );
     }
 
     #[test]

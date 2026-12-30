@@ -1,5 +1,5 @@
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -11,7 +11,7 @@ use crate::domain::{
     validate_custom_sites,
 };
 
-use super::{atomic_write_private, read_bounded, storage_error};
+use super::{atomic_write_private, storage_error};
 
 pub const NETWORK_TEST_SITES_FILE: &str = "network-test-sites.json";
 const NETWORK_TEST_SITES_VERSION: u32 = 1;
@@ -53,14 +53,44 @@ pub fn load_custom_sites() -> Result<Vec<NetworkTestSite>, AppError> {
     load_custom_sites_from(&path)
 }
 
-pub fn load_custom_sites_from(path: &Path) -> Result<Vec<NetworkTestSite>, AppError> {
-    let bytes = match read_bounded(path, NETWORK_TEST_SITES_LIMIT) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(storage_error(error)),
+fn load_custom_sites_typed(path: &Path) -> Result<Vec<NetworkTestSite>, super::ConfigLoadError> {
+    #[derive(Deserialize)]
+    struct SitesVersionHeader {
+        #[serde(default = "default_version")]
+        version: u32,
+    }
+    let Some(bytes) = super::read_bounded_config(path, NETWORK_TEST_SITES_LIMIT)? else {
+        return Ok(Vec::new());
     };
-    let parsed: StoredNetworkTestSites = serde_json::from_slice(&bytes).map_err(storage_error)?;
-    validate_custom_sites(&parsed.sites)
+    let header: SitesVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+        super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+            "test-sites.json",
+            &error,
+        )))
+    })?;
+    if header.version != NETWORK_TEST_SITES_VERSION {
+        return Err(super::ConfigLoadError::Incompatible(storage_error(
+            format!("unsupported test sites file version {}", header.version),
+        )));
+    }
+    let parsed: StoredNetworkTestSites = serde_json::from_slice(&bytes).map_err(|error| {
+        super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+            "test-sites.json",
+            &error,
+        )))
+    })?;
+    validate_custom_sites(&parsed.sites).map_err(super::ConfigLoadError::Incompatible)
+}
+
+pub fn load_custom_sites_from(path: &Path) -> Result<Vec<NetworkTestSite>, AppError> {
+    load_custom_sites_typed(path).map_err(super::ConfigLoadError::into_app_error)
+}
+
+pub(crate) fn load_custom_sites_with_quarantine(
+    path: &Path,
+    quarantine: &mut super::StartupQuarantineSession,
+) -> Result<Vec<NetworkTestSite>, AppError> {
+    quarantine.load_or_quarantine(path, load_custom_sites_typed, Vec::new)
 }
 
 pub fn save_custom_sites(sites: &[NetworkTestSite]) -> Result<(), AppError> {
@@ -162,16 +192,53 @@ pub fn load_ip_provider_settings() -> Result<IpProviderSettings, AppError> {
     load_ip_provider_settings_from(&path)
 }
 
-pub fn load_ip_provider_settings_from(path: &Path) -> Result<IpProviderSettings, AppError> {
-    let bytes = match read_bounded(path, IP_PROVIDER_SETTINGS_LIMIT) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(IpProviderSettings::default());
-        }
-        Err(error) => return Err(storage_error(error)),
+fn load_ip_provider_settings_typed(
+    path: &Path,
+) -> Result<IpProviderSettings, super::ConfigLoadError> {
+    #[derive(Deserialize)]
+    struct IpProviderVersionHeader {
+        #[serde(default = "default_ip_provider_version")]
+        version: u32,
+    }
+    let Some(bytes) = super::read_bounded_config(path, IP_PROVIDER_SETTINGS_LIMIT)? else {
+        return Ok(IpProviderSettings::default());
     };
-    let parsed: StoredIpProviderSettings = serde_json::from_slice(&bytes).map_err(storage_error)?;
-    normalize_ip_provider_settings(&parsed.settings)
+    let header: IpProviderVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+        super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+            "ip-providers.json",
+            &error,
+        )))
+    })?;
+    if header.version != IP_PROVIDER_SETTINGS_VERSION {
+        return Err(super::ConfigLoadError::Incompatible(storage_error(
+            format!(
+                "unsupported ip provider settings version {}",
+                header.version
+            ),
+        )));
+    }
+    let parsed: StoredIpProviderSettings = serde_json::from_slice(&bytes).map_err(|error| {
+        super::ConfigLoadError::Incompatible(storage_error(super::format_serde_json_error(
+            "ip-providers.json",
+            &error,
+        )))
+    })?;
+    normalize_ip_provider_settings(&parsed.settings).map_err(super::ConfigLoadError::Incompatible)
+}
+
+pub fn load_ip_provider_settings_from(path: &Path) -> Result<IpProviderSettings, AppError> {
+    load_ip_provider_settings_typed(path).map_err(super::ConfigLoadError::into_app_error)
+}
+
+pub(crate) fn load_ip_provider_settings_with_quarantine(
+    path: &Path,
+    quarantine: &mut super::StartupQuarantineSession,
+) -> Result<IpProviderSettings, AppError> {
+    quarantine.load_or_quarantine(
+        path,
+        load_ip_provider_settings_typed,
+        IpProviderSettings::default,
+    )
 }
 
 pub fn save_ip_provider_settings(

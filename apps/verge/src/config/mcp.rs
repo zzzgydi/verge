@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
-use super::{atomic_write_private, read_bounded, storage_error};
+use super::{atomic_write_private, storage_error};
 use crate::domain::{AppError, ErrorCode, McpClientGrant, McpSettings};
 
 const MCP_STORE_VERSION: u32 = 1;
@@ -95,19 +95,57 @@ pub struct FileMcpStore {
 }
 
 impl FileMcpStore {
+    fn load_state_typed(path: &Path) -> Result<McpStateFile, super::ConfigLoadError> {
+        #[derive(Deserialize)]
+        struct McpVersionHeader {
+            #[serde(default = "default_version")]
+            version: u32,
+        }
+        let Some(bytes) = super::read_bounded_config(path, MCP_STATE_FILE_LIMIT)? else {
+            return Ok(McpStateFile::default());
+        };
+        let header: McpVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+            super::ConfigLoadError::Incompatible(AppError::new(
+                ErrorCode::StorageFailed,
+                super::format_serde_json_error("mcp-state.json", &error),
+            ))
+        })?;
+        if header.version != MCP_STORE_VERSION {
+            return Err(super::ConfigLoadError::Incompatible(storage_error(
+                format!("unsupported mcp state version {}", header.version),
+            )));
+        }
+        let parsed: McpStateFile = serde_json::from_slice(&bytes).map_err(|error| {
+            super::ConfigLoadError::Incompatible(AppError::new(
+                ErrorCode::StorageFailed,
+                super::format_serde_json_error("mcp-state.json", &error),
+            ))
+        })?;
+        parsed
+            .settings
+            .validate()
+            .map_err(super::ConfigLoadError::Incompatible)?;
+        Ok(parsed)
+    }
+
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, AppError> {
         let paths = super::DataPaths::new(data_directory.as_ref());
         let dir = paths.runtime_dir();
         let path = paths.mcp_state_file();
-        let state = if path.exists() {
-            let bytes = read_bounded(&path, MCP_STATE_FILE_LIMIT).map_err(storage_error)?;
-            let parsed: McpStateFile = serde_json::from_slice(&bytes)
-                .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
-            parsed.settings.validate()?;
-            parsed
-        } else {
-            McpStateFile::default()
-        };
+        let state =
+            Self::load_state_typed(&path).map_err(super::ConfigLoadError::into_app_error)?;
+        Ok(Self { dir, path, state })
+    }
+
+    pub(crate) fn open_with_quarantine(
+        data_directory: impl AsRef<Path>,
+        quarantine: &mut super::StartupQuarantineSession,
+    ) -> Result<Self, AppError> {
+        let paths = super::DataPaths::new(data_directory.as_ref());
+        let dir = paths.runtime_dir();
+        let path = paths.mcp_state_file();
+        let state =
+            quarantine.load_or_quarantine(&path, Self::load_state_typed, McpStateFile::default)?;
         Ok(Self { dir, path, state })
     }
 

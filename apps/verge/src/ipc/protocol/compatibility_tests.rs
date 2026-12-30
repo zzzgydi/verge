@@ -946,3 +946,50 @@ fn generation_13_network_events_hello_and_event_wire_compatibility() {
         event
     );
 }
+
+#[test]
+fn startup_config_quarantine_notice_remains_additive_in_v13() {
+    let legacy_snapshot = json!({
+        "capabilities": [],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
+    assert_eq!(decoded_legacy.startup_config_quarantine, None);
+
+    let notice = crate::domain::StartupConfigQuarantineNotice {
+        backup_dir: "/tmp/verge/backups/incompatible-20261230-120000".into(),
+        files: vec![
+            "profiles/profiles.json".into(),
+            "profiles/nodes.json".into(),
+        ],
+    };
+    let newer_snapshot = json!({
+        "capabilities": [],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null,
+        "startup_config_quarantine": notice
+    });
+    let decoded_newer: InitialSnapshot = serde_json::from_value(newer_snapshot).unwrap();
+    assert_eq!(
+        decoded_newer.startup_config_quarantine.as_ref(),
+        Some(&notice)
+    );
+
+    let dismiss_cmd = crate::domain::AppCommand::DismissStartupConfigQuarantine;
+    let dismiss_wire = serde_json::to_value(&dismiss_cmd).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommand>(dismiss_wire).unwrap(),
+        dismiss_cmd
+    );
+}

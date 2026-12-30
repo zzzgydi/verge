@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -114,6 +114,76 @@ pub struct Service {
     directory: PathBuf,
 }
 
+fn load_automation_policy_typed(
+    path: &Path,
+) -> Result<AutomationPolicyFile, crate::config::ConfigLoadError> {
+    #[derive(Deserialize)]
+    struct AutomationVersionHeader {
+        #[serde(default = "default_automation_version")]
+        version: u32,
+    }
+    let Some(bytes) = crate::config::read_bounded_config(path, AUTOMATION_FILE_LIMIT)? else {
+        return Ok(AutomationPolicyFile::default());
+    };
+    let header: AutomationVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+        crate::config::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            crate::config::format_serde_json_error("automation.json", &error),
+        ))
+    })?;
+    if header.version != AUTOMATION_FILE_VERSION {
+        return Err(crate::config::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            format!("unsupported automation policy version {}", header.version),
+        )));
+    }
+    let parsed: AutomationPolicyFile = serde_json::from_slice(&bytes).map_err(|error| {
+        crate::config::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            crate::config::format_serde_json_error("automation.json", &error),
+        ))
+    })?;
+    parsed
+        .failover_policy
+        .validate()
+        .map_err(crate::config::ConfigLoadError::Incompatible)?;
+    crate::domain::validate_network_scenes(&parsed.network_scenes)
+        .map_err(crate::config::ConfigLoadError::Incompatible)?;
+    Ok(parsed)
+}
+
+fn load_doctor_history_typed(
+    path: &Path,
+) -> Result<DoctorHistoryFile, crate::config::ConfigLoadError> {
+    #[derive(Deserialize)]
+    struct DoctorHistoryVersionHeader {
+        #[serde(default = "default_doctor_history_version")]
+        version: u32,
+    }
+    let Some(bytes) = crate::config::read_bounded_config(path, DOCTOR_HISTORY_LIMIT)? else {
+        return Ok(DoctorHistoryFile::default());
+    };
+    let header: DoctorHistoryVersionHeader = serde_json::from_slice(&bytes).map_err(|error| {
+        crate::config::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            crate::config::format_serde_json_error("doctor-history.json", &error),
+        ))
+    })?;
+    if header.version != DOCTOR_HISTORY_VERSION {
+        return Err(crate::config::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            format!("unsupported doctor history version {}", header.version),
+        )));
+    }
+    let parsed: DoctorHistoryFile = serde_json::from_slice(&bytes).map_err(|error| {
+        crate::config::ConfigLoadError::Incompatible(AppError::new(
+            ErrorCode::StorageFailed,
+            crate::config::format_serde_json_error("doctor-history.json", &error),
+        ))
+    })?;
+    Ok(parsed)
+}
+
 impl Service {
     pub fn new(directory: PathBuf) -> Self {
         let paths = DataPaths::new(&directory);
@@ -129,6 +199,33 @@ impl Service {
                 .and_then(|bytes| serde_json::from_slice::<DoctorHistoryFile>(&bytes).ok())
                 .filter(|parsed| parsed.version == DOCTOR_HISTORY_VERSION)
                 .unwrap_or_default();
+        Self::from_loaded(directory, policy_file, history_file)
+    }
+
+    pub(crate) fn new_with_quarantine(
+        directory: PathBuf,
+        quarantine: &mut crate::config::StartupQuarantineSession,
+    ) -> Result<Self, AppError> {
+        let paths = DataPaths::new(&directory);
+        let policy_file = quarantine.load_or_quarantine(
+            &paths.automation_file(),
+            load_automation_policy_typed,
+            AutomationPolicyFile::default,
+        )?;
+        let history_file = quarantine.load_or_quarantine(
+            &paths.doctor_history_file(),
+            load_doctor_history_typed,
+            DoctorHistoryFile::default,
+        )?;
+        Ok(Self::from_loaded(directory, policy_file, history_file))
+    }
+
+    fn from_loaded(
+        directory: PathBuf,
+        policy_file: AutomationPolicyFile,
+        history_file: DoctorHistoryFile,
+    ) -> Self {
+        let paths = DataPaths::new(&directory);
         let mut history = history_file.history;
         history.retain(|r| now().saturating_sub(r.captured_at) < 7 * 86400);
         history.truncate(REPORT_LIMIT);
