@@ -672,7 +672,7 @@ fn script_entries_dispatch_and_stale_load_cannot_replace_new_draft(cx: &mut Test
                 window,
                 cx,
             );
-            view.submit_script("save", cx);
+            view.submit_script("save", window, cx);
             assert!(rx.try_recv().is_err());
             view.script_response(
                 &response(
@@ -708,7 +708,7 @@ fn script_entries_dispatch_and_stale_load_cannot_replace_new_draft(cx: &mut Test
                 window,
                 cx,
             );
-            view.submit_script("save", cx);
+            view.submit_script("save", window, cx);
         })
     });
     assert!(
@@ -1537,7 +1537,7 @@ fn inline_editors_keep_dirty_drafts_on_reclick_and_switch_until_saved_or_discard
         );
     });
     // Saving script draft clears the stashed dirty draft.
-    cx.update(|_, cx| view.update(cx, |v, cx| v.submit_script("save", cx)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit_script("save", window, cx)));
     let save_req = rx.try_recv().unwrap();
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -6280,5 +6280,104 @@ fn nodepool_route_comparison_floats_without_shifting_table_rows(cx: &mut TestApp
     assert!(
         cx.debug_bounds("nodepool-route-comparison").is_none(),
         "closing route comparison overlay must dismiss it"
+    );
+}
+
+#[gpui_kit::test]
+fn inline_script_operation_error_toasts_without_shifting_editor(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(main_id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
+    let load_req = rx.try_recv().expect("GetProfileScript dispatched");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &load_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){return c;}".into(),
+                            active: None,
+                            published: Some("function main(c){return c;}".into()),
+                            has_draft: false,
+                            revision: "rev-1".into(),
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let editor_before = cx
+        .debug_bounds("profiles-inline-script-editor")
+        .expect("inline script editor must render");
+    let before_notifications = cx.update(|window, cx| window.notifications(cx).len());
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.submit_script("save", window, cx);
+        });
+    });
+    let save_req = rx.try_recv().expect("SaveScriptDraft dispatched");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &save_req,
+                    Err(AppError::new(
+                        ErrorCode::ValidationFailed,
+                        "SyntaxError: unexpected token",
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let after_notifications = cx.update(|window, cx| window.notifications(cx).len());
+    assert!(
+        after_notifications > before_notifications,
+        "script save error must surface via floating notification"
+    );
+    let editor_after = cx
+        .debug_bounds("profiles-inline-script-editor")
+        .expect("inline script editor must remain visible");
+    assert!(
+        (editor_after.origin.y - editor_before.origin.y).abs() <= gpui_kit::px(0.5),
+        "script error notification must not shift editor top"
+    );
+    assert!(
+        (editor_after.size.height - editor_before.size.height).abs() <= gpui_kit::px(0.5),
+        "script error notification must not shrink editor height"
     );
 }

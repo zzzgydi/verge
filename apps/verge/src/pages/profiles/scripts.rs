@@ -30,7 +30,6 @@ pub(crate) struct ScriptEditor {
     published: Option<String>,
     has_draft: bool,
     revision: String,
-    error: Option<String>,
     connected: bool,
 }
 
@@ -77,7 +76,6 @@ impl MainView {
             published: None,
             has_draft: false,
             revision: String::new(),
-            error: None,
             connected: true,
         });
         self.script_editor = Some(editor.clone());
@@ -85,11 +83,17 @@ impl MainView {
         let request = self.dispatch_sheet_request(UiAction::ProfileScript(command), cx);
         editor.update(cx, |state, cx| {
             state.request = request;
-            if request.is_none() {
-                state.error = Some(tr(lang, "connection.incompatible").into());
-            }
             cx.notify();
         });
+        if request.is_none() {
+            let message = self
+                .state
+                .last_error
+                .as_ref()
+                .map(|error| error.message.clone())
+                .unwrap_or_else(|| tr(lang, "connection.incompatible").into());
+            window.push_notification(Notification::error(message).autohide(false), cx);
+        }
         editor
     }
 
@@ -190,7 +194,6 @@ impl MainView {
                 published,
                 has_draft: true,
                 revision: String::new(),
-                error: None,
                 connected: self.state.connection_notice.is_none(),
             });
             self.script_editor = Some(editor);
@@ -234,7 +237,6 @@ impl MainView {
                 .and_then(|id| profiles.iter().find(|p| &p.id == id))
                 .map(|p| p.name.as_str())
                 .unwrap_or("—");
-            let error = state.error.clone();
             sheet
                 .title(title.clone())
                 .size(rems(38.))
@@ -295,9 +297,6 @@ impl MainView {
                         .when(!has_profile, |col| {
                             col.child(div().text_xs().child(tr(lang, "script.no_profile")))
                         })
-                        .when_some(error, |col, error| {
-                            col.child(div().text_xs().text_color(cx.theme().danger).child(error))
-                        })
                         .child(
                             div()
                                 .flex_1()
@@ -335,11 +334,11 @@ impl MainView {
                                         )
                                         .on_click({
                                             let view = view.clone();
-                                            move |checked: &bool, _, cx| {
+                                            move |checked: &bool, window, cx| {
                                                 let op =
                                                     if *checked { "enable" } else { "disable" };
                                                 view.update(cx, |view, cx| {
-                                                    view.submit_script(op, cx)
+                                                    view.submit_script(op, window, cx)
                                                 });
                                             }
                                         }),
@@ -354,9 +353,9 @@ impl MainView {
                                 .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
                                 .on_click({
                                     let view = view.clone();
-                                    move |_, _, cx| {
+                                    move |_, window, cx| {
                                         view.update(cx, |view, cx| {
-                                            view.submit_script("preview", cx)
+                                            view.submit_script("preview", window, cx)
                                         });
                                     }
                                 }),
@@ -370,8 +369,10 @@ impl MainView {
                                 .when(loaded && !busy, |b| b.cursor_pointer())
                                 .on_click({
                                     let view = view.clone();
-                                    move |_, _, cx| {
-                                        view.update(cx, |view, cx| view.submit_script("save", cx));
+                                    move |_, window, cx| {
+                                        view.update(cx, |view, cx| {
+                                            view.submit_script("save", window, cx)
+                                        });
                                     }
                                 }),
                         ),
@@ -381,11 +382,9 @@ impl MainView {
 
     pub(crate) fn script_disconnected(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = &self.script_editor {
-            let lang = self.lang();
             editor.update(cx, |state, cx| {
                 state.request = None;
                 state.connected = false;
-                state.error = Some(tr(lang, "connection.reconnecting").into());
                 cx.notify();
             });
             cx.notify();
@@ -409,7 +408,12 @@ impl MainView {
         cx.notify();
     }
 
-    pub(crate) fn submit_script(&mut self, operation: &str, cx: &mut Context<Self>) {
+    pub(crate) fn submit_script(
+        &mut self,
+        operation: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(editor) = self.script_editor.clone() else {
             return;
         };
@@ -455,11 +459,17 @@ impl MainView {
         let lang = self.lang();
         editor.update(cx, |state, cx| {
             state.request = request;
-            state.error = request
-                .is_none()
-                .then(|| tr(lang, "connection.incompatible").into());
             cx.notify();
         });
+        if request.is_none() {
+            let message = self
+                .state
+                .last_error
+                .as_ref()
+                .map(|error| error.message.clone())
+                .unwrap_or_else(|| tr(lang, "connection.incompatible").into());
+            window.push_notification(Notification::error(message).autohide(false), cx);
+        }
         cx.notify();
     }
 
@@ -482,104 +492,102 @@ impl MainView {
         let scope = editor.read(cx).scope.clone();
         let mut updated_enabled = None;
         let mut clear_saved_draft = false;
+        let mut error_message = None;
         editor.update(cx, |state, cx| {
             state.request = None;
             match result {
-                Err(error) => state.error = Some(error.message.clone()),
-                Ok(result) => {
-                    state.error = None;
-                    match &result.output {
-                        AppCommandOutput::ProfileScript(script) => {
-                            state.enabled = script.active.is_some();
-                            state.published =
-                                script.published.clone().or_else(|| script.active.clone());
-                            state.has_published = state.published.is_some();
-                            state.has_draft = script.has_draft;
-                            state.revision = script.revision.clone();
-                            updated_enabled = Some(state.enabled);
-                            let server_text = if script.draft.is_empty() {
-                                crate::script::TEMPLATE.to_owned()
-                            } else {
-                                script.draft.clone()
-                            };
-                            if matches!(request, AppCommand::GetProfileScript { .. })
-                                && !state.loaded
-                            {
-                                state.baseline = server_text.clone();
-                                state.source.update(cx, |input, cx| {
-                                    input.set_value(server_text, window, cx)
-                                });
-                            } else if !matches!(request, AppCommand::GetProfileScript { .. }) {
-                                if matches!(
-                                    request,
-                                    AppCommand::SaveScriptDraft { .. }
-                                        | AppCommand::PublishScriptDraft {
-                                            source: Some(_),
-                                            ..
-                                        }
-                                        | AppCommand::SetProfileScript {
-                                            source: Some(_),
-                                            ..
-                                        }
-                                ) {
-                                    state.baseline = state.source.read(cx).value().to_string();
-                                    clear_saved_draft = true;
-                                } else if !matches!(request, AppCommand::SetScriptEnabled { .. }) {
-                                    state.baseline = server_text;
-                                    if state.source.read(cx).value().as_str()
-                                        == state.baseline.as_str()
-                                    {
-                                        clear_saved_draft = true;
+                Err(error) => error_message = Some(error.message.clone()),
+                Ok(result) => match &result.output {
+                    AppCommandOutput::ProfileScript(script) => {
+                        state.enabled = script.active.is_some();
+                        state.published =
+                            script.published.clone().or_else(|| script.active.clone());
+                        state.has_published = state.published.is_some();
+                        state.has_draft = script.has_draft;
+                        state.revision = script.revision.clone();
+                        updated_enabled = Some(state.enabled);
+                        let server_text = if script.draft.is_empty() {
+                            crate::script::TEMPLATE.to_owned()
+                        } else {
+                            script.draft.clone()
+                        };
+                        if matches!(request, AppCommand::GetProfileScript { .. }) && !state.loaded {
+                            state.baseline = server_text.clone();
+                            state
+                                .source
+                                .update(cx, |input, cx| input.set_value(server_text, window, cx));
+                        } else if !matches!(request, AppCommand::GetProfileScript { .. }) {
+                            if matches!(
+                                request,
+                                AppCommand::SaveScriptDraft { .. }
+                                    | AppCommand::PublishScriptDraft {
+                                        source: Some(_),
+                                        ..
                                     }
+                                    | AppCommand::SetProfileScript {
+                                        source: Some(_),
+                                        ..
+                                    }
+                            ) {
+                                state.baseline = state.source.read(cx).value().to_string();
+                                clear_saved_draft = true;
+                            } else if !matches!(request, AppCommand::SetScriptEnabled { .. }) {
+                                state.baseline = server_text;
+                                if state.source.read(cx).value().as_str() == state.baseline.as_str()
+                                {
+                                    clear_saved_draft = true;
                                 }
-                                window.push_notification(
-                                    Notification::success(tr(
-                                        lang,
-                                        match request {
-                                            AppCommand::SaveScriptDraft { .. } => "script.saved",
-                                            AppCommand::PublishScriptDraft { .. } => {
-                                                "script.published"
-                                            }
-                                            _ => "script.applied",
-                                        },
-                                    )),
-                                    cx,
-                                );
                             }
-                            state.loaded = true;
+                            window.push_notification(
+                                Notification::success(tr(
+                                    lang,
+                                    match request {
+                                        AppCommand::SaveScriptDraft { .. } => "script.saved",
+                                        AppCommand::PublishScriptDraft { .. } => "script.published",
+                                        _ => "script.applied",
+                                    },
+                                )),
+                                cx,
+                            );
                         }
-                        AppCommandOutput::ScriptPreview(preview) => {
-                            let result = cx.new(|cx| {
-                                EditorState::new(window, cx)
-                                    .language("yaml")
-                                    .default_value(preview.yaml.clone())
-                            });
-                            let logs = preview.logs.join("\n");
-                            let log_editor =
-                                cx.new(|cx| TextareaState::new(window, cx).default_value(logs));
-                            let has_logs = !preview.logs.is_empty();
-                            window.open_dialog(cx, move |dialog, window, _| {
-                                dialog
-                                    .title(tr(lang, "script.preview"))
-                                    .width(rems(36.).to_pixels(window.rem_size()))
-                                    .child(
-                                        div()
-                                            .h(px(if has_logs { 220. } else { 340. }))
-                                            .child(Editor::new(&result).readonly(true).h_full()),
-                                    )
-                                    .when(has_logs, |dialog| {
-                                        dialog.child(div().h(px(100.)).child(
-                                            Textarea::new(&log_editor).readonly(true).h_full(),
-                                        ))
-                                    })
-                            });
-                        }
-                        _ => {}
+                        state.loaded = true;
                     }
-                }
+                    AppCommandOutput::ScriptPreview(preview) => {
+                        let result = cx.new(|cx| {
+                            EditorState::new(window, cx)
+                                .language("yaml")
+                                .default_value(preview.yaml.clone())
+                        });
+                        let logs = preview.logs.join("\n");
+                        let log_editor =
+                            cx.new(|cx| TextareaState::new(window, cx).default_value(logs));
+                        let has_logs = !preview.logs.is_empty();
+                        window.open_dialog(cx, move |dialog, window, _| {
+                            dialog
+                                .title(tr(lang, "script.preview"))
+                                .width(rems(36.).to_pixels(window.rem_size()))
+                                .child(
+                                    div()
+                                        .h(px(if has_logs { 220. } else { 340. }))
+                                        .child(Editor::new(&result).readonly(true).h_full()),
+                                )
+                                .when(has_logs, |dialog| {
+                                    dialog.child(
+                                        div().h(px(100.)).child(
+                                            Textarea::new(&log_editor).readonly(true).h_full(),
+                                        ),
+                                    )
+                                })
+                        });
+                    }
+                    _ => {}
+                },
             }
             cx.notify();
         });
+        if let Some(message) = error_message {
+            window.push_notification(Notification::error(message).autohide(false), cx);
+        }
         if clear_saved_draft {
             self.profiles_page
                 .drafts
@@ -668,7 +676,6 @@ pub(super) fn render_inline_script(
         .and_then(|id| view.state.profiles.iter().find(|p| &p.id == id))
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "—".into());
-    let error = state.error.clone();
     let profiles = view.state.profiles.clone();
     let view_entity = cx.entity();
     let title = if is_global {
@@ -677,7 +684,7 @@ pub(super) fn render_inline_script(
         tr(lang, "profiles.action.script_title")
     };
     let control_h = px(crate::appearance::metrics::COMPACT_CONTROL);
-    let show_notice = dirty || !has_profile || error.is_some();
+    let show_notice = dirty || !has_profile;
     let is_zh = matches!(lang, crate::i18n::Lang::ZhCn);
     let status_pill_extra = if is_zh { 58. } else { 76. };
     let draft_pill_extra = if show_unpublished_draft {
@@ -871,8 +878,12 @@ pub(super) fn render_inline_script(
                             loaded && !busy && (enabled || (has_profile && has_published)),
                             |s| s.cursor_pointer(),
                         )
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.submit_script(if *checked { "enable" } else { "disable" }, cx);
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.submit_script(
+                                if *checked { "enable" } else { "disable" },
+                                window,
+                                cx,
+                            );
                         })),
                 ),
         )
@@ -905,8 +916,8 @@ pub(super) fn render_inline_script(
                 .outline()
                 .disabled(!loaded || busy || !has_profile)
                 .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.submit_script("preview", cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_script("preview", window, cx);
                 })),
         )
         .when(enabled && dirty, |group| {
@@ -919,8 +930,8 @@ pub(super) fn render_inline_script(
                     .outline()
                     .disabled(!loaded || busy)
                     .when(loaded && !busy, |b| b.cursor_pointer())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.submit_script("save_draft", cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_script("save_draft", window, cx);
                     })),
             )
         })
@@ -936,8 +947,8 @@ pub(super) fn render_inline_script(
                         .outline()
                         .disabled(!loaded || busy)
                         .when(loaded && !busy, |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_script("publish", cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_script("publish", window, cx);
                         })),
                 )
             },
@@ -951,8 +962,8 @@ pub(super) fn render_inline_script(
                 .primary()
                 .disabled(!loaded || busy)
                 .when(loaded && !busy, |b| b.cursor_pointer())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.submit_script("save", cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_script("save", window, cx);
                 })),
         );
 
@@ -1078,9 +1089,6 @@ pub(super) fn render_inline_script(
                                 .text_color(cx.theme().warning)
                                 .child(tr(lang, "script.no_profile")),
                         )
-                    })
-                    .when_some(error, |col, error| {
-                        col.child(div().text_xs().text_color(cx.theme().danger).child(error))
                     }),
             )
         })
