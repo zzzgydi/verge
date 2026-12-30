@@ -1,4 +1,3 @@
-
 #[cfg(target_os = "macos")]
 #[path = "dns.rs"]
 mod dns;
@@ -785,7 +784,10 @@ impl TunBackend for MacTun {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (lease_id, device);
-            Err(HelperFailure::new("tun_unsupported", "unsupported platform"))
+            Err(HelperFailure::new(
+                "tun_unsupported",
+                "unsupported platform",
+            ))
         }
     }
 
@@ -801,7 +803,10 @@ impl TunBackend for MacTun {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = device;
-            Err(HelperFailure::new("tun_unsupported", "unsupported platform"))
+            Err(HelperFailure::new(
+                "tun_unsupported",
+                "unsupported platform",
+            ))
         }
     }
 
@@ -1100,7 +1105,10 @@ fn create_utun(unit: Option<u32>) -> Result<CreatedUtun, HelperFailure> {
     if fd < 0 {
         return Err(HelperFailure::new(
             "tun_create_failed",
-            format!("cannot open /dev/net/tun: {}", std::io::Error::last_os_error()),
+            format!(
+                "cannot open /dev/net/tun: {}",
+                std::io::Error::last_os_error()
+            ),
         ));
     }
 
@@ -1117,7 +1125,10 @@ fn create_utun(unit: Option<u32>) -> Result<CreatedUtun, HelperFailure> {
     if bytes.len() >= IFNAMSIZ {
         // SAFETY: fd is an owned open descriptor.
         unsafe { libc::close(fd) };
-        return Err(HelperFailure::new("invalid_tun_config", "TUN device name too long"));
+        return Err(HelperFailure::new(
+            "invalid_tun_config",
+            "TUN device name too long",
+        ));
     }
     req.name[..bytes.len()].copy_from_slice(bytes);
 
@@ -1169,18 +1180,8 @@ fn configure_utun(device: &str, config: &ValidatedTun) -> Result<(), HelperFailu
         batch_deadline,
     )?;
     for (network, prefix) in &config.routes {
-        run_fixed_until(
-            "/sbin/route",
-            &[
-                "-n".into(),
-                "add".into(),
-                "-inet".into(),
-                format!("{network}/{prefix}"),
-                "-interface".into(),
-                device.to_owned(),
-            ],
-            batch_deadline,
-        )?;
+        let route = format!("{network}/{prefix}");
+        lease::add_macos_route(device, &route, false, batch_deadline)?;
     }
     Ok(())
 }
@@ -1272,7 +1273,9 @@ impl LinuxDnsLease {
         {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
-                let state = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                let state = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase();
                 if matches!(
                     state.as_str(),
                     "inactive" | "dead" | "failed" | "unknown" | "not-found"
@@ -1285,9 +1288,7 @@ impl LinuxDnsLease {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 return Err(HelperFailure::new(
                     "dns_failed",
-                    format!(
-                        "failed to query systemd-resolved status (state={state:?}): {stderr}"
-                    ),
+                    format!("failed to query systemd-resolved status (state={state:?}): {stderr}"),
                 ));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1381,6 +1382,114 @@ fn run_fixed_until(
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                return Err(HelperFailure::new(
+                    "tun_configure_failed",
+                    "Network command timed out or could not be reaped",
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CommandOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn drain_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(kept.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    kept.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn run_fixed_output_until(
+    program: &'static str,
+    args: &[String],
+    batch_deadline: Instant,
+    max_output_bytes: usize,
+) -> Result<CommandOutput, HelperFailure> {
+    use std::process::Stdio;
+    if batch_deadline
+        .saturating_duration_since(Instant::now())
+        .is_zero()
+    {
+        return Err(HelperFailure::new(
+            "tun_configure_failed",
+            "Network command batch timed out",
+        ));
+    }
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| HelperFailure::new("tun_configure_failed", "Cannot start network command"))?;
+    let stdout_pipe = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        HelperFailure::new("tun_configure_failed", "Cannot capture command stdout")
+    })?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        HelperFailure::new("tun_configure_failed", "Cannot capture command stderr")
+    })?;
+    let stdout_reader = std::thread::spawn(move || drain_bounded(stdout_pipe, max_output_bytes));
+    let stderr_reader = std::thread::spawn(move || drain_bounded(stderr_pipe, max_output_bytes));
+    let deadline = (Instant::now() + COMMAND_TIMEOUT).min(batch_deadline);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let (stdout_bytes, stdout_truncated) =
+                    stdout_reader.join().unwrap_or_else(|_| (Vec::new(), true));
+                let (stderr_bytes, stderr_truncated) =
+                    stderr_reader.join().unwrap_or_else(|_| (Vec::new(), true));
+                return Ok(CommandOutput {
+                    success: status.success(),
+                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+                    stdout_truncated,
+                    stderr_truncated,
+                });
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(HelperFailure::new(
                     "tun_configure_failed",
                     "Network command timed out or could not be reaped",
@@ -2072,5 +2181,20 @@ mod tests {
             serde_json::from_str::<HelperResponse>(&response).unwrap(),
             HelperResponse::Error { code, .. } if code == "request_timeout"
         ));
+    }
+
+    #[test]
+    fn drain_bounded_caps_retained_bytes_and_drains_remaining_input() {
+        let mut exact = std::io::Cursor::new(b"abcdef".to_vec());
+        let (bytes, truncated) = drain_bounded(&mut exact, 6);
+        assert_eq!(bytes, b"abcdef");
+        assert!(!truncated);
+        assert_eq!(exact.position(), 6);
+
+        let mut oversized = std::io::Cursor::new(vec![b'x'; 10_000]);
+        let (bytes, truncated) = drain_bounded(&mut oversized, 32);
+        assert_eq!(bytes.len(), 32);
+        assert!(truncated);
+        assert_eq!(oversized.position(), 10_000);
     }
 }

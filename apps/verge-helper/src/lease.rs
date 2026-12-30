@@ -108,6 +108,347 @@ pub(super) fn serve_with_timeout(
     result
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const TUN_ROUTE_CONFLICT_CODE: &str = "tun_route_conflict";
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const TUN_ROUTE_CONFLICT_PREFIX: &str = "TUN_ROUTE_CONFLICT:";
+#[cfg(target_os = "macos")]
+const MACOS_PRECHECK_BUDGET: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+const MACOS_NETSTAT_MAX_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "macos")]
+const MACOS_ROUTE_OUTPUT_MAX_BYTES: usize = 16 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MacRouteEntry {
+    pub prefix: &'static str,
+    pub interface: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MacRouteConflict {
+    pub interface: String,
+    pub prefixes: Vec<&'static str>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacRouteConflict {
+    pub(crate) fn to_helper_failure(&self) -> HelperFailure {
+        let prefixes = self.prefixes.join(",");
+        HelperFailure::new(
+            TUN_ROUTE_CONFLICT_CODE,
+            format!("{TUN_ROUTE_CONFLICT_PREFIX}{}:{prefixes}", self.interface),
+        )
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RouteAddOutcome {
+    VerifiedSuccess,
+    FileExists,
+    WriteError,
+    Ambiguous,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PrefixOwnership {
+    OwnDevice,
+    OtherInterface(String),
+    None,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn normalize_macos_half_prefix(dest: &str, ipv6: bool) -> Option<&'static str> {
+    if !ipv6 {
+        match dest {
+            "0/1" | "0.0/1" | "0.0.0/1" | "0.0.0.0/1" => Some("0.0.0.0/1"),
+            "128/1" | "128.0/1" | "128.0.0/1" | "128.0.0.0/1" => Some("128.0.0.0/1"),
+            _ => None,
+        }
+    } else {
+        let (addr_str, prefix_len) = dest.split_once('/')?;
+        if prefix_len != "1" {
+            return None;
+        }
+        let addr: Ipv6Addr = addr_str.parse().ok()?;
+        if addr == Ipv6Addr::UNSPECIFIED {
+            Some("::/1")
+        } else if addr == Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0) {
+            Some("8000::/1")
+        } else {
+            None
+        }
+    }
+}
+
+/// Parses `netstat -rnf inet` / `netstat -rnf inet6` rows for active non-scoped `/1` routes.
+/// Skips headers, missing `U` (`RTF_UP`), uppercase `I` (`RTF_IFSCOPE`), and any truncated tail.
+/// Lowercase `i` (`RTF_IFREF`) is intentionally preserved.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_netstat_routes(
+    output: &str,
+    ipv6: bool,
+    truncated: bool,
+) -> Vec<MacRouteEntry> {
+    let complete = if truncated {
+        output.rsplit_once('\n').map_or("", |(prefix, _)| prefix)
+    } else {
+        output
+    };
+    let mut entries = Vec::new();
+    for raw_line in complete.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split_whitespace();
+        let (Some(dest), Some(_gateway), Some(flags), Some(netif)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if dest.eq_ignore_ascii_case("Destination") || flags == "Flags" {
+            continue;
+        }
+        if !flags.contains('U') || flags.contains('I') {
+            continue;
+        }
+        let Some(prefix) = normalize_macos_half_prefix(dest, ipv6) else {
+            continue;
+        };
+        entries.push(MacRouteEntry {
+            prefix,
+            interface: netif.to_owned(),
+        });
+    }
+    entries
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn find_macos_half_prefix_conflict(
+    entries: &[MacRouteEntry],
+    own_device: &str,
+) -> Option<MacRouteConflict> {
+    let first_iface = entries
+        .iter()
+        .find(|entry| entry.interface != own_device)?
+        .interface
+        .clone();
+    let mut prefixes = Vec::new();
+    for entry in entries {
+        if entry.interface == first_iface && !prefixes.contains(&entry.prefix) {
+            prefixes.push(entry.prefix);
+        }
+    }
+    Some(MacRouteConflict {
+        interface: first_iface,
+        prefixes,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn inspect_macos_prefix_ownership(
+    output: &str,
+    ipv6: bool,
+    truncated: bool,
+    target_prefix: &str,
+    own_device: &str,
+) -> PrefixOwnership {
+    let mut owned_by_self = false;
+    for entry in parse_macos_netstat_routes(output, ipv6, truncated) {
+        if entry.prefix != target_prefix {
+            continue;
+        }
+        if entry.interface == own_device {
+            owned_by_self = true;
+        } else {
+            return PrefixOwnership::OtherInterface(entry.interface);
+        }
+    }
+    if owned_by_self {
+        PrefixOwnership::OwnDevice
+    } else {
+        PrefixOwnership::None
+    }
+}
+
+/// Apple's `/sbin/route` can emit socket errors (`File exists`, `Network is unreachable`, etc.)
+/// to stdout/stderr while still exiting 0. Classify exit status and both streams together.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_route_add_output(
+    output: &CommandOutput,
+    device: &str,
+) -> RouteAddOutcome {
+    let stdout_lower = output.stdout.to_ascii_lowercase();
+    let stderr_lower = output.stderr.to_ascii_lowercase();
+    if stdout_lower.contains("file exists") || stderr_lower.contains("file exists") {
+        return RouteAddOutcome::FileExists;
+    }
+    const ROUTE_ERROR_MARKERS: &[&str] = &[
+        "writing to routing socket",
+        "not in table",
+        "network is unreachable",
+        "host is unreachable",
+        "no such process",
+        "permission denied",
+        "operation not permitted",
+        "bad address",
+        "bad value",
+        "invalid argument",
+        "not found",
+        "can't allocate",
+        "cannot allocate",
+        "entry exists",
+    ];
+    if ROUTE_ERROR_MARKERS
+        .iter()
+        .any(|marker| stdout_lower.contains(marker) || stderr_lower.contains(marker))
+        || stderr_lower.contains("route:")
+    {
+        return RouteAddOutcome::WriteError;
+    }
+    if !output.success || !output.stderr.trim().is_empty() {
+        return RouteAddOutcome::WriteError;
+    }
+    if output.stdout_truncated || output.stderr_truncated {
+        return RouteAddOutcome::Ambiguous;
+    }
+    let trimmed = output.stdout.trim();
+    let expected_suffix = format!(": gateway {device}");
+    if !trimmed.contains('\n')
+        && trimmed.starts_with("add net ")
+        && trimmed.ends_with(&expected_suffix)
+    {
+        RouteAddOutcome::VerifiedSuccess
+    } else {
+        RouteAddOutcome::Ambiguous
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_netstat(ipv6: bool, deadline: Instant) -> Option<CommandOutput> {
+    let family = if ipv6 { "inet6" } else { "inet" };
+    match run_fixed_output_until(
+        "/usr/sbin/netstat",
+        &["-rnf".into(), family.into()],
+        deadline,
+        MACOS_NETSTAT_MAX_BYTES,
+    ) {
+        Ok(out) if out.success => Some(out),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_half_prefix_conflict(
+    own_device: &str,
+    ipv6: bool,
+    deadline: Instant,
+) -> Option<MacRouteConflict> {
+    let mut entries = Vec::new();
+    if let Some(v4) = read_macos_netstat(false, deadline) {
+        entries.extend(parse_macos_netstat_routes(
+            &v4.stdout,
+            false,
+            v4.stdout_truncated,
+        ));
+    }
+    if ipv6
+        && !deadline.saturating_duration_since(Instant::now()).is_zero()
+        && let Some(v6) = read_macos_netstat(true, deadline)
+    {
+        entries.extend(parse_macos_netstat_routes(
+            &v6.stdout,
+            true,
+            v6.stdout_truncated,
+        ));
+    }
+    find_macos_half_prefix_conflict(&entries, own_device)
+}
+
+#[cfg(target_os = "macos")]
+fn recheck_macos_prefix_ownership(
+    own_device: &str,
+    canonical_prefix: &str,
+    ipv6: bool,
+    deadline: Instant,
+) -> PrefixOwnership {
+    let Some(out) = read_macos_netstat(ipv6, deadline) else {
+        return PrefixOwnership::None;
+    };
+    inspect_macos_prefix_ownership(
+        &out.stdout,
+        ipv6,
+        out.stdout_truncated,
+        canonical_prefix,
+        own_device,
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn add_macos_route(
+    device: &str,
+    route: &str,
+    v6: bool,
+    batch_deadline: Instant,
+) -> Result<(), HelperFailure> {
+    let output = run_fixed_output_until(
+        "/sbin/route",
+        &[
+            "-n".into(),
+            "add".into(),
+            if v6 { "-inet6" } else { "-inet" }.into(),
+            route.into(),
+            "-interface".into(),
+            device.into(),
+        ],
+        batch_deadline,
+        MACOS_ROUTE_OUTPUT_MAX_BYTES,
+    )?;
+    match classify_macos_route_add_output(&output, device) {
+        RouteAddOutcome::VerifiedSuccess => Ok(()),
+        RouteAddOutcome::FileExists | RouteAddOutcome::WriteError => {
+            if let Some(canonical) = normalize_macos_half_prefix(route, v6)
+                && let PrefixOwnership::OtherInterface(interface) =
+                    recheck_macos_prefix_ownership(device, canonical, v6, batch_deadline)
+            {
+                return Err(MacRouteConflict {
+                    interface,
+                    prefixes: vec![canonical],
+                }
+                .to_helper_failure());
+            }
+            Err(HelperFailure::new(
+                "tun_configure_failed",
+                format!("/sbin/route add {route} failed"),
+            ))
+        }
+        RouteAddOutcome::Ambiguous => {
+            if let Some(canonical) = normalize_macos_half_prefix(route, v6) {
+                match recheck_macos_prefix_ownership(device, canonical, v6, batch_deadline) {
+                    PrefixOwnership::OwnDevice => return Ok(()),
+                    PrefixOwnership::OtherInterface(interface) => {
+                        return Err(MacRouteConflict {
+                            interface,
+                            prefixes: vec![canonical],
+                        }
+                        .to_helper_failure());
+                    }
+                    PrefixOwnership::None => {}
+                }
+            }
+            Err(HelperFailure::new(
+                "tun_configure_failed",
+                format!("/sbin/route add {route} could not be verified"),
+            ))
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn activate(
     device: &str,
@@ -115,6 +456,10 @@ pub(super) fn activate(
     owned: &mut Vec<(String, bool)>,
 ) -> Result<(), HelperFailure> {
     let batch_deadline = Instant::now() + OPERATION_DEADLINE;
+    let precheck_deadline = (Instant::now() + MACOS_PRECHECK_BUDGET).min(batch_deadline);
+    if let Some(conflict) = detect_macos_half_prefix_conflict(device, ipv6, precheck_deadline) {
+        return Err(conflict.to_helper_failure());
+    }
     if ipv6 {
         run_fixed_until(
             "/sbin/ifconfig",
@@ -136,18 +481,10 @@ pub(super) fn activate(
         if v6 && !ipv6 {
             continue;
         }
-        run_fixed_until(
-            "/sbin/route",
-            &[
-                "-n".into(),
-                "add".into(),
-                if v6 { "-inet6" } else { "-inet" }.into(),
-                route.into(),
-                "-interface".into(),
-                device.into(),
-            ],
-            batch_deadline,
-        )?;
+        // Never issue blind per-prefix `route delete` on failure: `serve_with_timeout`
+        // tears down this lease via `release_lease` (`ifconfig down` + closing our fd),
+        // letting the kernel remove only routes owned by our utun device.
+        add_macos_route(device, route, v6, batch_deadline)?;
         owned.push((route.into(), v6));
     }
     Ok(())
@@ -210,12 +547,24 @@ pub(super) fn activate(
 
 #[cfg(target_os = "linux")]
 pub(super) fn deactivate(device: &str) -> Result<(), HelperFailure> {
-    run_fixed("ip", &["link".into(), "set".into(), "dev".into(), device.into(), "down".into()])
+    run_fixed(
+        "ip",
+        &[
+            "link".into(),
+            "set".into(),
+            "dev".into(),
+            device.into(),
+            "down".into(),
+        ],
+    )
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn activate(_: &str, _: bool, _: &mut Vec<(String, bool)>) -> Result<(), HelperFailure> {
-    Err(HelperFailure::new("tun_unsupported", "unsupported platform"))
+    Err(HelperFailure::new(
+        "tun_unsupported",
+        "unsupported platform",
+    ))
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn deactivate(_: &str) -> Result<(), HelperFailure> {
@@ -531,5 +880,392 @@ mod tests {
         drop(held_guard);
         assert_eq!(response(&mut client), HelperResponse::TunDisabled);
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn macos_half_prefix_normalization_handles_apple_classful_shorthands_and_ipv6() {
+        assert_eq!(normalize_macos_half_prefix("0/1", false), Some("0.0.0.0/1"));
+        assert_eq!(
+            normalize_macos_half_prefix("0.0.0.0/1", false),
+            Some("0.0.0.0/1")
+        );
+        assert_eq!(
+            normalize_macos_half_prefix("128.0/1", false),
+            Some("128.0.0.0/1")
+        );
+        assert_eq!(
+            normalize_macos_half_prefix("128.0.0.0/1", false),
+            Some("128.0.0.0/1")
+        );
+        assert_eq!(normalize_macos_half_prefix("default", false), None);
+        assert_eq!(normalize_macos_half_prefix("10.0.0.0/8", false), None);
+        assert_eq!(normalize_macos_half_prefix("192.168.1/24", false), None);
+        assert_eq!(normalize_macos_half_prefix("2/7", false), None);
+
+        assert_eq!(normalize_macos_half_prefix("::/1", true), Some("::/1"));
+        assert_eq!(
+            normalize_macos_half_prefix("8000::/1", true),
+            Some("8000::/1")
+        );
+        assert_eq!(
+            normalize_macos_half_prefix("8000:0::/1", true),
+            Some("8000::/1")
+        );
+        assert_eq!(normalize_macos_half_prefix("default", true), None);
+        assert_eq!(normalize_macos_half_prefix("2000::/3", true), None);
+        assert_eq!(normalize_macos_half_prefix("4000::/2", true), None);
+        assert_eq!(normalize_macos_half_prefix("0/1", true), None);
+    }
+
+    #[test]
+    fn macos_netstat_parser_respects_flags_own_device_truncation_and_split_tunnels() {
+        // Scoped `I` (RTF_IFSCOPE) /1 routes must be ignored, while lowercase `i` (RTF_IFREF)
+        // non-scoped /1 routes must be kept. Own lease device must be skipped by exact name.
+        let v4_table = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+default            link#20            UCSIg               utun3
+default            link#21            UGScg               utun4
+0/1                link#20            UCSIg               utun3
+128.0/1            link#22            UCS                 utun7
+2/7                link#21            UCS                 utun4
+4/6                link#21            UCS                 utun4
+10/8               link#21            UCS                 utun4
+100.64/10          link#21            UCS                 utun4
+172.16/12          link#21            UCS                 utun4
+192.168.1/24       link#4             UCS                   en0
+0/1                link#23            CS                  utun5
+";
+        let entries = parse_macos_netstat_routes(v4_table, false, false);
+        assert_eq!(
+            entries,
+            vec![MacRouteEntry {
+                prefix: "128.0.0.0/1",
+                interface: "utun7".into(),
+            }]
+        );
+        // Own device (`utun7`) is skipped -> split-tunnel + non-scoped utun default alone allowed.
+        assert_eq!(find_macos_half_prefix_conflict(&entries, "utun7"), None);
+        // Exact match only: `utun70` is NOT `utun7`.
+        assert_eq!(
+            find_macos_half_prefix_conflict(&entries, "utun70"),
+            Some(MacRouteConflict {
+                interface: "utun7".into(),
+                prefixes: vec!["128.0.0.0/1"],
+            })
+        );
+
+        // Lowercase `i` (IFREF) on non-scoped /1 route is kept and detected as conflict.
+        let lowercase_i_table =
+            "Destination        Gateway            Flags               Netif Expire
+0/1                link#21            UCSi                utun4
+128.0/1            link#21            UCSi                utun4
+";
+        let entries = parse_macos_netstat_routes(lowercase_i_table, false, false);
+        let conflict = find_macos_half_prefix_conflict(&entries, "utun7").unwrap();
+        assert_eq!(
+            conflict,
+            MacRouteConflict {
+                interface: "utun4".into(),
+                prefixes: vec!["0.0.0.0/1", "128.0.0.0/1"],
+            }
+        );
+        let failure = conflict.to_helper_failure();
+        assert_eq!(failure.code, TUN_ROUTE_CONFLICT_CODE);
+        assert_eq!(
+            failure.message,
+            "TUN_ROUTE_CONFLICT:utun4:0.0.0.0/1,128.0.0.0/1"
+        );
+
+        // Truncated final line is ignored even if it resembles a conflicting /1 row.
+        let truncated_table =
+            "Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+0/1                link#21            UCS                 utun4";
+        assert!(parse_macos_netstat_routes(truncated_table, false, true).is_empty());
+        assert_eq!(
+            parse_macos_netstat_routes(truncated_table, false, false).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn macos_netstat_parser_handles_mixed_real_table_for_v4_and_v6() {
+        let mixed_v4 = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.0.2.1          UGScg                 en0
+default            link#25            UCSIg               utun5
+2/7                link#25            UCS                 utun5
+4/6                link#25            UCS                 utun5
+8/5                link#25            UCS                 utun5
+16/4               link#25            UCS                 utun5
+32/3               link#25            UCS                 utun5
+64/2               link#25            UCS                 utun5
+128.0/1            link#25            UCS                 utun5
+";
+        let mixed_v6 = "Routing tables
+
+Internet6:
+Destination                             Gateway                         Flags               Netif Expire
+default                                 fe80::1%en0                     UGcg                  en0
+default                                 fe80::2%utun5                   UGcIg               utun5
+2000::/3                                link#25                         UCS                 utun5
+4000::/2                                link#25                         UCS                 utun5
+8000::/1                                link#25                         UCS                 utun5
+";
+        let v4_entries = parse_macos_netstat_routes(mixed_v4, false, false);
+        let v6_entries = parse_macos_netstat_routes(mixed_v6, true, false);
+
+        assert_eq!(
+            find_macos_half_prefix_conflict(&v4_entries, "utun9"),
+            Some(MacRouteConflict {
+                interface: "utun5".into(),
+                prefixes: vec!["128.0.0.0/1"],
+            })
+        );
+        assert_eq!(
+            find_macos_half_prefix_conflict(&v6_entries, "utun9"),
+            Some(MacRouteConflict {
+                interface: "utun5".into(),
+                prefixes: vec!["8000::/1"],
+            })
+        );
+
+        let mut combined = v4_entries;
+        combined.extend(v6_entries);
+        assert_eq!(
+            find_macos_half_prefix_conflict(&combined, "utun9")
+                .unwrap()
+                .to_helper_failure()
+                .message,
+            "TUN_ROUTE_CONFLICT:utun5:128.0.0.0/1,8000::/1"
+        );
+
+        // Removing the /1 rows leaves only split-tunnel prefixes + scoped defaults -> allowed.
+        let split_only_v4 = mixed_v4.replace(
+            "128.0/1            link#25            UCS                 utun5\n",
+            "",
+        );
+        let split_only_v6 = mixed_v6.replace("8000::/1                                link#25                         UCS                 utun5\n", "");
+        assert!(parse_macos_netstat_routes(&split_only_v4, false, false).is_empty());
+        assert!(parse_macos_netstat_routes(&split_only_v6, true, false).is_empty());
+    }
+
+    #[test]
+    fn macos_route_add_classifier_catches_exit_zero_socket_errors_and_ambiguity() {
+        let ok_v4 = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0/1: gateway utun7\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&ok_v4, "utun7"),
+            RouteAddOutcome::VerifiedSuccess
+        );
+
+        let ok_v6 = CommandOutput {
+            success: true,
+            stdout: "add net 8000::: gateway utun7\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&ok_v6, "utun7"),
+            RouteAddOutcome::VerifiedSuccess
+        );
+
+        // Apple `route` can exit 0 while reporting File exists on stdout and/or stderr.
+        let exit0_eexist_stdout = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0: gateway utun7: File exists\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&exit0_eexist_stdout, "utun7"),
+            RouteAddOutcome::FileExists
+        );
+
+        let exit0_eexist_stderr = CommandOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: "route: writing to routing socket: File exists\n".into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&exit0_eexist_stderr, "utun7"),
+            RouteAddOutcome::FileExists
+        );
+
+        let exit0_socket_err = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0: gateway utun7: Network is unreachable\n".into(),
+            stderr: "route: writing to routing socket: Network is unreachable\n".into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&exit0_socket_err, "utun7"),
+            RouteAddOutcome::WriteError
+        );
+
+        let exit0_not_in_table = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0: gateway utun7: not in table\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&exit0_not_in_table, "utun7"),
+            RouteAddOutcome::WriteError
+        );
+
+        let nonzero = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&nonzero, "utun7"),
+            RouteAddOutcome::WriteError
+        );
+
+        let truncated_ok = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0/1: gateway utun7\n".into(),
+            stderr: String::new(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&truncated_ok, "utun7"),
+            RouteAddOutcome::Ambiguous
+        );
+
+        let unexpected_stdout = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0/1: gateway utun7: unexpected suffix\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_route_add_output(&unexpected_stdout, "utun7"),
+            RouteAddOutcome::Ambiguous
+        );
+    }
+
+    #[test]
+    fn macos_prefix_ownership_recheck_distinguishes_self_other_and_scoped_rows() {
+        let table = "Destination        Gateway            Flags               Netif Expire
+0/1                link#20            UCSIg               utun3
+0/1                link#22            UCS                 utun7
+128.0/1            link#24            UCS                 utun4
+";
+        assert_eq!(
+            inspect_macos_prefix_ownership(table, false, false, "0.0.0.0/1", "utun7"),
+            PrefixOwnership::OwnDevice
+        );
+        assert_eq!(
+            inspect_macos_prefix_ownership(table, false, false, "128.0.0.0/1", "utun7"),
+            PrefixOwnership::OtherInterface("utun4".into())
+        );
+        assert_eq!(
+            inspect_macos_prefix_ownership(table, false, false, "0.0.0.0/1", "utun9"),
+            PrefixOwnership::OtherInterface("utun7".into())
+        );
+        assert_eq!(
+            inspect_macos_prefix_ownership(table, false, false, "::/1", "utun7"),
+            PrefixOwnership::None
+        );
+    }
+
+    #[test]
+    fn lease_serve_surfaces_route_conflict_and_releases_own_lease_cleanly() {
+        struct ConflictFake {
+            calls: Arc<Mutex<Vec<&'static str>>>,
+            fd: Option<OwnedFd>,
+            peer: UnixStream,
+        }
+        impl TunBackend for ConflictFake {
+            fn tun_lifecycle_supported(&self) -> bool {
+                true
+            }
+            fn tun_fd_lease_supported(&self) -> bool {
+                true
+            }
+            fn enable_tun(&mut self, _: &ValidatedTun) -> Result<String, HelperFailure> {
+                self.calls.lock().unwrap().push("prepare");
+                Ok("utun7".into())
+            }
+            fn descriptor(&self, _: &str) -> Result<OwnedFd, HelperFailure> {
+                Ok(self
+                    .fd
+                    .as_ref()
+                    .unwrap()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .unwrap())
+            }
+            fn activate(&mut self, _: &str, _: bool) -> Result<(), HelperFailure> {
+                self.calls.lock().unwrap().push("activate");
+                Err(MacRouteConflict {
+                    interface: "utun4".into(),
+                    prefixes: vec!["0.0.0.0/1", "128.0.0.0/1"],
+                }
+                .to_helper_failure())
+            }
+            fn disable_tun(&mut self, _: Option<&str>) -> Result<(), HelperFailure> {
+                self.fd.take();
+                let mut byte = [0];
+                assert_eq!(self.peer.read(&mut byte).unwrap(), 0);
+                self.calls.lock().unwrap().push("release");
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (source, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let tun = shared_tun_backend(ConflictFake {
+            calls: calls.clone(),
+            fd: Some(source.into()),
+            peer,
+        });
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || serve(server, &tun, false));
+        let fd = verge_helper_protocol::descriptor::receive(&client)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response(&mut client),
+            HelperResponse::TunEnabled {
+                device: "utun7".into()
+            }
+        );
+        drop(fd);
+        client.write_all(b"R").unwrap();
+        assert_eq!(
+            response(&mut client),
+            HelperResponse::Error {
+                code: TUN_ROUTE_CONFLICT_CODE.into(),
+                message: "TUN_ROUTE_CONFLICT:utun4:0.0.0.0/1,128.0.0.0/1".into(),
+            }
+        );
+        assert_eq!(response(&mut client), HelperResponse::TunDisabled);
+        worker.join().unwrap().unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
     }
 }
