@@ -1238,6 +1238,8 @@ pub struct UiState {
     pub node_probe_pending: bool,
     pub route_comparison: Vec<crate::config::NodeMetricsEntry>,
     pub node_probe_failed_batch_count: Option<usize>,
+    /// 节点池按 `node_ref` 缓存的最近一次出口探测失败摘要（成功探测、重启探测、删除或断连时清空）。
+    pub node_probe_errors: HashMap<String, String>,
     /// 节点池按 `node_ref` 独立缓存的延迟结果（严禁按显示名混用，与代理页 `delays` 隔离）。
     pub node_delays: HashMap<String, u32>,
     pub node_delay_errors: HashMap<String, AppError>,
@@ -1333,6 +1335,7 @@ impl UiState {
     fn clear_node_delay_ref(&mut self, node_ref: &str) {
         self.node_delays.remove(node_ref);
         self.node_delay_errors.remove(node_ref);
+        self.node_probe_errors.remove(node_ref);
         self.node_delay_pending.remove(node_ref);
         self.node_delay_pending_counts.remove(node_ref);
     }
@@ -1341,10 +1344,31 @@ impl UiState {
         self.node_delays.retain(|key, _| !key.starts_with(prefix));
         self.node_delay_errors
             .retain(|key, _| !key.starts_with(prefix));
+        self.node_probe_errors
+            .retain(|key, _| !key.starts_with(prefix));
         self.node_delay_pending
             .retain(|key| !key.starts_with(prefix));
         self.node_delay_pending_counts
             .retain(|key, _| !key.starts_with(prefix));
+    }
+
+    fn clear_node_probe_targets(&mut self, node_ids: &[String], node_refs: &[String]) {
+        if node_ids.is_empty() && node_refs.is_empty() {
+            self.node_probe_errors.clear();
+            return;
+        }
+        for node_ref in node_refs {
+            let trimmed = node_ref.trim();
+            if !trimmed.is_empty() {
+                self.node_probe_errors.remove(trimmed);
+            }
+        }
+        for node_id in node_ids {
+            let trimmed = node_id.trim();
+            if !trimmed.is_empty() {
+                self.node_probe_errors.remove(&format!("manual:{trimmed}"));
+            }
+        }
     }
 
     fn finish_node_delay_pending(&mut self, node_ref: &str) {
@@ -1421,6 +1445,7 @@ impl UiState {
         self.node_delay_pending_counts.clear();
         self.nodes_loading = false;
         self.node_probe_pending = false;
+        self.node_probe_errors.clear();
         self.core_status = CoreStatus::Offline;
     }
 
@@ -1515,6 +1540,14 @@ impl UiState {
         if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = request {
             self.delay_pending.insert(proxy.clone());
             self.delay_errors.remove(proxy);
+        }
+        if let UiRequest::Profile(AppCommand::ProbeNodeIp {
+            node_ids,
+            node_refs,
+            ..
+        }) = request
+        {
+            self.clear_node_probe_targets(node_ids, node_refs);
         }
         if let UiRequest::Profile(AppCommand::TestNodeDelay { node_refs, .. }) = request {
             let mut seen = HashSet::new();
@@ -1952,6 +1985,16 @@ impl UiState {
             AppCommandOutput::NodeProbeStarted { .. } => {
                 self.node_probe_pending = true;
                 self.node_probe_failed_batch_count = None;
+                if let AppCommand::ProbeNodeIp {
+                    node_ids,
+                    node_refs,
+                    ..
+                } = request
+                {
+                    self.clear_node_probe_targets(node_ids, node_refs);
+                } else {
+                    self.node_probe_errors.clear();
+                }
             }
             AppCommandOutput::NodeDelayStarted { .. } => {}
             AppCommandOutput::RuleSets {
@@ -2246,6 +2289,19 @@ impl UiState {
             RealtimeEvent::NodeProbeCompleted { revision, items } => {
                 self.nodes_revision = self.nodes_revision.max(revision);
                 self.node_probe_pending = false;
+                for item in &items {
+                    if item.ipv4.is_none() && item.ipv6.is_none() {
+                        let summary = sanitize_node_probe_error(
+                            item.ipv4_error.as_deref(),
+                            item.ipv6_error.as_deref(),
+                        )
+                        .unwrap_or_else(|| "probe failed".to_owned());
+                        self.node_probe_errors
+                            .insert(item.node_ref.clone(), summary);
+                    } else {
+                        self.node_probe_errors.remove(&item.node_ref);
+                    }
+                }
                 if !items.is_empty() {
                     if items
                         .iter()
@@ -2488,6 +2544,35 @@ fn is_suppressed_transient_probe_error(
         && (transient
             || (matches!(request, UiRequest::Profile(AppCommand::GetRuntimeSettings))
                 && error.code == ErrorCode::NotFound))
+}
+
+const MAX_NODE_PROBE_ERROR_CHARS: usize = 120;
+
+/// Produce a concise single-line failure summary from a node exit-IP probe's per-family errors.
+pub(crate) fn sanitize_node_probe_error(
+    ipv4_error: Option<&str>,
+    ipv6_error: Option<&str>,
+) -> Option<String> {
+    let raw = [ipv4_error, ipv6_error]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())?;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(MAX_NODE_PROBE_ERROR_CHARS).collect();
+    if chars.next().is_some() {
+        let shortened: String = prefix
+            .chars()
+            .take(MAX_NODE_PROBE_ERROR_CHARS.saturating_sub(1))
+            .collect();
+        Some(format!("{shortened}…"))
+    } else {
+        Some(prefix)
+    }
 }
 
 pub(crate) fn is_helper_user_canceled(request: &UiRequest, error: &AppError) -> bool {
@@ -4676,6 +4761,129 @@ mod tests {
         assert!(state.node_delay_pending.contains(&manual_ref));
         state.disconnect("Disconnected".into());
         assert!(state.node_delay_pending.is_empty());
+    }
+
+    #[test]
+    fn node_probe_errors_track_sanitized_failures_and_clear_on_success_restart_delete_and_disconnect()
+     {
+        let mut state = UiState::default();
+        let long_err = format!("  dial tcp\n\t10.0.0.1:443: {}  ", "timeout ".repeat(30));
+        state.apply_realtime(RealtimeEvent::NodeProbeCompleted {
+            revision: 3,
+            items: vec![
+                crate::domain::NodeProbeCompletedItem {
+                    node_ref: "manual:nd_fail".into(),
+                    node_id: "nd_fail".into(),
+                    dialers: Vec::new(),
+                    ipv4: None,
+                    ipv6: None,
+                    ipv4_error: Some(long_err),
+                    ipv6_error: Some("ipv6 unused".into()),
+                    probed_at: 100,
+                    provider_id: "auto".into(),
+                    revision: "rev1".into(),
+                },
+                crate::domain::NodeProbeCompletedItem {
+                    node_ref: "sub:p1:hk".into(),
+                    node_id: "hk".into(),
+                    dialers: Vec::new(),
+                    ipv4: None,
+                    ipv6: None,
+                    ipv4_error: Some("   ".into()),
+                    ipv6_error: Some("  connect refused\nretry later ".into()),
+                    probed_at: 100,
+                    provider_id: "auto".into(),
+                    revision: "rev1".into(),
+                },
+            ],
+        });
+        let manual_err = state
+            .node_probe_errors
+            .get("manual:nd_fail")
+            .expect("manual probe error stored");
+        assert!(!manual_err.contains('\n'));
+        assert!(manual_err.ends_with('…'));
+        assert!(manual_err.chars().count() <= MAX_NODE_PROBE_ERROR_CHARS);
+        assert_eq!(
+            state.node_probe_errors.get("sub:p1:hk").map(String::as_str),
+            Some("connect refused retry later")
+        );
+
+        // Partial success removes the succeeded ref while preserving still-failed refs.
+        state.apply_realtime(RealtimeEvent::NodeProbeCompleted {
+            revision: 4,
+            items: vec![crate::domain::NodeProbeCompletedItem {
+                node_ref: "sub:p1:hk".into(),
+                node_id: "hk".into(),
+                dialers: Vec::new(),
+                ipv4: Some(crate::config::IpFamilyObservation {
+                    ip: "1.2.3.4".into(),
+                    country: Some("HK".into()),
+                    country_code: Some("HK".into()),
+                    region: None,
+                    city: None,
+                    asn: None,
+                    org: None,
+                    ip_type: None,
+                    probed_at: 101,
+                    provider_id: "auto".into(),
+                }),
+                ipv6: None,
+                ipv4_error: None,
+                ipv6_error: Some("no ipv6".into()),
+                probed_at: 101,
+                provider_id: "auto".into(),
+                revision: "rev1".into(),
+            }],
+        });
+        assert!(!state.node_probe_errors.contains_key("sub:p1:hk"));
+        assert!(state.node_probe_errors.contains_key("manual:nd_fail"));
+
+        // NodeProbeStarted clears only the targeted refs.
+        state
+            .node_probe_errors
+            .insert("sub:p1:jp".into(), "old error".into());
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::ProbeNodeIp {
+                node_ids: vec!["nd_fail".into()],
+                node_refs: Vec::new(),
+                timeout_secs: None,
+            },
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::NodeProbeStarted {
+                    requested: 1,
+                    summary: "started".into(),
+                },
+                summary: "started".into(),
+            }),
+        });
+        assert!(!state.node_probe_errors.contains_key("manual:nd_fail"));
+        assert!(state.node_probe_errors.contains_key("sub:p1:jp"));
+
+        // ManualNodeDeleted clears that manual node's probe error.
+        state
+            .node_probe_errors
+            .insert("manual:nd_del".into(), "boom".into());
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::DeleteManualNode {
+                node_id: "nd_del".into(),
+                expected_revision: None,
+            },
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::ManualNodeDeleted {
+                    node_id: "nd_del".into(),
+                    revision: 5,
+                    summary: "deleted".into(),
+                },
+                summary: "deleted".into(),
+            }),
+        });
+        assert!(!state.node_probe_errors.contains_key("manual:nd_del"));
+        assert!(state.node_probe_errors.contains_key("sub:p1:jp"));
+
+        // Disconnect clears all cached probe errors.
+        state.disconnect("Disconnected".into());
+        assert!(state.node_probe_errors.is_empty());
     }
 
     #[test]

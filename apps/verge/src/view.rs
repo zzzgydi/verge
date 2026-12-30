@@ -1085,8 +1085,12 @@ impl MainView {
         let mut redraw = false;
         let mut connections_updated = false;
         let mut reconnecting = false;
+        struct NodeProbeFailedToast;
         let mut mcp_toasts = Vec::new();
         let mut hotkey_toasts: Vec<gpui_kit::component::notification::Notification> = Vec::new();
+        let mut probe_failure_toasts: Vec<gpui_kit::component::notification::Notification> =
+            Vec::new();
+        let mut clear_probe_failure_toast = false;
         let mut pending_mcp_auths = Vec::new();
         let mut refresh_tap_status = false;
         let mut node_probe_completed = false;
@@ -1178,9 +1182,42 @@ impl MainView {
                     }
                     true
                 }
-                crate::domain::RealtimeEvent::NodeRoutesCompared(_)
-                | crate::domain::RealtimeEvent::NodeProbeCompleted { .. } => {
+                crate::domain::RealtimeEvent::NodeRoutesCompared(_) => {
                     node_probe_completed = true;
+                    true
+                }
+                crate::domain::RealtimeEvent::NodeProbeCompleted { items, .. } => {
+                    node_probe_completed = true;
+                    if !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|item| item.ipv4.is_none() && item.ipv6.is_none())
+                    {
+                        let count = items.len().to_string();
+                        let base = i18n::fmt(
+                            lang,
+                            "profiles.nodepool.probe_all_failed",
+                            &[("count", &count)],
+                        );
+                        let reason = items.iter().find_map(|item| {
+                            crate::ui::sanitize_node_probe_error(
+                                item.ipv4_error.as_deref(),
+                                item.ipv6_error.as_deref(),
+                            )
+                        });
+                        let message = match reason {
+                            Some(reason) => format!("{base} ({reason})"),
+                            None => base,
+                        };
+                        clear_probe_failure_toast = false;
+                        probe_failure_toasts.push(
+                            gpui_kit::component::notification::Notification::warning(message)
+                                .id::<NodeProbeFailedToast>(),
+                        );
+                    } else if !items.is_empty() {
+                        clear_probe_failure_toast = true;
+                        probe_failure_toasts.clear();
+                    }
                     true
                 }
                 crate::domain::RealtimeEvent::NodeDelayCompleted { .. } => true,
@@ -1200,6 +1237,12 @@ impl MainView {
             );
         }
         for toast in hotkey_toasts {
+            gpui_kit::component::WindowExt::push_notification(window, toast, cx);
+        }
+        if clear_probe_failure_toast {
+            gpui_kit::component::WindowExt::remove_notification::<NodeProbeFailedToast>(window, cx);
+        }
+        for toast in probe_failure_toasts {
             gpui_kit::component::WindowExt::push_notification(window, toast, cx);
         }
         if !pending_mcp_auths.is_empty() {
