@@ -23,7 +23,8 @@ pub mod rulesets;
 pub use composed::{
     ComposedGroupSpec, ComposedNode, ComposedRecipe, ComposedRoute, ComposedRouting,
     ComposedYamlOutput, RESERVED_COMPOSED_MERGE_KEYS, compose_profile_yaml,
-    parse_composed_verge_merge_yaml, validate_agent_composed_recipe, validate_composed_verge_merge,
+    parse_composed_verge_merge_yaml, validate_agent_composed_recipe,
+    validate_agent_composed_recipe_update, validate_composed_verge_merge,
 };
 pub use lock::{
     PROFILE_LOCK_VERSION, ProfileLock, RenamedProxy, SelectorReselection, SubscriptionDiff,
@@ -414,24 +415,58 @@ pub(crate) fn redact_dns_urls_in_text(raw: &str) -> String {
     out
 }
 
-pub(crate) fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
-    redact_yaml_value_in_context(value, false)
+#[derive(Clone, Copy, Default)]
+struct YamlRedactContext {
+    dns: bool,
+    geox_url: bool,
 }
 
-fn redact_yaml_value_in_context(value: &serde_yaml::Value, dns_context: bool) -> serde_yaml::Value {
+fn is_geox_url_parent_key(key: &str) -> bool {
+    let compact: String = key
+        .bytes()
+        .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect();
+    compact == "geoxurl"
+}
+
+fn is_geox_url_field_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "geoip" | "geosite" | "mmdb" | "asn"
+    )
+}
+
+pub(crate) fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
+    redact_yaml_value_in_context(value, YamlRedactContext::default())
+}
+
+fn redact_yaml_value_in_context(
+    value: &serde_yaml::Value,
+    ctx: YamlRedactContext,
+) -> serde_yaml::Value {
     match value {
         serde_yaml::Value::Mapping(map) => {
             let mut redacted = serde_yaml::Mapping::with_capacity(map.len());
             for (key, val) in map {
                 let key_name = yaml_key_as_str(key);
-                let next_key = redact_yaml_value_in_context(key, dns_context);
-                let child_dns_context =
-                    dns_context || key_name.is_some_and(|name| name.eq_ignore_ascii_case("dns"));
+                let next_key = redact_yaml_value_in_context(key, ctx);
+                let child_ctx = YamlRedactContext {
+                    dns: ctx.dns || key_name.is_some_and(|name| name.eq_ignore_ascii_case("dns")),
+                    geox_url: ctx.geox_url || key_name.is_some_and(is_geox_url_parent_key),
+                };
                 let next_val =
                     if key_name.is_some_and(|name| should_redact_preview_entry(name, val)) {
                         serde_yaml::Value::String("[REDACTED]".into())
+                    } else if ctx.geox_url
+                        && key_name.is_some_and(is_geox_url_field_key)
+                        && unwrap_yaml_tagged(val)
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    {
+                        serde_yaml::Value::String("[REDACTED_URL]".into())
                     } else {
-                        redact_yaml_value_in_context(val, child_dns_context)
+                        redact_yaml_value_in_context(val, child_ctx)
                     };
                 redacted.insert(next_key, next_val);
             }
@@ -440,16 +475,19 @@ fn redact_yaml_value_in_context(value: &serde_yaml::Value, dns_context: bool) ->
         serde_yaml::Value::Sequence(items) => serde_yaml::Value::Sequence(
             items
                 .iter()
-                .map(|item| redact_yaml_value_in_context(item, dns_context))
+                .map(|item| redact_yaml_value_in_context(item, ctx))
                 .collect(),
         ),
         serde_yaml::Value::Tagged(tagged) => {
             serde_yaml::Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
                 tag: tagged.tag.clone(),
-                value: redact_yaml_value_in_context(&tagged.value, dns_context),
+                value: redact_yaml_value_in_context(&tagged.value, ctx),
             }))
         }
-        serde_yaml::Value::String(text) if dns_context => {
+        serde_yaml::Value::String(text) if ctx.geox_url && text.contains("://") => {
+            serde_yaml::Value::String("[REDACTED_URL]".into())
+        }
+        serde_yaml::Value::String(text) if ctx.dns => {
             if let Some(redacted) = redact_dns_url(text) {
                 serde_yaml::Value::String(redacted)
             } else if text.contains("://") && (text.contains('@') || text.contains('?')) {
@@ -773,7 +811,13 @@ pub(crate) fn redact_dns_yaml_str(
         return Ok(String::new());
     }
     let parsed = parse_yaml_mapping(raw)?;
-    let redacted_value = redact_yaml_value_in_context(&parsed, true);
+    let redacted_value = redact_yaml_value_in_context(
+        &parsed,
+        YamlRedactContext {
+            dns: true,
+            geox_url: false,
+        },
+    );
     let rendered = serde_yaml::to_string(&redacted_value).map_err(storage_error)?;
     let scrubbed =
         crate::application::redact_sensitive_text(&rendered, secret, extra_sensitive).into_owned();

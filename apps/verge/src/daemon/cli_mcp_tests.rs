@@ -10525,14 +10525,18 @@ fn composed_profile_verge_merge_enforces_agent_guard_and_redacts_output() {
         }),
     };
 
-    // 1) Agent/MCP ComposeProfile MUST reject MCP-blocked keys in verge-merge.
+    // 1) Agent/MCP ComposeProfile MUST reject tunnels and all non-allowlisted keys in verge-merge.
     for blocked in [
+        "tunnels",
         "dns",
         "tun",
         "listeners",
         "external-controller",
         "secret",
         "mixed-port",
+        "sniffer",
+        "hosts",
+        "geox-url",
     ] {
         let mut merge = serde_json::Map::new();
         merge.insert(blocked.to_owned(), serde_json::json!(true));
@@ -10555,16 +10559,47 @@ fn composed_profile_verge_merge_enforces_agent_guard_and_redacts_output() {
         );
     }
 
-    // 2) UserInterface ComposeProfile allows user-side dns: and sniffer:.
+    // 1b) Both Agent and UserInterface MUST reject YAML merge directive `<<`.
+    let mut yaml_merge_map = serde_json::Map::new();
+    yaml_merge_map.insert(
+        "<<".into(),
+        serde_json::json!({ "dns": { "enable": true } }),
+    );
+    let mut merge_key_recipe = base_recipe.clone();
+    merge_key_recipe.verge_merge = Some(yaml_merge_map);
+    for ctx in [agent_ctx, ui_ctx] {
+        let err = backend
+            .execute_profile_with_context(
+                AppCommand::ComposeProfile {
+                    id: None,
+                    name: "Blocked Merge Key".into(),
+                    recipe: Box::new(merge_key_recipe.clone()),
+                },
+                ctx,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    // 2) UserInterface ComposeProfile allows user-side dns:, sniffer:, authentication:, tunnels:, and geox-url:.
     let user_merge = crate::config::parse_composed_verge_merge_yaml(
         r#"
 dns:
   enable: true
   nameserver:
     - 1.1.1.1
+authentication:
+  - "desktop:deskpass"
+tunnels:
+  - "tcp,127.0.0.1:6553,1.1.1.1:53,Proxy"
 sniffer:
   enable: true
 tcp-concurrent: true
+geox-url:
+  geoip: "https://private.cdn.example.test/secret-path-token-1/geoip.dat"
+  geosite: "https://private.cdn.example.test/secret-path-token-2/geosite.dat"
+  mmdb: "https://private.cdn.example.test/secret-path-token-3/country.mmdb"
+  asn: "https://private.cdn.example.test/secret-path-token-4/GeoLite2-ASN.mmdb"
 "#,
     )
     .unwrap()
@@ -10592,19 +10627,74 @@ tcp-concurrent: true
         user_recipe
     );
 
-    // 3) Agent ComposeProfile allows safe verge-merge keys, and redact_yaml_str redacts custom URLs/headers/auth.
+    // 2b) Field-aware geox-url.* redaction protects path-only tokens without `?` or `@`
+    //     in both verge_get_profile_detail (reading stored source.yaml) and verge_compose_profile output.
+    let stored_source = backend.profiles.yaml(&user_composed.id).unwrap();
+    for yaml_input in [&stored_source, &user_composed.yaml] {
+        let (redacted_user, _, _, _) = crate::config::redact_yaml_str(
+            yaml_input,
+            &backend.config.secret,
+            &[],
+            None,
+            usize::MAX,
+        )
+        .unwrap();
+        for leaked in [
+            "secret-path-token-1",
+            "secret-path-token-2",
+            "secret-path-token-3",
+            "secret-path-token-4",
+            "deskpass",
+            "home-pass",
+        ] {
+            assert!(
+                !redacted_user.contains(leaked),
+                "redacted YAML must not leak '{leaked}': {redacted_user}"
+            );
+        }
+        let parsed_redacted: serde_yaml::Value = serde_yaml::from_str(&redacted_user).unwrap();
+        let geox = parsed_redacted.get("geox-url").unwrap();
+        for field in ["geoip", "geosite", "mmdb", "asn"] {
+            assert_eq!(
+                geox.get(field).and_then(serde_yaml::Value::as_str),
+                Some("[REDACTED_URL]"),
+                "geox-url.{field} must be redacted to [REDACTED_URL]"
+            );
+        }
+    }
+
+    // 3) Agent overwrite of an existing desktop-configured Composed profile MUST reject
+    //    omitting or altering desktop-configured protected keys (dns, authentication, tunnels).
+    let overwrite_omit_err = backend
+        .execute_profile_with_context(
+            AppCommand::ComposeProfile {
+                id: Some(user_composed.id.clone()),
+                name: "User Merged".into(),
+                recipe: Box::new(base_recipe.clone()),
+            },
+            agent_ctx,
+        )
+        .unwrap_err();
+    assert_eq!(overwrite_omit_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(
+        backend.profiles.composed_recipe(&user_composed.id).unwrap(),
+        user_recipe
+    );
+
+    // 4) Agent ComposeProfile allows allowlisted keys (e.g. tcp-concurrent, proxy-providers),
+    //    and redact_yaml_str redacts custom URLs/headers/auth in compose responses.
     let agent_merge = crate::config::parse_composed_verge_merge_yaml(
         r#"
 tcp-concurrent: true
-hosts:
-  "internal.example.test": 127.0.0.1
-geox-url:
-  geoip: "https://user:pass@cdn.example.test/geoip.dat?token=topsecret"
-custom-meta:
-  url: "https://hook.example.test/notify?key=secret99"
-  headers:
-    Authorization: "Bearer super-secret-token"
-  auth: "admin:hunter2"
+unified-delay: true
+proxy-providers:
+  corp:
+    type: http
+    url: "https://provider.example.test/sub/private-provider-token"
+    path: "./providers/corp.yaml"
+    header:
+      Authorization:
+        - "Bearer super-secret-token"
 "#,
     )
     .unwrap()
@@ -10633,14 +10723,11 @@ custom-meta:
     )
     .unwrap();
     assert!(redacted.contains("tcp-concurrent: true"));
-    assert!(redacted.contains("internal.example.test"));
-    assert!(!redacted.contains("topsecret"));
-    assert!(!redacted.contains("secret99"));
+    assert!(redacted.contains("unified-delay: true"));
+    assert!(!redacted.contains("private-provider-token"));
     assert!(!redacted.contains("super-secret-token"));
-    assert!(!redacted.contains("hunter2"));
     assert!(!redacted.contains("home-pass"));
     assert!(redacted.contains("[REDACTED]"));
-    assert!(redacted.contains("[REDACTED_URL]"));
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);

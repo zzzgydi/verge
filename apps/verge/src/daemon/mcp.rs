@@ -2552,7 +2552,6 @@ pub(super) fn handle_task(
         } => {
             let result = (|| {
                 backend.mcp.shared_state().revalidate_write(&auth)?;
-                crate::config::validate_agent_composed_recipe(&recipe)?;
                 let trimmed_name = name.trim().to_owned();
                 if trimmed_name.is_empty() {
                     return Err(AppError::new(
@@ -2566,6 +2565,9 @@ pub(super) fn handle_task(
                     .filter(|s| !s.is_empty())
                     .map(ProfileId::parse)
                     .transpose()?;
+                backend
+                    .profiles
+                    .validate_agent_composed_profile_write(parsed_id.as_ref(), &recipe)?;
                 if dry_run {
                     let output = crate::config::compose_profile_yaml(
                         &recipe,

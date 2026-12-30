@@ -176,7 +176,7 @@ fn prepare(
             recipe,
         } => {
             if context.actor == crate::domain::CommandActor::Agent {
-                crate::config::validate_agent_composed_recipe(recipe)?;
+                profiles.validate_agent_composed_profile_write(Some(id), recipe)?;
             }
             (id, name.clone(), recipe.clone())
         }

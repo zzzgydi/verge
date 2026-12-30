@@ -29,19 +29,187 @@ const DEFAULT_SELECT_GROUP: &str = "Proxy";
 pub const RESERVED_COMPOSED_MERGE_KEYS: [&str; 4] =
     ["proxies", "proxy-groups", "rules", "rule-providers"];
 
+fn is_blank_or_comment_only_yaml(text: &str) -> bool {
+    text.lines().all(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty() || trimmed.starts_with('#')
+    })
+}
+
+fn reject_yaml_merge_keys_in_json(value: &serde_json::Value, path: &str) -> Result<(), AppError> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (raw_key, child) in map {
+                let trimmed = raw_key.trim();
+                if trimmed == "<<" {
+                    let loc = if path.is_empty() {
+                        "verge-merge".to_owned()
+                    } else {
+                        format!("verge-merge.{path}")
+                    };
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "{loc} cannot contain YAML merge key '<<' (explicit literal keys are required)"
+                        ),
+                    ));
+                }
+                let next_path = if path.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    format!("{path}.{trimmed}")
+                };
+                reject_yaml_merge_keys_in_json(child, &next_path)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let next_path = if path.is_empty() {
+                    format!("[{idx}]")
+                } else {
+                    format!("{path}[{idx}]")
+                };
+                reject_yaml_merge_keys_in_json(item, &next_path)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_yaml_value_for_verge_merge(
+    value: &Value,
+    path: &str,
+    is_root: bool,
+) -> Result<(), AppError> {
+    match value {
+        Value::Mapping(map) => {
+            let mut seen_root_lower = if is_root {
+                Some(HashSet::with_capacity(map.len()))
+            } else {
+                None
+            };
+            for (raw_key, child) in map {
+                let Some(key_str) = raw_key.as_str() else {
+                    let loc = if path.is_empty() {
+                        "verge-merge".to_owned()
+                    } else {
+                        format!("verge-merge.{path}")
+                    };
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!("{loc} mapping keys must be strings"),
+                    ));
+                };
+                let trimmed = key_str.trim();
+                if trimmed == "<<" {
+                    let loc = if path.is_empty() {
+                        "verge-merge".to_owned()
+                    } else {
+                        format!("verge-merge.{path}")
+                    };
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "{loc} cannot contain YAML merge key '<<' (explicit literal keys are required)"
+                        ),
+                    ));
+                }
+                if is_root {
+                    if trimmed.is_empty() {
+                        return Err(AppError::new(
+                            ErrorCode::InvalidInput,
+                            "verge-merge contains an empty top-level key",
+                        ));
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    if RESERVED_COMPOSED_MERGE_KEYS.contains(&lower.as_str()) {
+                        return Err(AppError::new(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "verge-merge cannot override reserved composer key '{trimmed}' (proxies, proxy-groups, rules, and rule-providers are managed by the recipe)"
+                            ),
+                        ));
+                    }
+                    if let Some(seen) = seen_root_lower.as_mut()
+                        && !seen.insert(lower)
+                    {
+                        return Err(AppError::new(
+                            ErrorCode::InvalidInput,
+                            format!("verge-merge contains duplicate top-level key '{trimmed}'"),
+                        ));
+                    }
+                }
+                let next_path = if path.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    format!("{path}.{trimmed}")
+                };
+                validate_yaml_value_for_verge_merge(child, &next_path, false)?;
+            }
+            Ok(())
+        }
+        Value::Sequence(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let next_path = if path.is_empty() {
+                    format!("[{idx}]")
+                } else {
+                    format!("{path}[{idx}]")
+                };
+                validate_yaml_value_for_verge_merge(item, &next_path, false)?;
+            }
+            Ok(())
+        }
+        Value::Number(num) => {
+            if num.is_nan() || num.is_infinite() {
+                let loc = if path.is_empty() {
+                    "verge-merge".to_owned()
+                } else {
+                    format!("verge-merge.{path}")
+                };
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{loc} contains a non-finite number (NaN/inf is not supported)"),
+                ));
+            }
+            Ok(())
+        }
+        Value::Tagged(tagged) => {
+            let loc = if path.is_empty() {
+                "verge-merge".to_owned()
+            } else {
+                format!("verge-merge.{path}")
+            };
+            Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("{loc} contains unsupported YAML tag '{}'", tagged.tag),
+            ))
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+    }
+}
+
 /// Validate a `verge-merge` top-level override map for general (user or agent) use:
-/// rejects empty keys, duplicate normalized keys, and the 4 keys exclusively managed
-/// by the Composed Profile generator (`proxies`, `proxy-groups`, `rules`, `rule-providers`).
+/// rejects empty keys, duplicate normalized keys, YAML merge keys (`<<`) at root or
+/// nested mappings, and the 4 keys exclusively managed by the Composed Profile generator
+/// (`proxies`, `proxy-groups`, `rules`, `rule-providers`).
 pub fn validate_composed_verge_merge(
     merge: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), AppError> {
     let mut seen_lower = HashSet::with_capacity(merge.len());
-    for raw_key in merge.keys() {
+    for (raw_key, val) in merge {
         let trimmed = raw_key.trim();
         if trimmed.is_empty() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 "verge-merge contains an empty top-level key",
+            ));
+        }
+        if trimmed == "<<" {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "verge-merge cannot contain YAML merge key '<<' (explicit literal keys are required)",
             ));
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -59,18 +227,21 @@ pub fn validate_composed_verge_merge(
                 format!("verge-merge contains duplicate top-level key '{trimmed}'"),
             ));
         }
+        reject_yaml_merge_keys_in_json(val, trimmed)?;
     }
     Ok(())
 }
 
 /// Parse raw YAML text from the UI/editor into a validated optional `verge-merge` map.
-/// Empty or comment-only YAML resolves to `Ok(None)`. Non-mapping roots, non-string keys,
-/// or reserved composer keys return `ErrorCode::InvalidInput`.
+/// Only blank or comment-only text resolves to `Ok(None)`; explicit `null`, non-mapping
+/// documents, non-string mapping keys, YAML merge keys (`<<`), YAML tags, non-finite
+/// floats (`NaN`/`inf`), duplicate normalized root keys, or reserved composer keys
+/// return `ErrorCode::InvalidInput`.
 pub fn parse_composed_verge_merge_yaml(
     raw: &str,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, AppError> {
     let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    if cleaned.trim().is_empty() {
+    if is_blank_or_comment_only_yaml(cleaned) {
         return Ok(None);
     }
     let yaml_value: Value = serde_yaml::from_str(cleaned).map_err(|error| {
@@ -79,15 +250,13 @@ pub fn parse_composed_verge_merge_yaml(
             format!("invalid verge-merge YAML: {error}"),
         )
     })?;
-    if yaml_value.is_null() {
-        return Ok(None);
-    }
     if !yaml_value.is_mapping() {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "verge-merge must be a YAML mapping of top-level keys",
         ));
     }
+    validate_yaml_value_for_verge_merge(&yaml_value, "", true)?;
     let json_value = serde_json::to_value(&yaml_value).map_err(|error| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -107,37 +276,98 @@ pub fn parse_composed_verge_merge_yaml(
     Ok(Some(map))
 }
 
-fn is_agent_blocked_composed_merge_key(lower_key: &str) -> bool {
+fn is_agent_allowed_composed_merge_key(lower_key: &str) -> bool {
+    !RESERVED_COMPOSED_MERGE_KEYS.contains(&lower_key)
+        && super::AGENT_ALLOWED_PIPELINE_KEYS.contains(&lower_key)
+        && !super::RESERVED_PIPELINE_KEYS.contains(&lower_key)
+        && !super::DANGEROUS_AGENT_INBOUND_CONTROL_KEYS.contains(&lower_key)
+        && !super::PROTECTED_AGENT_NETWORK_KEYS.contains(&lower_key)
+}
+
+fn is_protected_existing_source_key(lower_key: &str) -> bool {
     super::RESERVED_PIPELINE_KEYS.contains(&lower_key)
         || super::DANGEROUS_AGENT_INBOUND_CONTROL_KEYS.contains(&lower_key)
         || super::PROTECTED_AGENT_NETWORK_KEYS.contains(&lower_key)
-        || matches!(lower_key, "external-controller-cors" | "iptables")
+        || matches!(
+            lower_key,
+            "tunnels" | "external-controller-cors" | "iptables"
+        )
+}
+
+fn collect_restricted_composed_merge_entries(
+    recipe: &ComposedRecipe,
+) -> BTreeMap<String, (String, serde_json::Value)> {
+    let mut restricted = BTreeMap::new();
+    let Some(merge) = recipe.verge_merge.as_ref() else {
+        return restricted;
+    };
+    for (raw_key, val) in merge {
+        let trimmed = raw_key.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !is_agent_allowed_composed_merge_key(&lower) {
+            restricted.insert(lower, (trimmed.to_owned(), val.clone()));
+        }
+    }
+    restricted
+}
+
+fn first_differing_composed_merge_key(
+    current: &BTreeMap<String, (String, serde_json::Value)>,
+    next: &BTreeMap<String, (String, serde_json::Value)>,
+) -> Option<String> {
+    for (lower, (display, next_val)) in next {
+        match current.get(lower) {
+            Some((_, cur_val)) if cur_val == next_val => {}
+            _ => return Some(display.clone()),
+        }
+    }
+    for (lower, (display, _)) in current {
+        if !next.contains_key(lower) {
+            return Some(display.clone());
+        }
+    }
+    None
 }
 
 /// Enforce Agent/MCP security policy on `ComposedRecipe.verge_merge`:
-/// runs reserved-key validation and blocks protected control-plane, inbound, and network keys
-/// (matching the protected key guard enforced for `verge_merge_apply` / `verge_pipeline_upsert_step`).
-pub fn validate_agent_composed_recipe(recipe: &ComposedRecipe) -> Result<(), AppError> {
-    let Some(merge) = recipe.verge_merge.as_ref() else {
-        return Ok(());
-    };
-    if merge.is_empty() {
-        return Ok(());
+/// runs reserved-key and YAML merge-key validation, restricts new/changed keys strictly
+/// to the existing `AGENT_ALLOWED_PIPELINE_KEYS` allowlist (blocking `tunnels`, `dns`,
+/// `tun`, `listeners`, `external-controller*`, `secret`, ports, `authentication`, `sniffer`,
+/// etc.), and when overwriting an existing recipe, rejects any change or deletion of
+/// desktop-configured protected/restricted `verge-merge` keys.
+pub fn validate_agent_composed_recipe_update(
+    existing: Option<&ComposedRecipe>,
+    next: &ComposedRecipe,
+) -> Result<(), AppError> {
+    if let Some(merge) = next.verge_merge.as_ref() {
+        validate_composed_verge_merge(merge)?;
     }
-    validate_composed_verge_merge(merge)?;
-    for raw_key in merge.keys() {
-        let trimmed = raw_key.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if is_agent_blocked_composed_merge_key(&lower) {
-            return Err(AppError::new(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "agent composed profile writes cannot set protected key '{trimmed}' in verge-merge"
-                ),
-            ));
-        }
+    let current_restricted = existing
+        .map(collect_restricted_composed_merge_entries)
+        .unwrap_or_default();
+    let next_restricted = collect_restricted_composed_merge_entries(next);
+    if current_restricted != next_restricted {
+        let offending = first_differing_composed_merge_key(&current_restricted, &next_restricted)
+            .unwrap_or_else(|| "verge-merge".to_owned());
+        let detail = if existing.is_some()
+            && current_restricted.contains_key(&offending.to_ascii_lowercase())
+        {
+            format!(
+                "agent composed profile overwrite cannot modify or remove protected key '{offending}' in verge-merge"
+            )
+        } else {
+            format!(
+                "agent composed profile writes cannot set restricted key '{offending}' in verge-merge (allowed keys: mode, log-level, tcp-concurrent, unified-delay, find-process-mode, keep-alive-interval, keep-alive-idle, proxy-providers)"
+            )
+        };
+        return Err(AppError::new(ErrorCode::PermissionDenied, detail));
     }
     Ok(())
+}
+
+/// Convenience wrapper for validating a brand-new Agent/MCP `ComposedRecipe` (no existing recipe).
+pub fn validate_agent_composed_recipe(recipe: &ComposedRecipe) -> Result<(), AppError> {
+    validate_agent_composed_recipe_update(None, recipe)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -799,6 +1029,70 @@ pub struct ComposedProfileSnapshot {
 }
 
 impl FileProfileStore {
+    /// Enforce Agent/MCP composed profile write policy against the store:
+    /// checks target profile type, enforces `AGENT_ALLOWED_PIPELINE_KEYS` on new/changed
+    /// `verge-merge` keys, rejects `<<` and reserved composer keys, and refuses any overwrite
+    /// that would alter or delete desktop-configured protected keys in `composed.yaml` or
+    /// `source.yaml` (e.g. `dns`, `authentication`, `tunnels`, `tun`, `listeners`, ports).
+    pub fn validate_agent_composed_profile_write(
+        &self,
+        target_id: Option<&ProfileId>,
+        recipe: &ComposedRecipe,
+    ) -> Result<(), AppError> {
+        let Some(id) = target_id else {
+            return validate_agent_composed_recipe_update(None, recipe);
+        };
+        let Some(existing_profile) = self.manifest.profiles.iter().find(|p| &p.id == id) else {
+            return validate_agent_composed_recipe_update(None, recipe);
+        };
+        if !existing_profile.is_composed() {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "profile already exists and is not composed",
+            ));
+        }
+        let existing_recipe = self.composed_recipe(id)?;
+        validate_agent_composed_recipe_update(Some(&existing_recipe), recipe)?;
+
+        // Also guard against overwriting protected/dangerous keys present on the existing
+        // profile's source.yaml (even if added via desktop editing).
+        if let Ok(existing_source) = self.yaml(id)
+            && let Ok(parsed_existing) = super::parse_yaml_mapping(&existing_source)
+            && let Some(existing_map) = parsed_existing.as_mapping()
+        {
+            let next_merge_by_lower: HashMap<String, &serde_json::Value> = recipe
+                .verge_merge
+                .as_ref()
+                .into_iter()
+                .flat_map(|map| map.iter())
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+                .collect();
+            for (raw_key, existing_val) in existing_map {
+                let Some(key_str) = raw_key.as_str() else {
+                    continue;
+                };
+                let lower = key_str.trim().to_ascii_lowercase();
+                if !is_protected_existing_source_key(&lower) {
+                    continue;
+                }
+                let next_yaml_val = next_merge_by_lower
+                    .get(&lower)
+                    .and_then(|v| serde_yaml::to_value(v).ok());
+                if next_yaml_val.as_ref() != Some(existing_val) {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "agent composed profile overwrite would alter or remove protected network setting '{}' on profile '{}'",
+                            key_str.trim(),
+                            existing_profile.name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn composed_recipe(&self, id: &ProfileId) -> Result<ComposedRecipe, AppError> {
         let index = self.profile_index(id)?;
         if !self.manifest.profiles[index].is_composed() {
@@ -2140,15 +2434,79 @@ sniffer:
     }
 
     #[test]
-    fn agent_guard_rejects_mcp_blocked_keys_and_allows_safe_verge_merge_keys() {
-        let base = recipe(
-            vec![node("nd_1", Some("Exit-A"), None)],
-            Vec::new(),
-            "Proxy",
+    fn verge_merge_rejects_yaml_merge_directive_and_strict_parser_edge_cases() {
+        let (_dir, mut store) = store("verge-merge-strict-parse");
+        add_manual(&mut store, "Exit-A", 1080);
+        let id_a = pool_id_by_name(&store, "Exit-A");
+
+        // Blank or comment-only input returns Ok(None).
+        assert!(parse_composed_verge_merge_yaml("").unwrap().is_none());
+        assert!(
+            parse_composed_verge_merge_yaml("  \n# only comments\n  # second\n")
+                .unwrap()
+                .is_none()
         );
+
+        // Explicit null / ~ / --- / non-mapping / non-string keys / NaN / inf / YAML merge keys << must fail.
+        for bad_raw in [
+            "null\n",
+            "~\n",
+            "---\n",
+            "123: foo\n\"123\": bar\n",
+            "123: foo\n",
+            "true: bar\n",
+            "nested:\n  456: value\n",
+            "timeout: .nan\n",
+            "timeout: .inf\n",
+            "nested:\n  items: [1, -.inf]\n",
+            "custom: !tag value\n",
+            "mode: rule\nMode: global\n",
+            "<<:\n  dns:\n    enable: true\n",
+            "sniffer:\n  <<:\n    enable: true\n",
+        ] {
+            let err = parse_composed_verge_merge_yaml(bad_raw).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidInput,
+                "strict parser must reject invalid input: {bad_raw:?}"
+            );
+        }
+
+        // Direct struct / JSON injection of `<<` (at root or nested) must be rejected by both
+        // compose_profile_yaml (user path) and validate_agent_composed_recipe (MCP path).
+        for bad_merge in [
+            serde_json::json!({ "<<": { "dns": { "enable": true } } }),
+            serde_json::json!({ " << ": { "dns": { "enable": true } } }),
+            serde_json::json!({ "sniffer": { "<<": { "enable": true } } }),
+            serde_json::json!({ "items": [{ "<<": { "secret": "leak" } }] }),
+        ] {
+            let mut spec = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
+            spec.verge_merge = Some(bad_merge.as_object().unwrap().clone());
+            assert_eq!(
+                compose_profile_yaml(&spec, store.nodes(), &store)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidInput,
+                "user generator must reject YAML merge key '<<'"
+            );
+            assert_eq!(
+                validate_agent_composed_recipe(&spec).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "agent guard must reject YAML merge key '<<'"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_guard_enforces_pipeline_allowlist_blocks_tunnels_and_protects_existing_keys() {
+        let (_dir, mut store) = store("verge-merge-agent-guard");
+        add_manual(&mut store, "Exit-A", 1080);
+        let id_a = pool_id_by_name(&store, "Exit-A");
+        let base = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
         validate_agent_composed_recipe(&base).unwrap();
 
         for blocked_key in [
+            "tunnels",
             "dns",
             "tun",
             "listeners",
@@ -2174,7 +2532,11 @@ sniffer:
             "routing-mark",
             "interface-name",
             "sniffer",
+            "global-client-fingerprint",
+            "hosts",
+            "geox-url",
             "  DNS ",
+            "Tunnels",
             "Secret",
         ] {
             let mut map = serde_json::Map::new();
@@ -2185,24 +2547,89 @@ sniffer:
             assert_eq!(
                 err.code,
                 ErrorCode::PermissionDenied,
-                "agent guard must reject protected key '{blocked_key}'"
+                "agent guard must reject restricted key '{blocked_key}'"
             );
         }
 
-        // Safe keys pass agent guard.
+        // Only allowlisted keys from AGENT_ALLOWED_PIPELINE_KEYS (excluding reserved composer keys) pass.
         let safe_merge = parse_composed_verge_merge_yaml(
             r#"
 mode: rule
+log-level: info
 tcp-concurrent: true
 unified-delay: true
-hosts:
-  "api.example.test": 127.0.0.1
+find-process-mode: strict
+keep-alive-interval: 30
+keep-alive-idle: 600
 "#,
         )
         .unwrap()
         .unwrap();
-        let mut safe_recipe = base;
+        let mut safe_recipe = base.clone();
         safe_recipe.verge_merge = Some(safe_merge);
         validate_agent_composed_recipe(&safe_recipe).unwrap();
+
+        // Desktop-configured protected verge-merge keys must not be removed or altered on MCP overwrite.
+        let desktop_merge = parse_composed_verge_merge_yaml(
+            r#"
+dns:
+  enable: true
+  nameserver:
+    - 1.1.1.1
+authentication:
+  - "user:secret-pass"
+tunnels:
+  - "tcp,127.0.0.1:6553,1.1.1.1:53,Proxy"
+tcp-concurrent: true
+"#,
+        )
+        .unwrap()
+        .unwrap();
+        let mut desktop_recipe = base.clone();
+        desktop_recipe.verge_merge = Some(desktop_merge.clone());
+        let pid = ProfileId::parse("composed-desktop-protected").unwrap();
+        store
+            .compose_profile(
+                pid.clone(),
+                "Desktop Protected".into(),
+                desktop_recipe.clone(),
+                100,
+            )
+            .unwrap();
+
+        // Omitting verge-merge on overwrite must be rejected.
+        let err = store
+            .validate_agent_composed_profile_write(Some(&pid), &base)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        // Altering a protected key (e.g. changing dns) must be rejected.
+        let mut altered_merge = desktop_merge.clone();
+        altered_merge.insert("dns".into(), serde_json::json!({ "enable": false }));
+        let mut altered_recipe = base.clone();
+        altered_recipe.verge_merge = Some(altered_merge);
+        let err = store
+            .validate_agent_composed_profile_write(Some(&pid), &altered_recipe)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        // Removing tunnels while keeping dns/authentication must be rejected.
+        let mut dropped_tunnels = desktop_merge.clone();
+        dropped_tunnels.remove("tunnels");
+        let mut dropped_recipe = base.clone();
+        dropped_recipe.verge_merge = Some(dropped_tunnels);
+        let err = store
+            .validate_agent_composed_profile_write(Some(&pid), &dropped_recipe)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        // Preserving all protected keys verbatim while changing an allowlisted key succeeds.
+        let mut preserved_merge = desktop_merge;
+        preserved_merge.insert("tcp-concurrent".into(), serde_json::json!(false));
+        let mut preserved_recipe = base;
+        preserved_recipe.verge_merge = Some(preserved_merge);
+        store
+            .validate_agent_composed_profile_write(Some(&pid), &preserved_recipe)
+            .unwrap();
     }
 }
