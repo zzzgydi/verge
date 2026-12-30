@@ -207,7 +207,6 @@ pub struct MitmPageState {
     _routing_quick_target_sub: Subscription,
     pub cert_info: Option<TapCertificateInfo>,
     scope_synced_config: Option<TapCaptureConfig>,
-    last_notified_export: Option<String>,
     last_notified_status_error: Option<String>,
 
     bp_refresh_task: Option<Task<()>>,
@@ -393,7 +392,6 @@ impl MitmPageState {
             _routing_quick_target_sub: routing_quick_target_sub,
             cert_info: None,
             scope_synced_config: None,
-            last_notified_export: None,
             last_notified_status_error: None,
 
             bp_refresh_task: None,
@@ -479,23 +477,11 @@ impl MitmPageState {
     pub fn sync_with_status(
         &mut self,
         status: &TapSessionStatus,
-        exported_path: Option<&str>,
-        lang: Lang,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if status.diagnosis.is_none() {
             self.sync_scope_form(&status.config, window, cx);
-        }
-
-        if let Some(path) = exported_path
-            && self.last_notified_export.as_deref() != Some(path)
-        {
-            self.last_notified_export = Some(path.to_owned());
-            window.push_notification(
-                Notification::success(i18n::fmt(lang, "mitm.cert.exported", &[("path", path)])),
-                cx,
-            );
         }
 
         let next_session = if status.running {
@@ -1384,7 +1370,6 @@ impl MitmPageState {
 impl MainView {
     pub(crate) fn sync_mitm_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let status = self.state.tap_status.clone();
-        let exported = self.state.tap_last_exported_path.clone();
         let mitm_ui_prefs = self
             .state
             .application_settings
@@ -1395,7 +1380,6 @@ impl MainView {
             .last_error
             .as_ref()
             .map(|error| error.message.clone());
-        let lang = self.lang();
         let mut status_error_toast = None;
         let session_changed = self.mitm_page.update(cx, |page, cx| {
             page.sync_ui_prefs(mitm_ui_prefs);
@@ -1405,7 +1389,7 @@ impl MainView {
                 status.last_error.as_deref(),
                 last_command_error.as_deref(),
             );
-            page.sync_with_status(&status, exported.as_deref(), lang, window, cx)
+            page.sync_with_status(&status, window, cx)
         });
         if let Some(err) = status_error_toast {
             window.push_notification(Notification::error(err).autohide(false), cx);
