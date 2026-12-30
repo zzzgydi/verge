@@ -363,8 +363,10 @@ fn matching_autostart(
     launcher: Option<&Path>,
 ) -> io::Result<Option<PathBuf>> {
     let dir = config.join("autostart");
-    for parent in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        if optional(checked(parent, true))?.is_none() {
+    let mut parent = PathBuf::new();
+    for component in dir.components() {
+        parent.push(component);
+        if optional(checked(&parent, true))?.is_none() {
             return Ok(None);
         }
     }
@@ -455,7 +457,7 @@ mod tests {
     fn install_uninstall_preserves_modified_files_and_external_links() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
-        let local = tmp.path().join("user directory");
+        let local = tmp.path().canonicalize().unwrap().join("user directory");
         bundle(&source);
         install_at(&source, &local).unwrap();
         let root = local.join("opt/Verge");
@@ -564,7 +566,7 @@ mod tests {
     fn missing_directories_do_not_shift_the_receipt_or_prevent_removal() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
-        let local = tmp.path().join(".local");
+        let local = tmp.path().canonicalize().unwrap().join(".local");
         bundle(&source);
         install_at(&source, &local).unwrap();
         let root = local.join("opt/Verge");
