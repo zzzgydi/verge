@@ -11,10 +11,10 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _};
 use gpui_kit::{
-    App, Bounds, Context, Element, ElementId, Entity, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Length, ParentElement as _,
-    Pixels, Position, SharedString, Size, Stateful, StatefulInteractiveElement as _,
-    Style, Styled as _, Window, div, px,
+    App, Bounds, Context, Element, ElementId, Entity, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, Length, ParentElement as _, Pixels, Position,
+    SharedString, Size, Stateful, StatefulInteractiveElement as _, Style, Styled as _, Window, div,
+    px,
 };
 
 use crate::pages::settings::SettingsCategory;
@@ -386,7 +386,8 @@ impl KubaiIcons {
     ) -> (Option<Arc<gpui_kit::RenderImage>>, bool) {
         let now_ms = self.now_ms();
         let reduce_motion = cx.reduce_motion();
-        let motion = LineMotion::new(icon.def(), variant);
+        // Only active playback or a raster miss needs the motion tracks.
+        let motion = std::cell::LazyCell::new(|| LineMotion::new(icon.def(), variant));
 
         let active_time_ms = if !interactive {
             self.set_slot_noninteractive(slot, icon);
@@ -395,7 +396,9 @@ impl KubaiIcons {
             let entry = self.slot_mut(slot, icon, now_ms, reduce_motion, window_active);
             if !window_active {
                 entry.pointer_hovered = false;
-                entry.playback.on_window_deactivated(&motion, now_ms);
+                if entry.playback != LinePlayback::default() {
+                    entry.playback.on_window_deactivated(&motion, now_ms);
+                }
             }
             if !entry.interactive {
                 entry.interactive = true;
@@ -409,12 +412,23 @@ impl KubaiIcons {
                 entry.playback.cancel_for_reduced_motion();
                 None
             } else {
-                entry.playback.settle_if_done(&motion, now_ms)
+                // A completed one-shot may still be hovered. Ignore hover when
+                // checking for outstanding start/leave timestamps.
+                let mut resting = entry.playback;
+                resting.reset_motion_preserve_hover();
+                if entry.playback == resting {
+                    None
+                } else {
+                    entry.playback.settle_if_done(&motion, now_ms)
+                }
             }
         };
         let is_animating = active_time_ms.is_some();
 
-        let (frame_slot, sampled_ms) = quantize_frame_time(&motion, active_time_ms);
+        let (frame_slot, sampled_ms) = match active_time_ms {
+            Some(_) => quantize_frame_time(&motion, active_time_ms),
+            None => (0, None),
+        };
         let cache_key =
             FrameCacheKey::new(icon, variant, stroke_width, device_px, palette, frame_slot);
         let image = if let Some(cached) = self.cache.get(&cache_key) {
@@ -545,10 +559,7 @@ fn slot_hover_element_id(slot: KubaiIconSlot) -> ElementId {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     slot.hash(&mut hasher);
-    ElementId::Name(SharedString::from(format!(
-        "kubai-hover-{:016x}",
-        hasher.finish()
-    )))
+    ElementId::NamedInteger(SharedString::new_static("kubai-hover"), hasher.finish())
 }
 
 /// Populates a `gpui-component` `Button` with a Kubai Line icon (relying on `Button::loading`
@@ -855,7 +866,14 @@ impl Element for KubaiIconElement {
             });
 
             if let Some(image) = image {
-                let _ = window.paint_image(bounds, bounds, gpui_kit::Corners::default(), image, 0, false);
+                let _ = window.paint_image(
+                    bounds,
+                    bounds,
+                    gpui_kit::Corners::default(),
+                    image,
+                    0,
+                    false,
+                );
             }
 
             if is_animating {
@@ -913,17 +931,37 @@ fn kubai_monochrome_svg_key(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn hover_ids_are_stable_and_distinct_across_slots() {
+        let id = slot_hover_element_id(KubaiIconSlot::SidebarToggle);
+        assert!(matches!(&id, ElementId::NamedInteger(_, _)));
+        assert_eq!(id, slot_hover_element_id(KubaiIconSlot::SidebarToggle));
+        assert_ne!(
+            id,
+            slot_hover_element_id(KubaiIconSlot::SidebarNav(Page::Home))
+        );
+    }
+
+    #[test]
     fn linux_monochrome_svg_keys_are_distinct_across_all_icons() {
         let mut keys = std::collections::HashSet::new();
         for &icon in KubaiLineIcon::ALL {
-            let key = kubai_monochrome_svg_key(icon, KubaiLineVariant::Outline, DEFAULT_STROKE_WIDTH);
-            assert!(keys.insert(key), "duplicate monochrome SVG key for {:?}", icon);
+            let key =
+                kubai_monochrome_svg_key(icon, KubaiLineVariant::Outline, DEFAULT_STROKE_WIDTH);
+            assert!(
+                keys.insert(key),
+                "duplicate monochrome SVG key for {:?}",
+                icon
+            );
             let svg = super::super::render::build_static_svg(
                 icon.def(),
                 KubaiLineVariant::Outline,
                 DEFAULT_STROKE_WIDTH,
             );
-            assert!(svg.contains("<svg"), "static svg missing root for {:?}", icon);
+            assert!(
+                svg.contains("<svg"),
+                "static svg missing root for {:?}",
+                icon
+            );
         }
     }
     use std::cell::RefCell;

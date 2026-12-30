@@ -246,8 +246,7 @@ pub struct ConnectionsDelegate {
     sampled_at: Option<Instant>,
     rates: Vec<(u64, u64)>,
     network_choices: Vec<(String, String)>,
-    process_choices: Vec<(String, String)>,
-    chain_choices: Vec<(String, String)>,
+    outbound_counts: (usize, usize, usize),
     sort: Option<(usize, ColumnSort)>,
     last_clicked_connection: Option<String>,
     last_click_switched_to: Option<String>,
@@ -314,8 +313,7 @@ impl ConnectionsDelegate {
             sampled_at: None,
             rates: Vec::new(),
             network_choices: Vec::new(),
-            process_choices: Vec::new(),
-            chain_choices: Vec::new(),
+            outbound_counts: (0, 0, 0),
             sort: None,
             last_clicked_connection: None,
             last_click_switched_to: None,
@@ -447,8 +445,6 @@ impl ConnectionsDelegate {
         };
         if conns.is_empty() {
             self.network_choices.clear();
-            self.process_choices.clear();
-            self.chain_choices.clear();
             return;
         }
         self.network_choices = filters::choices(conns.iter().filter_map(|r| {
@@ -462,18 +458,10 @@ impl ConnectionsDelegate {
                 Some(Cow::Owned(r.network.to_ascii_uppercase()))
             }
         }));
-        self.process_choices =
-            filters::choices(conns.iter().map(|r| Cow::Borrowed(r.process.as_str())));
-        self.chain_choices = filters::choices(conns.iter().flat_map(|r| {
-            r.chains
-                .is_empty()
-                .then_some(Cow::Borrowed("DIRECT"))
-                .into_iter()
-                .chain(r.chains.iter().map(|c| Cow::Borrowed(c.as_str())))
-        }));
     }
 
     fn rebuild_rows(&mut self) {
+        self.outbound_counts = self.count_outbounds();
         let prepared = self.filter.prepare_with_proxies(Some(&self.proxies));
         self.rows = match self.tab {
             ConnectionTab::Active => self.snapshot.as_ref().map_or_else(Vec::new, |s| {
@@ -933,6 +921,10 @@ impl ConnectionsDelegate {
     }
 
     pub fn outbound_counts(&self) -> (usize, usize, usize) {
+        self.outbound_counts
+    }
+
+    fn count_outbounds(&self) -> (usize, usize, usize) {
         let mut proxy = 0usize;
         let mut direct = 0usize;
         let mut tailscale = 0usize;

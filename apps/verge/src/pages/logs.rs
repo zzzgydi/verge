@@ -4,6 +4,7 @@ pub use layout::LogLayout;
 mod tests;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::component::{
@@ -91,6 +92,7 @@ struct DrawerFrame {
 }
 
 pub struct LogDrawerState {
+    level_counts: Option<CachedLevelCounts>,
     clock_origin: Instant,
     selected: Option<SelectedLog>,
     presented: Option<SelectedLog>,
@@ -110,6 +112,7 @@ pub struct LogDrawerState {
 impl Default for LogDrawerState {
     fn default() -> Self {
         Self {
+            level_counts: None,
             clock_origin: Instant::now(),
             selected: None,
             presented: None,
@@ -129,6 +132,36 @@ impl Default for LogDrawerState {
 }
 
 impl LogDrawerState {
+    fn level_counts(
+        &mut self,
+        source: LogSource,
+        state: &UiState,
+        filter: &LogFilter,
+        extra_levels: &[String],
+    ) -> Rc<LevelCounts> {
+        let buffer = state.logs_for(source);
+        // The level pills count all levels matching the text filters.
+        if let Some(cache) = &self.level_counts
+            && cache.source == source
+            && cache.revision == buffer.revision
+            && cache.epoch == buffer.epoch
+            && cache.query == filter.query
+            && cache.exclude == filter.exclude
+        {
+            return Rc::clone(&cache.counts);
+        }
+        let counts = Rc::new(compute_level_counts(source, state, filter, extra_levels));
+        self.level_counts = Some(CachedLevelCounts {
+            source,
+            revision: buffer.revision,
+            epoch: buffer.epoch,
+            query: filter.query.clone(),
+            exclude: filter.exclude.clone(),
+            counts: Rc::clone(&counts),
+        });
+        counts
+    }
+
     fn now_ms(&self) -> f64 {
         #[cfg(test)]
         {
@@ -343,6 +376,15 @@ impl LogDrawerState {
         self.copied_key = None;
         had
     }
+}
+
+struct CachedLevelCounts {
+    source: LogSource,
+    revision: u64,
+    epoch: u64,
+    query: String,
+    exclude: String,
+    counts: Rc<LevelCounts>,
 }
 
 struct LevelCounts {
@@ -728,7 +770,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     // Retain only indices; clone/format payloads only for the visible range.
     let (rows, item_sizes) = view.log_layout.filtered(buffer, &view.filters.logs);
     let total_count = buffer.entries.len();
-    let level_counts = compute_level_counts(
+    let level_counts = view.log_drawer.level_counts(
         source,
         &view.state,
         &view.filters.logs,
@@ -1441,5 +1483,37 @@ fn render_detail_drawer(
             .into_any_element()
     } else {
         wrapper.flex_shrink_0().into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{LogDrawerState, LogEvent, LogFilter, LogSource, Rc, UiState};
+
+    #[test]
+    fn level_counts_reuse_text_matches_across_level_changes() {
+        let mut state = UiState::default();
+        let mut drawer = LogDrawerState::default();
+        let mut filter = LogFilter::default();
+        let source = LogSource::App;
+        state.seed_recent_logs(vec![LogEvent {
+            source,
+            level: "info".into(),
+            payload: "connected".into(),
+        }]);
+        let initial = drawer.level_counts(source, &state, &filter, &[]);
+        assert_eq!(initial.info, 1);
+        filter.level = Some("error".into());
+        let hit = drawer.level_counts(source, &state, &filter, &[]);
+        assert!(Rc::ptr_eq(&initial, &hit));
+        filter.query = "missing".into();
+        assert_eq!(drawer.level_counts(source, &state, &filter, &[]).all, 0);
+        filter.query.clear();
+        filter.exclude = "connected".into();
+        assert_eq!(drawer.level_counts(source, &state, &filter, &[]).all, 0);
+        filter.exclude.clear();
+        assert_eq!(drawer.level_counts(source, &state, &filter, &[]).all, 1);
+        state.clear_logs(source);
+        assert_eq!(drawer.level_counts(source, &state, &filter, &[]).all, 0);
     }
 }

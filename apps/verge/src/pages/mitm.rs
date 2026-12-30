@@ -11,7 +11,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui_kit::component::{
@@ -43,6 +43,7 @@ pub(super) const MAX_FLOWS: usize = 500;
 pub(super) const BODY_CHUNK_LIMIT: usize = 65_536;
 pub(super) const WS_FRAMES_PAGE_LIMIT: usize = 100;
 const MAX_LIVE_SSE_EVENTS: usize = 2_000;
+const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(33);
 pub(crate) const MIN_STORAGE_MB: u32 = 16;
 pub(crate) const MAX_STORAGE_MB: u32 = 10_240;
 
@@ -121,6 +122,8 @@ pub struct MitmPageState {
     session_gen: u64,
     stream_stop: Option<Arc<AtomicBool>>,
     stream_task: Option<Task<()>>,
+    stream_redraw_task: Option<Task<()>>,
+    next_stream_redraw: Option<Instant>,
     pub stream_connected: bool,
     pub stream_error: Option<String>,
     pub last_commit_seq: i64,
@@ -129,6 +132,7 @@ pub struct MitmPageState {
     pub capture_count: i64,
 
     pub flows: Vec<TapFlowSummary>,
+    routing_times: std::cell::RefCell<routing::FlowTimestamps>,
     flows_ui: flows::FlowsUiState,
     pub flow_kind: FlowKindFilter,
     pub flow_search: Entity<InputState>,
@@ -306,6 +310,8 @@ impl MitmPageState {
             session_gen: 0,
             stream_stop: None,
             stream_task: None,
+            stream_redraw_task: None,
+            next_stream_redraw: None,
             stream_connected: false,
             stream_error: None,
             last_commit_seq: 0,
@@ -314,6 +320,7 @@ impl MitmPageState {
             capture_count: 0,
 
             flows: Vec::new(),
+            routing_times: Default::default(),
             flows_ui: flows::FlowsUiState::default(),
             flow_kind: FlowKindFilter::All,
             flow_search,
@@ -610,6 +617,8 @@ impl MitmPageState {
     }
 
     fn reset_session_state(&mut self) {
+        self.stream_redraw_task = None;
+        self.next_stream_redraw = None;
         self.session_gen = self.session_gen.wrapping_add(1);
         self.detail_gen = self.detail_gen.wrapping_add(1);
         self.detail_task = None;
@@ -625,6 +634,7 @@ impl MitmPageState {
         self.flow_activity_seq = 0;
         self.capture_count = 0;
         self.flows.clear();
+        self.routing_times.get_mut().clear();
         self.selected_flow_id = None;
         self.pending_locate_flow_id = None;
         self.pending_scroll_flow_id = None;
@@ -746,6 +756,7 @@ impl MitmPageState {
                                     }
                                     TapStreamEvent::Reset { .. } => {
                                         reset = true;
+                                        let _ = sender.unbounded_send(StreamMessage::Event(event));
                                         return false;
                                     }
                                     TapStreamEvent::Cursor { commit_seq } => {
@@ -789,6 +800,32 @@ impl MitmPageState {
                 }
             }
         }));
+    }
+
+    fn flush_stream_redraw(&mut self, cx: &mut Context<Self>) {
+        self.stream_redraw_task = None;
+        self.next_stream_redraw = Some(cx.background_executor().now() + STREAM_REDRAW_INTERVAL);
+        cx.notify();
+    }
+
+    // Apply messages immediately. One trailing timer publishes the last change
+    // even if the stream goes quiet before the next redraw.
+    fn request_stream_redraw(&mut self, cx: &mut Context<Self>) {
+        if self.stream_redraw_task.is_some() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        if let Some(deadline) = self.next_stream_redraw
+            && deadline > now
+        {
+            let timer = cx.background_executor().timer(deadline - now);
+            self.stream_redraw_task = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |state, cx| state.flush_stream_redraw(cx));
+            }));
+        } else {
+            self.flush_stream_redraw(cx);
+        }
     }
 
     fn handle_stream_message(&mut self, message: StreamMessage, cx: &mut Context<Self>) {
@@ -836,17 +873,17 @@ impl MitmPageState {
                 if let Some(cert) = cert {
                     self.cert_info = Some(cert);
                 }
-                cx.notify();
+                self.flush_stream_redraw(cx);
             }
             StreamMessage::Connected => {
                 self.stream_connected = true;
                 self.stream_error = None;
-                cx.notify();
+                self.flush_stream_redraw(cx);
             }
             StreamMessage::Disconnected(error) => {
                 self.stream_connected = false;
                 self.stream_error = Some(error);
-                cx.notify();
+                self.flush_stream_redraw(cx);
             }
             StreamMessage::Event(event) => {
                 self.apply_stream_event(event, cx);
@@ -877,7 +914,7 @@ impl MitmPageState {
                         self.fetch_flow_detail(flow_id, cx);
                     }
                 }
-                cx.notify();
+                self.request_stream_redraw(cx);
             }
             TapStreamEvent::Sse(update) => {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
@@ -893,16 +930,9 @@ impl MitmPageState {
                     && detail.summary.commit_seq < update.commit_seq
                 {
                     detail.summary.apply_live_update(&update, false);
-                    if !update.events.is_empty() {
-                        detail.sse_events.extend(update.events);
-                        if detail.sse_events.len() > MAX_LIVE_SSE_EVENTS {
-                            let drop_count = detail.sse_events.len() - MAX_LIVE_SSE_EVENTS;
-                            detail.sse_events.drain(..drop_count);
-                            detail.summary.diagnostics.sse_truncated = true;
-                        }
-                    }
+                    self.flows_ui.append_sse_events(detail, update.events);
                 }
-                cx.notify();
+                self.request_stream_redraw(cx);
             }
             TapStreamEvent::Ws(update) => {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
@@ -920,15 +950,15 @@ impl MitmPageState {
                     && self.inspector_tab == InspectorTab::Ws
                     && !self.ws_loading
                 {
-                    self.load_more_ws_frames(cx);
+                    self.fetch_ws_frames(true, cx);
                 }
-                cx.notify();
+                self.request_stream_redraw(cx);
             }
             TapStreamEvent::Cursor { commit_seq } => {
                 self.last_commit_seq = self.last_commit_seq.max(commit_seq);
             }
-            // Handled in the SSE worker by reloading the snapshot on the same thread.
-            TapStreamEvent::Reset { .. } => {}
+            // The worker reloads the snapshot. Flush the preceding batch now.
+            TapStreamEvent::Reset { .. } => self.flush_stream_redraw(cx),
             TapStreamEvent::Breakpoints { pending_count } => {
                 self.pending_bp_count = pending_count;
                 if pending_count == 0 {
@@ -937,7 +967,7 @@ impl MitmPageState {
                 } else {
                     self.refresh_pending_breakpoints(cx);
                 }
-                cx.notify();
+                self.flush_stream_redraw(cx);
             }
         }
     }
@@ -1060,6 +1090,7 @@ impl MitmPageState {
                 match outcome {
                     Ok((detail, req_chunk, res_chunk, ws_page)) => {
                         state.detail_error = None;
+                        state.flows_ui.clear_sse_previews();
                         state.selected_detail = Some(detail);
                         if let Some(chunk) = req_chunk {
                             state.apply_body_chunk("request", chunk, true);
@@ -1157,6 +1188,10 @@ impl MitmPageState {
     }
 
     pub fn load_more_ws_frames(&mut self, cx: &mut Context<Self>) {
+        self.fetch_ws_frames(false, cx);
+    }
+
+    fn fetch_ws_frames(&mut self, from_stream: bool, cx: &mut Context<Self>) {
         let Some(flow_id) = self.selected_flow_id else {
             return;
         };
@@ -1172,7 +1207,9 @@ impl MitmPageState {
             .unwrap_or(0);
         let expected_gen = self.detail_gen;
         self.ws_loading = true;
-        cx.notify();
+        if !from_stream {
+            cx.notify();
+        }
 
         self.ws_load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -1201,7 +1238,11 @@ impl MitmPageState {
                         state.ws_next_after_seq = page.next_after_seq;
                     }
                 }
-                cx.notify();
+                if from_stream && state.detail_error.is_none() {
+                    state.request_stream_redraw(cx);
+                } else {
+                    cx.notify();
+                }
             });
         }));
     }
@@ -1291,6 +1332,7 @@ impl MitmPageState {
                 if result.is_ok() {
                     state.flow_activity_seq = 0;
                     state.flows.clear();
+                    state.routing_times.get_mut().clear();
                     state.capture_count = 0;
                     state.selected_flow_id = None;
                     state.selected_detail = None;
@@ -2503,6 +2545,42 @@ fn resolve_status_error_toast(
         }
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[gpui_kit::test]
+fn stream_redraw_flushes_the_tail_and_critical_transitions(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let cx = cx.add_empty_window();
+    let page = cx.update(|window, app| app.new(|cx| MitmPageState::new(window, cx)));
+    cx.update(|_, app| {
+        page.update(app, |state, cx| {
+            for commit_seq in 1..=10 {
+                state.apply_stream_event(
+                    TapStreamEvent::Sse(tap::TapLiveUpdate {
+                        commit_seq,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            }
+            assert_eq!(state.last_commit_seq, 10);
+            assert!(state.stream_redraw_task.is_some());
+        });
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(STREAM_REDRAW_INTERVAL + Duration::from_millis(1));
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        page.update(app, |state, cx| {
+            assert!(state.stream_redraw_task.is_none());
+            state.request_stream_redraw(cx);
+            assert!(state.stream_redraw_task.is_some());
+            state.apply_stream_event(TapStreamEvent::Breakpoints { pending_count: 0 }, cx);
+            assert!(state.stream_redraw_task.is_none());
+        });
+    });
 }
 
 #[cfg(test)]

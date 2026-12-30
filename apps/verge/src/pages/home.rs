@@ -309,6 +309,7 @@ impl ScalarTransition {
 }
 
 pub struct HomeOverlayState {
+    node_summary: nodes::NodeSummaryCache,
     #[cfg(not(test))]
     epoch: Instant,
     active: Option<HomePopoverKind>,
@@ -334,6 +335,7 @@ impl Default for HomeOverlayState {
         Self {
             #[cfg(not(test))]
             epoch: Instant::now(),
+            node_summary: nodes::NodeSummaryCache::default(),
             active: None,
             pinned: None,
             trigger_hovered: None,
@@ -1873,12 +1875,7 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
 }
 
 fn health_rail(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> impl IntoElement {
-    let summary = nodes::NodeSummary::from_snapshot(
-        &view.state.proxies,
-        &view.state.delays,
-        &view.state.delay_errors,
-        view.state.tailscale_settings(),
-    );
+    let summary = view.home_overlay.node_summary.get(&view.state);
     let batch_state = batch_test_state(view, summary.total(), cx);
 
     v_flex()

@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, Instant};
 
@@ -133,35 +134,42 @@ pub(crate) fn routing_visual_state(
     }
 }
 
-pub(crate) fn has_recent_flow_activity(
-    flows: &[TapFlowSummary],
-    now_utc: DateTime<Utc>,
-    window_secs: i64,
-) -> bool {
-    let min_age = chrono::Duration::seconds(-2);
-    let max_age = chrono::Duration::seconds(window_secs);
-    flows.iter().take(12).any(|flow| {
-        DateTime::parse_from_rfc3339(flow.created_at.trim())
-            .map(|dt| {
-                let age = now_utc.signed_duration_since(dt.with_timezone(&Utc));
-                age >= min_age && age <= max_age
-            })
-            .unwrap_or(false)
-    })
+#[derive(Default)]
+pub(super) struct FlowTimestamps {
+    by_id: HashMap<i64, (String, Option<i64>)>,
 }
 
-pub(crate) fn recent_flows_per_minute(flows: &[TapFlowSummary], now_utc: DateTime<Utc>) -> usize {
-    flows
-        .iter()
-        .filter(|flow| {
-            DateTime::parse_from_rfc3339(flow.created_at.trim())
-                .map(|dt| {
-                    let age = now_utc.signed_duration_since(dt.with_timezone(&Utc));
-                    age.num_seconds() >= -2 && age.num_seconds() <= 60
-                })
-                .unwrap_or(false)
-        })
-        .count()
+impl FlowTimestamps {
+    pub(super) fn clear(&mut self) {
+        self.by_id.clear();
+    }
+
+    fn activity(&mut self, flows: &[TapFlowSummary], now_utc: DateTime<Utc>) -> (bool, usize) {
+        let now_ms = now_utc.timestamp_millis();
+        let mut recent = false;
+        let mut rate = 0;
+        for (index, flow) in flows.iter().enumerate() {
+            let entry = self.by_id.entry(flow.id).or_default();
+            if entry.0 != flow.created_at {
+                entry.0.clone_from(&flow.created_at);
+                entry.1 = DateTime::parse_from_rfc3339(flow.created_at.trim())
+                    .ok()
+                    .map(|dt| dt.timestamp_millis());
+            }
+            if let Some(start_ms) = entry.1 {
+                let age_ms = now_ms - start_ms;
+                recent |=
+                    index < 12 && (-2_000..=LIVE_TRAFFIC_WINDOW_SECS * 1_000).contains(&age_ms);
+                // Preserve the original whole-second rate window.
+                rate += usize::from((-2..=60).contains(&(age_ms / 1_000)));
+            }
+        }
+        if self.by_id.len() > flows.len() {
+            let live: HashSet<_> = flows.iter().map(|flow| flow.id).collect();
+            self.by_id.retain(|id, _| live.contains(id));
+        }
+        (recent, rate)
+    }
 }
 
 struct RoutingMotionTracker {
@@ -780,8 +788,10 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     let (quick_input, flow_activity_seq, captured_count, recent_flow_ts, req_per_min) = {
         let page = view.mitm_page.read(cx);
         let captured = page.capture_count.max(page.flows.len() as i64);
-        let recent_ts = has_recent_flow_activity(&page.flows, now_utc, LIVE_TRAFFIC_WINDOW_SECS);
-        let rate = recent_flows_per_minute(&page.flows, now_utc);
+        let (recent_ts, rate) = page
+            .routing_times
+            .borrow_mut()
+            .activity(&page.flows, now_utc);
         (
             page.routing_quick_target.clone(),
             page.flow_activity_seq,
@@ -2654,22 +2664,42 @@ mod tests {
         let stale = sample_flow(2, "2026-12-25T09:59:50Z");
         let old = sample_flow(1, "2026-12-25T09:55:00Z");
 
-        assert!(has_recent_flow_activity(
-            &[fresh.clone(), stale.clone(), old.clone()],
-            now,
-            LIVE_TRAFFIC_WINDOW_SECS
-        ));
-        assert!(!has_recent_flow_activity(
-            &[stale.clone(), old.clone()],
-            now,
-            LIVE_TRAFFIC_WINDOW_SECS
-        ));
-        assert!(!has_recent_flow_activity(
-            &[sample_flow(4, "not-a-timestamp")],
-            now,
-            LIVE_TRAFFIC_WINDOW_SECS
-        ));
-        assert_eq!(recent_flows_per_minute(&[fresh, stale, old], now), 2);
+        let mut times = FlowTimestamps::default();
+        assert_eq!(
+            times.activity(&[fresh.clone(), stale.clone(), old.clone()], now),
+            (true, 2)
+        );
+        assert_eq!(
+            times.activity(&[stale.clone(), old.clone()], now),
+            (false, 1)
+        );
+        assert_eq!(
+            times.activity(&[sample_flow(4, "not-a-timestamp")], now),
+            (false, 0)
+        );
+        assert_eq!(times.activity(&[fresh, stale, old], now), (true, 2));
+    }
+
+    #[test]
+    fn cached_flow_timestamps_expire_and_refresh_when_an_id_is_reused() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut times = FlowTimestamps::default();
+        let mut flows = [sample_flow(1, "2026-12-25T10:00:09Z")];
+        assert_eq!(times.activity(&flows, now), (true, 1));
+        assert_eq!(
+            times.activity(&flows, now + chrono::Duration::seconds(4)),
+            (false, 1)
+        );
+        assert_eq!(
+            times.activity(&flows, now + chrono::Duration::seconds(60)),
+            (false, 0)
+        );
+        flows[0].created_at = "invalid".into();
+        assert_eq!(times.activity(&flows, now), (false, 0));
+        assert_eq!(times.activity(&[], now), (false, 0));
+        assert!(times.by_id.is_empty());
     }
 
     #[test]

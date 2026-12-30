@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -24,7 +24,9 @@ use super::{
 use crate::appearance::{self, metrics};
 use crate::i18n::{self, Lang, tr};
 use crate::pages::{EmptyState, selectable_text};
-use crate::tap::{TapBreakpointEdit, TapComposeRequest, TapFlowDetail, TapFlowSummary};
+use crate::tap::{
+    TapBreakpointEdit, TapComposeRequest, TapFlowDetail, TapFlowSummary, TapSseEvent,
+};
 use crate::view::MainView;
 
 pub(crate) use crate::domain::{MitmFlowColumnVisibility as FlowColumnVisibility, MitmUiPrefs};
@@ -870,6 +872,22 @@ struct BodyRenderSnapshot {
     current_page_bytes: usize,
 }
 
+#[derive(Clone)]
+struct SsePreview {
+    text: SharedString,
+    truncated: bool,
+}
+
+impl SsePreview {
+    fn new(data: &str) -> Self {
+        let result = build_body_preview(data, "application/json");
+        Self {
+            text: result.preview.into(),
+            truncated: result.truncated,
+        }
+    }
+}
+
 /// Persistent UI state and render caches for the MitM Flows workbench.
 ///
 /// Stored as `pub(super) flows_ui: flows::FlowsUiState` on `MitmPageState`.
@@ -889,6 +907,9 @@ pub(super) struct FlowsUiState {
     cached_indices_valid: bool,
     req_body_cache: CachedBody,
     res_body_cache: CachedBody,
+    // A prefix of the current detail's event queue. Evict both heads together,
+    // since SSE ids are optional and may repeat across different messages.
+    sse_previews: VecDeque<SsePreview>,
 }
 
 impl Default for FlowsUiState {
@@ -909,6 +930,7 @@ impl Default for FlowsUiState {
             cached_indices_valid: false,
             req_body_cache: CachedBody::default(),
             res_body_cache: CachedBody::default(),
+            sse_previews: VecDeque::new(),
         }
     }
 }
@@ -1025,6 +1047,39 @@ impl FlowsUiState {
     pub(super) fn reset_body_caches(&mut self) {
         self.req_body_cache = CachedBody::default();
         self.res_body_cache = CachedBody::default();
+        self.clear_sse_previews();
+    }
+
+    pub(super) fn clear_sse_previews(&mut self) {
+        self.sse_previews.clear();
+    }
+
+    pub(super) fn append_sse_events(
+        &mut self,
+        detail: &mut TapFlowDetail,
+        events: Vec<TapSseEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        detail.sse_events.extend(events);
+        let dropped = detail
+            .sse_events
+            .len()
+            .saturating_sub(super::MAX_LIVE_SSE_EVENTS);
+        if dropped > 0 {
+            detail.sse_events.drain(..dropped);
+            self.sse_previews
+                .drain(..dropped.min(self.sse_previews.len()));
+            detail.summary.diagnostics.sse_truncated = true;
+        }
+    }
+
+    fn sync_sse_previews(&mut self, detail: &TapFlowDetail) {
+        let end = detail.sse_events.len().min(super::MAX_LIVE_SSE_EVENTS);
+        let pending = &detail.sse_events[self.sse_previews.len()..end];
+        self.sse_previews
+            .extend(pending.iter().map(|ev| SsePreview::new(&ev.data)));
     }
 
     pub(super) fn reset_for_clear(&mut self) {
@@ -1360,6 +1415,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
 
         if let Some(detail) = page.selected_detail.as_ref() {
             match page.inspector_tab {
+                InspectorTab::Sse => page.flows_ui.sync_sse_previews(detail),
                 InspectorTab::RequestBody => {
                     let ct = header_content_type(
                         &detail.request_headers,
@@ -2967,6 +3023,21 @@ fn render_flow_list(
         .into_any_element()
 }
 
+fn inspected_flow(state: &MitmPageState) -> Option<(&TapFlowSummary, Option<&TapFlowDetail>)> {
+    let id = state.selected_flow_id?;
+    let detail = state
+        .selected_detail
+        .as_ref()
+        .filter(|d| d.summary.id == id);
+    let summary = state
+        .flows
+        .iter()
+        .find(|flow| flow.id == id)
+        .map(|flow| super::timing::latest(flow, detail))
+        .or_else(|| detail.map(|d| &d.summary))?;
+    Some((summary, detail))
+}
+
 fn render_inspector(
     view: &MainView,
     hairline: Hsla,
@@ -2975,18 +3046,15 @@ fn render_inspector(
 ) -> AnyElement {
     let lang = view.lang();
     let state = view.mitm_page.read(cx);
-    let detail = state
-        .selected_detail
-        .as_ref()
-        .filter(|d| Some(d.summary.id) == state.selected_flow_id);
-    let selected_summary = state
-        .selected_flow_id
-        .and_then(|id| state.flows.iter().find(|flow| flow.id == id))
-        .map(|flow| super::timing::latest(flow, detail))
-        .or_else(|| detail.map(|d| &d.summary))
-        .cloned();
-
-    let Some(summary) = selected_summary else {
+    let reads = if state.inspector_tab == InspectorTab::Overview && state.detail_error.is_none() {
+        state
+            .selected_flow_id
+            .and_then(|id| super::reads::render_flow_reads(view, id, cx))
+    } else {
+        None
+    };
+    let state = view.mitm_page.read(cx);
+    let Some((summary, detail)) = inspected_flow(state) else {
         if state.selected_flow_id.is_some() {
             if state.detail_loading {
                 return div()
@@ -3035,7 +3103,6 @@ fn render_inspector(
             .into_any_element();
     };
 
-    let detail = detail.cloned();
     let detail_loading = state.detail_loading;
     let detail_error = state.detail_error.clone();
     let active_tab = state.inspector_tab;
@@ -3066,39 +3133,6 @@ fn render_inspector(
             })
             .collect();
 
-    let replay_summary = summary.clone();
-    let replay_detail = detail.clone();
-    let edit_summary = summary.clone();
-    let edit_detail = detail.clone();
-
-    let req_body_snapshot = if active_tab == InspectorTab::RequestBody {
-        Some(state.flows_ui.body_snapshot("request"))
-    } else {
-        None
-    };
-    let req_body_has_more = state.req_body_has_more;
-    let req_body_truncated = state.req_body_truncated;
-    let req_body_loading = state.req_body_loading;
-    let req_body_decode_error = state.req_body_decode_error.clone();
-
-    let res_body_snapshot = if active_tab == InspectorTab::ResponseBody {
-        Some(state.flows_ui.body_snapshot("response"))
-    } else {
-        None
-    };
-    let res_body_has_more = state.res_body_has_more;
-    let res_body_truncated = state.res_body_truncated;
-    let res_body_loading = state.res_body_loading;
-    let res_body_decode_error = state.res_body_decode_error.clone();
-
-    let ws_frames = if active_tab == InspectorTab::Ws {
-        state.ws_frames.clone()
-    } else {
-        Vec::new()
-    };
-    let ws_has_more = state.ws_next_after_seq.is_some();
-    let ws_loading = state.ws_loading;
-
     // Timing is already present on the live summary, even if a body page fails.
     let needs_detail = active_tab != InspectorTab::Timing;
     let tab_body = if needs_detail && let Some(error) = detail_error {
@@ -3113,54 +3147,46 @@ fn render_inspector(
             .into_any_element()
     } else {
         match active_tab {
-            InspectorTab::Overview => render_overview_tab(
-                &summary,
-                detail.as_ref(),
-                lang,
-                super::reads::render_flow_reads(view, flow_id, cx),
-                cx,
-            ),
-            InspectorTab::Timing => super::timing::render(&summary, lang, cx),
+            InspectorTab::Overview => render_overview_tab(summary, detail, lang, reads, cx),
+            InspectorTab::Timing => super::timing::render(summary, lang, cx),
             InspectorTab::RequestHeaders => {
-                render_headers_tab("request", detail.as_ref(), &summary, lang, cx)
+                render_headers_tab("request", detail, summary, lang, cx)
             }
             InspectorTab::RequestBody => render_body_tab(
                 "request",
-                detail.as_ref(),
-                &summary,
-                req_body_snapshot.unwrap_or_default(),
-                req_body_has_more,
-                req_body_truncated,
-                req_body_loading,
-                req_body_decode_error.as_deref(),
+                detail,
+                summary,
+                state.flows_ui.body_snapshot("request"),
+                state.req_body_has_more,
+                state.req_body_truncated,
+                state.req_body_loading,
+                state.req_body_decode_error.as_deref(),
                 expanded,
                 lang,
                 cx,
             ),
             InspectorTab::ResponseHeaders => {
-                render_headers_tab("response", detail.as_ref(), &summary, lang, cx)
+                render_headers_tab("response", detail, summary, lang, cx)
             }
             InspectorTab::ResponseBody => render_body_tab(
                 "response",
-                detail.as_ref(),
-                &summary,
-                res_body_snapshot.unwrap_or_default(),
-                res_body_has_more,
-                res_body_truncated,
-                res_body_loading,
-                res_body_decode_error.as_deref(),
+                detail,
+                summary,
+                state.flows_ui.body_snapshot("response"),
+                state.res_body_has_more,
+                state.res_body_truncated,
+                state.res_body_loading,
+                state.res_body_decode_error.as_deref(),
                 expanded,
                 lang,
                 cx,
             ),
-            InspectorTab::Sse => render_sse_tab(detail.as_ref(), lang, cx),
+            InspectorTab::Sse => render_sse_tab(detail, &state.flows_ui.sse_previews, lang, cx),
             InspectorTab::Ws => render_ws_tab(
-                &ws_frames,
-                ws_has_more,
-                ws_loading,
-                detail
-                    .as_ref()
-                    .is_some_and(|d| d.summary.diagnostics.ws_truncated),
+                &state.ws_frames,
+                state.ws_next_after_seq.is_some(),
+                state.ws_loading,
+                detail.is_some_and(|d| d.summary.diagnostics.ws_truncated),
                 lang,
                 cx,
             ),
@@ -3250,7 +3276,7 @@ fn render_inspector(
                                         if summary.diagnostics.capture_active == Some(true) {
                                             tr(lang, "mitm.overview.streaming").to_owned()
                                         } else {
-                                            super::timing::total_ms(&summary)
+                                            super::timing::total_ms(summary)
                                                 .map(format_duration_ms)
                                                 .unwrap_or_else(|| "—".into())
                                         };
@@ -3303,15 +3329,7 @@ fn render_inspector(
                                         .icon(IconName::RotateCw)
                                         .label(tr(lang, "mitm.inspector.replay"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let body =
-                                                this.mitm_page.read(cx).req_body_text.clone();
-                                            replay_flow(
-                                                this,
-                                                replay_summary.clone(),
-                                                replay_detail.clone(),
-                                                body,
-                                                cx,
-                                            );
+                                            replay_flow(this, flow_id, cx);
                                         })),
                                 )
                                 .child(
@@ -3322,16 +3340,7 @@ fn render_inspector(
                                         .xsmall()
                                         .label(tr(lang, "mitm.inspector.edit_replay"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            let body =
-                                                this.mitm_page.read(cx).req_body_text.clone();
-                                            prefill_compose_from_flow(
-                                                this,
-                                                &edit_summary,
-                                                edit_detail.as_ref(),
-                                                &body,
-                                                window,
-                                                cx,
-                                            );
+                                            prefill_compose_from_flow(this, flow_id, window, cx);
                                         })),
                                 ),
                         ),
@@ -3685,7 +3694,7 @@ fn render_body_tab(
     decode_error: Option<&str>,
     expanded: bool,
     lang: Lang,
-    cx: &mut Context<MainView>,
+    cx: &Context<MainView>,
 ) -> AnyElement {
     let hairline = cx.theme().border;
     let mono = cx.theme().mono_font_family.clone();
@@ -4140,7 +4149,12 @@ fn render_headers_table(
     v_flex().w_full().children(rows).into_any_element()
 }
 
-fn render_sse_tab(detail: Option<&TapFlowDetail>, lang: Lang, cx: &App) -> AnyElement {
+fn render_sse_tab(
+    detail: Option<&TapFlowDetail>,
+    previews: &VecDeque<SsePreview>,
+    lang: Lang,
+    cx: &App,
+) -> AnyElement {
     let hairline = cx.theme().border;
     let mono = cx.theme().mono_font_family.clone();
     let Some(detail) = detail else {
@@ -4172,12 +4186,16 @@ fn render_sse_tab(detail: Option<&TapFlowDetail>, lang: Lang, cx: &App) -> AnyEl
             ))
         })
         .children(detail.sse_events.iter().enumerate().map(|(idx, ev)| {
+            // A fetched historical snapshot can exceed the live queue bound.
+            let formatted = previews
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| SsePreview::new(&ev.data));
             let event_name = if ev.event.is_empty() {
                 "message"
             } else {
                 ev.event.as_str()
             };
-            let formatted = build_body_preview(&ev.data, "application/json");
             v_flex()
                 .w_full()
                 .p(px(10.))
@@ -4224,7 +4242,7 @@ fn render_sse_tab(detail: Option<&TapFlowDetail>, lang: Lang, cx: &App) -> AnyEl
                         .text_size(px(11.5))
                         .child(selectable_text(
                             SharedString::from(format!("mitm-sse-ev-{}-{idx}", detail.summary.id)),
-                            formatted.preview,
+                            formatted.text,
                         )),
                 )
         }))
@@ -4237,7 +4255,7 @@ fn render_ws_tab(
     loading: bool,
     truncated: bool,
     lang: Lang,
-    cx: &mut Context<MainView>,
+    cx: &Context<MainView>,
 ) -> AnyElement {
     let hairline = cx.theme().border;
     let mono = cx.theme().mono_font_family.clone();
@@ -4367,24 +4385,20 @@ fn copy_flow_curl(view: &mut MainView, flow_id: i64, cx: &mut Context<MainView>)
     .detach();
 }
 
-fn replay_flow(
-    view: &mut MainView,
-    summary: TapFlowSummary,
-    detail: Option<TapFlowDetail>,
-    body: String,
-    cx: &mut Context<MainView>,
-) {
-    let Some(Ok(client)) = view.mitm_page.read(cx).current_client() else {
+fn replay_flow(view: &mut MainView, flow_id: i64, cx: &mut Context<MainView>) {
+    let page = view.mitm_page.read(cx);
+    let Some((summary, detail)) = inspected_flow(page).filter(|(s, _)| s.id == flow_id) else {
+        return;
+    };
+    let Some(Ok(client)) = page.current_client() else {
         return;
     };
     let lang = view.lang();
-    let url = format!("{}://{}{}", summary.scheme, summary.host, summary.path);
-    let headers = detail.map(|d| d.request_headers);
     let request = TapComposeRequest {
-        url,
-        method: Some(summary.method),
-        headers,
-        body: (!body.is_empty()).then_some(body),
+        url: format!("{}://{}{}", summary.scheme, summary.host, summary.path),
+        method: Some(summary.method.clone()),
+        headers: detail.map(|d| d.request_headers.clone()),
+        body: (!page.req_body_text.is_empty()).then(|| page.req_body_text.clone()),
     };
     cx.spawn(async move |view, cx| {
         let result = cx
@@ -4406,18 +4420,20 @@ fn replay_flow(
 
 fn prefill_compose_from_flow(
     view: &mut MainView,
-    summary: &TapFlowSummary,
-    detail: Option<&TapFlowDetail>,
-    body: &str,
+    flow_id: i64,
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) {
+    let page = view.mitm_page.read(cx);
+    let Some((summary, detail)) = inspected_flow(page).filter(|(s, _)| s.id == flow_id) else {
+        return;
+    };
     let url = format!("{}://{}{}", summary.scheme, summary.host, summary.path);
     let headers_text = detail
         .map(|d| format_headers_for_edit(&d.request_headers))
         .unwrap_or_default();
     let method = summary.method.clone();
-    let body_text = body.to_owned();
+    let body_text = page.req_body_text.clone();
     view.mitm_page.update(cx, |page, cx| {
         page.show_compose_panel = true;
         page.show_breakpoints_panel = false;
@@ -4596,4 +4612,38 @@ fn abort_breakpoint(view: &mut MainView, id: String, cx: &mut Context<MainView>)
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{FlowsUiState, TapFlowDetail, TapSseEvent};
+
+    #[test]
+    fn sse_preview_queue_tracks_head_eviction_and_detail_replacement() {
+        let mut ui = FlowsUiState::default();
+        let event = |data: &str| TapSseEvent {
+            data: data.into(),
+            id: Some("repeated".into()),
+            ..Default::default()
+        };
+        let mut detail = TapFlowDetail {
+            sse_events: vec![event("first"), event("second")],
+            ..Default::default()
+        };
+        ui.sync_sse_previews(&detail);
+        ui.append_sse_events(
+            &mut detail,
+            vec![event("third"); super::super::MAX_LIVE_SSE_EVENTS - 1],
+        );
+        assert_eq!(ui.sse_previews.len(), 1);
+        assert!(detail.summary.diagnostics.sse_truncated);
+        ui.sync_sse_previews(&detail);
+        assert_eq!(ui.sse_previews[0].text.as_ref(), "second");
+        assert_eq!(ui.sse_previews[1].text.as_ref(), "third");
+        ui.reset_body_caches();
+        detail.sse_events = vec![event("other")];
+        ui.sync_sse_previews(&detail);
+        assert_eq!(ui.sse_previews.len(), 1);
+        assert_eq!(ui.sse_previews[0].text.as_ref(), "other");
+    }
 }

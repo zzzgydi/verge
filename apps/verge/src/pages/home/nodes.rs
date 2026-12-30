@@ -2,7 +2,9 @@ use super::*;
 use crate::domain::{
     ProxySnapshot, TailscaleOutboundMode, TailscaleSettings, tailscale_outbound_mode,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 const PILLAR_HALO_WIDTH: f32 = 18.0;
 const PILLAR_IDLE_WIDTH: f32 = 12.0;
@@ -133,7 +135,53 @@ pub(crate) fn scale_shadows(shadows: Vec<BoxShadow>, factor: f32) -> Vec<BoxShad
         .collect()
 }
 
-#[derive(Debug, Default, PartialEq)]
+struct CachedNodeSummary {
+    snapshot: Weak<ProxySnapshot>,
+    proxy_revision: u64,
+    delays: usize,
+    errors: usize,
+    tailscale_has_exit: Option<bool>,
+    summary: NodeSummary,
+}
+
+#[derive(Default)]
+pub(super) struct NodeSummaryCache(RefCell<Option<CachedNodeSummary>>);
+
+impl NodeSummaryCache {
+    pub(super) fn get(&self, state: &crate::ui::UiState) -> NodeSummary {
+        let tailscale = state.tailscale_settings();
+        let tailscale_has_exit = tailscale
+            .filter(|s| s.enabled)
+            .map(|s| s.exit_node.is_some());
+        // Probe results bump proxy_revision. Starting a retry can also clear an error.
+        if let Some(cached) = self.0.borrow().as_ref()
+            && cached.snapshot.as_ptr() == Arc::as_ptr(&state.proxies)
+            && cached.proxy_revision == state.proxy_revision
+            && cached.delays == state.delays.len()
+            && cached.errors == state.delay_errors.len()
+            && cached.tailscale_has_exit == tailscale_has_exit
+        {
+            return cached.summary;
+        }
+        let summary = NodeSummary::from_snapshot(
+            &state.proxies,
+            &state.delays,
+            &state.delay_errors,
+            tailscale,
+        );
+        self.0.replace(Some(CachedNodeSummary {
+            snapshot: Arc::downgrade(&state.proxies),
+            proxy_revision: state.proxy_revision,
+            delays: state.delays.len(),
+            errors: state.delay_errors.len(),
+            tailscale_has_exit,
+            summary,
+        }));
+        summary
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct NodeSummary {
     pub(crate) low: usize,
     pub(crate) slow: usize,
@@ -809,6 +857,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn summary_cache_tracks_snapshot_replacement_and_same_size_delay_updates() {
+        let mut state = crate::ui::UiState::default();
+        let cache = super::NodeSummaryCache::default();
+        assert_eq!(cache.get(&state).total(), 0);
+        let mut snapshot = ProxySnapshot::default();
+        snapshot.proxies.insert(
+            "A".into(),
+            ProxyDetails {
+                kind: "Trojan".into(),
+                ..Default::default()
+            },
+        );
+        state.proxies = std::sync::Arc::new(snapshot);
+        assert_eq!(cache.get(&state).untested, 1);
+        state.delays.insert("A".into(), 40);
+        assert_eq!(cache.get(&state).low, 1);
+        state.delays.insert("A".into(), 300);
+        state.proxy_revision += 1;
+        assert_eq!(cache.get(&state).slow, 1);
     }
 
     #[test]
