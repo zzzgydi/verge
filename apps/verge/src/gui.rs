@@ -1223,6 +1223,8 @@ fn recovery_hint(lang: Lang, error: &crate::domain::AppError) -> Option<&'static
         ErrorCode::ProxyDelayFailed => "hint.proxy_delay_failed",
         ErrorCode::CoreRejectedConfig => "hint.core_rejected",
         ErrorCode::RuleSetsUnavailable => "profiles.rules_pending_note",
+        #[cfg(target_os = "linux")]
+        ErrorCode::PlatformFailed if error.message.contains("pkexec") => "hint.helper_polkit",
         ErrorCode::StorageFailed | ErrorCode::PlatformFailed | ErrorCode::Unknown => return None,
     };
     Some(tr(lang, key))
@@ -1587,6 +1589,8 @@ mod tests {
             &crate::ui::UiRequest::Profile(AppCommand::InstallHelper),
             &pkexec_denied,
         ));
+        #[cfg(target_os = "linux")]
+        assert!(toast_error_message(Lang::En, &pkexec_denied).contains("Polkit"));
         assert!(toast_error_message(Lang::En, &pkexec_denied).contains("127"));
         assert!(toast_error_message(Lang::En, &pkexec_denied).contains("Not authorized"));
     }

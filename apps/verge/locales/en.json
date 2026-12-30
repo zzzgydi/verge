@@ -579,6 +579,8 @@
   "settings.system.helper.desc_macos": "Enables TUN mode and speeds up system proxy switching",
   "settings.system.helper.desc_windows": "Windows service managing the elevated Mihomo core for TUN mode",
   "settings.system.helper.desc": "System privilege service required for TUN mode",
+  "settings.system.helper.wait_linux": "Confirm in the system authorization window. If it is hidden, check other displays or press Alt+Tab.",
+  "hint.helper_polkit": "Check that pkexec is installed and a Polkit authentication agent is running in your desktop session.",
   "settings.system.helper.install": "Install/Repair",
   "settings.system.helper.repair": "Repair",
   "settings.system.helper.uninstall": "Uninstall",

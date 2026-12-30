@@ -1944,6 +1944,20 @@ pub(crate) fn format_tun_alert_summary(
 impl MainView {
     pub(crate) fn render_runtime_notices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut notices = Vec::new();
+        #[cfg(target_os = "linux")]
+        if self.is_pending(&["helper_write"]) {
+            notices.push(
+                div()
+                    .debug_selector(|| "helper-authorization-notice".into())
+                    .px(px(16.))
+                    .py(px(8.))
+                    .child(Alert::info(
+                        "helper-authorization",
+                        tr(self.lang(), "settings.system.helper.wait_linux"),
+                    ))
+                    .into_any_element(),
+            );
+        }
         if let Some(message) = &self.state.connection_notice {
             notices.push(
                 div()

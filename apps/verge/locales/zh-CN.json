@@ -579,6 +579,8 @@
   "settings.system.helper.desc_macos": "用于启用 TUN 模式，并加快系统代理切换",
   "settings.system.helper.desc_windows": "用于 TUN 模式的 Windows 托管内核提权服务",
   "settings.system.helper.desc": "用于启用 TUN 模式的系统提权服务",
+  "settings.system.helper.wait_linux": "请在系统授权窗口中确认。看不到窗口时，请检查其他显示器或使用 Alt+Tab 切换。",
+  "hint.helper_polkit": "请确认已安装 pkexec，并且桌面已启动 Polkit 认证代理。",
   "settings.system.helper.install": "安装/修复",
   "settings.system.helper.repair": "修复",
   "settings.system.helper.uninstall": "卸载",
