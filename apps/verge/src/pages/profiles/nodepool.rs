@@ -1914,9 +1914,9 @@ fn render_route_comparison(
         .id("nodepool-route-comparison")
         .debug_selector(|| "nodepool-route-comparison".into())
         .absolute()
+        .top(px(12.))
         .left(px(metrics::PAGE_INSET))
         .right(px(metrics::PAGE_INSET))
-        .bottom(px(12.))
         .occlude()
         .rounded(px(metrics::PANEL_RADIUS))
         .bg(cx.theme().background)
@@ -1964,7 +1964,7 @@ fn render_route_comparison(
         )
         .child(
             v_flex()
-                .max_h(px(200.))
+                .max_h(px(220.))
                 .overflow_y_scrollbar()
                 .px_4()
                 .py_2()
@@ -1979,7 +1979,7 @@ fn render_route_comparison(
                         .delay_ms
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_else(|| unavailable.to_owned());
-                    let ips = [row.ipv4.as_ref(), row.ipv6.as_ref()]
+                    let ip_lines: Vec<String> = [row.ipv4.as_ref(), row.ipv6.as_ref()]
                         .into_iter()
                         .flatten()
                         .map(|ip| {
@@ -1987,33 +1987,42 @@ fn render_route_comparison(
                                 .trim()
                                 .to_owned()
                         })
-                        .collect::<Vec<_>>()
-                        .join(" · ");
+                        .collect();
                     h_flex()
                         .w_full()
                         .text_xs()
                         .gap_3()
-                        .items_center()
-                        .child(div().flex_1().min_w_0().truncate().child(relay))
+                        .items_start()
+                        .child(div().flex_1().min_w_0().child(relay))
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .font_features(appearance::tabular_nums())
                                 .child(delay),
                         )
-                        .child(
+                        .child(if ip_lines.is_empty() {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
                                 .font_family(mono.clone())
                                 .text_color(cx.theme().muted_foreground)
-                                .child(if ips.is_empty() {
-                                    unavailable.to_owned()
-                                } else {
-                                    ips
-                                }),
-                        )
+                                .child(unavailable.to_owned())
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .children(ip_lines.into_iter().map(|line| {
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(line)
+                                }))
+                                .into_any_element()
+                        })
                 })),
         )
         .into_any_element()

@@ -6191,12 +6191,17 @@ fn composer_wizard_missing_node_replace_and_shared_alias_edit_preserves_refs(
 fn nodepool_route_comparison_floats_without_shifting_table_rows(cx: &mut TestAppContext) {
     let (view, _rx, cx) = setup(cx);
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(720.)));
 
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.page = crate::ui::Page::Profiles;
             v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.startup_config_quarantine =
+                Some(crate::domain::StartupConfigQuarantineNotice {
+                    backup_dir: "/tmp/verge-quarantine-backup".into(),
+                    files: vec!["settings.json".into(), "profiles.json".into()],
+                });
             v.state.nodes = vec![
                 sample_node_entry(
                     "manual",
@@ -6233,8 +6238,30 @@ fn nodepool_route_comparison_floats_without_shifting_table_rows(cx: &mut TestApp
                         node_id: "nd_exit".into(),
                         dialers: Vec::new(),
                         revision: "rev-1".into(),
-                        ipv4: None,
-                        ipv6: None,
+                        ipv4: Some(crate::config::IpFamilyObservation {
+                            ip: "203.0.113.123".into(),
+                            country: Some("United States".into()),
+                            country_code: Some("US".into()),
+                            region: None,
+                            city: None,
+                            asn: Some("AS64500".into()),
+                            org: None,
+                            ip_type: None,
+                            probed_at: 100,
+                            provider_id: "auto".into(),
+                        }),
+                        ipv6: Some(crate::config::IpFamilyObservation {
+                            ip: "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".into(),
+                            country: Some("United States".into()),
+                            country_code: Some("US".into()),
+                            region: None,
+                            city: None,
+                            asn: Some("AS64501".into()),
+                            org: None,
+                            ip_type: None,
+                            probed_at: 100,
+                            provider_id: "auto".into(),
+                        }),
                         delay_ms: Some(120),
                         probed_at: 100,
                     },
@@ -6253,10 +6280,24 @@ fn nodepool_route_comparison_floats_without_shifting_table_rows(cx: &mut TestApp
     });
     cx.run_until_parked();
 
+    let panel_bounds = cx
+        .debug_bounds("nodepool-route-comparison")
+        .expect("route comparison floating panel must render when results arrive");
+    let quarantine_bounds = cx
+        .debug_bounds("startup-config-quarantine-toast")
+        .expect("bottom-right global quarantine toast must remain visible");
+    let close_btn = cx
+        .debug_bounds("dismiss-comparison")
+        .expect("route comparison close button must render");
     assert!(
-        cx.debug_bounds("nodepool-route-comparison").is_some(),
-        "route comparison floating panel must render when results arrive"
+        panel_bounds.bottom() <= quarantine_bounds.top(),
+        "top-anchored route comparison panel must not overlap bottom-right global overlays"
     );
+    assert!(
+        close_btn.bottom() <= quarantine_bounds.top(),
+        "route comparison close button must remain unoccluded by bottom-right global overlays"
+    );
+
     let toolbar_after = cx
         .debug_bounds("nodepool-source-tabs")
         .expect("filter toolbar must stay visible");
@@ -6272,14 +6313,15 @@ fn nodepool_route_comparison_floats_without_shifting_table_rows(cx: &mut TestApp
         "route comparison overlay must not shift table rows"
     );
 
-    let close_btn = cx
-        .debug_bounds("dismiss-comparison")
-        .expect("route comparison close button must render");
     cx.simulate_click(close_btn.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("nodepool-route-comparison").is_none(),
-        "closing route comparison overlay must dismiss it"
+        "closing route comparison overlay while global quarantine toast is visible must dismiss it"
+    );
+    assert!(
+        cx.debug_bounds("startup-config-quarantine-toast").is_some(),
+        "closing route comparison must leave global quarantine toast intact"
     );
 }
 
