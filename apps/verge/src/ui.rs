@@ -1237,9 +1237,10 @@ pub struct UiState {
     pub nodes_loading: bool,
     pub node_probe_pending: bool,
     pub route_comparison: Vec<crate::config::NodeMetricsEntry>,
-    pub node_probe_failed_batch_count: Option<usize>,
     /// 节点池按 `node_ref` 缓存的最近一次出口探测失败摘要（成功探测、重启探测、删除或断连时清空）。
     pub node_probe_errors: HashMap<String, String>,
+    /// 已删除的手动节点 `node_ref`，用于忽略删除后迟到的 `NodeProbeCompleted` 事件。
+    deleted_manual_node_refs: HashSet<String>,
     /// 节点池按 `node_ref` 独立缓存的延迟结果（严禁按显示名混用，与代理页 `delays` 隔离）。
     pub node_delays: HashMap<String, u32>,
     pub node_delay_errors: HashMap<String, AppError>,
@@ -1352,6 +1353,13 @@ impl UiState {
             .retain(|key, _| !key.starts_with(prefix));
     }
 
+    pub(crate) fn is_deleted_manual_node_ref(&self, node_ref: &str) -> bool {
+        self.deleted_manual_node_refs.contains(node_ref)
+            || (node_ref.starts_with("manual:")
+                && !self.nodes.is_empty()
+                && !self.nodes.iter().any(|node| node.node_ref == node_ref))
+    }
+
     fn clear_node_probe_targets(&mut self, node_ids: &[String], node_refs: &[String]) {
         if node_ids.is_empty() && node_refs.is_empty() {
             self.node_probe_errors.clear();
@@ -1446,6 +1454,7 @@ impl UiState {
         self.nodes_loading = false;
         self.node_probe_pending = false;
         self.node_probe_errors.clear();
+        self.deleted_manual_node_refs.clear();
         self.core_status = CoreStatus::Offline;
     }
 
@@ -1958,6 +1967,7 @@ impl UiState {
             }
             AppCommandOutput::NodesList(out) => {
                 for node in &out.nodes {
+                    self.deleted_manual_node_refs.remove(&node.node_ref);
                     if node.metrics.as_ref().is_some_and(|m| m.revision_stale) {
                         self.node_delays.remove(&node.node_ref);
                     }
@@ -1970,11 +1980,15 @@ impl UiState {
             AppCommandOutput::ManualNodeUpserted(out) => {
                 self.nodes_revision = self.nodes_revision.max(out.revision);
                 if !out.node_id.is_empty() {
-                    self.clear_node_delay_ref(&format!("manual:{}", out.node_id));
+                    let node_ref = format!("manual:{}", out.node_id);
+                    self.deleted_manual_node_refs.remove(&node_ref);
+                    self.clear_node_delay_ref(&node_ref);
                 }
                 for id in &out.node_ids {
                     if !id.is_empty() {
-                        self.clear_node_delay_ref(&format!("manual:{id}"));
+                        let node_ref = format!("manual:{id}");
+                        self.deleted_manual_node_refs.remove(&node_ref);
+                        self.clear_node_delay_ref(&node_ref);
                     }
                 }
             }
@@ -1986,11 +2000,12 @@ impl UiState {
             } => {
                 self.nodes_revision = self.nodes_revision.max(revision);
                 self.node_probe_pending = false;
-                self.clear_node_delay_ref(&format!("manual:{node_id}"));
+                let node_ref = format!("manual:{node_id}");
+                self.deleted_manual_node_refs.insert(node_ref.clone());
+                self.clear_node_delay_ref(&node_ref);
             }
             AppCommandOutput::NodeProbeStarted { .. } => {
                 self.node_probe_pending = true;
-                self.node_probe_failed_batch_count = None;
                 if let AppCommand::ProbeNodeIp {
                     node_ids,
                     node_refs,
@@ -2296,6 +2311,10 @@ impl UiState {
                 self.nodes_revision = self.nodes_revision.max(revision);
                 self.node_probe_pending = false;
                 for item in &items {
+                    if self.is_deleted_manual_node_ref(&item.node_ref) {
+                        self.node_probe_errors.remove(&item.node_ref);
+                        continue;
+                    }
                     if item.ipv4.is_none() && item.ipv6.is_none() {
                         let summary = sanitize_node_probe_error(
                             item.ipv4_error.as_deref(),
@@ -2306,16 +2325,6 @@ impl UiState {
                             .insert(item.node_ref.clone(), summary);
                     } else {
                         self.node_probe_errors.remove(&item.node_ref);
-                    }
-                }
-                if !items.is_empty() {
-                    if items
-                        .iter()
-                        .all(|item| item.ipv4.is_none() && item.ipv6.is_none())
-                    {
-                        self.node_probe_failed_batch_count = Some(items.len());
-                    } else {
-                        self.node_probe_failed_batch_count = None;
                     }
                 }
             }
@@ -4890,6 +4899,87 @@ mod tests {
         // Disconnect clears all cached probe errors.
         state.disconnect("Disconnected".into());
         assert!(state.node_probe_errors.is_empty());
+    }
+
+    #[test]
+    fn late_node_probe_completed_for_deleted_manual_node_is_ignored() {
+        let mut state = UiState::default();
+
+        // 1) Start probe targeting two nodes: a manual node that will be deleted and a live sibling.
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::ProbeNodeIp {
+                node_ids: vec!["nd_gone".into()],
+                node_refs: vec!["sub:p1:live".into()],
+                timeout_secs: None,
+            },
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::NodeProbeStarted {
+                    requested: 2,
+                    summary: "started".into(),
+                },
+                summary: "started".into(),
+            }),
+        });
+        assert!(state.node_probe_pending);
+
+        // 2) Delete the manual node while the probe is still in flight.
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::DeleteManualNode {
+                node_id: "nd_gone".into(),
+                expected_revision: None,
+            },
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::ManualNodeDeleted {
+                    node_id: "nd_gone".into(),
+                    revision: 10,
+                    summary: "deleted".into(),
+                },
+                summary: "deleted".into(),
+            }),
+        });
+        assert!(state.is_deleted_manual_node_ref("manual:nd_gone"));
+
+        // 3) Late failed NodeProbeCompleted arrives for both nodes: deleted manual node must be ignored.
+        state.apply_realtime(RealtimeEvent::NodeProbeCompleted {
+            revision: 10,
+            items: vec![
+                crate::domain::NodeProbeCompletedItem {
+                    node_ref: "manual:nd_gone".into(),
+                    node_id: "nd_gone".into(),
+                    dialers: Vec::new(),
+                    ipv4: None,
+                    ipv6: None,
+                    ipv4_error: Some("probe timeout".into()),
+                    ipv6_error: None,
+                    probed_at: 200,
+                    provider_id: "auto".into(),
+                    revision: "rev1".into(),
+                },
+                crate::domain::NodeProbeCompletedItem {
+                    node_ref: "sub:p1:live".into(),
+                    node_id: "live".into(),
+                    dialers: Vec::new(),
+                    ipv4: None,
+                    ipv6: None,
+                    ipv4_error: Some("dial failed".into()),
+                    ipv6_error: None,
+                    probed_at: 200,
+                    provider_id: "auto".into(),
+                    revision: "rev1".into(),
+                },
+            ],
+        });
+        assert!(
+            !state.node_probe_errors.contains_key("manual:nd_gone"),
+            "late probe failure for deleted manual node must not repopulate node_probe_errors"
+        );
+        assert_eq!(
+            state
+                .node_probe_errors
+                .get("sub:p1:live")
+                .map(String::as_str),
+            Some("dial failed")
+        );
     }
 
     #[test]

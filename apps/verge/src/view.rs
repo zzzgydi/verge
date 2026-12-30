@@ -1189,18 +1189,22 @@ impl MainView {
                 }
                 crate::domain::RealtimeEvent::NodeProbeCompleted { items, .. } => {
                     node_probe_completed = true;
-                    if !items.is_empty()
-                        && items
+                    let live_items: Vec<_> = items
+                        .iter()
+                        .filter(|item| !self.state.is_deleted_manual_node_ref(&item.node_ref))
+                        .collect();
+                    if !live_items.is_empty()
+                        && live_items
                             .iter()
                             .all(|item| item.ipv4.is_none() && item.ipv6.is_none())
                     {
-                        let count = items.len().to_string();
+                        let count = live_items.len().to_string();
                         let base = i18n::fmt(
                             lang,
                             "profiles.nodepool.probe_all_failed",
                             &[("count", &count)],
                         );
-                        let reason = items.iter().find_map(|item| {
+                        let reason = live_items.iter().find_map(|item| {
                             crate::ui::sanitize_node_probe_error(
                                 item.ipv4_error.as_deref(),
                                 item.ipv6_error.as_deref(),
@@ -1215,7 +1219,7 @@ impl MainView {
                             gpui_kit::component::notification::Notification::warning(message)
                                 .id::<NodeProbeFailedToast>(),
                         );
-                    } else if !items.is_empty() {
+                    } else if !live_items.is_empty() {
                         clear_probe_failure_toast = true;
                         probe_failure_toasts.clear();
                     }
@@ -1240,7 +1244,12 @@ impl MainView {
         for toast in hotkey_toasts {
             gpui_kit::component::WindowExt::push_notification(window, toast, cx);
         }
-        if clear_probe_failure_toast {
+        if clear_probe_failure_toast
+            && window
+                .root::<gpui_kit::component::Root>()
+                .flatten()
+                .is_some()
+        {
             gpui_kit::component::WindowExt::remove_notification::<NodeProbeFailedToast>(window, cx);
         }
         for toast in probe_failure_toasts {
