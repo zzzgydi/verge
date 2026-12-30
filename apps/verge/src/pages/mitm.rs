@@ -208,6 +208,7 @@ pub struct MitmPageState {
     pub cert_info: Option<TapCertificateInfo>,
     scope_synced_config: Option<TapCaptureConfig>,
     last_notified_export: Option<String>,
+    last_notified_status_error: Option<String>,
 
     bp_refresh_task: Option<Task<()>>,
     pub(super) aux_task: Option<Task<()>>,
@@ -393,6 +394,7 @@ impl MitmPageState {
             cert_info: None,
             scope_synced_config: None,
             last_notified_export: None,
+            last_notified_status_error: None,
 
             bp_refresh_task: None,
             aux_task: None,
@@ -1388,11 +1390,35 @@ impl MainView {
             .application_settings
             .as_ref()
             .map(|snapshot| snapshot.settings.mitm_ui_prefs);
+        let last_command_error = self
+            .state
+            .last_error
+            .as_ref()
+            .map(|error| error.message.clone());
         let lang = self.lang();
+        let mut status_error_toast = None;
         let session_changed = self.mitm_page.update(cx, |page, cx| {
             page.sync_ui_prefs(mitm_ui_prefs);
+            match status.last_error.as_deref() {
+                Some(err) if !err.trim().is_empty() => {
+                    if page.last_notified_status_error.as_deref() != Some(err) {
+                        page.last_notified_status_error = Some(err.to_owned());
+                        // Command failures already toast via gui.rs::toast_for; only surface
+                        // async daemon status errors (e.g. unexpected verge-tapd exit) here.
+                        if last_command_error.as_deref() != Some(err) {
+                            status_error_toast = Some(err.to_owned());
+                        }
+                    }
+                }
+                _ => {
+                    page.last_notified_status_error = None;
+                }
+            }
             page.sync_with_status(&status, exported.as_deref(), lang, window, cx)
         });
+        if let Some(err) = status_error_toast {
+            window.push_notification(Notification::error(err).autohide(false), cx);
+        }
         if session_changed && !status.running {
             let should_load = {
                 let page = self.mitm_page.read(cx);
@@ -2128,14 +2154,6 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                     )
                                     .title(tr(lang, "mitm.idle.binary_missing_title")),
                                 ),
-                            )
-                        })
-                        .when_some(tap_status.last_error.clone(), |col, err| {
-                            col.child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(480.))
-                                    .child(Alert::error("mitm-last-error", err)),
                             )
                         })
                         .child(
