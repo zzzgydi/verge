@@ -6539,16 +6539,7 @@ fn composer_wizard_missing_node_replace_and_shared_alias_edit_preserves_refs(
     cx.simulate_click(submit_blocked.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(rx.try_recv().is_err());
-    assert!(
-        cx.debug_bounds("nodepool-dialog-error").is_none(),
-        "YAML validation error must stay in the inline status slot without inserting a duplicate footer Alert"
-    );
-    assert!(cx.debug_bounds("composer-merge-error-badge").is_some());
-    let submit_after = cx.debug_bounds("nodepool-compose-submit").unwrap();
-    assert_eq!(
-        submit_blocked.origin.y, submit_after.origin.y,
-        "clicking Submit on invalid YAML must not shift footer vertical position"
-    );
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
 
     // Rename the duplicated line 3 from shared "HK-Entry" to "HK-Backup":
     // existing references pointing to line 0's "HK-Entry" must remain untouched.
@@ -7047,7 +7038,16 @@ fn composer_wizard_collapsible_verge_merge_validates_hydrates_and_persists(
     cx.simulate_click(submit_blocked.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(rx.try_recv().is_err());
-    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+    assert!(
+        cx.debug_bounds("nodepool-dialog-error").is_none(),
+        "YAML validation error must stay in the inline status slot without inserting a duplicate footer Alert"
+    );
+    assert!(cx.debug_bounds("composer-merge-error-badge").is_some());
+    let submit_after = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    assert_eq!(
+        submit_blocked.origin.y, submit_after.origin.y,
+        "clicking Submit on invalid YAML must not shift footer vertical position"
+    );
 
     // Replacing with valid top-level YAML clears the error and persists into recipe.verge_merge.
     let editor_bounds = cx.debug_bounds("composer-merge-editor").unwrap();
