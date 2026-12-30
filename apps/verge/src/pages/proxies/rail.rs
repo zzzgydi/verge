@@ -595,17 +595,10 @@ impl ProxyRailOverlay {
 pub(super) fn render_inline(
     group_index: usize,
     page: &ProxyPage,
+    summary: &GroupSpectrumSummary,
     spectrum_width: Pixels,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
-    let summary = GroupSpectrumSummary::from_group(
-        &page.snapshot,
-        group_index,
-        &page.delays,
-        &page.delay_errors,
-        page.tailscale_settings.as_ref(),
-    );
-
     h_flex()
         .debug_selector(|| "proxies-latency-strip".into())
         .flex_shrink_0()
@@ -614,7 +607,7 @@ pub(super) fn render_inline(
         .child(render_spectrum(
             group_index,
             page,
-            &summary,
+            summary,
             spectrum_width,
             cx,
         ))

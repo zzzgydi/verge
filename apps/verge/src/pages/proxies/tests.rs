@@ -104,6 +104,23 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
     cx.run_until_parked();
     cx.update(|_, cx| {
         assert_eq!(page.read(cx).group_filters["Route"].query, "Node 005");
+        let rows = page.read(cx).rows.clone();
+        view.update(cx, |view, cx| {
+            view.state.apply_runtime(
+                &RuntimeCommand::TestProxyDelay {
+                    proxy: "Node 005".into(),
+                    url: "https://example.invalid".into(),
+                    timeout_ms: 5000,
+                },
+                crate::domain::RuntimeCommandResult {
+                    output: crate::domain::RuntimeCommandOutput::Delay(35),
+                    summary: String::new(),
+                },
+            );
+            view.sync_proxies(cx);
+        });
+        assert!(Rc::ptr_eq(&rows, &page.read(cx).rows));
+        assert_eq!(page.read(cx).delays["Node 005"], 35);
     });
 }
 
@@ -2421,6 +2438,7 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
         // Batch-testing cancel state ("Stop" / "停止") must keep the exact same width and edges.
         cx.update(|_, cx| {
             page.update(cx, |page, cx| {
+                page.group_summary = None;
                 page.test_queued.insert("Node 000".into());
                 assert!(page.group_stats(0).queued > 0);
                 cx.notify();
@@ -2434,6 +2452,7 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
 
         cx.update(|_, cx| {
             page.update(cx, |page, cx| {
+                page.group_summary = None;
                 page.test_queued.clear();
                 cx.notify();
             });
@@ -2484,6 +2503,7 @@ fn delay_button_fits_text_and_spinner_and_keeps_right_edge_in_both_languages(
             });
             page.update(cx, |page, cx| {
                 page.pending.clear();
+                page.group_summary = None;
                 page.delays.clear();
                 page.delay_errors.clear();
                 page.pending.insert("Node 000".into());

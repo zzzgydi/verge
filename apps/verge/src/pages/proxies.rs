@@ -32,26 +32,28 @@ use std::{
     sync::Arc,
 };
 
-fn resolve_leaf_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> &'a str {
+fn resolve_leaf_in<'a>(
+    snapshot: &'a ProxySnapshot,
+    groups: &HashMap<String, usize>,
+    start: &'a str,
+) -> &'a str {
     let mut current = start;
-    let mut visited: Vec<&str> = Vec::with_capacity(8);
-    for _ in 0..8 {
-        visited.push(current);
+    let mut visited = [start; 8];
+    for depth in 0..visited.len() {
+        visited[depth] = current;
         let next = snapshot
             .proxies
             .get(current)
             .and_then(|detail| detail.selected.as_deref())
             .or_else(|| {
-                snapshot
-                    .groups
-                    .iter()
-                    .find(|group| group.name == current)
-                    .and_then(|group| group.selected.as_deref())
+                groups
+                    .get(current)
+                    .and_then(|&i| snapshot.groups[i].selected.as_deref())
             });
         let Some(next) = next else {
             break;
         };
-        if visited.contains(&next) {
+        if visited[..=depth].contains(&next) {
             break;
         }
         current = next;
@@ -86,10 +88,6 @@ pub(super) struct GroupStats {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fast: usize,
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) medium: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) slow: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) failed: usize,
     pub(super) queued: usize,
     pub(super) fastest: Option<(String, u32)>,
@@ -103,6 +101,10 @@ pub struct ProxyPage {
     mode: Option<RunMode>,
     profile: Option<ProfileId>,
     revision: u64,
+    topology_revision: u64,
+    group_indices: HashMap<String, usize>,
+    resolved_leaves: HashMap<String, String>,
+    group_summary: Option<(usize, GroupStats, rail::GroupSpectrumSummary)>,
     core_status: crate::ui::CoreStatus,
     disconnected: bool,
     loading: bool,
@@ -174,6 +176,10 @@ impl ProxyPage {
             mode: None,
             profile: None,
             revision: 0,
+            topology_revision: 0,
+            group_indices: HashMap::new(),
+            resolved_leaves: HashMap::new(),
+            group_summary: None,
             core_status: crate::ui::CoreStatus::Unknown,
             disconnected: false,
             loading: false,
@@ -441,10 +447,39 @@ impl ProxyPage {
         cx.notify();
     }
 
+    fn index_topology(&mut self) {
+        self.group_indices.clear();
+        for (i, group) in self.snapshot.groups.iter().enumerate() {
+            self.group_indices.entry(group.name.clone()).or_insert(i);
+        }
+        self.resolved_leaves.clear();
+        let selected = self
+            .snapshot
+            .proxies
+            .iter()
+            .filter(|(_, details)| details.selected.is_some())
+            .map(|(name, _)| name);
+        for name in self.group_indices.keys().chain(selected) {
+            let leaf = resolve_leaf_in(&self.snapshot, &self.group_indices, name);
+            if leaf != name {
+                self.resolved_leaves.insert(name.clone(), leaf.to_owned());
+            }
+        }
+    }
+
+    fn resolved_leaf<'a>(&'a self, name: &'a str) -> &'a str {
+        self.resolved_leaves.get(name).map_or(name, String::as_str)
+    }
+
     pub fn sync(&mut self, state: &UiState, lang: Lang, cx: &mut Context<Self>) {
-        let layout_changed = !Arc::ptr_eq(&self.snapshot, &state.proxies)
-            || self.mode != state.mode
-            || self.profile != state.selected_profile;
+        let snapshot_changed = !Arc::ptr_eq(&self.snapshot, &state.proxies);
+        let topology_changed = self.topology_revision != state.proxy_topology_revision
+            || (snapshot_changed && self.snapshot.groups != state.proxies.groups);
+        let delay_changed = self.revision != state.proxy_revision
+            || snapshot_changed
+            || self.delay_errors.len() != state.delay_errors.len();
+        let layout_changed =
+            topology_changed || self.mode != state.mode || self.profile != state.selected_profile;
         let loading = state.pending.contains("proxy_groups");
         let disconnected = state.connection_notice.is_some();
         let next_tailscale = state.tailscale_settings();
@@ -455,11 +490,19 @@ impl ProxyPage {
             || self.loading != loading
             || layout_changed
             || tailscale_changed
-            || self.revision != state.proxy_revision
+            || delay_changed
             || self.lang != lang
             || self.pending != state.delay_pending;
         if !changed {
             return;
+        }
+        if layout_changed
+            || delay_changed
+            || tailscale_changed
+            || disconnected
+            || state.core_status == crate::ui::CoreStatus::Offline
+        {
+            self.group_summary = None;
         }
         if layout_changed {
             self.cursor = None;
@@ -509,43 +552,63 @@ impl ProxyPage {
                 });
             }));
         }
-        self.group_searches
-            .retain(|name, _| self.snapshot.groups.iter().any(|g| &g.name == name));
-        self.group_subscriptions
-            .retain(|name, _| self.group_searches.contains_key(name));
-        self.group_filters
-            .retain(|name, _| self.group_searches.contains_key(name));
-        let snapshot = &self.snapshot;
-        let tailscale = self.tailscale_settings.as_ref();
-        let is_testable = |name: &String| {
-            if !snapshot.proxies.contains_key(name) {
-                return false;
-            }
-            let leaf = resolve_leaf_in(snapshot, name);
-            snapshot.proxies.get(leaf).is_none_or(|detail| {
-                tailscale_outbound_mode(leaf, detail, tailscale)
-                    != TailscaleOutboundMode::TailnetOnly
-            })
-        };
-        self.test_queue.retain(is_testable);
-        self.test_queued.retain(is_testable);
-        self.batch_targets.retain(is_testable);
+        if topology_changed {
+            self.topology_revision = state.proxy_topology_revision;
+            self.index_topology();
+            self.group_searches
+                .retain(|name, _| self.group_indices.contains_key(name));
+            self.group_subscriptions
+                .retain(|name, _| self.group_searches.contains_key(name));
+            self.group_filters
+                .retain(|name, _| self.group_searches.contains_key(name));
+        }
+        if topology_changed || tailscale_changed {
+            let snapshot = &self.snapshot;
+            let tailscale = self.tailscale_settings.as_ref();
+            let leaves = &self.resolved_leaves;
+            let is_testable = |name: &String| {
+                let leaf = leaves.get(name).unwrap_or(name);
+                snapshot.proxies.contains_key(name)
+                    && snapshot.proxies.get(leaf).is_none_or(|detail| {
+                        tailscale_outbound_mode(leaf, detail, tailscale)
+                            != TailscaleOutboundMode::TailnetOnly
+                    })
+            };
+            self.test_queue.retain(is_testable);
+            self.test_queued.retain(is_testable);
+            self.batch_targets.retain(is_testable);
+            self.test_reserved.retain(is_testable);
+        }
         self.mode = state.mode;
         self.profile = state.selected_profile.clone();
         self.revision = state.proxy_revision;
         self.lang = lang;
-        self.delays.clone_from(&state.delays);
-        self.delay_errors.clone_from(&state.delay_errors);
+        if delay_changed {
+            self.delays.clone_from(&state.delays);
+            self.delay_errors.clone_from(&state.delay_errors);
+        }
         self.test_reserved
-            .retain(|name| !state.delay_pending.contains(name) && is_testable(name));
+            .retain(|name| !state.delay_pending.contains(name));
         self.pending.clone_from(&state.delay_pending);
         self.pending.extend(self.test_reserved.iter().cloned());
-        self.prune_finished_batch();
-        self.sync_selected_group();
-        if layout_changed || !self.group_filters.is_empty() {
+        if layout_changed {
+            self.sync_selected_group();
+        }
+        let active_name = match self.mode {
+            Some(RunMode::Global) => Some("GLOBAL"),
+            Some(RunMode::Direct) => None,
+            _ => self.selected_group.as_deref(),
+        };
+        let filter_changed = (delay_changed || tailscale_changed)
+            && active_name
+                .and_then(|name| self.group_filters.get(name))
+                .is_some_and(|f| {
+                    f.sort == 2 || f.available_only || (snapshot_changed && f.udp_only)
+                });
+        if layout_changed || filter_changed {
             self.rebuild();
         }
-        if !self.tests_blocked() {
+        if !self.test_queue.is_empty() && !self.tests_blocked() {
             self.pump_tests(cx);
         }
         self.prune_finished_batch();
@@ -566,7 +629,7 @@ impl ProxyPage {
     }
 
     pub(super) fn is_tailnet_only(&self, name: &str) -> bool {
-        let leaf = resolve_leaf_in(&self.snapshot, name);
+        let leaf = self.resolved_leaf(name);
         self.tailscale_mode(leaf) == TailscaleOutboundMode::TailnetOnly
     }
 
@@ -692,7 +755,7 @@ impl ProxyPage {
     }
 
     pub(super) fn resolve_route(&self, start: &str) -> ResolvedRoute<'_> {
-        let current = resolve_leaf_in(&self.snapshot, start);
+        let current = self.resolved_leaf(start);
         let tailscale_mode = self.tailscale_mode(current);
         let tailnet_only = tailscale_mode == TailscaleOutboundMode::TailnetOnly;
         let delay = if tailnet_only {
@@ -737,10 +800,6 @@ impl ProxyPage {
             } else if let Some(ms) = direct_delay {
                 if ms < 200 {
                     stats.fast += 1;
-                } else if ms < 500 {
-                    stats.medium += 1;
-                } else {
-                    stats.slow += 1;
                 }
                 if has_detail && stats.fastest.as_ref().is_none_or(|(_, best)| ms < *best) {
                     stats.fastest = Some((member.clone(), ms));
@@ -755,19 +814,15 @@ impl ProxyPage {
     }
 
     pub(super) fn group_index_by_name(&self, name: &str) -> Option<usize> {
-        self.snapshot
-            .groups
-            .iter()
-            .position(|group| group.name == name)
-            .filter(|&index| {
-                let group = &self.snapshot.groups[index];
-                group.name != "GLOBAL"
-                    && !self
-                        .snapshot
-                        .proxies
-                        .get(&group.name)
-                        .is_some_and(|p| p.hidden)
-            })
+        self.group_indices.get(name).copied().filter(|&index| {
+            let group = &self.snapshot.groups[index];
+            group.name != "GLOBAL"
+                && !self
+                    .snapshot
+                    .proxies
+                    .get(&group.name)
+                    .is_some_and(|p| p.hidden)
+        })
     }
 
     pub(super) fn jump_to_group(
@@ -843,11 +898,16 @@ impl ProxyPage {
         if self.batch_targets.is_empty() {
             return None;
         }
-        let remaining = self
-            .batch_targets
-            .iter()
-            .filter(|name| self.test_queued.contains(*name) || self.pending.contains(*name))
-            .count();
+        // Every queued name belongs to the batch. Only the small in-flight set
+        // can also contain independently dispatched tests.
+        let remaining = self.test_queued.len()
+            + self
+                .pending
+                .iter()
+                .filter(|name| {
+                    self.batch_targets.contains(*name) && !self.test_queued.contains(*name)
+                })
+                .count();
         (remaining > 0).then(|| {
             let total = self.batch_targets.len();
             (total.saturating_sub(remaining), total)
@@ -869,6 +929,7 @@ impl ProxyPage {
             return;
         };
         let members: HashSet<&str> = entry.members.iter().map(String::as_str).collect();
+        self.group_summary = None;
         self.test_queue
             .retain(|name| !members.contains(name.as_str()));
         self.test_queued
@@ -880,6 +941,7 @@ impl ProxyPage {
     }
 
     pub(crate) fn cancel_all_tests(&mut self, cx: &mut Context<Self>) {
+        self.group_summary = None;
         self.test_queue.clear();
         self.test_queued.clear();
         self.batch_targets.clear();
@@ -1095,9 +1157,12 @@ impl Render for ProxyPage {
                                 self.sizes.clone(),
                                 move |this, range, _, cx| {
                                     let hairline = cx.theme().border;
+                                    let cursor = this.keyboard_cursor();
                                     range
                                         .filter_map(|ix| rows.get(ix))
-                                        .map(|row| rows::render_node_row(row, this, hairline, cx))
+                                        .map(|row| {
+                                            rows::render_node_row(row, this, cursor, hairline, cx)
+                                        })
                                         .collect()
                                 },
                             )

@@ -180,6 +180,7 @@ impl ProxyPage {
     }
 
     pub(super) fn pump_tests(&mut self, cx: &mut Context<Self>) {
+        self.group_summary = None;
         if self.tests_blocked() {
             self.test_queue.clear();
             self.test_queued.clear();
@@ -222,6 +223,7 @@ impl ProxyPage {
                     this.test_reserved.remove(&proxy);
                     if !accepted {
                         this.pending.remove(&proxy);
+                        this.group_summary = None;
                         this.test_queue.clear();
                         this.test_queued.clear();
                         this.batch_targets.clear();
@@ -275,7 +277,7 @@ fn active_dropdown_style(button: Button, dark: bool, cx: &App) -> Button {
 
 pub(super) fn render(
     group: usize,
-    page: &ProxyPage,
+    page: &mut ProxyPage,
     hairline: Hsla,
     window: &Window,
     cx: &mut Context<ProxyPage>,
@@ -291,7 +293,24 @@ pub(super) fn render(
         .map(|(_, width)| px(width))
         .unwrap_or(trailing_action_width);
     let current_spectrum_width = f32::from(spectrum_width);
-    let stats = page.group_stats(group);
+    if page
+        .group_summary
+        .as_ref()
+        .is_none_or(|(index, _, _)| *index != group)
+    {
+        page.group_summary = Some((
+            group,
+            page.group_stats(group),
+            super::rail::GroupSpectrumSummary::from_group(
+                &page.snapshot,
+                group,
+                &page.delays,
+                &page.delay_errors,
+                page.tailscale_settings.as_ref(),
+            ),
+        ));
+    }
+    let (_, stats, summary) = page.group_summary.as_ref().unwrap();
     let can_cancel = stats.queued > 0;
     let filter = page.group_filters.get(&name);
     let sort = filter.map_or(0, |f| f.sort);
@@ -635,7 +654,13 @@ pub(super) fn render(
                     )
                 }),
         )
-        .child(super::rail::render_inline(group, page, spectrum_width, cx));
+        .child(super::rail::render_inline(
+            group,
+            page,
+            summary,
+            spectrum_width,
+            cx,
+        ));
 
     v_flex()
         .debug_selector(move || format!("proxy-tools-{group}"))

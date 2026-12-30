@@ -273,18 +273,33 @@ pub(super) fn provider_updated_label(lang: Lang, provider: &ProviderSummary) -> 
     }
 }
 
-fn unmatched_provider_count(state: &UiState) -> usize {
-    if state.rule_sets.is_empty() {
-        return state.providers.len();
+#[derive(Default)]
+struct ProviderCatalog {
+    unmatched: Vec<usize>,
+    loaded: usize,
+    rules: usize,
+    updatable: usize,
+}
+
+impl ProviderCatalog {
+    fn from_state(state: &UiState) -> Self {
+        let ids: HashSet<_> = state.rule_sets.iter().map(|rs| rs.id.as_str()).collect();
+        let mut loaded = HashSet::new();
+        let mut catalog = Self::default();
+        for (ix, provider) in state.providers.iter().enumerate() {
+            catalog.updatable += usize::from(is_provider_updatable(provider));
+            if provider.kind == ProviderKind::Rule {
+                catalog.rules += 1;
+                if ids.contains(provider.name.as_str()) {
+                    loaded.insert(provider.name.as_str());
+                    continue;
+                }
+            }
+            catalog.unmatched.push(ix);
+        }
+        catalog.loaded = loaded.len();
+        catalog
     }
-    let ids: HashSet<&str> = state.rule_sets.iter().map(|rs| rs.id.as_str()).collect();
-    state
-        .providers
-        .iter()
-        .filter(|provider| {
-            !(provider.kind == ProviderKind::Rule && ids.contains(provider.name.as_str()))
-        })
-        .count()
 }
 
 #[derive(Clone, Copy)]
@@ -307,7 +322,6 @@ impl RuleRow {
 type RuleLayoutKey = (
     u64,
     usize,
-    u64,
     filters::RuleFilter,
     RulesTab,
     Option<TargetCategory>,
@@ -318,14 +332,16 @@ type RuleLayoutKey = (
 pub struct RuleLayout {
     key: Option<RuleLayoutKey>,
     choices_key: Option<(u64, usize)>,
+    catalog_key: Option<(u64, usize, u64, usize)>,
+    catalog: ProviderCatalog,
     active_tab: RulesTab,
     category_filter: Option<TargetCategory>,
     origin_filter: RuleSetOriginFilter,
     pending_dialog: Option<(u64, WeakEntity<catalog::DialogSubmission>)>,
     rows: Rc<Vec<RuleRow>>,
     sizes: Rc<Vec<Size<Pixels>>>,
-    kind_options: Vec<(String, String)>,
-    target_options: Vec<(String, String)>,
+    kind_options: Rc<Vec<(String, String)>>,
+    target_options: Rc<Vec<(String, String)>>,
     spectrum: Vec<SpectrumSegment>,
 }
 
@@ -333,10 +349,12 @@ impl RuleLayout {
     fn sync(&mut self, state: &UiState, filter: &filters::RuleFilter) {
         let choices_key = (state.rules_revision, state.rules.len());
         if self.choices_key != Some(choices_key) {
-            self.kind_options =
-                filters::choices(state.rules.iter().map(|r| Cow::Borrowed(r.kind.as_str())));
-            self.target_options =
-                filters::choices(state.rules.iter().map(|r| Cow::Borrowed(r.proxy.as_str())));
+            self.kind_options = Rc::new(filters::choices(
+                state.rules.iter().map(|r| Cow::Borrowed(r.kind.as_str())),
+            ));
+            self.target_options = Rc::new(filters::choices(
+                state.rules.iter().map(|r| Cow::Borrowed(r.proxy.as_str())),
+            ));
             self.spectrum = compute_spectrum(&state.rules);
             if let Some(active_cat) = self.category_filter
                 && !self
@@ -348,10 +366,22 @@ impl RuleLayout {
             }
             self.choices_key = Some(choices_key);
         }
+        let catalog_key = (
+            state.rule_sets_revision,
+            state.rule_sets.len(),
+            state.providers_revision,
+            state.providers.len(),
+        );
+        if self.catalog_key != Some(catalog_key) {
+            self.catalog = ProviderCatalog::from_state(state);
+            self.catalog_key = Some(catalog_key);
+            if self.active_tab == RulesTab::RuleSets {
+                self.key = None;
+            }
+        }
         let key = (
             state.rules_revision,
             state.rules.len(),
-            state.rule_sets_revision,
             filter.clone(),
             self.active_tab,
             self.category_filter,
@@ -395,19 +425,15 @@ impl RuleLayout {
                     .map(|(ix, _)| RuleRow::RuleSet(ix))
                     .collect();
                 if self.origin_filter == RuleSetOriginFilter::All {
-                    let rule_set_ids: HashSet<&str> =
-                        state.rule_sets.iter().map(|rs| rs.id.as_str()).collect();
                     rows.extend(
-                        state
-                            .providers
+                        self.catalog
+                            .unmatched
                             .iter()
-                            .enumerate()
-                            .filter(|(_, provider)| {
-                                !(provider.kind == ProviderKind::Rule
-                                    && rule_set_ids.contains(provider.name.as_str()))
-                                    && matches_provider_query(provider, &filter.query)
+                            .copied()
+                            .filter(|&ix| {
+                                matches_provider_query(&state.providers[ix], &filter.query)
                             })
-                            .map(|(ix, _)| RuleRow::Provider(ix)),
+                            .map(RuleRow::Provider),
                     );
                 }
                 rows
@@ -581,7 +607,7 @@ fn render_topbar(
     let is_rules_tab = current == RulesTab::Rules;
     let total_rules = view.state.rules.len();
     let total_rule_sets = view.state.rule_sets.len();
-    let total_catalog = total_rule_sets + unmatched_provider_count(&view.state);
+    let total_catalog = total_rule_sets + view.rule_layout.catalog.unmatched.len();
     let total_providers = view.state.providers.len();
     let core_running = view.state.core_status == CoreStatus::Running;
 
@@ -676,18 +702,7 @@ fn render_topbar(
     if !is_rules_tab {
         if total_rule_sets > 0 {
             let loaded_count = if core_running {
-                view.state
-                    .rule_sets
-                    .iter()
-                    .filter(|rs| {
-                        catalog::resolve_runtime_provider(
-                            view.state.core_status,
-                            &view.state.providers,
-                            &rs.id,
-                        )
-                        .is_some()
-                    })
-                    .count()
+                view.rule_layout.catalog.loaded
             } else {
                 0
             };
@@ -707,12 +722,7 @@ fn render_topbar(
                     .child(summary),
             );
         } else if total_providers > 0 {
-            let rule_providers = view
-                .state
-                .providers
-                .iter()
-                .filter(|provider| provider.kind == ProviderKind::Rule)
-                .count();
+            let rule_providers = view.rule_layout.catalog.rules;
             let proxy_providers = total_providers.saturating_sub(rule_providers);
             let summary = i18n::fmt(
                 lang,
@@ -749,15 +759,7 @@ fn render_topbar(
         header = header.child(route_probe_btn);
     } else {
         if total_catalog > 0 {
-            let updatable_count = if core_running {
-                view.state
-                    .providers
-                    .iter()
-                    .filter(|provider| is_provider_updatable(provider))
-                    .count()
-            } else {
-                0
-            };
+            let updatable_count = view.rule_layout.catalog.updatable;
             let updating =
                 view.is_pending(&["provider_write"]) || view.has_pending_provider_updates();
             let update_all_disabled = !core_running
@@ -818,30 +820,21 @@ struct RuleChoiceSpec {
     width: f32,
     selected: Option<String>,
     fallback_display: Option<String>,
-    options: Vec<(String, String)>,
+    options: Rc<Vec<(String, String)>>,
     set: fn(&mut MainView, Option<String>),
 }
 
 fn render_rule_choice(
     lang: Lang,
-    mut spec: RuleChoiceSpec,
+    spec: RuleChoiceSpec,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    if let Some(selected) = &spec.selected
-        && !spec.options.iter().any(|(value, _)| value == selected)
-    {
-        spec.options.push((selected.clone(), selected.clone()));
-    }
-    let value = if let Some(selected) = &spec.selected {
-        spec.options
-            .iter()
-            .find(|(key, _)| key == selected)
-            .map_or(selected.as_str(), |(_, text)| text.as_str())
-    } else if let Some(fallback) = spec.fallback_display.as_deref() {
-        fallback
-    } else {
-        tr(lang, "filters.all")
-    };
+    // filters::choices uses the value itself as the display label.
+    let value = spec
+        .selected
+        .as_deref()
+        .or(spec.fallback_display.as_deref())
+        .unwrap_or_else(|| tr(lang, "filters.all"));
     let label = format!("{}: {value}", tr(lang, spec.label_key));
     let entity = cx.entity().downgrade();
     let id = spec.id;
@@ -883,20 +876,27 @@ fn render_rule_choice(
                     .item(PopupMenuItem::new(active_category.clone()).checked(true))
                     .separator();
             }
-            options.iter().fold(menu, |menu, (value, text)| {
-                let checked = selected.as_deref() == Some(value.as_str());
-                let value = value.clone();
-                let entity = entity.clone();
-                menu.item(PopupMenuItem::new(text.clone()).checked(checked).on_click(
-                    move |_, _, cx| {
-                        let _ = entity.update(cx, |view, cx| {
-                            set(view, Some(value.clone()));
-                            view.rule_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        });
-                    },
-                ))
-            })
+            let missing = selected
+                .as_ref()
+                .filter(|selected| !options.iter().any(|(value, _)| value == *selected))
+                .map(|value| (value.clone(), value.clone()));
+            options
+                .iter()
+                .chain(missing.iter())
+                .fold(menu, |menu, (value, text)| {
+                    let checked = selected.as_deref() == Some(value.as_str());
+                    let value = value.clone();
+                    let entity = entity.clone();
+                    menu.item(PopupMenuItem::new(text.clone()).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let _ = entity.update(cx, |view, cx| {
+                                set(view, Some(value.clone()));
+                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                        },
+                    ))
+                })
         })
 }
 
@@ -1783,6 +1783,38 @@ mod tests {
     }
 
     #[test]
+    fn provider_changes_refresh_catalog_and_reuse_rule_choices() {
+        let mut state = UiState::default();
+        state.rule_sets.push(crate::domain::RuleSet {
+            id: "local".into(),
+            ..Default::default()
+        });
+        state.providers.push(ProviderSummary {
+            name: "local".into(),
+            kind: ProviderKind::Rule,
+            vehicle: "HTTP".into(),
+            updated_at: String::new(),
+            item_count: 1,
+        });
+        let filter = filters::RuleFilter::default();
+        let mut layout = RuleLayout::default();
+        layout.sync(&state, &filter);
+        let options = layout.kind_options.clone();
+        assert!(layout.catalog.unmatched.is_empty());
+        assert_eq!(layout.catalog.loaded, 1);
+        state.providers[0].name = "other".into();
+        state.providers_revision += 1;
+        layout.sync(&state, &filter);
+        assert_eq!(layout.catalog.unmatched, vec![0]);
+        assert_eq!(layout.catalog.loaded, 0);
+        assert!(Rc::ptr_eq(&layout.kind_options, &options));
+        state.rule_sets[0].id = "other".into();
+        state.rule_sets_revision += 1;
+        layout.sync(&state, &filter);
+        assert!(layout.catalog.unmatched.is_empty());
+    }
+
+    #[test]
     fn provider_query_matches_name_and_vehicle_case_insensitively() {
         let provider = ProviderSummary {
             name: "Apple-CN".into(),
@@ -1866,7 +1898,8 @@ mod tests {
                     rule("DOMAIN-SUFFIX", "ts.net", TAILSCALE_PROXY),
                     rule("DOMAIN-KEYWORD", "ads", "REJECT"),
                     rule("MATCH", "", "Proxy"),
-                ];
+                ]
+                .into();
             });
             *slot.borrow_mut() = Some(view.clone());
             Root::new(view, window, cx)
@@ -2059,7 +2092,7 @@ mod tests {
         // active count), legend must adapt cleanly without clipping any label or count.
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
-                v.state.rules.push(rule("MATCH", "", "PASS"));
+                std::sync::Arc::make_mut(&mut v.state.rules).push(rule("MATCH", "", "PASS"));
                 v.state.rules_revision += 1;
                 cx.notify();
             });
@@ -2118,7 +2151,8 @@ mod tests {
                     rule("DOMAIN-SUFFIX", "ts.net", TAILSCALE_PROXY),
                     rule("DOMAIN-SUFFIX", "api.example.com", TAP_PROXY_NAME),
                     rule("DOMAIN-SUFFIX", "ads.example", "REJECT"),
-                ];
+                ]
+                .into();
                 v.state.rules_revision = 1;
                 cx.notify();
             });

@@ -1178,7 +1178,10 @@ pub struct UiState {
     pub proxies: Arc<ProxySnapshot>,
     pub rules_revision: u64,
     pub proxy_revision: u64,
-    pub rules: Vec<RuleEntry>,
+    /// Changes to routing and group membership, independent of delay samples.
+    pub proxy_topology_revision: u64,
+    pub rules: Arc<Vec<RuleEntry>>,
+    pub providers_revision: u64,
     pub rule_sets: Vec<crate::domain::RuleSet>,
     pub rule_sets_revision: u64,
     pub rule_set_references: std::collections::BTreeMap<String, Vec<String>>,
@@ -1236,6 +1239,7 @@ pub struct UiState {
     pub nodes_hidden_filtered_count: usize,
     pub nodes_loading: bool,
     pub node_probe_pending: bool,
+    pub node_probe_remaining: usize,
     pub route_comparison: Vec<crate::config::NodeMetricsEntry>,
     /// 节点池按 `node_ref` 缓存的最近一次出口探测失败摘要（成功探测、重启探测、删除或断连时清空）。
     pub node_probe_errors: HashMap<String, String>,
@@ -1247,13 +1251,7 @@ pub struct UiState {
     /// 节点池正在测速的 `node_ref` 集合。
     pub node_delay_pending: HashSet<String>,
     node_delay_pending_counts: HashMap<String, usize>,
-    /// 当前处理链（Global 或 Profile Pipeline）原始 YAML（保留注释）。
-    pub pipeline_yaml: Option<String>,
-    pub pipeline_steps: Vec<serde_json::Value>,
-    pub pipeline_enabled: Option<bool>,
-    pub pipeline_revision: Option<String>,
     pub pipeline_revisions: HashMap<Option<ProfileId>, String>,
-    pub pipeline_warnings: Vec<String>,
     pub pipeline_warnings_by_scope: HashMap<Option<ProfileId>, Vec<String>>,
     /// 每次测试页自定义站点或 IP 检测源配置从守护进程同步时递增。
     pub network_test_config_revision: u64,
@@ -1285,6 +1283,13 @@ pub struct UiState {
 }
 
 impl UiState {
+    pub(crate) fn set_selected_profile(&mut self, selected: Option<ProfileId>) {
+        if self.selected_profile != selected {
+            self.selected_profile = selected;
+            self.proxy_topology_revision = self.proxy_topology_revision.wrapping_add(1);
+        }
+    }
+
     pub fn tailscale_settings(&self) -> Option<&crate::domain::TailscaleSettings> {
         self.core_network_settings
             .as_ref()
@@ -1452,6 +1457,7 @@ impl UiState {
         self.node_delay_pending.clear();
         self.node_delay_pending_counts.clear();
         self.nodes_loading = false;
+        self.node_probe_remaining = 0;
         self.node_probe_pending = false;
         self.node_probe_errors.clear();
         self.deleted_manual_node_refs.clear();
@@ -1700,16 +1706,29 @@ impl UiState {
         match result.output {
             RuntimeCommandOutput::None => {
                 if let RuntimeCommand::SelectProxy { group, proxy } = request {
-                    let snapshot = Arc::make_mut(&mut self.proxies);
-                    if let Some(entry) = snapshot
+                    let group_index = self
+                        .proxies
                         .groups
-                        .iter_mut()
-                        .find(|entry| entry.name == *group)
+                        .iter()
+                        .position(|entry| entry.name == *group);
+                    let needs_selection =
+                        |selected: &Option<String>| selected.as_ref() != Some(proxy);
+                    if group_index
+                        .is_some_and(|i| needs_selection(&self.proxies.groups[i].selected))
+                        || self
+                            .proxies
+                            .proxies
+                            .get(group)
+                            .is_some_and(|entry| needs_selection(&entry.selected))
                     {
-                        entry.selected = Some(proxy.clone());
-                    }
-                    if let Some(entry) = snapshot.proxies.get_mut(group) {
-                        entry.selected = Some(proxy.clone());
+                        let snapshot = Arc::make_mut(&mut self.proxies);
+                        if let Some(i) = group_index {
+                            snapshot.groups[i].selected = Some(proxy.clone());
+                        }
+                        if let Some(entry) = snapshot.proxies.get_mut(group) {
+                            entry.selected = Some(proxy.clone());
+                        }
+                        self.proxy_topology_revision = self.proxy_topology_revision.wrapping_add(1);
                     }
                 }
             }
@@ -1756,15 +1775,30 @@ impl UiState {
                         self.delays.entry(name.clone()).or_insert(delay);
                     }
                 }
+                // Both maps are ordered. Ignore latency and transport capabilities here.
+                if self.proxies.groups != snapshot.groups
+                    || self.proxies.proxies.len() != snapshot.proxies.len()
+                    || self.proxies.proxies.iter().zip(&snapshot.proxies).any(
+                        |((name, prev), (next_name, next))| {
+                            name != next_name
+                                || prev.kind != next.kind
+                                || prev.selected != next.selected
+                                || prev.hidden != next.hidden
+                                || prev.tailscale_exit_node != next.tailscale_exit_node
+                        },
+                    )
+                {
+                    self.proxy_topology_revision = self.proxy_topology_revision.wrapping_add(1);
+                }
                 self.proxies = Arc::new(snapshot);
             }
             RuntimeCommandOutput::Rules(rules) => {
-                self.rules = rules;
+                self.rules = Arc::new(rules);
                 self.rules_revision = self.rules_revision.wrapping_add(1);
             }
             RuntimeCommandOutput::Providers(providers) => {
                 self.providers = providers;
-                self.rules_revision = self.rules_revision.wrapping_add(1);
+                self.providers_revision = self.providers_revision.wrapping_add(1);
             }
             RuntimeCommandOutput::Connections(snapshot) => {
                 self.apply_realtime(RealtimeEvent::Connections(snapshot));
@@ -1807,6 +1841,14 @@ impl UiState {
                     .core_network_settings
                     .as_ref()
                     .is_some_and(|prev| prev.tailscale != settings.tailscale);
+                let mut exit_changed = self
+                    .tailscale_settings()
+                    .filter(|ts| ts.enabled)
+                    .map(|ts| ts.exit_node)
+                    != settings
+                        .tailscale
+                        .enabled
+                        .then_some(settings.tailscale.exit_node);
                 let verge_tailscale_tailnet_only =
                     settings.tailscale.enabled && settings.tailscale.exit_node.is_none();
                 if is_update {
@@ -1834,8 +1876,9 @@ impl UiState {
                                 detail.delay = None;
                             }
                             if settings.tailscale.enabled {
-                                detail.tailscale_exit_node =
-                                    Some(settings.tailscale.exit_node.is_some());
+                                let has_exit = Some(settings.tailscale.exit_node.is_some());
+                                exit_changed |= detail.tailscale_exit_node != has_exit;
+                                detail.tailscale_exit_node = has_exit;
                             }
                             snapshot_touched = true;
                         }
@@ -1857,6 +1900,9 @@ impl UiState {
                         .map(|log| log.level.len() + log.payload.len())
                         .sum();
                     buffer.revision += 1;
+                }
+                if exit_changed {
+                    self.proxy_topology_revision = self.proxy_topology_revision.wrapping_add(1);
                 }
                 self.core_network_settings = Some(settings);
                 if is_update {
@@ -1901,7 +1947,7 @@ impl UiState {
             }
             AppCommandOutput::Profiles { profiles, selected } => {
                 self.profiles = profiles;
-                self.selected_profile = selected;
+                self.set_selected_profile(selected);
             }
             AppCommandOutput::ProfileYaml { id, yaml } => {
                 self.profile_yaml = Some((id, yaml));
@@ -1999,13 +2045,15 @@ impl UiState {
                 node_id, revision, ..
             } => {
                 self.nodes_revision = self.nodes_revision.max(revision);
+                self.node_probe_remaining = 0;
                 self.node_probe_pending = false;
                 let node_ref = format!("manual:{node_id}");
                 self.deleted_manual_node_refs.insert(node_ref.clone());
                 self.clear_node_delay_ref(&node_ref);
             }
-            AppCommandOutput::NodeProbeStarted { .. } => {
-                self.node_probe_pending = true;
+            AppCommandOutput::NodeProbeStarted { requested, .. } => {
+                self.node_probe_remaining = self.node_probe_remaining.saturating_add(requested);
+                self.node_probe_pending = self.node_probe_remaining > 0;
                 if let AppCommand::ProbeNodeIp {
                     node_ids,
                     node_refs,
@@ -2036,7 +2084,7 @@ impl UiState {
                 yaml,
                 enabled,
                 revision,
-                steps,
+                steps: _,
                 warnings,
             } => {
                 match &id {
@@ -2052,7 +2100,7 @@ impl UiState {
                         }
                         self.profile_merge_externally_changed.remove(profile_id);
                         self.authoritative_profile_merge
-                            .insert(profile_id.clone(), yaml.clone());
+                            .insert(profile_id.clone(), yaml);
                     }
                     None => {
                         if let Some(enabled) = enabled {
@@ -2062,16 +2110,11 @@ impl UiState {
                                 .ok()
                                 .map(|config| !config.steps.is_empty());
                         }
-                        self.merge_yaml = Some(yaml.clone());
+                        self.merge_yaml = Some(yaml);
                     }
                 }
-                self.pipeline_revisions.insert(id.clone(), revision.clone());
-                self.pipeline_warnings_by_scope.insert(id, warnings.clone());
-                self.pipeline_yaml = Some(yaml);
-                self.pipeline_steps = steps;
-                self.pipeline_enabled = enabled;
-                self.pipeline_revision = Some(revision);
-                self.pipeline_warnings = warnings;
+                self.pipeline_revisions.insert(id.clone(), revision);
+                self.pipeline_warnings_by_scope.insert(id, warnings);
             }
             AppCommandOutput::None => {
                 if matches!(request, AppCommand::DismissTunFailureAlert) {
@@ -2083,7 +2126,7 @@ impl UiState {
                 // SelectProfile 本身已经是事务提交点；不要依赖后续 ListProfiles
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
                 if let AppCommand::SelectProfile { id } = request {
-                    self.selected_profile = Some(id.clone());
+                    self.set_selected_profile(Some(id.clone()));
                     if self.last_pinned_profile.as_ref() != Some(id) {
                         self.last_pinned_rule = None;
                         self.last_pinned_profile = None;
@@ -2290,6 +2333,7 @@ impl UiState {
                 self.global_hotkey_status = status;
             }
             RealtimeEvent::NodeRoutesCompared(result) => {
+                self.node_probe_remaining = 0;
                 self.node_probe_pending = false;
                 match result {
                     Ok(rows) => {
@@ -2309,7 +2353,10 @@ impl UiState {
             }
             RealtimeEvent::NodeProbeCompleted { revision, items } => {
                 self.nodes_revision = self.nodes_revision.max(revision);
-                self.node_probe_pending = false;
+                self.node_probe_remaining = self.node_probe_remaining.saturating_sub(items.len());
+                if self.node_probe_remaining == 0 {
+                    self.node_probe_pending = false;
+                }
                 for item in &items {
                     if self.is_deleted_manual_node_ref(&item.node_ref) {
                         self.node_probe_errors.remove(&item.node_ref);
@@ -3022,6 +3069,17 @@ mod tests {
         assert_eq!(state.delays.get("A"), Some(&21));
         assert_eq!(state.delays.get("B"), Some(&42));
         assert!(!state.delays.contains_key("removed"));
+        assert_eq!(state.proxy_topology_revision, 1);
+        let mut refreshed = (*state.proxies).clone();
+        refreshed.proxies.get_mut("B").unwrap().delay = Some(17);
+        state.apply_runtime(
+            &RuntimeCommand::ListProxyGroups,
+            RuntimeCommandResult {
+                output: RuntimeCommandOutput::ProxyGroups(refreshed),
+                summary: String::new(),
+            },
+        );
+        assert_eq!(state.proxy_topology_revision, 1);
     }
 
     #[test]
@@ -3049,6 +3107,14 @@ mod tests {
                 summary: "selected".into(),
             },
         );
+        assert_eq!(state.proxy_topology_revision, 1);
+        state.apply_runtime(
+            &selection,
+            RuntimeCommandResult {
+                output: RuntimeCommandOutput::None,
+                summary: String::new(),
+            },
+        );
         let delay = RuntimeCommand::TestProxyDelay {
             proxy: "B".into(),
             url: "https://example.com".into(),
@@ -3063,6 +3129,14 @@ mod tests {
         );
         assert_eq!(state.proxies.groups[0].selected.as_deref(), Some("B"));
         assert_eq!(state.delays.get("B"), Some(&42));
+        assert_eq!(state.proxy_topology_revision, 1);
+        let revision = state.proxy_revision;
+        state.fail(
+            &UiRequest::Runtime(delay),
+            AppError::new(ErrorCode::ProxyDelayFailed, "timeout"),
+        );
+        assert_eq!(state.proxy_topology_revision, 1);
+        assert_ne!(state.proxy_revision, revision);
     }
 
     #[test]
@@ -3077,6 +3151,9 @@ mod tests {
             },
         );
         assert_eq!(state.selected_profile, Some(id));
+        assert_eq!(state.proxy_topology_revision, 1);
+        state.set_selected_profile(state.selected_profile.clone());
+        assert_eq!(state.proxy_topology_revision, 1);
     }
 
     #[test]
@@ -3724,6 +3801,7 @@ mod tests {
             Some(false)
         );
         assert_ne!(state.proxy_revision, prev_rev);
+        assert_eq!(state.proxy_topology_revision, 1);
 
         // Late failure for a tailnet-only node must not re-populate delay_errors.
         state.fail(
@@ -4776,6 +4854,66 @@ mod tests {
         assert!(state.node_delay_pending.contains(&manual_ref));
         state.disconnect("Disconnected".into());
         assert!(state.node_delay_pending.is_empty());
+    }
+
+    #[test]
+    fn streaming_probe_chunks_account_for_overlapping_requests() {
+        let mut state = UiState::default();
+        let start = |state: &mut UiState, requested| {
+            state.apply_profile(
+                &AppCommand::ProbeNodeIp {
+                    node_ids: vec![],
+                    node_refs: vec![],
+                    timeout_secs: None,
+                },
+                AppCommandResult {
+                    output: AppCommandOutput::NodeProbeStarted {
+                        requested,
+                        summary: String::new(),
+                    },
+                    summary: String::new(),
+                },
+            );
+        };
+        let chunk = |count: usize| RealtimeEvent::NodeProbeCompleted {
+            revision: 1,
+            items: (0..count)
+                .map(|i| crate::domain::NodeProbeCompletedItem {
+                    node_ref: format!("sub:example:{i}"),
+                    node_id: i.to_string(),
+                    dialers: Vec::new(),
+                    ipv4: None,
+                    ipv6: None,
+                    ipv4_error: Some("timeout".into()),
+                    ipv6_error: None,
+                    probed_at: 100,
+                    provider_id: "auto".into(),
+                    revision: "rev1".into(),
+                })
+                .collect(),
+        };
+        start(&mut state, 0);
+        assert!(!state.node_probe_pending);
+        start(&mut state, 3);
+        start(&mut state, 2);
+        state.apply_realtime(chunk(2));
+        assert_eq!(state.node_probe_remaining, 3);
+        assert!(state.node_probe_pending);
+        state.apply_realtime(chunk(1));
+        assert!(state.node_probe_pending);
+        state.apply_realtime(chunk(2));
+        assert_eq!(state.node_probe_remaining, 0);
+        assert!(!state.node_probe_pending);
+        state.node_probe_pending = true;
+        state.apply_realtime(chunk(1));
+        assert!(!state.node_probe_pending);
+        start(&mut state, 2);
+        state.apply_realtime(RealtimeEvent::NodeRoutesCompared(Ok(Vec::new())));
+        assert_eq!(state.node_probe_remaining, 0);
+        start(&mut state, 2);
+        state.disconnect("offline".into());
+        assert_eq!(state.node_probe_remaining, 0);
+        assert!(!state.node_probe_pending);
     }
 
     #[test]

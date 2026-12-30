@@ -946,7 +946,8 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
                             size: 0
                         };
                         100_000
-                    ];
+                    ]
+                    .into();
                     v.state.providers = (0..100)
                         .map(|i| ProviderSummary {
                             name: format!("Provider {i}"),
@@ -1101,7 +1102,8 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
                             size: 0,
                         };
                         698
-                    ];
+                    ]
+                    .into();
                     v.state.proxies = std::sync::Arc::new(ProxySnapshot {
                         groups: vec![
                             ProxyGroup {
@@ -2821,7 +2823,8 @@ fn overview_profile_resource_counts_navigate_to_proxies_rules_and_profiles(
                     size: 0,
                 };
                 12
-            ];
+            ]
+            .into();
             v.state.providers = vec![ProviderSummary {
                 name: "sub".into(),
                 kind: ProviderKind::Proxy,
@@ -3914,7 +3917,8 @@ fn populated_proxy_and_rule_lists_scroll_inside_viewport(cx: &mut TestAppContext
                     proxy: "DIRECT".into(),
                     size: 0,
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             view.state.providers = (0..20)
                 .map(|i| ProviderSummary {
                     name: format!("Provider {i}"),
@@ -5291,7 +5295,8 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
                     proxy: "PASS".into(),
                     size: 0,
                 },
-            ];
+            ]
+            .into();
             v.state.providers = vec![
                 ProviderSummary {
                     name: "Apple-CN".into(),
@@ -8633,7 +8638,8 @@ fn test_page_topbar_privacy_filters_add_dialog_and_route_probe_idle(cx: &mut Tes
                     proxy: "DIRECT".into(),
                     size: -1,
                 },
-            ];
+            ]
+            .into();
             v.test_page.update(cx, |page, cx| {
                 page.direct_outbound = Some(OutboundIpPair {
                     ipv4: Some(IpEndpointInfo {
@@ -8980,7 +8986,8 @@ fn test_page_generations_prevent_overwrite_invalidate_on_switch_and_refresh_rout
                     proxy: "DIRECT".into(),
                     size: -1,
                 },
-            ];
+            ]
+            .into();
             v.state.rules_revision += 1;
             v.state.proxies = Arc::new(ProxySnapshot {
                 groups: vec![ProxyGroup {
@@ -8992,6 +8999,7 @@ fn test_page_generations_prevent_overwrite_invalidate_on_switch_and_refresh_rout
                 proxies: Default::default(),
             });
             v.state.proxy_revision += 1;
+            v.state.proxy_topology_revision += 1;
             v.sync_proxies(cx);
         });
     });
@@ -9014,6 +9022,10 @@ fn test_page_generations_prevent_overwrite_invalidate_on_switch_and_refresh_rout
                 page.route_probing = true;
                 page.in_flight_sites.insert("builtin-github".into());
             });
+            v.state.page = Page::Home;
+            v.state.proxy_revision += 1;
+            v.sync_proxies(cx);
+            assert!(v.test_page.read(cx).direct_probing);
             v.state.mode = Some(RunMode::Direct);
             v.sync_proxies(cx);
         });

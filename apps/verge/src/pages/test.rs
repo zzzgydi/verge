@@ -39,7 +39,7 @@ use crate::network_test::{
     ERROR_CONNECT_FAILED, ERROR_PROXY_UNAVAILABLE, ERROR_TIMEOUT, LocalNetworkInterface,
     LocalNetworkSnapshot, MULTI_SOURCE_NAMES, SingleSiteProbeSample, resolve_local_proxy_url,
 };
-use crate::ui::{CoreStatus, Page, UiAction};
+use crate::ui::{CoreStatus, Page, UiAction, UiState};
 use crate::view::MainView;
 
 const TEST_NARROW_BREAKPOINT: f32 = 820.0;
@@ -69,9 +69,48 @@ pub enum SiteFilter {
 pub struct TestProbeContext {
     pub proxy_url: Option<String>,
     pub core_running: bool,
-    pub rules: Vec<RuleEntry>,
+    pub rules: Arc<Vec<RuleEntry>>,
     pub proxies: Arc<ProxySnapshot>,
     pub mode: Option<RunMode>,
+}
+
+impl From<&UiState> for TestProbeContext {
+    fn from(state: &UiState) -> Self {
+        Self {
+            proxy_url: resolve_local_proxy_url(state.runtime_settings.as_ref()),
+            core_running: state.core_status == CoreStatus::Running,
+            rules: Arc::clone(&state.rules),
+            proxies: Arc::clone(&state.proxies),
+            mode: state.mode,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SiteRouteCache {
+    key: Option<(u64, u64, Option<RunMode>)>,
+    by_url: HashMap<String, (SiteRouteKind, String)>,
+}
+
+impl SiteRouteCache {
+    fn route(&mut self, state: &UiState, url: &str) -> (SiteRouteKind, String) {
+        let key = (
+            state.rules_revision,
+            state.proxy_topology_revision,
+            state.mode,
+        );
+        if self.key != Some(key) {
+            self.by_url.clear();
+            self.key = Some(key);
+        }
+        if let Some(route) = self.by_url.get(url) {
+            return route.clone();
+        }
+        let resolved = classify_route(&state.rules, &state.proxies, state.mode, url);
+        let route = (resolved.route_kind, resolved.route_label);
+        self.by_url.insert(url.to_owned(), route.clone());
+        route
+    }
 }
 
 pub struct TestPageState {
@@ -114,7 +153,8 @@ pub struct TestPageState {
     synced_mode: Option<RunMode>,
     synced_proxy_selections: Vec<(String, Option<String>)>,
     synced_rules_revision: u64,
-    synced_proxy_revision: u64,
+    synced_topology_revision: u64,
+    site_routes: std::cell::RefCell<SiteRouteCache>,
     synced_cache_revision: u64,
     synced_config_revision: u64,
     synced_proxy_url: Option<String>,
@@ -179,7 +219,8 @@ impl TestPageState {
             synced_mode: None,
             synced_proxy_selections: Vec::new(),
             synced_rules_revision: 0,
-            synced_proxy_revision: 0,
+            synced_topology_revision: 0,
+            site_routes: Default::default(),
             synced_cache_revision: 0,
             synced_config_revision: 0,
             synced_proxy_url: None,
@@ -295,7 +336,7 @@ impl TestPageState {
         cached: Option<&NetworkTestCacheSnapshot>,
         live_fingerprint: NetworkTestCacheFingerprint,
         now_ms: i64,
-        probe_ctx: TestProbeContext,
+        ui_state: &UiState,
         main_view: WeakEntity<MainView>,
         cx: &mut Context<Self>,
     ) -> NetworkTestCacheFreshness {
@@ -322,11 +363,23 @@ impl TestPageState {
                 }
                 self.has_initial_probed = true;
                 self.revalidating_in_background = true;
-                self.start_full_probe(probe_ctx, live_fingerprint, main_view, true, cx);
+                self.start_full_probe(
+                    TestProbeContext::from(ui_state),
+                    live_fingerprint,
+                    main_view,
+                    true,
+                    cx,
+                );
             }
             NetworkTestCacheFreshness::Empty => {
                 self.revalidating_in_background = false;
-                self.start_full_probe(probe_ctx, live_fingerprint, main_view, false, cx);
+                self.start_full_probe(
+                    TestProbeContext::from(ui_state),
+                    live_fingerprint,
+                    main_view,
+                    false,
+                    cx,
+                );
             }
         }
         freshness
@@ -521,18 +574,13 @@ impl TestPageState {
         self.in_flight_sites.clear();
     }
 
-    pub(crate) fn refresh_route_labels(
-        &mut self,
-        rules: &[RuleEntry],
-        proxies: &ProxySnapshot,
-        mode: Option<RunMode>,
-    ) {
-        let sites = self.all_sites();
-        for site in sites {
-            if let Some(entry) = self.site_results.get_mut(&site.id) {
-                let resolved = classify_route(rules, proxies, mode, &site.url);
-                entry.route_kind = resolved.route_kind;
-                entry.route_label = resolved.route_label;
+    fn refresh_route_labels(&mut self, state: &UiState) {
+        if !self.site_results.is_empty() {
+            for site in self.all_sites() {
+                if let Some(entry) = self.site_results.get_mut(&site.id) {
+                    (entry.route_kind, entry.route_label) =
+                        self.site_routes.get_mut().route(state, &site.url);
+                }
             }
         }
         for source in &mut self.multi_sources {
@@ -543,7 +591,7 @@ impl TestPageState {
                 "DNS" => "cloudflare-dns.com",
                 _ => continue,
             };
-            let resolved = classify_route(rules, proxies, mode, target);
+            let resolved = classify_route(&state.rules, &state.proxies, state.mode, target);
             source.route_tag = resolved
                 .route_kind
                 .multi_source_tag()
@@ -554,17 +602,10 @@ impl TestPageState {
 
     pub fn sync_with_ui_state(
         &mut self,
-        ui_state: &crate::ui::UiState,
-        probe_ctx: TestProbeContext,
+        ui_state: &UiState,
         main_view: WeakEntity<MainView>,
         cx: &mut Context<Self>,
     ) {
-        let proxy_selections: Vec<(String, Option<String>)> = ui_state
-            .proxies
-            .groups
-            .iter()
-            .map(|group| (group.name.clone(), group.selected.clone()))
-            .collect();
         let proxy_url = resolve_local_proxy_url(ui_state.runtime_settings.as_ref());
         let entered_test_page =
             self.last_seen_page != Some(Page::Test) && ui_state.page == Page::Test;
@@ -586,6 +627,7 @@ impl TestPageState {
                 self.site_results
                     .retain(|id, _| builtin_ids.contains(id) || valid_ids.contains(id.as_str()));
                 self.custom_sites = ui_state.network_test_sites.clone();
+                self.site_routes.get_mut().by_url.clear();
                 changed = true;
             }
             if self.ip_provider != ui_state.ip_provider_settings {
@@ -593,47 +635,49 @@ impl TestPageState {
                 changed = true;
             }
         }
-        if !self.synced_once {
+        let topology_changed =
+            !self.synced_once || self.synced_topology_revision != ui_state.proxy_topology_revision;
+        let selection_changed = if topology_changed {
+            let selections: Vec<_> = ui_state
+                .proxies
+                .groups
+                .iter()
+                .map(|group| (group.name.clone(), group.selected.clone()))
+                .collect();
+            let different = !self.synced_proxy_selections.is_empty()
+                && !selections.is_empty()
+                && self.synced_proxy_selections != selections;
+            self.synced_proxy_selections = selections;
+            self.synced_topology_revision = ui_state.proxy_topology_revision;
+            different
+        } else {
+            false
+        };
+        let profile_changed = self.synced_profile != ui_state.selected_profile;
+        let mode_changed = self.synced_mode != ui_state.mode;
+        if selection_changed
+            || (profile_changed && self.synced_profile.is_some())
+            || (mode_changed && self.synced_mode.is_some())
+            || (self.synced_proxy_url.is_some() && self.synced_proxy_url != proxy_url)
+        {
+            self.invalidate_in_flight_probes();
+            changed = true;
+        }
+        self.synced_proxy_url = proxy_url;
+        if topology_changed
+            || profile_changed
+            || mode_changed
+            || self.synced_rules_revision != ui_state.rules_revision
+        {
+            changed |= self.synced_once;
             self.synced_once = true;
             self.synced_profile = ui_state.selected_profile.clone();
             self.synced_mode = ui_state.mode;
-            self.synced_proxy_selections = proxy_selections;
             self.synced_rules_revision = ui_state.rules_revision;
-            self.synced_proxy_revision = ui_state.proxy_revision;
-            self.synced_proxy_url = proxy_url;
-            self.refresh_route_labels(&ui_state.rules, &ui_state.proxies, ui_state.mode);
-        } else {
-            let profile_changed =
-                self.synced_profile.is_some() && self.synced_profile != ui_state.selected_profile;
-            let mode_changed = self.synced_mode.is_some() && self.synced_mode != ui_state.mode;
-            let proxy_selection_changed = !self.synced_proxy_selections.is_empty()
-                && !proxy_selections.is_empty()
-                && self.synced_proxy_selections != proxy_selections;
-            let proxy_url_changed =
-                self.synced_proxy_url.is_some() && self.synced_proxy_url != proxy_url;
-
-            let should_invalidate =
-                profile_changed || mode_changed || proxy_selection_changed || proxy_url_changed;
-            let rules_or_proxies_changed = self.synced_rules_revision != ui_state.rules_revision
-                || self.synced_proxy_revision != ui_state.proxy_revision
-                || self.synced_mode != ui_state.mode
-                || self.synced_proxy_selections != proxy_selections;
-
-            self.synced_profile = ui_state.selected_profile.clone();
-            self.synced_mode = ui_state.mode;
-            self.synced_proxy_selections = proxy_selections;
-            self.synced_rules_revision = ui_state.rules_revision;
-            self.synced_proxy_revision = ui_state.proxy_revision;
-            self.synced_proxy_url = proxy_url;
-
-            if should_invalidate {
-                self.invalidate_in_flight_probes();
-                changed = true;
+            if profile_changed {
+                self.site_routes.get_mut().by_url.clear();
             }
-            if rules_or_proxies_changed {
-                self.refresh_route_labels(&ui_state.rules, &ui_state.proxies, ui_state.mode);
-                changed = true;
-            }
+            self.refresh_route_labels(ui_state);
         }
 
         if self.synced_cache_revision != ui_state.network_test_cache_revision {
@@ -648,7 +692,7 @@ impl TestPageState {
                     cached,
                     live_fp,
                     current_unix_ms(),
-                    probe_ctx,
+                    ui_state,
                     main_view,
                     cx,
                 );
@@ -685,7 +729,13 @@ impl TestPageState {
                     NetworkTestCacheFreshness::StaleWhileRevalidate { .. }
                 );
                 self.revalidating_in_background = silent;
-                self.start_full_probe(probe_ctx, live_fp, main_view, silent, cx);
+                self.start_full_probe(
+                    TestProbeContext::from(ui_state),
+                    live_fp,
+                    main_view,
+                    silent,
+                    cx,
+                );
                 return;
             }
         }
@@ -1122,7 +1172,7 @@ fn current_unix_ms() -> i64 {
 }
 
 pub(crate) fn build_live_cache_fingerprint(
-    ui_state: &crate::ui::UiState,
+    ui_state: &UiState,
     ip_provider: &IpProviderSettings,
 ) -> NetworkTestCacheFingerprint {
     let profile_id = ui_state
@@ -1166,21 +1216,10 @@ pub(crate) fn format_cache_age_label(updated_at_ms: i64, now_ms: i64, lang: Lang
 }
 
 impl MainView {
-    fn test_probe_context(&self) -> TestProbeContext {
-        TestProbeContext {
-            proxy_url: resolve_local_proxy_url(self.state.runtime_settings.as_ref()),
-            core_running: self.state.core_status == CoreStatus::Running,
-            rules: self.state.rules.clone(),
-            proxies: Arc::clone(&self.state.proxies),
-            mode: self.state.mode,
-        }
-    }
-
     pub(crate) fn sync_test_page(&self, cx: &mut Context<Self>) {
-        let probe_ctx = self.test_probe_context();
         let main_view = cx.entity().downgrade();
         self.test_page.update(cx, |page, cx| {
-            page.sync_with_ui_state(&self.state, probe_ctx, main_view, cx);
+            page.sync_with_ui_state(&self.state, main_view, cx);
         });
     }
 
@@ -1194,8 +1233,7 @@ impl MainView {
                 && self.state.connection_notice.is_none()
         };
         if should_check_cache {
-            if let Some(cached_opt) = self.state.network_test_cache.clone() {
-                let probe_ctx = self.test_probe_context();
+            if let Some(cached_opt) = self.state.network_test_cache.as_ref() {
                 let main_view = cx.entity().downgrade();
                 self.test_page.update(cx, |page, cx| {
                     let live_fp = build_live_cache_fingerprint(&self.state, &page.ip_provider);
@@ -1204,7 +1242,7 @@ impl MainView {
                         cached_opt.as_ref(),
                         live_fp,
                         current_unix_ms(),
-                        probe_ctx,
+                        &self.state,
                         main_view,
                         cx,
                     );
@@ -1223,7 +1261,7 @@ impl MainView {
 
     pub(crate) fn force_test_page_full_probe(&mut self, cx: &mut Context<Self>) {
         self.sync_test_page(cx);
-        let probe_ctx = self.test_probe_context();
+        let probe_ctx = TestProbeContext::from(&self.state);
         let main_view = cx.entity().downgrade();
         self.test_page.update(cx, |page, cx| {
             page.awaiting_daemon_cache = false;
@@ -1235,7 +1273,7 @@ impl MainView {
 
     pub(crate) fn trigger_test_page_outbound_ip_probe(&mut self, cx: &mut Context<Self>) {
         self.sync_test_page(cx);
-        let probe_ctx = self.test_probe_context();
+        let probe_ctx = TestProbeContext::from(&self.state);
         let main_view = cx.entity().downgrade();
         self.test_page.update(cx, |page, cx| {
             let live_fp = build_live_cache_fingerprint(&self.state, &page.ip_provider);
@@ -1636,7 +1674,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.sync_test_page(cx);
-        let probe_ctx = self.test_probe_context();
+        let probe_ctx = TestProbeContext::from(&self.state);
         self.test_page.update(cx, |page, cx| {
             page.start_single_multi_source_probe(source_name, probe_ctx, cx);
         });
@@ -1648,7 +1686,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.sync_test_page(cx);
-        let probe_ctx = self.test_probe_context();
+        let probe_ctx = TestProbeContext::from(&self.state);
         self.test_page.update(cx, |page, cx| {
             page.start_single_site_probe(site, probe_ctx, cx);
         });
@@ -1667,7 +1705,7 @@ impl MainView {
             return;
         }
         self.sync_test_page(cx);
-        let probe_ctx = self.test_probe_context();
+        let probe_ctx = TestProbeContext::from(&self.state);
         let main_view = cx.entity().downgrade();
         self.test_page.update(cx, |page, cx| {
             page.start_route_probe(raw_target, probe_ctx, main_view, cx);
@@ -1692,6 +1730,7 @@ impl MainView {
         self.state.network_test_sites = remaining.clone();
         self.test_page.update(cx, |page, cx| {
             page.custom_sites = remaining;
+            page.site_routes.get_mut().by_url.clear();
             page.site_results.remove(&site_id);
             page.in_flight_sites.remove(&site_id);
             page.site_gen.remove(&site_id);
@@ -3802,25 +3841,18 @@ fn render_multi_source_strip(
 
 fn effective_site_route(
     site: &NetworkTestSite,
-    result: Option<&SiteProbeResult>,
-    view: &MainView,
+    page: &TestPageState,
+    state: &UiState,
 ) -> (SiteRouteKind, String) {
-    let live = classify_route(
-        &view.state.rules,
-        &view.state.proxies,
-        view.state.mode,
-        &site.url,
-    );
-    if !view.state.rules.is_empty() || view.state.mode.is_some() {
-        return (live.route_kind, live.route_label);
-    }
-    if let Some(res) = result
+    if state.rules.is_empty()
+        && state.mode.is_none()
+        && let Some(res) = page.site_results.get(&site.id)
         && res.route_kind != SiteRouteKind::Unknown
         && !res.route_label.is_empty()
     {
         return (res.route_kind, res.route_label.clone());
     }
-    (live.route_kind, live.route_label)
+    page.site_routes.borrow_mut().route(state, &site.url)
 }
 
 pub(crate) fn format_site_error_label(error: Option<&str>, lang: Lang) -> String {
@@ -3891,7 +3923,7 @@ fn builtin_site_brand(site_id: &str, cx: &App) -> Option<(&'static str, Hsla, Hs
     Some((path, icon_color, badge_bg))
 }
 
-fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
+fn render_sites_section(view: &MainView, narrow: bool, cx: &Context<MainView>) -> AnyElement {
     const FILTERS: [(SiteFilter, &str, &str); 4] = [
         (SiteFilter::All, "test-filter-all", "test.sites.filter.all"),
         (
@@ -3915,9 +3947,9 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
     let state = view.test_page.read(cx);
     let active_filter = state.site_filter;
     let all_sites = state.all_sites();
-    let results = state.site_results.clone();
-    let in_flight = state.in_flight_sites.clone();
-    let hovered_id = state.hovered_site_id.clone();
+    let results = &state.site_results;
+    let in_flight = &state.in_flight_sites;
+    let hovered_id = state.hovered_site_id.as_deref();
 
     let filter_pills = h_flex()
         .id("test-site-filter-group")
@@ -4001,8 +4033,7 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
         .into_iter()
         .enumerate()
         .filter_map(|(index, site)| {
-            let (route_kind, route_label) =
-                effective_site_route(&site, results.get(&site.id), view);
+            let (route_kind, route_label) = effective_site_route(&site, state, &view.state);
             let keep = match active_filter {
                 SiteFilter::All => true,
                 SiteFilter::Proxy => {
@@ -4035,7 +4066,7 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
                 let is_last_col = col_ix + 1 == cols;
                 let res = results.get(&site.id);
                 let site_probing = in_flight.contains(&site.id);
-                let is_hovered = hovered_id.as_deref() == Some(site.id.as_str());
+                let is_hovered = hovered_id == Some(site.id.as_str());
                 row = row.child(
                     div()
                         .debug_selector(move || format!("test-site-slot-{row_ix}-{col_ix}"))
@@ -4089,7 +4120,7 @@ fn render_site_cell(
     probing: bool,
     is_hovered: bool,
     lang: Lang,
-    cx: &mut Context<MainView>,
+    cx: &Context<MainView>,
 ) -> AnyElement {
     let dark = cx.theme().is_dark();
     let mono = cx.theme().mono_font_family.clone();
@@ -4589,6 +4620,27 @@ mod tests {
     use ::core::prelude::v1::test;
 
     #[test]
+    fn site_route_cache_ignores_delays_and_invalidates_on_routing_changes() {
+        let mut state = crate::ui::UiState::default();
+        let mut cache = SiteRouteCache::default();
+        let url = "https://example.invalid";
+        cache.route(&state, url);
+        cache.route(&state, "https://other.invalid");
+        state.proxy_revision += 1;
+        cache.route(&state, url);
+        assert_eq!(cache.by_url.len(), 2);
+        state.proxy_topology_revision += 1;
+        cache.route(&state, url);
+        assert_eq!(cache.by_url.len(), 1);
+        state.rules_revision += 1;
+        cache.route(&state, "https://other.invalid");
+        assert!(!cache.by_url.contains_key(url));
+        state.mode = Some(RunMode::Direct);
+        assert_eq!(cache.route(&state, url).0, SiteRouteKind::Direct);
+        assert_eq!(cache.by_url.len(), 1);
+    }
+
+    #[test]
     fn distinguishes_timeout_http_error_unreachable_and_proxy_offline_labels() {
         assert_eq!(
             format_site_error_label(Some(ERROR_TIMEOUT), Lang::En),
@@ -4672,8 +4724,13 @@ mod tests {
                         proxy: "Proxy".into(),
                         size: -1,
                     },
-                ];
+                ]
+                .into();
                 v.state.rules_revision += 1;
+                assert!(Arc::ptr_eq(
+                    &v.state.rules,
+                    &TestProbeContext::from(&v.state).rules
+                ));
                 v.state.proxies = Arc::new(ProxySnapshot {
                     groups: vec![ProxyGroup {
                         name: "Proxy".into(),
@@ -4684,6 +4741,7 @@ mod tests {
                     proxies: Default::default(),
                 });
                 v.state.proxy_revision += 1;
+                v.state.proxy_topology_revision += 1;
                 v.navigate(Page::Test, cx);
                 v.sync_test_page(cx);
                 cx.notify();
@@ -5143,7 +5201,6 @@ mod tests {
                     },
                 });
                 v.navigate(Page::Test, cx);
-                let probe_ctx = v.test_probe_context();
                 let main_view = cx.entity().downgrade();
                 let state_ref = &v.state;
                 v.test_page.update(cx, |page, cx| {
@@ -5153,7 +5210,7 @@ mod tests {
                         Some(&fresh_snapshot),
                         live_fp,
                         now_ms,
-                        probe_ctx,
+                        state_ref,
                         main_view,
                         cx,
                     );
@@ -5190,7 +5247,6 @@ mod tests {
         };
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
-                let probe_ctx = v.test_probe_context();
                 let main_view = cx.entity().downgrade();
                 let state_ref = &v.state;
                 v.test_page.update(cx, |page, cx| {
@@ -5199,7 +5255,7 @@ mod tests {
                         Some(&stale_snapshot),
                         live_fp,
                         now_ms,
-                        probe_ctx,
+                        state_ref,
                         main_view,
                         cx,
                     );
@@ -5237,7 +5293,6 @@ mod tests {
                     }],
                     proxies: Default::default(),
                 });
-                let probe_ctx = v.test_probe_context();
                 let main_view = cx.entity().downgrade();
                 let state_ref = &v.state;
                 v.test_page.update(cx, |page, cx| {
@@ -5246,7 +5301,7 @@ mod tests {
                         Some(&fresh_snapshot),
                         live_fp,
                         now_ms,
-                        probe_ctx,
+                        state_ref,
                         main_view,
                         cx,
                     );
@@ -5267,13 +5322,12 @@ mod tests {
         // 4. Empty cache starts a normal full probe (not background revalidation).
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
-                let probe_ctx = v.test_probe_context();
                 let main_view = cx.entity().downgrade();
                 let state_ref = &v.state;
                 v.test_page.update(cx, |page, cx| {
                     let live_fp = build_live_cache_fingerprint(state_ref, &page.ip_provider);
                     let freshness = page.apply_daemon_cache_snapshot(
-                        None, live_fp, now_ms, probe_ctx, main_view, cx,
+                        None, live_fp, now_ms, state_ref, main_view, cx,
                     );
                     assert_eq!(freshness, NetworkTestCacheFreshness::Empty);
                     assert!(!page.revalidating_in_background);
@@ -5333,7 +5387,8 @@ mod tests {
                         proxy: "DIRECT".into(),
                         size: -1,
                     },
-                ];
+                ]
+                .into();
                 v.state.proxies = Arc::new(ProxySnapshot {
                     groups: vec![ProxyGroup {
                         name: "Proxy".into(),

@@ -277,7 +277,11 @@ impl MainView {
             },
         );
         let mitm_page = cx.new(|cx| pages::mitm::MitmPageState::new(window, cx));
-        let mitm_page_subscription = cx.observe(&mitm_page, |_, _, cx| cx.notify());
+        let mitm_page_subscription = cx.observe(&mitm_page, |this, _, cx| {
+            if this.state.page == Page::Mitm {
+                cx.notify();
+            }
+        });
         let mitm_search_input = mitm_page.read(cx).flow_search.clone();
         let mitm_search_subscription =
             cx.subscribe(&mitm_search_input, |_, _, event: &InputEvent, cx| {
@@ -1551,7 +1555,7 @@ impl MainView {
         self.state.profile_merge_externally_changed.clear();
         self.script_reconnected(cx);
         self.state.profiles = initial.profiles;
-        self.state.selected_profile = initial.selected_profile;
+        self.state.set_selected_profile(initial.selected_profile);
         self.state.application_settings = Some(initial.application_settings);
         self.state.runtime_settings = initial.runtime_settings;
         self.state.tun_failure_alert = initial.tun_failure_alert;

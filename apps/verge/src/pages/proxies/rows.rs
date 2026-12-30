@@ -428,6 +428,7 @@ pub(super) fn render_group_strip_pill(
 pub(super) fn render_node_row(
     row: &NodeRow,
     page: &ProxyPage,
+    cursor: Option<(usize, usize)>,
     hairline: Hsla,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
@@ -449,7 +450,7 @@ pub(super) fn render_node_row(
                     .when(has_right_hairline, |slot| {
                         slot.border_r_1().border_color(hairline)
                     })
-                    .child(card(row.group, member, page, cx)),
+                    .child(card(row.group, member, page, cursor, cx)),
             );
         } else {
             line = line.child(div().flex_1().min_w_0().h_full());
@@ -464,7 +465,13 @@ pub(super) fn jump_target_group(page: &ProxyPage, proxy: &str) -> Option<usize> 
         .flatten()
 }
 
-fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> AnyElement {
+fn card(
+    group: usize,
+    member: usize,
+    page: &ProxyPage,
+    cursor: Option<(usize, usize)>,
+    cx: &mut Context<ProxyPage>,
+) -> AnyElement {
     let entry = &page.snapshot.groups[group];
     let proxy = &entry.members[member];
     let detail = page.snapshot.proxies.get(proxy);
@@ -591,7 +598,6 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
     let select_label = tr(page.lang, "proxies.select_node");
     let test_label = tr(page.lang, "proxies.test_delay");
     let jump_label = tr(page.lang, "proxies.jump_to_group");
-    let cursor = page.keyboard_cursor();
     gpui_kit::base::Button::new(SharedString::from(id.clone()))
         .role(Role::RadioButton)
         .accessibility_label(format!("{}: {}", entry.name, proxy))

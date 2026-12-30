@@ -314,7 +314,8 @@ fn rule_and_log_inputs_filter_real_rows_and_clear_all_conditions(cx: &mut TestAp
                     proxy: "DIRECT".into(),
                     size: 0,
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             cx.notify();
         })
     });
