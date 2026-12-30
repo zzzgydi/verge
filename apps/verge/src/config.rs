@@ -1545,44 +1545,35 @@ impl FileProfileStore {
             }
 
             let lock_path = paths.profile_lock_file(profile.id.as_str());
-            let (old_lock_bytes, refreshed_at) = match fs::read(&lock_path) {
-                Ok(bytes) => match lock::parse_profile_lock_bytes(&bytes) {
-                    Ok(existing) => {
-                        let missing_any = proxy_names
-                            .iter()
-                            .any(|name| !existing.node_ids.contains_key(name));
-                        if !missing_any {
-                            continue;
-                        }
-                        (Some(bytes), existing.refreshed_at)
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "[verge] warning: skipping startup node_ids backfill for profile '{}' ({}): invalid lock.json: {}",
-                            profile.name,
-                            profile.id.as_str(),
-                            error.message
-                        );
+            let (existing_lock, refreshed_at) = match lock::load_profile_lock(&lock_path) {
+                Ok(Some(existing)) => {
+                    let missing_any = proxy_names
+                        .iter()
+                        .any(|name| !existing.node_ids.contains_key(name));
+                    if !missing_any {
                         continue;
                     }
-                },
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, profile.updated_at),
+                    let ts = existing.refreshed_at;
+                    (Some(existing), ts)
+                }
+                Ok(None) => (None, profile.updated_at),
                 Err(error) => {
                     eprintln!(
-                        "[verge] warning: skipping startup node_ids backfill for profile '{}' ({}): failed to read lock.json: {error}",
+                        "[verge] warning: skipping startup node_ids backfill for profile '{}' ({}): {}",
                         profile.name,
                         profile.id.as_str(),
+                        error.message
                     );
                     continue;
                 }
             };
 
             if let Err(error) = self
-                .build_profile_lock(
+                .build_profile_lock_from_parsed(
                     &profile.id,
                     false,
                     Some(raw_yaml.as_bytes()),
-                    old_lock_bytes.as_deref(),
+                    existing_lock.as_ref(),
                     &raw_yaml,
                     refreshed_at,
                 )
@@ -3675,11 +3666,34 @@ impl FileProfileStore {
         let old_lock = old_lock_bytes
             .map(lock::parse_profile_lock_bytes)
             .transpose()?;
+        self.build_profile_lock_from_parsed(
+            id,
+            false,
+            old_source_bytes,
+            old_lock.as_ref(),
+            new_yaml,
+            now,
+        )
+    }
+
+    fn build_profile_lock_from_parsed(
+        &self,
+        id: &ProfileId,
+        is_composed: bool,
+        old_source_bytes: Option<&[u8]>,
+        old_lock: Option<&lock::ProfileLock>,
+        new_yaml: &str,
+        now: i64,
+    ) -> Result<lock::ProfileLock, AppError> {
+        if is_composed {
+            return Ok(lock::ProfileLock::for_source(new_yaml.as_bytes(), now));
+        }
+
         let mut external_used = self.collect_pool_lock_node_ids(Some(id))?;
         external_used.extend(self.nodes.list().iter().map(|node| node.node_id.clone()));
 
         if old_source_bytes == Some(new_yaml.as_bytes())
-            && let Some(prev_lock) = &old_lock
+            && let Some(prev_lock) = old_lock
             && prev_lock.source_sha256 == lock::sha256_hex(new_yaml.as_bytes())
             && extract_source_proxy_names(new_yaml).is_some_and(|names| {
                 let mut seen = HashSet::with_capacity(names.len());
@@ -3701,7 +3715,7 @@ impl FileProfileStore {
         }
 
         let old_source_str = old_source_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok());
-        let old_node_ids = old_lock.as_ref().map(|lock| &lock.node_ids);
+        let old_node_ids = old_lock.map(|lock| &lock.node_ids);
         let next_node_ids = lock::reconcile_subscription_node_ids(
             old_source_str,
             old_node_ids,
@@ -7351,5 +7365,75 @@ proxies:
             .expect("Node-B must be backfilled");
         assert!(is_valid_node_id(node_b_id));
         assert_ne!(node_b_id, &node_a_id);
+    }
+
+    #[test]
+    fn startup_open_skips_oversized_lock_file_without_overwriting() {
+        let dir = TestDir::new("startup-oversized-lock");
+        let paths = DataPaths::new(&dir.0);
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+
+        let oversized_id = ProfileId::parse("oversized-lock").unwrap();
+        let oversized_yaml = r#"
+proxies:
+  - name: "Too-Big"
+    type: socks5
+    server: 198.51.100.51
+    port: 1080
+    password: "p1"
+"#;
+        store
+            .import(
+                profile("oversized-lock", UpdatePolicy::Manual),
+                oversized_yaml,
+            )
+            .unwrap();
+
+        let healthy_id = ProfileId::parse("healthy-legacy").unwrap();
+        let healthy_yaml = r#"
+proxies:
+  - name: "Backfill-Me"
+    type: socks5
+    server: 198.51.100.52
+    port: 1080
+    password: "p2"
+"#;
+        store
+            .import(
+                profile("healthy-legacy", UpdatePolicy::Manual),
+                healthy_yaml,
+            )
+            .unwrap();
+
+        // Pad a legacy lock.json with trailing whitespace past the 2 MiB bounded limit.
+        let mut padded = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "source_sha256": lock::sha256_hex(oversized_yaml.as_bytes()),
+            "refreshed_at": 100,
+        }))
+        .unwrap();
+        padded.resize(lock::PROFILE_LOCK_FILE_LIMIT + 64, b' ');
+        let oversized_lock_path = paths.profile_lock_file(oversized_id.as_str());
+        fs::write(&oversized_lock_path, &padded).unwrap();
+
+        // Give the sibling profile a normal legacy lock.json without `node_ids`.
+        let healthy_lock = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "source_sha256": lock::sha256_hex(healthy_yaml.as_bytes()),
+            "refreshed_at": 200,
+        }))
+        .unwrap();
+        fs::write(paths.profile_lock_file(healthy_id.as_str()), healthy_lock).unwrap();
+
+        // Startup must succeed, leave the oversized lock untouched, and still backfill siblings.
+        let reopened = FileProfileStore::open(&dir.0).unwrap();
+        assert_eq!(
+            fs::metadata(&oversized_lock_path).unwrap().len() as usize,
+            lock::PROFILE_LOCK_FILE_LIMIT + 64
+        );
+        assert!(lock::load_profile_lock(&oversized_lock_path).is_err());
+
+        let healthy_after = reopened.profile_lock(&healthy_id).unwrap().unwrap();
+        assert!(healthy_after.node_ids.contains_key("Backfill-Me"));
     }
 }
