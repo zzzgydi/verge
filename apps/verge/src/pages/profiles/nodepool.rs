@@ -1,7 +1,7 @@
 //! Full-width dense Node Pool table, Import Node dialog, Composed Profile dialog, and Node Detail dialog.
 
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::appearance::{self, metrics};
@@ -10,6 +10,7 @@ use crate::format;
 use crate::i18n::{self, Lang, tr};
 use crate::mcp::backend::{McpIpFamilyObservation, McpNodePoolEntry, McpNodeReference};
 use crate::pages::components::tag_pill;
+use crate::pages::filters::contains_ignore_case;
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
 use gpui_kit::component::{
@@ -107,6 +108,15 @@ pub enum NodeSourceFilter {
 impl NodeSourceFilter {
     const ALL: [Self; 4] = [Self::All, Self::Manual, Self::Subscription, Self::Provider];
 
+    fn from_origin(origin: &str) -> Option<Self> {
+        match origin {
+            "manual" => Some(Self::Manual),
+            "subscription" => Some(Self::Subscription),
+            "provider" => Some(Self::Provider),
+            _ => None,
+        }
+    }
+
     fn id(self) -> &'static str {
         match self {
             Self::All => "nodepool-filter-all",
@@ -131,6 +141,8 @@ pub struct NodePoolState {
     pub source_filter: NodeSourceFilter,
     /// Selected non-provider `node_ref` entries.
     pub selected_refs: HashSet<String>,
+    filtered: RefCell<Option<FilteredNodes>>,
+    pub(super) pipeline_pool: super::pipeline_editor::PipelinePoolCache,
     pending_dialog: Option<(u64, WeakEntity<DialogSubmission>)>,
 }
 
@@ -1297,12 +1309,7 @@ fn is_provider_readonly(node: &McpNodePoolEntry) -> bool {
 }
 
 pub(crate) fn matches_source_filter(origin: &str, filter: NodeSourceFilter) -> bool {
-    match filter {
-        NodeSourceFilter::All => true,
-        NodeSourceFilter::Manual => origin == "manual",
-        NodeSourceFilter::Subscription => origin == "subscription",
-        NodeSourceFilter::Provider => origin == "provider",
-    }
+    filter == NodeSourceFilter::All || NodeSourceFilter::from_origin(origin) == Some(filter)
 }
 
 pub(crate) fn format_node_short_id(node: &McpNodePoolEntry) -> String {
@@ -1684,89 +1691,51 @@ pub(crate) fn format_node_redacted_yaml(node: &McpNodePoolEntry) -> Option<Strin
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(test)]
 pub(crate) fn matches_search(node: &McpNodePoolEntry, query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    if node.name.to_ascii_lowercase().contains(&q)
-        || node.protocol.to_ascii_lowercase().contains(&q)
-        || node.node_ref.to_ascii_lowercase().contains(&q)
-        || format_node_short_id(node).to_ascii_lowercase().contains(&q)
-        || node
-            .node_id
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-        || node
-            .display_name
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-        || node
-            .profile_id
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-        || node
-            .profile_name
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-        || node
-            .provider
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-        || node
-            .content_fp
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-        || node
-            .endpoint_fp
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-        || node
-            .tags
-            .iter()
-            .any(|tag| tag.to_ascii_lowercase().contains(&q))
-    {
-        return true;
-    }
-    if let Some(metrics) = &node.metrics {
-        for obs in [metrics.ipv4.as_ref(), metrics.ipv6.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if observation_matches_query(obs, &q) {
-                return true;
-            }
-        }
-    }
-    false
+    matches_normalized_search(node, &query.trim().to_lowercase())
+}
+
+fn matches_normalized_search(node: &McpNodePoolEntry, query: &str) -> bool {
+    // The displayed short ID is always a substring of node_id or node_ref.
+    query.is_empty()
+        || contains_ignore_case(&node.name, query)
+        || contains_ignore_case(&node.protocol, query)
+        || contains_ignore_case(&node.node_ref, query)
+        || [
+            node.node_id.as_deref(),
+            node.display_name.as_deref(),
+            node.profile_id.as_deref(),
+            node.profile_name.as_deref(),
+            node.provider.as_deref(),
+            node.content_fp.as_deref(),
+            node.endpoint_fp.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| contains_ignore_case(value, query))
+        || node.tags.iter().any(|tag| contains_ignore_case(tag, query))
+        || node.metrics.as_ref().is_some_and(|metrics| {
+            [metrics.ipv4.as_ref(), metrics.ipv6.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|obs| observation_matches_query(obs, query))
+        })
 }
 
 fn observation_matches_query(obs: &McpIpFamilyObservation, query: &str) -> bool {
-    obs.ip.to_ascii_lowercase().contains(query)
-        || obs
-            .asn
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(query))
-        || obs
-            .org
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(query))
-        || obs
-            .country
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(query))
-        || obs
-            .country_code
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(query))
-        || obs
-            .city
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(query))
-        || obs
-            .ip_type
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(query))
+    contains_ignore_case(&obs.ip, query)
+        || [
+            obs.asn.as_deref(),
+            obs.org.as_deref(),
+            obs.country.as_deref(),
+            obs.country_code.as_deref(),
+            obs.city.as_deref(),
+            obs.ip_type.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| contains_ignore_case(value, query))
 }
 
 pub(crate) fn split_import_input(raw: &str) -> (Option<String>, Option<String>) {
@@ -1832,6 +1801,129 @@ fn active_ip_provider_display(settings: &IpProviderSettings, lang: Lang) -> Stri
     }
 }
 
+// ListNodes replaces the whole Vec. A write can advance the revision before
+// the new list arrives, and a hidden-node refetch can reuse that revision.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct NodeListKey {
+    revision: u64,
+    address: usize,
+    len: usize,
+}
+
+impl NodeListKey {
+    pub(super) fn new(nodes: &[McpNodePoolEntry], revision: u64) -> Self {
+        Self {
+            revision,
+            address: nodes.as_ptr() as usize,
+            len: nodes.len(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SourceRows {
+    pub(super) indices: Vec<usize>,
+    visible_selectable: Vec<Rc<str>>,
+}
+
+struct FilteredNodes {
+    list: NodeListKey,
+    include_hidden: bool,
+    query: Option<String>,
+    hidden_count: usize,
+    selectable: HashMap<Rc<str>, usize>,
+    // Each tab's count is its indices.len(), including read-only providers.
+    by_source: [Rc<SourceRows>; NodeSourceFilter::ALL.len()],
+}
+
+impl FilteredNodes {
+    fn new(nodes: &[McpNodePoolEntry], list: NodeListKey, include_hidden: bool) -> Self {
+        let mut hidden_count = 0;
+        let mut selectable = HashMap::new();
+        for node in nodes {
+            if node.hidden {
+                hidden_count += 1;
+                if !include_hidden {
+                    continue;
+                }
+            }
+            // Selection spans all sources, including rows hidden by search.
+            if !is_provider_readonly(node) {
+                *selectable
+                    .entry(Rc::<str>::from(node.node_ref.as_str()))
+                    .or_default() += 1;
+            }
+        }
+        Self {
+            list,
+            include_hidden,
+            query: None,
+            hidden_count,
+            selectable,
+            by_source: Default::default(),
+        }
+    }
+
+    fn search(&mut self, nodes: &[McpNodePoolEntry], query: &str) {
+        let query = query.trim().to_lowercase();
+        if self.query.as_ref() == Some(&query) {
+            return;
+        }
+        let mut by_source = NodeSourceFilter::ALL.map(|_| SourceRows::default());
+        for (index, node) in nodes.iter().enumerate() {
+            if (!self.include_hidden && node.hidden) || !matches_normalized_search(node, &query) {
+                continue;
+            }
+            let reference = if is_provider_readonly(node) {
+                None
+            } else {
+                self.selectable.get_key_value(node.node_ref.as_str())
+            };
+            let source = NodeSourceFilter::from_origin(&node.origin);
+            for tab in [Some(NodeSourceFilter::All), source].into_iter().flatten() {
+                let rows = &mut by_source[tab as usize];
+                rows.indices.push(index);
+                if let Some((reference, _)) = reference {
+                    rows.visible_selectable.push(reference.clone());
+                }
+            }
+        }
+        self.by_source = by_source.map(Rc::new);
+        self.query = Some(query);
+    }
+}
+
+impl NodePoolState {
+    pub(super) fn filtered_nodes(
+        &self,
+        nodes: &[McpNodePoolEntry],
+        revision: u64,
+        include_hidden: bool,
+        query: &str,
+    ) -> (Rc<SourceRows>, usize, usize) {
+        let list = NodeListKey::new(nodes, revision);
+        let mut cache = self.filtered.borrow_mut();
+        if cache
+            .as_ref()
+            .is_some_and(|hit| hit.list != list || hit.include_hidden != include_hidden)
+        {
+            *cache = None;
+        }
+        let filtered = cache.get_or_insert_with(|| FilteredNodes::new(nodes, list, include_hidden));
+        filtered.search(nodes, query);
+        let selected_count = self
+            .selected_refs
+            .iter()
+            .filter_map(|r| filtered.selectable.get(r.as_str()))
+            .sum();
+        (
+            filtered.by_source[self.source_filter as usize].clone(),
+            filtered.hidden_count,
+            selected_count,
+        )
+    }
+}
+
 pub fn render_node_pool(
     view: &MainView,
     window: &mut Window,
@@ -1859,46 +1951,23 @@ pub fn render_node_pool(
     }
 
     let search_input = inputs.read(cx).search.clone();
-    let search_query = search_input.read(cx).value().to_string();
-    let source_filter = view.profiles_page.node_pool.source_filter;
+    let pool = &view.profiles_page.node_pool;
+    let source_filter = pool.source_filter;
     let include_hidden = view.state.nodes_include_hidden;
-    let hidden_count = view.state.nodes.iter().filter(|n| n.hidden).count()
-        + view.state.nodes_hidden_filtered_count;
-
-    let filtered_nodes: Vec<&McpNodePoolEntry> = view
-        .state
-        .nodes
-        .iter()
-        .filter(|node| include_hidden || !node.hidden)
-        .filter(|node| matches_source_filter(&node.origin, source_filter))
-        .filter(|node| matches_search(node, &search_query))
-        .collect();
-
-    let visible_selectable_refs: Vec<String> = filtered_nodes
-        .iter()
-        .filter(|n| !is_provider_readonly(n))
-        .map(|n| n.node_ref.clone())
-        .collect();
-
-    let selected_non_provider_count = view
-        .state
-        .nodes
-        .iter()
-        .filter(|n| {
-            (include_hidden || !n.hidden)
-                && !is_provider_readonly(n)
-                && view
-                    .profiles_page
-                    .node_pool
-                    .selected_refs
-                    .contains(&n.node_ref)
-        })
-        .count();
-
-    let all_visible_selected = !visible_selectable_refs.is_empty()
-        && visible_selectable_refs
+    let search_query = search_input.read(cx).value();
+    let (filtered, hidden_count, selected_non_provider_count) = pool.filtered_nodes(
+        &view.state.nodes,
+        view.state.nodes_revision,
+        include_hidden,
+        &search_query,
+    );
+    let hidden_count = hidden_count + view.state.nodes_hidden_filtered_count;
+    let all_visible_selected = !filtered.visible_selectable.is_empty()
+        && filtered.visible_selectable.len() <= selected_non_provider_count
+        && filtered
+            .visible_selectable
             .iter()
-            .all(|r| view.profiles_page.node_pool.selected_refs.contains(r));
+            .all(|r| pool.selected_refs.contains(r.as_ref()));
 
     let filter_toolbar = render_filter_toolbar(
         view,
@@ -1917,7 +1986,7 @@ pub fn render_node_pool(
     let table_header = render_table_header(
         lang,
         all_visible_selected,
-        visible_selectable_refs,
+        filtered.clone(),
         layout,
         hairline,
         cx,
@@ -1925,7 +1994,7 @@ pub fn render_node_pool(
 
     let table_body = render_table_body(
         view,
-        &filtered_nodes,
+        &filtered.indices,
         &search_input,
         !search_query.trim().is_empty() || source_filter != NodeSourceFilter::All,
         layout,
@@ -2473,12 +2542,12 @@ fn render_selection_bar(
 fn render_table_header(
     lang: Lang,
     all_visible_selected: bool,
-    visible_selectable_refs: Vec<String>,
+    filtered: Rc<SourceRows>,
     layout: TableLayout,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let disabled = visible_selectable_refs.is_empty();
+    let disabled = filtered.visible_selectable.is_empty();
     let select_all_tip = tr(lang, "profiles.nodepool.select_all").to_owned();
 
     h_flex()
@@ -2508,15 +2577,18 @@ fn render_table_header(
                     Some(select_all_tip),
                     cx.listener(move |this, _, _, cx| {
                         if all_visible_selected {
-                            for node_ref in &visible_selectable_refs {
-                                this.profiles_page.node_pool.selected_refs.remove(node_ref);
-                            }
-                        } else {
-                            for node_ref in &visible_selectable_refs {
+                            for node_ref in &filtered.visible_selectable {
                                 this.profiles_page
                                     .node_pool
                                     .selected_refs
-                                    .insert(node_ref.clone());
+                                    .remove(node_ref.as_ref());
+                            }
+                        } else {
+                            for node_ref in &filtered.visible_selectable {
+                                this.profiles_page
+                                    .node_pool
+                                    .selected_refs
+                                    .insert(node_ref.to_string());
                             }
                         }
                         cx.notify();
@@ -2605,7 +2677,7 @@ fn render_table_header(
 
 fn render_table_body(
     view: &MainView,
-    filtered_nodes: &[&McpNodePoolEntry],
+    filtered_nodes: &[usize],
     search_input: &Entity<InputState>,
     has_active_filter: bool,
     layout: TableLayout,
@@ -2685,7 +2757,8 @@ fn render_table_body(
     }
 
     let mut rows = v_flex().w_full();
-    for (idx, node) in filtered_nodes.iter().enumerate() {
+    for (idx, &index) in filtered_nodes.iter().enumerate() {
+        let node = &view.state.nodes[index];
         rows = rows.child(render_node_row(idx, node, view, layout, hairline, cx));
     }
 

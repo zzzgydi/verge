@@ -2468,7 +2468,8 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
                     proxy: "DIRECT".into(),
                     size: 0,
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             cx.notify();
         });
     });
@@ -4799,6 +4800,67 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
 }
 
 #[test]
+fn nodepool_filter_cache_reuses_sources_and_refreshes_selection_and_metrics() {
+    use super::nodepool::{NodePoolState, NodeSourceFilter};
+    let mut pool = NodePoolState::default();
+    let mut manual = sample_node_entry("manual", Some("exit"), "manual:exit", "Exit", "ss");
+    manual.tags.push("Home".into());
+    let mut sub = sample_node_entry("subscription", Some("hk"), "sub:main:hk", "HK", "ss");
+    sub.hidden = true;
+    sub.metrics = Some(
+        serde_json::from_value(serde_json::json!({
+            "revision": "sample", "probed_at": 1, "revision_stale": false,
+            "ipv6": {"ip": "2001:db8::1", "asn": "AS64500", "city": "Hong Kong",
+                     "probed_at": 1, "provider_id": "sample"}
+        }))
+        .unwrap(),
+    );
+    let nodes = [manual, sub];
+    let (rows, hidden, selected) = pool.filtered_nodes(&nodes, 1, false, "  HOME ");
+    assert_eq!((&rows.indices[..], hidden, selected), (&[0][..], 1, 0));
+    pool.selected_refs.insert("manual:exit".into());
+    pool.source_filter = NodeSourceFilter::Subscription;
+    assert!(
+        pool.filtered_nodes(&nodes, 1, false, "home")
+            .0
+            .indices
+            .is_empty()
+    );
+    pool.source_filter = NodeSourceFilter::All;
+    let (again, _, selected) = pool.filtered_nodes(&nodes, 1, false, "home");
+    assert!(Rc::ptr_eq(&rows, &again));
+    assert_eq!(selected, 1);
+    assert_eq!(
+        pool.filtered_nodes(&nodes, 1, true, " as64500 ").0.indices,
+        [1]
+    );
+    assert_eq!(
+        pool.filtered_nodes(&nodes, 1, true, "DB8::1").0.indices,
+        [1]
+    );
+    assert!(
+        pool.filtered_nodes(&nodes, 1, false, "DB8::1")
+            .0
+            .indices
+            .is_empty()
+    );
+    let mut refreshed = nodes.clone();
+    refreshed[0].tags.clear();
+    assert_eq!(pool.filtered_nodes(&nodes, 1, false, "home").0.indices, [0]);
+    assert!(
+        pool.filtered_nodes(&refreshed, 1, false, "home")
+            .0
+            .indices
+            .is_empty()
+    );
+    refreshed[0].tags.push("Home".into());
+    assert_eq!(
+        pool.filtered_nodes(&refreshed, 2, false, "home").0.indices,
+        [0]
+    );
+}
+
+#[test]
 fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
     use super::nodepool::{
         NodeSourceFilter, effective_node_name, extract_node_address, format_node_redacted_yaml,
@@ -5497,6 +5559,31 @@ fn pipeline_add_step_uses_root_dialog_and_returns_to_editor(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn pipeline_yaml_cache_handles_same_length_set_value_and_reuses_errors(cx: &mut TestAppContext) {
+    let (view, _rx, cx) = setup(cx);
+    cx.update(|window, cx| {
+        let editor = view.read(cx).merge_editor.clone();
+        let mut cache = super::pipeline_editor::PipelineYamlCache::default();
+        let prefix = format!("# {}\n", "x".repeat(4096));
+        let valid = format!("{prefix}version: 1\nsteps: []\n");
+        editor.update(cx, |ed, cx| ed.set_value(valid.clone(), window, cx));
+        let first = cache.parse(editor.read(cx));
+        assert!(first.is_ok());
+        assert!(Rc::ptr_eq(&first, &cache.parse(editor.read(cx))));
+        editor.update(cx, |ed, cx| ed.set_value(valid.clone(), window, cx));
+        assert!(Rc::ptr_eq(&first, &cache.parse(editor.read(cx))));
+        editor.update(cx, |ed, cx| {
+            ed.set_value(valid.replace("[]", "[["), window, cx)
+        });
+        let invalid = cache.parse(editor.read(cx));
+        assert!(invalid.is_err());
+        assert!(Rc::ptr_eq(&invalid, &cache.parse(editor.read(cx))));
+        editor.update(cx, |ed, cx| ed.replace_all(valid, window, cx));
+        assert!(cache.parse(editor.read(cx)).is_ok());
+    });
+}
+
+#[gpui_kit::test]
 fn pipeline_editor_rebuilds_expanded_step_form_after_raw_yaml_edit(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (view, rx, cx) = setup(cx);
@@ -5907,6 +5994,12 @@ fn composer_pool_filtering_search_unique_names_and_cycle_detection() {
     assert_eq!(pool.len(), 2);
     assert_eq!(pool[0].node_id, "nd_us_home");
     assert_eq!(pool[1].node_id, "nd_sub_jp");
+
+    let mut search = super::composer::PoolSearch::default();
+    let tokyo = search.filter(&pool, "   TOKYO  ");
+    assert_eq!(&*tokyo, &[1]);
+    assert!(Rc::ptr_eq(&tokyo, &search.filter(&pool, "tokyo")));
+    assert_eq!(&*search.filter(&pool, "  "), &[0, 1]);
 
     // Search matches ID, name, and source.
     assert!(super::composer::matches_pool_search(&pool[0], "nd_us_home"));

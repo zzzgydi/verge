@@ -8,8 +8,8 @@
 //! - Saving from `Steps` view preserves any leading `#` file comments and emits
 //!   valid `pipeline.yaml` v1 with verbatim `raw-yaml` block scalars.
 
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     domain::{AppError, ProfileId},
     i18n::{self, Lang, tr},
     mcp::backend::McpNodeSummary,
-    pages::components::tag_pill,
+    pages::{components::tag_pill, filters::contains_ignore_case},
     ui::UiAction,
     view::MainView,
 };
@@ -39,6 +39,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+
+use super::nodepool::NodeListKey;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum PipelineViewMode {
@@ -252,9 +254,49 @@ fn format_pool_node_source(node: &McpNodeSummary, lang: Lang) -> String {
     }
 }
 
-fn collect_selectable_pool_nodes(nodes: &[McpNodeSummary], lang: Lang) -> Vec<PoolNodeCandidate> {
+#[derive(Default)]
+pub(super) struct PipelinePoolCache {
+    current: RefCell<Option<Rc<PipelinePool>>>,
+}
+
+struct PipelinePool {
+    list: NodeListKey,
+    lang: Lang,
+    nodes: Vec<PoolNodeCandidate>,
+    by_id: HashMap<String, usize>,
+}
+
+impl PipelinePoolCache {
+    fn get(&self, nodes: &[McpNodeSummary], revision: u64, lang: Lang) -> Rc<PipelinePool> {
+        let list = NodeListKey::new(nodes, revision);
+        let mut current = self.current.borrow_mut();
+        if let Some(pool) = current.as_ref()
+            && pool.list == list
+            && pool.lang == lang
+        {
+            return pool.clone();
+        }
+        let pool = Rc::new(collect_selectable_pool_nodes(nodes, list, lang));
+        *current = Some(pool.clone());
+        pool
+    }
+}
+
+fn pipeline_pool(view: &MainView, lang: Lang) -> Rc<PipelinePool> {
+    view.profiles_page.node_pool.pipeline_pool.get(
+        &view.state.nodes,
+        view.state.nodes_revision,
+        lang,
+    )
+}
+
+fn collect_selectable_pool_nodes(
+    nodes: &[McpNodeSummary],
+    list: NodeListKey,
+    lang: Lang,
+) -> PipelinePool {
     let mut out = Vec::new();
-    let mut seen_ids = HashSet::new();
+    let mut by_id = HashMap::new();
     for node in nodes {
         if node.origin != "manual" && node.origin != "subscription" {
             continue;
@@ -268,9 +310,10 @@ fn collect_selectable_pool_nodes(nodes: &[McpNodeSummary], lang: Lang) -> Vec<Po
         else {
             continue;
         };
-        if !seen_ids.insert(node_id.clone()) {
+        let std::collections::hash_map::Entry::Vacant(entry) = by_id.entry(node_id.clone()) else {
             continue;
-        }
+        };
+        entry.insert(out.len());
         out.push(PoolNodeCandidate {
             node_id,
             name: super::nodepool::effective_node_name(node).to_owned(),
@@ -280,32 +323,34 @@ fn collect_selectable_pool_nodes(nodes: &[McpNodeSummary], lang: Lang) -> Vec<Po
             hidden: node.hidden,
         });
     }
-    out
+    PipelinePool {
+        list,
+        lang,
+        nodes: out,
+        by_id,
+    }
 }
 
 fn matches_pool_node_query(node: &PoolNodeCandidate, query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    node.name.to_ascii_lowercase().contains(&q)
-        || node.node_id.to_ascii_lowercase().contains(&q)
-        || node.source_label.to_ascii_lowercase().contains(&q)
-        || node.origin.to_ascii_lowercase().contains(&q)
-        || node.protocol.to_ascii_lowercase().contains(&q)
+    query.is_empty()
+        || contains_ignore_case(&node.name, query)
+        || contains_ignore_case(&node.node_id, query)
+        || contains_ignore_case(&node.source_label, query)
+        || contains_ignore_case(&node.origin, query)
+        || contains_ignore_case(&node.protocol, query)
 }
 
 fn resolve_node_id_status<'a>(
     node_id: &str,
-    pool_nodes: &'a [PoolNodeCandidate],
+    pool_nodes: &'a PipelinePool,
     pool_ready_for_missing: bool,
 ) -> NodeIdRefStatus<'a> {
     let trimmed = node_id.trim();
     if trimmed.is_empty() {
         return NodeIdRefStatus::Empty;
     }
-    if let Some(found) = pool_nodes.iter().find(|node| node.node_id == trimmed) {
-        return NodeIdRefStatus::Resolved(found);
+    if let Some(&index) = pool_nodes.by_id.get(trimmed) {
+        return NodeIdRefStatus::Resolved(&pool_nodes.nodes[index]);
     }
     if pool_ready_for_missing {
         NodeIdRefStatus::Missing
@@ -316,7 +361,7 @@ fn resolve_node_id_status<'a>(
 
 fn step_summary_with_pool(
     step: &PipelineStep,
-    pool_nodes: &[PoolNodeCandidate],
+    pool_nodes: &PipelinePool,
     pool_ready_for_missing: bool,
     lang: Lang,
 ) -> String {
@@ -1148,8 +1193,50 @@ impl StepFormState {
     }
 }
 
+/// Bound to one editor. GPUI updates the display map on edits (including
+/// set_value) and rewraps. Only a change in the actual text needs a new parse.
+#[derive(Default)]
+pub(super) struct YamlSnapshot {
+    version: Option<usize>,
+    raw: String,
+}
+
+impl YamlSnapshot {
+    pub(super) fn changed_text(&mut self, editor: &EditorState) -> Option<&str> {
+        let version = editor.display_map().version();
+        if self.version == Some(version) {
+            return None;
+        }
+        let initialized = self.version.replace(version).is_some();
+        if initialized && editor.text() == self.raw.as_str() {
+            return None;
+        }
+        self.raw = editor.text().to_string();
+        Some(&self.raw)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PipelineYamlCache {
+    snapshot: YamlSnapshot,
+    parsed: Option<Rc<Result<PipelineConfig, AppError>>>,
+}
+
+impl PipelineYamlCache {
+    pub(super) fn parse(&mut self, editor: &EditorState) -> Rc<Result<PipelineConfig, AppError>> {
+        if let Some(raw) = self.snapshot.changed_text(editor) {
+            self.parsed = Some(Rc::new(crate::config::parse_merge_yaml(raw)));
+        }
+        self.parsed
+            .as_ref()
+            .expect("first snapshot always parses")
+            .clone()
+    }
+}
+
 #[derive(Default)]
 struct PipelineUiState {
+    yaml: PipelineYamlCache,
     mode: PipelineViewMode,
     expanded_step_id: Option<String>,
     step_error: Option<String>,
@@ -1332,7 +1419,7 @@ pub(super) fn render_inline_pipeline(
         Some(id) => Some(id.clone()),
     };
     let warnings = view.state.pipeline_warnings_for(scope.as_ref()).to_vec();
-    let pool_nodes = collect_selectable_pool_nodes(&view.state.nodes, lang);
+    let pool_nodes = pipeline_pool(view, lang);
     let has_any_nodes = !view.state.nodes.is_empty();
     let nodes_loading = view.state.nodes_loading;
     let nodes_revision = view.state.nodes_revision;
@@ -1372,7 +1459,7 @@ struct PipelineEditorElement {
     merge_enabled: bool,
     selected_profile: Option<ProfileId>,
     warnings: Vec<String>,
-    pool_nodes: Vec<PoolNodeCandidate>,
+    pool_nodes: Rc<PipelinePool>,
     has_any_nodes: bool,
     nodes_loading: bool,
     nodes_revision: u64,
@@ -1401,15 +1488,8 @@ impl RenderOnce for PipelineEditorElement {
         let mono = cx.theme().mono_font_family.clone();
 
         let mode = ui_state.read(cx).mode;
-        let raw_yaml = self.merge_editor.read(cx).value().to_string();
-        let parsed = if loading {
-            Ok(PipelineConfig::default())
-        } else {
-            crate::config::parse_merge_yaml(&raw_yaml)
-        };
-
-        // Track node pool loading completion and clear pending replacement markers after save/discard.
-        ui_state.update(cx, |state, _| {
+        // The keyed state scopes the parse cache to this global/profile editor.
+        let parsed = ui_state.update(cx, |state, cx| {
             if !self.nodes_loading && state.nodes_sync == NodesSyncState::Loading {
                 state.nodes_sync = NodesSyncState::Ready;
             }
@@ -1417,7 +1497,13 @@ impl RenderOnce for PipelineEditorElement {
                 state.replaced_original_node_ids.clear();
             }
             state.was_dirty = dirty;
+            if loading {
+                Rc::new(Ok(PipelineConfig::default()))
+            } else {
+                state.yaml.parse(self.merge_editor.read(cx))
+            }
         });
+        let parsed = parsed.as_ref();
 
         let has_proxy_node_step = !loading
             && parsed.as_ref().is_ok_and(|config| {
@@ -1476,7 +1562,7 @@ impl RenderOnce for PipelineEditorElement {
         // Ensure the expanded step form matches the currently expanded step id.
         if mode == PipelineViewMode::Steps
             && !loading
-            && let Ok(ref config) = parsed
+            && let Ok(config) = parsed
         {
             let expanded_id = ui_state.read(cx).expanded_step_id.clone();
             let needs_sync = match (&expanded_id, &ui_state.read(cx).active_form) {
@@ -1872,7 +1958,7 @@ impl RenderOnce for PipelineEditorElement {
             PipelineViewMode::Steps => render_steps_view(
                 &self,
                 &ui_state,
-                &parsed,
+                parsed,
                 pool_ready_for_missing,
                 hairline,
                 &mono,
@@ -4174,22 +4260,19 @@ fn open_node_picker_dialog(
         let hairline = cx.theme().border;
         let mono = cx.theme().mono_font_family.clone();
         let dark = cx.theme().is_dark();
-        let query = search_input.read(cx).value().to_string();
+        let query = search_input.read(cx).value().trim().to_lowercase();
         let active_filter = *source_filter.read(cx);
         let current_id = node_id_input.read(cx).value().trim().to_owned();
         let (pool_nodes, nodes_loading) = {
             let v = view.read(cx);
-            (
-                collect_selectable_pool_nodes(&v.state.nodes, lang),
-                v.state.nodes_loading,
-            )
+            (pipeline_pool(v, lang), v.state.nodes_loading)
         };
-        let filtered: Vec<PoolNodeCandidate> = pool_nodes
+        let filtered: Vec<_> = pool_nodes
+            .nodes
             .iter()
             .filter(|node| {
                 active_filter.matches(&node.origin) && matches_pool_node_query(node, &query)
             })
-            .cloned()
             .collect();
 
         let title_key = if original_missing_id.is_some() {
@@ -4261,7 +4344,7 @@ fn open_node_picker_dialog(
                     }),
             );
 
-        let list_content: AnyElement = if nodes_loading && pool_nodes.is_empty() {
+        let list_content: AnyElement = if nodes_loading && pool_nodes.nodes.is_empty() {
             div()
                 .px_3()
                 .py(px(24.))
@@ -4269,7 +4352,7 @@ fn open_node_picker_dialog(
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "pipeline.node_picker.loading"))
                 .into_any_element()
-        } else if pool_nodes.is_empty() {
+        } else if pool_nodes.nodes.is_empty() {
             div()
                 .px_3()
                 .py(px(24.))
@@ -4360,7 +4443,7 @@ fn open_node_picker_dialog(
                                                 .text_xs()
                                                 .font_semibold()
                                                 .text_color(cx.theme().foreground)
-                                                .child(opt.name),
+                                                .child(opt.name.clone()),
                                         )
                                         .when(!proto.is_empty(), |row| {
                                             row.child(
@@ -4693,7 +4776,11 @@ mod unit_tests {
         ]))
         .expect("deserialize sample McpNodeSummary entries");
 
-        let pool = collect_selectable_pool_nodes(&entries, Lang::En);
+        let cache = PipelinePoolCache::default();
+        let indexed = cache.get(&entries, 1, Lang::En);
+        assert!(Rc::ptr_eq(&indexed, &cache.get(&entries, 1, Lang::En)));
+        assert!(!Rc::ptr_eq(&indexed, &cache.get(&entries, 2, Lang::En)));
+        let pool = &indexed.nodes;
         assert_eq!(pool.len(), 2);
         assert_eq!(pool[0].node_id, "m1a2b3c4");
         assert_eq!(pool[0].name, "Home-SOCKS5");
@@ -4706,23 +4793,26 @@ mod unit_tests {
         assert!(pool[1].hidden);
     }
 
+    fn sample_pipeline_pool() -> PipelinePool {
+        let entries = serde_json::from_value::<Vec<McpNodeSummary>>(serde_json::json!([{
+            "node_id": "s9d8e7f6", "node_ref": "sub:main:s9d8e7f6",
+            "name": "HK-IEPL-01", "origin": "subscription", "protocol": "vless",
+            "profile_name": "MyAirport", "hidden": false, "read_only": true
+        }]))
+        .unwrap();
+        collect_selectable_pool_nodes(&entries, NodeListKey::new(&entries, 1), Lang::En)
+    }
+
     #[test]
     fn resolve_node_id_status_distinguishes_resolved_missing_and_loading() {
-        let pool = vec![PoolNodeCandidate {
-            node_id: "s9d8e7f6".into(),
-            name: "HK-IEPL-01".into(),
-            origin: "subscription".into(),
-            protocol: "vless".into(),
-            source_label: "Subscription · MyAirport".into(),
-            hidden: false,
-        }];
+        let pool = sample_pipeline_pool();
         assert_eq!(
             resolve_node_id_status("   ", &pool, true),
             NodeIdRefStatus::Empty
         );
         assert_eq!(
             resolve_node_id_status("s9d8e7f6", &pool, false),
-            NodeIdRefStatus::Resolved(&pool[0])
+            NodeIdRefStatus::Resolved(&pool.nodes[0])
         );
         assert_eq!(
             resolve_node_id_status("stale_id", &pool, false),
@@ -4736,14 +4826,7 @@ mod unit_tests {
 
     #[test]
     fn step_summary_with_pool_marks_missing_and_displays_resolved_node_metadata() {
-        let pool = vec![PoolNodeCandidate {
-            node_id: "s9d8e7f6".into(),
-            name: "HK-IEPL-01".into(),
-            origin: "subscription".into(),
-            protocol: "vless".into(),
-            source_label: "Subscription · MyAirport".into(),
-            hidden: false,
-        }];
+        let pool = sample_pipeline_pool();
         let resolved_step = PipelineStep {
             id: "stp-proxy-1".into(),
             name: "Chain HK".into(),

@@ -1,6 +1,6 @@
 //! Native three-step GPUI Kit wizard for creating and editing composed profiles.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -13,6 +13,7 @@ use crate::domain::{
 use crate::i18n::{self, Lang, tr};
 use crate::mcp::backend::McpNodePoolEntry;
 use crate::pages::components::tag_pill;
+use crate::pages::filters::contains_ignore_case;
 use crate::ui::UiAction;
 use crate::view::MainView;
 use gpui_kit::component::{
@@ -32,6 +33,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use super::nodepool::{
     DialogSubmission, effective_node_name, format_node_short_id, format_node_source,
 };
+use super::pipeline_editor::YamlSnapshot;
 
 const DEFAULT_PRIMARY_GROUP: &str = "Proxy";
 const DEFAULT_HEALTH_CHECK_URL: &str = "https://www.gstatic.com/generate_204";
@@ -158,6 +160,8 @@ struct ComposerState {
     search_input: Entity<InputState>,
     pool_nodes: Vec<PoolNodeOption>,
     pool_index: HashMap<String, usize>,
+    // Pool revision, language and allowed sources are fixed for this dialog.
+    pool_search: RefCell<PoolSearch>,
     rule_sets: Vec<RuleSetOption>,
     ruleset_index: HashMap<String, usize>,
     templates: Vec<(String, ComposedRouting)>,
@@ -171,6 +175,7 @@ struct ComposerState {
     routes: Vec<RouteDraftState>,
     merge_editor: Entity<EditorState>,
     merge_expanded: bool,
+    last_validated_merge_yaml: YamlSnapshot,
     merge_error: Option<String>,
     merge_key_count: usize,
     next_uid: u64,
@@ -219,17 +224,42 @@ pub(super) fn collect_pool_nodes(nodes: &[McpNodePoolEntry], lang: Lang) -> Vec<
     out
 }
 
-pub(super) fn matches_pool_search(node: &PoolNodeOption, query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return true;
+#[derive(Default)]
+pub(super) struct PoolSearch {
+    query: Option<String>,
+    indices: Rc<[usize]>,
+}
+
+impl PoolSearch {
+    pub(super) fn filter(&mut self, pool: &[PoolNodeOption], query: &str) -> Rc<[usize]> {
+        let query = query.trim().to_lowercase();
+        if self.query.as_ref() != Some(&query) {
+            self.indices = pool
+                .iter()
+                .enumerate()
+                .filter_map(|(index, node)| {
+                    matches_normalized_pool_search(node, &query).then_some(index)
+                })
+                .collect();
+            self.query = Some(query);
+        }
+        self.indices.clone()
     }
-    node.node_id.to_ascii_lowercase().contains(&q)
-        || node.short_id.to_ascii_lowercase().contains(&q)
-        || node.name.to_ascii_lowercase().contains(&q)
-        || node.source_label.to_ascii_lowercase().contains(&q)
-        || node.origin.to_ascii_lowercase().contains(&q)
-        || node.protocol.to_ascii_lowercase().contains(&q)
+}
+
+#[cfg(test)]
+pub(super) fn matches_pool_search(node: &PoolNodeOption, query: &str) -> bool {
+    matches_normalized_pool_search(node, &query.trim().to_lowercase())
+}
+
+fn matches_normalized_pool_search(node: &PoolNodeOption, query: &str) -> bool {
+    query.is_empty()
+        || contains_ignore_case(&node.node_id, query)
+        || contains_ignore_case(&node.short_id, query)
+        || contains_ignore_case(&node.name, query)
+        || contains_ignore_case(&node.source_label, query)
+        || contains_ignore_case(&node.origin, query)
+        || contains_ignore_case(&node.protocol, query)
 }
 
 pub(super) fn next_unique_name(base: &str, fallback: &str, used: &HashSet<String>) -> String {
@@ -387,12 +417,6 @@ impl ComposerState {
             .filter(|map| !map.is_empty())
             .and_then(|map| serde_yaml::to_string(map).ok())
             .unwrap_or_default();
-        let (initial_merge_count, initial_merge_error) =
-            match crate::config::parse_composed_verge_merge_yaml(&initial_merge_yaml) {
-                Ok(Some(map)) => (map.len(), None),
-                Ok(None) => (0, None),
-                Err(err) => (0, Some(err.message)),
-            };
         let merge_editor = cx.new(|cx| {
             let state = EditorState::new(window, cx).language("yaml");
             if initial_merge_yaml.is_empty() {
@@ -443,6 +467,7 @@ impl ComposerState {
             search_input,
             pool_nodes,
             pool_index,
+            pool_search: RefCell::default(),
             rule_sets,
             ruleset_index,
             templates,
@@ -456,13 +481,15 @@ impl ComposerState {
             routes: Vec::new(),
             merge_editor,
             merge_expanded: false,
-            merge_error: initial_merge_error,
-            merge_key_count: initial_merge_count,
+            last_validated_merge_yaml: YamlSnapshot::default(),
+            merge_error: None,
+            merge_key_count: 0,
             next_uid: 1,
             submission,
             _subscriptions: vec![name_sub, search_sub, merge_sub, merge_obs],
         };
 
+        state.refresh_merge_validation(cx);
         if let Some(recipe) = existing_recipe {
             for cn in recipe.nodes {
                 let alias = cn
@@ -563,8 +590,13 @@ impl ComposerState {
     }
 
     fn refresh_merge_validation(&mut self, cx: &mut Context<Self>) {
-        let raw = self.merge_editor.read(cx).value().to_string();
-        let (next_count, next_error) = match crate::config::parse_composed_verge_merge_yaml(&raw) {
+        let Some(raw) = self
+            .last_validated_merge_yaml
+            .changed_text(self.merge_editor.read(cx))
+        else {
+            return;
+        };
+        let (next_count, next_error) = match crate::config::parse_composed_verge_merge_yaml(raw) {
             Ok(Some(map)) => (map.len(), None),
             Ok(None) => (0, None),
             Err(err) => (0, Some(err.message)),
@@ -2076,11 +2108,10 @@ fn render_step_nodes(
         .filter(|v| !v.is_empty())
         .collect();
 
-    let filtered_pool: Vec<&PoolNodeOption> = state
-        .pool_nodes
-        .iter()
-        .filter(|opt| matches_pool_search(opt, &search_query))
-        .collect();
+    let filtered_pool = state
+        .pool_search
+        .borrow_mut()
+        .filter(&state.pool_nodes, &search_query);
 
     let pool_header = i18n::fmt(
         lang,
@@ -2155,7 +2186,8 @@ fn render_step_nodes(
                 } else {
                     v_flex()
                         .w_full()
-                        .children(filtered_pool.into_iter().enumerate().map(|(idx, opt)| {
+                        .children(filtered_pool.iter().enumerate().map(|(idx, &pool_idx)| {
+                            let opt = &state.pool_nodes[pool_idx];
                             let added_count =
                                 counts_by_id.get(opt.node_id.as_str()).copied().unwrap_or(0);
                             let add_state = state_entity.clone();
