@@ -112,12 +112,34 @@ pub fn delay_neutral(cx: &App) -> Hsla {
     .into()
 }
 
-pub fn delay_color(delay: u32, cx: &App) -> Hsla {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DelayTier {
+    Failed,
+    Low,
+    Slow,
+    High,
+}
+
+pub(crate) fn delay_tier(delay: u32) -> DelayTier {
     match delay {
-        0 => cx.theme().danger,
-        1..200 => cx.theme().success,
-        200..800 => cx.theme().warning,
-        _ => delay_neutral(cx),
+        0 => DelayTier::Failed,
+        1..200 => DelayTier::Low,
+        200..800 => DelayTier::Slow,
+        _ => DelayTier::High,
+    }
+}
+
+pub fn delay_color(delay: u32, cx: &App) -> Hsla {
+    match delay_tier(delay) {
+        DelayTier::Failed => cx.theme().danger,
+        DelayTier::Low => cx.theme().success,
+        DelayTier::Slow => cx.theme().warning,
+        DelayTier::High => rgb(if cx.theme().is_dark() {
+            0xff9966
+        } else {
+            0xa4370d
+        })
+        .into(),
     }
 }
 
@@ -127,6 +149,7 @@ pub fn delay_color(delay: u32, cx: &App) -> Hsla {
 pub struct DelayBarColors {
     pub low: Hsla,
     pub slow: Hsla,
+    pub high: Hsla,
     pub failed: Hsla,
     pub untested: Hsla,
 }
@@ -139,6 +162,7 @@ pub fn delay_bar_colors(cx: &App) -> DelayBarColors {
     DelayBarColors {
         low: pick(0x62b488, 0x4b997a),
         slow: pick(0xcfa768, 0xc39452),
+        high: pick(0xd68965, 0xc47049),
         failed: pick(0xcf7e8c, 0xc46b7b),
         untested: pick(0x6c7282, 0x999fad),
     }
@@ -717,7 +741,13 @@ mod tests {
                 } else {
                     [0., 0.04, 0.06, 0.08]
                 };
-                for fg in [t.success, t.warning, t.danger, neutral] {
+                for fg in [
+                    t.success,
+                    t.warning,
+                    delay_color(800, cx),
+                    t.danger,
+                    neutral,
+                ] {
                     for surface in [
                         t.group_box,
                         t.background,
@@ -835,12 +865,14 @@ mod tests {
                         "light-mode slow delay bar must be brighter than WCAG AA warning text"
                     );
                 }
-                for active in [bars.low, bars.slow, bars.failed] {
+                for active in [bars.low, bars.slow, bars.high, bars.failed] {
                     assert!(
                         (0.28..=0.60).contains(&active.s),
                         "{mode:?}: active delay bar fill must stay softly desaturated yet clear: {active:?}"
                     );
                 }
+                assert!(hue_dist(bars.high.h, bars.slow.h) > 0.04);
+                assert!(hue_dist(bars.high.h, bars.failed.h) > 0.04);
                 assert!(hue_dist(bars.low.h, bars.slow.h) > 0.10);
                 assert!(hue_dist(bars.slow.h, bars.failed.h) > 0.10);
                 assert!(hue_dist(bars.low.h, bars.failed.h) > 0.10);
@@ -849,7 +881,7 @@ mod tests {
                     "{mode:?}: untested delay bar fill should stay neutral: {:?}",
                     bars.untested
                 );
-                for fill in [bars.low, bars.slow, bars.failed, bars.untested] {
+                for fill in [bars.low, bars.slow, bars.high, bars.failed, bars.untested] {
                     assert!(
                         contrast(fill, t.muted) >= 1.75,
                         "{mode:?}: {fill:?} vs muted"
@@ -1022,7 +1054,7 @@ mod tests {
                     // Semantic text and Tailscale indicator must remain readable on derived active rows.
                     let neutral = delay_neutral(cx);
                     let tailscale = tailscale_outbound_color(cx);
-                    for fg in [t.success, t.warning, t.danger, neutral, tailscale] {
+                    for fg in [t.success, t.warning, delay_color(800, cx), t.danger, neutral, tailscale] {
                         for alpha in opacities {
                             let bg = Rgba::from(t.list_active).blend(Rgba::from(fg.opacity(alpha)));
                             let ratio = contrast(fg, bg.into());

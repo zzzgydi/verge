@@ -3,9 +3,7 @@ use crate::{
     appearance::{self, metrics},
     domain::{AppError, ProxySnapshot, TailscaleSettings},
     i18n::tr,
-    pages::home::nodes::{
-        NodeSummary, horizontal_segment_radii, lerp_hsla, scale_shadows, tier_colors,
-    },
+    pages::home::nodes::{NodeSummary, horizontal_segment_radii, lerp_hsla, scale_shadows},
 };
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -32,10 +30,7 @@ const TIER_TRACK_HEIGHT: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct GroupSpectrumSummary {
-    pub(super) low: usize,
-    pub(super) slow: usize,
-    pub(super) failed: usize,
-    pub(super) untested: usize,
+    pub(super) nodes: NodeSummary,
     pub(super) subgroups: usize,
 }
 
@@ -58,16 +53,13 @@ impl GroupSpectrumSummary {
             .collect::<HashSet<_>>()
             .len();
         Self {
-            low: leaf.low,
-            slow: leaf.slow,
-            failed: leaf.failed,
-            untested: leaf.untested,
+            nodes: leaf,
             subgroups: unique_members.saturating_sub(leaf.total()),
         }
     }
 
     pub(super) fn total(&self) -> usize {
-        self.low + self.slow + self.failed + self.untested + self.subgroups
+        self.nodes.total() + self.subgroups
     }
 
     pub(super) fn percent(&self, count: usize) -> usize {
@@ -627,18 +619,14 @@ fn render_spectrum(
     let highlight_t = page.rail_overlay.spectrum_highlight.value.clamp(0.0, 1.0);
     let popover_frame = page.rail_overlay.popover.frame();
     let geom = spectrum_geometry(highlight_t);
-    let [low_color, slow_color, failed_color, untested_color] = tier_colors(cx);
-    let subgroup_color = subgroup_tier_color(cx);
-    let active_segments: Vec<(usize, Hsla)> = [
-        (summary.low, low_color),
-        (summary.slow, slow_color),
-        (summary.failed, failed_color),
-        (summary.untested, untested_color),
-        (summary.subgroups, subgroup_color),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count > 0)
-    .collect();
+    let active_segments: Vec<_> = summary
+        .nodes
+        .tiers(cx)
+        .into_iter()
+        .map(|(_, count, color)| (count, color))
+        .chain([(summary.subgroups, subgroup_tier_color(cx))])
+        .filter(|(count, _)| *count > 0)
+        .collect();
     let seg_count = active_segments.len();
     let idle_border = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
     let active_border = cx.theme().primary.opacity(if dark { 0.85 } else { 0.75 });
@@ -756,18 +744,12 @@ fn render_popover(
         .get(group_index)
         .map(|g| g.name.clone())
         .unwrap_or_default();
-    let [low_color, slow_color, failed_color, untested_color] = tier_colors(cx);
-    let mut tiers: Vec<(&'static str, usize, Hsla, Option<&'static str>)> = vec![
-        ("home.nodes_low", summary.low, low_color, None),
-        ("home.nodes_slow", summary.slow, slow_color, None),
-        ("home.nodes_failed", summary.failed, failed_color, None),
-        (
-            "home.nodes_untested",
-            summary.untested,
-            untested_color,
-            None,
-        ),
-    ];
+    let mut tiers: Vec<_> = summary
+        .nodes
+        .tiers(cx)
+        .into_iter()
+        .map(|(label, count, color)| (label, count, color, None))
+        .collect();
     if summary.subgroups > 0 {
         tiers.push((
             "proxies.spectrum_subgroups",

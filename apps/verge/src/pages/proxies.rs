@@ -798,7 +798,7 @@ impl ProxyPage {
             if direct_error || direct_delay == Some(0) {
                 stats.failed += 1;
             } else if let Some(ms) = direct_delay {
-                if ms < 200 {
+                if appearance::delay_tier(ms) == appearance::DelayTier::Low {
                     stats.fast += 1;
                 }
                 if has_detail && stats.fastest.as_ref().is_none_or(|(_, best)| ms < *best) {

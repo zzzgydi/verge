@@ -181,10 +181,11 @@ impl NodeSummaryCache {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NodeSummary {
     pub(crate) low: usize,
     pub(crate) slow: usize,
+    pub(crate) high: usize,
     pub(crate) failed: usize,
     pub(crate) untested: usize,
 }
@@ -227,6 +228,28 @@ pub(crate) fn testable_node_names(
 }
 
 impl NodeSummary {
+    fn record(&mut self, delay: Option<u32>) {
+        use appearance::DelayTier;
+        match delay.map(appearance::delay_tier) {
+            Some(DelayTier::Failed) => self.failed += 1,
+            Some(DelayTier::Low) => self.low += 1,
+            Some(DelayTier::Slow) => self.slow += 1,
+            Some(DelayTier::High) => self.high += 1,
+            None => self.untested += 1,
+        }
+    }
+
+    pub(crate) fn tiers(&self, cx: &App) -> [(&'static str, usize, Hsla); 5] {
+        let colors = appearance::delay_bar_colors(cx);
+        [
+            ("home.nodes_low", self.low, colors.low),
+            ("home.nodes_slow", self.slow, colors.slow),
+            ("home.nodes_high", self.high, colors.high),
+            ("home.nodes_failed", self.failed, colors.failed),
+            ("home.nodes_untested", self.untested, colors.untested),
+        ]
+    }
+
     pub(super) fn from_snapshot(
         snapshot: &ProxySnapshot,
         delays: &HashMap<String, u32>,
@@ -249,12 +272,7 @@ impl NodeSummary {
             } else {
                 delays.get(name).copied().or(node.delay)
             };
-            match delay {
-                Some(0) => summary.failed += 1,
-                Some(1..200) => summary.low += 1,
-                Some(_) => summary.slow += 1,
-                None => summary.untested += 1,
-            }
+            summary.record(delay);
         }
         summary
     }
@@ -292,29 +310,19 @@ impl NodeSummary {
             } else {
                 delays.get(member).copied().or(node.delay)
             };
-            match delay {
-                Some(0) => summary.failed += 1,
-                Some(1..200) => summary.low += 1,
-                Some(_) => summary.slow += 1,
-                None => summary.untested += 1,
-            }
+            summary.record(delay);
         }
         summary
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.low + self.slow + self.failed + self.untested
+        self.low + self.slow + self.high + self.failed + self.untested
     }
 
     pub(crate) fn percent(&self, count: usize) -> usize {
         let total = self.total();
         (count * 100 + total / 2).checked_div(total).unwrap_or(0)
     }
-}
-
-pub(crate) fn tier_colors(cx: &App) -> [Hsla; 4] {
-    let colors = appearance::delay_bar_colors(cx);
-    [colors.low, colors.slow, colors.failed, colors.untested]
 }
 
 pub(super) fn render_pillar(
@@ -330,16 +338,12 @@ pub(super) fn render_pillar(
     let highlight_t = view.home_overlay.pillar_highlight();
     let popover_frame = view.home_overlay.popover_frame(HomePopoverKind::Latency);
     let geom = pillar_geometry(highlight_t);
-    let [low_color, slow_color, failed_color, untested_color] = tier_colors(cx);
-    let active_segments: Vec<(usize, Hsla)> = [
-        (summary.low, low_color),
-        (summary.slow, slow_color),
-        (summary.failed, failed_color),
-        (summary.untested, untested_color),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count > 0)
-    .collect();
+    let active_segments: Vec<_> = summary
+        .tiers(cx)
+        .into_iter()
+        .filter(|(_, count, _)| *count > 0)
+        .map(|(_, count, color)| (count, color))
+        .collect();
     let seg_count = active_segments.len();
     let idle_border = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
     let active_border = cx.theme().primary.opacity(if dark { 0.85 } else { 0.75 });
@@ -462,13 +466,7 @@ fn render_popover(
     let lang = view.lang();
     let dark = cx.theme().is_dark();
     let total = summary.total();
-    let [low_color, slow_color, failed_color, untested_color] = tier_colors(cx);
-    let tiers = [
-        ("home.nodes_low", summary.low, low_color),
-        ("home.nodes_slow", summary.slow, slow_color),
-        ("home.nodes_failed", summary.failed, failed_color),
-        ("home.nodes_untested", summary.untested, untested_color),
-    ];
+    let tiers = summary.tiers(cx);
     let hairline = cx.theme().border.opacity(if dark { 0.8 } else { 0.9 });
 
     let active_tiers: Vec<(usize, Hsla)> = tiers
@@ -824,7 +822,7 @@ mod tests {
             assert!(geom.capsule_width >= 12.0 && geom.capsule_width <= 14.0);
             assert!(geom.inner_width >= 8.0 && geom.inner_width <= 10.0);
 
-            for count in 1..=4 {
+            for count in 1..=5 {
                 for index in 0..count {
                     let seg = vertical_segment_radii(index, count, geom.inner_radius);
                     assert!(seg.start <= geom.inner_radius);
@@ -844,7 +842,7 @@ mod tests {
         }
 
         let bar_radius = 5.0;
-        for count in 1..=4 {
+        for count in 1..=5 {
             for index in 0..count {
                 let seg = horizontal_segment_radii(index, count, bar_radius);
                 assert!(seg.start <= bar_radius && seg.end <= bar_radius);
@@ -887,6 +885,8 @@ mod tests {
         for (name, kind, delay, hidden) in [
             ("fast", "Shadowsocks", Some(199), false),
             ("slow", "Vless", Some(200), false),
+            ("upper", "Vless", Some(799), false),
+            ("high", "Vless", Some(800), false),
             ("failed", "Trojan", Some(0), false),
             ("unknown", "WireGuard", None, false),
             ("DIRECT", "Direct", Some(1), false),
@@ -915,12 +915,13 @@ mod tests {
             summary,
             NodeSummary {
                 low: 1,
-                slow: 1,
+                slow: 2,
+                high: 1,
                 failed: 1,
                 untested: 1
             }
         );
-        assert_eq!(summary.total(), 4);
+        assert_eq!(summary.total(), 6);
         let summary = NodeSummary::from_snapshot(
             &snapshot,
             &HashMap::from([("fast".into(), 0)]),
@@ -1011,6 +1012,7 @@ mod tests {
             NodeSummary {
                 low: 2,
                 slow: 0,
+                high: 0,
                 failed: 0,
                 untested: 0,
             }
@@ -1030,6 +1032,7 @@ mod tests {
             NodeSummary {
                 low: 2,
                 slow: 0,
+                high: 0,
                 failed: 1,
                 untested: 0,
             }

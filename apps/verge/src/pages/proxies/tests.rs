@@ -2724,8 +2724,10 @@ fn r13b2_spectrum_summary_includes_subgroups_and_leaf_nodes_in_total(cx: &mut Te
         members.push(leaf_name.clone());
         let delay = if i < 30 {
             Some(80)
-        } else if i < 50 {
+        } else if i < 45 {
             Some(320)
+        } else if i < 50 {
+            Some(917)
         } else if i < 60 {
             Some(0)
         } else {
@@ -2759,10 +2761,11 @@ fn r13b2_spectrum_summary_includes_subgroups_and_leaf_nodes_in_total(cx: &mut Te
         &HashMap::new(),
         None,
     );
-    assert_eq!(summary.low, 30);
-    assert_eq!(summary.slow, 20);
-    assert_eq!(summary.failed, 10);
-    assert_eq!(summary.untested, 19);
+    assert_eq!(summary.nodes.low, 30);
+    assert_eq!(summary.nodes.slow, 15);
+    assert_eq!(summary.nodes.high, 5);
+    assert_eq!(summary.nodes.failed, 10);
+    assert_eq!(summary.nodes.untested, 19);
     assert_eq!(summary.subgroups, 7);
     assert_eq!(
         summary.total(),
