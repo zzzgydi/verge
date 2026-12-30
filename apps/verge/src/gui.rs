@@ -594,6 +594,10 @@ pub fn run() {
                                     window.push_notification(Notification::info(tr(view.lang(), "connection.recovered")).autohide(false), cx);
                                 }
                                 view.apply_initial_snapshot(*initial, window, cx);
+                                #[cfg(any(windows, target_os = "linux"))]
+                                crate::application::portable_update::confirm_startup();
+                                #[cfg(target_os = "macos")]
+                                crate::application::mac_trial::confirm_startup();
                                 set_app_menus(view.lang(), cx);
                                 // 增量补齐：RefreshHome 同时建立实时订阅，
                                 // 后续变更全部走 Response / RealtimeBatch。

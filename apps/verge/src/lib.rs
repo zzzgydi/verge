@@ -23,6 +23,10 @@ pub mod ui;
 mod view;
 
 pub fn run() {
+    #[cfg(any(windows, target_os = "linux"))]
+    if application::portable_update::handle_args() {
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--core-watch") {
         if let Err(error) = mihomo::core_watch_main() {

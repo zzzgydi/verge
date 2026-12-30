@@ -1,58 +1,29 @@
-//! 应用自身更新：从 GitHub Releases 检查、下载、校验并替换当前 `Verge.app`。
-//!
-//! ## 发布资产约定（发布仓库 `zzzgydi/verge` 的 GitHub Release）
-//!
-//! - tag 为语义化版本，允许 `v` 前缀（如 `v0.2.0`）；草稿与预发布不参与更新；
-//! - macOS arm64 资产固定命名 `Verge-macos-arm64.zip`，zip 解压后顶层有且
-//!   仅有目标 bundle `Verge.app`；
-//! - 同名旁车摘要 `Verge-macos-arm64.zip.sha256`，内容为 `shasum -a 256`
-//!   输出格式：`<64 位 hex>` 后可跟空白与文件名。
-//!
-//! ## 事务顺序
-//!
-//! 受限下载器下载 release JSON / 摘要 / zip → SHA-256 校验 zip → 解压到数据
-//! 目录 staged → 校验 bundle 结构（`Contents/MacOS/verge-gpui` 存在、
-//! Info.plist 版本与 release 一致）→ `codesign --verify --deep --strict`
-//! 深度校验（覆盖主可执行与内置 helper）→ 签名身份与当前运行实例一致
-//! （同源策略，见下）→ 备份当前 .app 到数据目录 `previous/` → 原子替换
-//! （目标父目录可写时直接同卷 rename；不可写时经 osascript 管理员授权脚本，
-//! 脚本内置失败回滚）→ 返回“重启生效”。
-//!
-//! 替换路径上的任何失败都不破坏现有安装：直接路径 rename 失败即改名还原，
-//! 提权脚本在目标缺失且旧版本尚存时自动 `mv` 回滚。
-//!
-//! ## 签名校验策略
-//!
-//! 深度校验保证 bundle 内所有可执行签名有效；身份比较要求候选与当前实例的
-//! 主签名身份完全一致（`codesign -dv` 输出的首个 `Authority=`；ad-hoc 签名
-//! 记为 `adhoc`）。当前实例签名校验失败或身份不一致都拒绝更新——开发期的
-//! ad-hoc 构建只能被 ad-hoc 构建替换，正式签名构建同理，杜绝跨来源覆盖。
-//!
-//! ## 重启编排
-//!
-//! `UpdateApplication` 只完成替换并返回 `restart_required: true`；由用户确认
-//! 后发送 `RestartApplication`，守护进程先拉起新 bundle 的可执行、再退出
-//! 自身（GUI 随 IPC 断开退出，新进程按既有 connect-or-spawn 逻辑接管）。
-//! 选这个“下载完成，重启生效”的两步流程而不是原地热替换：正在运行的进程
-//! 无法安全替换自身二进制映像，且双进程（守护 + GUI）的退出顺序交给用户
-//! 显式触发最可控。新版启动失败的在线检测/自动回滚超出本期范围；数据目录
-//! 保留的 `previous/Verge.app` 是人工恢复兜底。
-
+//! macOS bundle installation. Production downloads are selected by signed_update.
+//! The candidate must match the signed version and pass deep code signing and identity checks.
+//! The previous bundle is retained only until the new GUI acknowledges startup.
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
 };
 
-use crate::domain::{AppError, AppUpdateStatus, ErrorCode};
+use crate::domain::{AppError, ErrorCode};
+#[cfg(test)]
+use crate::domain::AppUpdateStatus;
+#[cfg(any(test,target_os = "macos"))]
+use crate::platform::bundle_short_version;
 use crate::platform::{
-    CommandRunner, bundle_short_version, directory_writable, run_privileged_script, shell_quote,
+    CommandRunner, directory_writable, run_privileged_script, shell_quote,
 };
+#[cfg(test)]
 use serde::Deserialize;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use super::ArtifactFetcher;
 
 /// GitHub Releases 最新 release 的 API 地址（发布仓库 zzzgydi/verge）。
+#[cfg(test)]
 pub const APP_RELEASE_API_URL: &str = "https://api.github.com/repos/zzzgydi/verge/releases/latest";
 /// macOS arm64 更新资产名（zip 内含顶层 `Verge.app`）。
 pub const APP_ASSET_NAME: &str = "Verge-macos-arm64.zip";
@@ -61,6 +32,7 @@ pub const APP_BUNDLE_NAME: &str = "Verge.app";
 /// bundle 主可执行名（与 `CFBundleExecutable` 一致）。
 pub const APP_EXECUTABLE_NAME: &str = "verge-gpui";
 /// 资产下载 URL 必须位于发布仓库的 release 下载路径下。
+#[cfg(test)]
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/zzzgydi/verge/releases/download/";
 
 /// 最小语义化版本：允许 `v` 前缀，2–3 个点分数字段，不接受预发布/构建后缀
@@ -110,6 +82,7 @@ impl fmt::Display for SemanticVersion {
 }
 
 /// 从最新 release 中选出的更新目标。
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppUpdateRelease {
     pub version: SemanticVersion,
@@ -119,6 +92,7 @@ pub struct AppUpdateRelease {
     pub sha256_url: String,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct ReleaseJson {
     tag_name: String,
@@ -131,6 +105,7 @@ struct ReleaseJson {
     assets: Vec<ReleaseAssetJson>,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct ReleaseAssetJson {
     name: String,
@@ -138,6 +113,7 @@ struct ReleaseAssetJson {
 }
 
 /// 解析 GitHub `releases/latest` 响应并选出 macOS arm64 资产与其摘要。
+#[cfg(test)]
 pub fn parse_latest_release(json: &[u8]) -> Result<AppUpdateRelease, AppError> {
     let release: ReleaseJson = serde_json::from_slice(json).map_err(|error| {
         AppError::new(
@@ -172,6 +148,7 @@ pub fn parse_latest_release(json: &[u8]) -> Result<AppUpdateRelease, AppError> {
     })
 }
 
+#[cfg(test)]
 fn find_asset<'a>(release: &'a ReleaseJson, name: &str) -> Result<&'a ReleaseAssetJson, AppError> {
     release
         .assets
@@ -186,6 +163,7 @@ fn find_asset<'a>(release: &'a ReleaseJson, name: &str) -> Result<&'a ReleaseAss
 }
 
 /// 解析 `.sha256` 旁车文件：首个空白分隔字段必须是 64 位 hex 摘要。
+#[cfg(test)]
 pub fn parse_sha256_sidecar(text: &str) -> Result<String, AppError> {
     let invalid = || {
         AppError::new(
@@ -203,6 +181,7 @@ pub fn parse_sha256_sidecar(text: &str) -> Result<String, AppError> {
 }
 
 /// 检查应用更新：拉取最新 release 并与当前版本（None = 非 .app 运行）比较。
+#[cfg(test)]
 pub fn check_app_update<F: ArtifactFetcher>(
     fetcher: &mut F,
     current_version: Option<&str>,
@@ -211,6 +190,7 @@ pub fn check_app_update<F: ArtifactFetcher>(
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "No public Verge release is available"))
 }
 
+#[cfg(test)]
 pub(crate) fn check_published_release<F: ArtifactFetcher>(
     fetcher: &mut F,
     current_version: Option<&str>,
@@ -384,6 +364,7 @@ pub struct StagedAppUpdate {
 }
 
 /// 后台阶段：拉取最新 release、校验版本与 SHA-256、解压并通过深度签名与同源身份校验。
+#[cfg(test)]
 pub fn stage_application_update<F, A, S>(
     fetcher: &mut F,
     archiver: &mut A,
@@ -418,7 +399,6 @@ where
     let expected_sha256 = parse_sha256_sidecar(&String::from_utf8_lossy(&digest_text))?;
 
     let download_dir = staging_dir.join("download");
-    let extracted_dir = staging_dir.join("staged");
     let archive = download_dir.join(APP_ASSET_NAME);
     fs::create_dir_all(&download_dir).map_err(storage_error)?;
     let bytes = fetcher.fetch(&release.asset_url)?;
@@ -433,10 +413,25 @@ where
         ));
     }
 
+    unpack_verified(archiver, signer, current_bundle, staging_dir, &archive, &release.version.to_string())
+}
+
+/// A signed update still has to pass macOS bundle and code identity checks.
+#[cfg(any(test,target_os = "macos"))]
+pub(crate) fn unpack_verified<A: BundleArchiver, S: CodeSignVerifier>(
+    archiver: &mut A,
+    signer: &mut S,
+    current_bundle: &Path,
+    staging_dir: &Path,
+    archive: &Path,
+    version: &str,
+) -> Result<StagedAppUpdate, AppError> {
+    let download_dir = staging_dir.join("download");
+    let extracted_dir = staging_dir.join("staged");
     archiver.remove_tree(&extracted_dir)?;
-    archiver.extract_zip(&archive, &extracted_dir)?;
+    archiver.extract_zip(archive, &extracted_dir)?;
     let staged_app = extracted_dir.join(APP_BUNDLE_NAME);
-    validate_staged_bundle(&staged_app, &release.version)?;
+    validate_staged_bundle(&staged_app, version)?;
 
     signer.verify_bundle(&staged_app)?;
     let staged_identity = signer.signing_identity(&staged_app)?;
@@ -451,7 +446,7 @@ where
     }
 
     Ok(StagedAppUpdate {
-        version: release.version.to_string(),
+        version: version.to_string(),
         staged_app,
         download_dir,
         extracted_dir,
@@ -477,8 +472,11 @@ where
 
     swap_bundle(archiver, runner, current_bundle, &staged.staged_app, uid)?;
 
-    archiver.remove_tree(&staged.download_dir)?;
-    archiver.remove_tree(&staged.extracted_dir)?;
+    for path in [&staged.download_dir, &staged.extracted_dir] {
+        if let Err(error) = archiver.remove_tree(path) {
+            eprintln!("Update committed, deferred cleanup: {}", error.message);
+        }
+    }
     Ok(AppUpdateOutcome {
         version: staged.version.clone(),
         restart_required: true,
@@ -491,6 +489,7 @@ where
 /// - `current_bundle` 必须是正在运行的 `.app` 根（非 .app 运行由调用方提前拒绝）；
 /// - `staging_dir` 是数据目录下的工作区（下载、解压、previous 备份都在其中）；
 /// - `runner` 只在目标父目录不可写时用于 osascript 提权替换。
+#[cfg(test)]
 pub fn update_application_bundle<F, A, S, R>(
     fetcher: &mut F,
     archiver: &mut A,
@@ -512,7 +511,8 @@ where
 }
 
 /// 校验解压出的 bundle：必须含主可执行，且 Info.plist 版本与 release 一致。
-fn validate_staged_bundle(app: &Path, expected: &SemanticVersion) -> Result<(), AppError> {
+#[cfg(any(test,target_os = "macos"))]
+fn validate_staged_bundle(app: &Path, expected: &str) -> Result<(), AppError> {
     let executable = app.join("Contents/MacOS").join(APP_EXECUTABLE_NAME);
     if !executable.is_file() {
         return Err(AppError::new(
@@ -523,8 +523,8 @@ fn validate_staged_bundle(app: &Path, expected: &SemanticVersion) -> Result<(), 
             ),
         ));
     }
-    let bundled = SemanticVersion::parse(&bundle_short_version(app)?)?;
-    if bundled != *expected {
+    let bundled = bundle_short_version(app)?;
+    if bundled != expected {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
             format!(
@@ -536,7 +536,7 @@ fn validate_staged_bundle(app: &Path, expected: &SemanticVersion) -> Result<(), 
 }
 
 /// 替换当前 .app：父目录可写走同卷 rename，否则走 osascript 提权脚本。
-fn swap_bundle<A: BundleArchiver, R: CommandRunner>(
+pub(crate) fn swap_bundle<A: BundleArchiver, R: CommandRunner>(
     archiver: &mut A,
     runner: &mut R,
     target: &Path,
@@ -564,23 +564,30 @@ fn swap_bundle_direct<A: BundleArchiver>(
     staged: &Path,
 ) -> Result<(), AppError> {
     let parent = target.parent().expect("checked by caller");
-    let sibling_staged = parent.join(".verge-update-staged.app");
-    let previous = parent.join(".verge-update-old.app");
-    archiver.remove_tree(&sibling_staged)?;
-    archiver.remove_tree(&previous)?;
+    let transaction = tempfile::Builder::new().prefix(".verge-swap-")
+        .tempdir_in(parent).map_err(platform_error)?;
+    let sibling_staged = transaction.path().join("candidate.app");
+    let previous = transaction.path().join("previous.app");
     archiver.copy_tree(staged, &sibling_staged)?;
     fs::rename(target, &previous).map_err(platform_error)?;
     if let Err(error) = fs::rename(&sibling_staged, target) {
         let rollback = fs::rename(&previous, target).err();
         return Err(match rollback {
-            Some(rollback) => AppError::new(
-                ErrorCode::PlatformFailed,
-                format!("app replacement failed: {error}; rollback failed: {rollback}"),
-            ),
+            Some(rollback) => {
+                let retained = transaction.keep();
+                platform_error(format!(
+                    "App replacement failed: {error}. Rollback failed: {rollback}. Backup retained at {}",
+                    retained.display()
+                ))
+            }
             None => platform_error(error),
         });
     }
-    archiver.remove_tree(&previous)
+    // The swap is committed. A cleanup error must not discard the trial backup.
+    if let Err(error) = transaction.close() {
+        eprintln!("Could not remove temporary swap directory: {error}");
+    }
+    Ok(())
 }
 
 /// 提权替换（/Applications 等不可写位置）：单行脚本经管理员授权执行，
@@ -592,19 +599,11 @@ fn swap_bundle_privileged<R: CommandRunner>(
     uid: u32,
 ) -> Result<(), AppError> {
     let parent = target.parent().expect("checked by caller");
-    let previous = parent.join(".verge-update-old.app");
+    let template = shell_quote(&parent.join(".verge-swap-XXXXXXXX"))?;
     let target_q = shell_quote(target)?;
-    let previous_q = shell_quote(&previous)?;
     let staged_q = shell_quote(staged)?;
-    let script = [
-        format!("/bin/mv {target_q} {previous_q}"),
-        format!("/usr/bin/ditto {staged_q} {target_q}"),
-        format!("/usr/sbin/chown -R {uid} {target_q}"),
-        format!("/bin/rm -rf {previous_q}"),
-    ]
-    .join(" && ");
     let script = format!(
-        "{script}; rc=$?; if [ $rc -ne 0 ] && [ ! -e {target_q} ] && [ -e {previous_q} ]; then /bin/mv {previous_q} {target_q}; fi; exit $rc"
+        r#"work=$(/usr/bin/mktemp -d {template}) || exit 1; /usr/bin/ditto {staged_q} "$work/new.app" && /usr/sbin/chown -R {uid} "$work/new.app" && /bin/mv {target_q} "$work/old.app" && /bin/mv "$work/new.app" {target_q}; rc=$?; if [ $rc -ne 0 ] && [ ! -e {target_q} ] && [ -e "$work/old.app" ]; then /bin/mv "$work/old.app" {target_q} || exit 1; fi; /bin/rm -rf "$work"; exit $rc"#
     );
     run_privileged_script(runner, &script)
 }
@@ -623,6 +622,7 @@ fn path_arg(path: &Path) -> Result<String, AppError> {
     Ok(value.to_owned())
 }
 
+#[cfg(test)]
 fn storage_error(error: impl fmt::Display) -> AppError {
     AppError::new(ErrorCode::StorageFailed, error.to_string())
 }
@@ -1255,21 +1255,12 @@ mod tests {
         assert!(script.starts_with("do shell script \""));
         assert!(script.ends_with("\" with administrator privileges"));
         for expected in [
-            format!(
-                "/bin/mv '{}' '{}'",
-                target.display(),
-                install_dir.join(".verge-update-old.app").display()
-            ),
-            format!(
-                "/usr/bin/ditto '{}' '{}'",
-                staged.display(),
-                target.display()
-            ),
-            format!("/usr/sbin/chown -R 501 '{}'", target.display()),
-            format!(
-                "/bin/rm -rf '{}'",
-                install_dir.join(".verge-update-old.app").display()
-            ),
+            "/usr/bin/mktemp -d ".to_owned(),
+            format!("/bin/mv '{}' ", target.display()),
+            format!("/usr/bin/ditto '{}' ", staged.display()),
+            "/usr/sbin/chown -R 501 ".to_owned(),
+            "$work/old.app".to_owned(),
+            "$work/new.app".to_owned(),
             "rc=$?".to_owned(),
             "exit $rc".to_owned(),
         ] {
@@ -1337,7 +1328,7 @@ mod tests {
         let target = write_bundle(&install_dir, APP_BUNDLE_NAME, "0.1.0", "old-binary");
         let staged_root = dir.0.join("staged");
         let staged = write_bundle(&staged_root, APP_BUNDLE_NAME, "0.2.0", "new-binary");
-        // 预置同卷残留，验证先清理。
+        // 不碰用户现有同名目录。
         fs::create_dir_all(install_dir.join(".verge-update-old.app")).unwrap();
 
         let mut archiver = FakeArchiver {
@@ -1349,7 +1340,7 @@ mod tests {
             fs::read(target.join("Contents/MacOS").join(APP_EXECUTABLE_NAME)).unwrap(),
             b"new-binary"
         );
-        assert!(!install_dir.join(".verge-update-old.app").exists());
+        assert!(install_dir.join(".verge-update-old.app").exists());
         assert!(!install_dir.join(".verge-update-staged.app").exists());
     }
 }

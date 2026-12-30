@@ -2081,6 +2081,18 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A reviewed application update will close the GUI. Keep the draft
+        // state unchanged while the daemon verifies and prepares the package.
+        if self.is_pending(&["app_update_write"]) {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .child(tr(self.lang(), "updates.installing"))
+                .into_any_element();
+        }
         self.kubai_icons.update(cx, |icons, cx| {
             icons.begin_frame(window, cx);
         });
@@ -2336,6 +2348,7 @@ impl Render for MainView {
             .when(self.optimization_overlay.is_mounted(), |root| {
                 root.child(pages::home::optimization::render_overlay(self, window, cx))
             })
+            .into_any_element()
     }
 }
 

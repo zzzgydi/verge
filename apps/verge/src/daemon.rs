@@ -11,10 +11,7 @@ use std::{
 
 #[cfg(target_os = "macos")]
 use crate::application::app_update::APP_EXECUTABLE_NAME;
-use crate::application::app_update::{
-    BundleArchiver, DittoArchiver, MacCodesign, StagedAppUpdate, check_app_update,
-    install_staged_application_update, stage_application_update,
-};
+use crate::application::signed_update;
 use crate::application::{
     ApplicationLifecycle, CommandBus, ConfigCommandHandler, MihomoRuntime, PlatformSystemProxy,
     ProfileCommandHandler, ProfileFetcher, ProfileUpdateCoordinator, ReqwestArtifactFetcher,
@@ -42,7 +39,7 @@ use crate::mihomo::{
     resolve_bundled_manifest, resolve_sidecar_binary,
 };
 use crate::platform::{
-    HELPER_SOCKET_PATH, HelperInstallLayout, MacHelperInstaller, bundle_short_version,
+    HELPER_SOCKET_PATH, HelperInstallLayout, MacHelperInstaller,
     bundled_resources_directory as platform_bundled_resources, current_app_bundle, current_uid,
     discover_bundled_helper,
 };
@@ -61,24 +58,13 @@ fn profile_worker_fetcher() -> Result<ReqwestProfileFetcher, AppError> {
     ReqwestProfileFetcher::new(Duration::from_secs(20), 8 * 1024 * 1024)
 }
 
-fn app_update_check_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
-    ReqwestArtifactFetcher::new(
-        Duration::from_secs(10),
-        1024 * 1024,
-        ["api.github.com".to_owned()],
-    )
-}
-
-fn app_update_download_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
-    ReqwestArtifactFetcher::new(
-        Duration::from_secs(300),
-        512 * 1024 * 1024,
-        [
-            "api.github.com".to_owned(),
-            "github.com".to_owned(),
-            "release-assets.githubusercontent.com".to_owned(),
-            "objects.githubusercontent.com".to_owned(),
-        ],
+fn app_fetcher(proxy: Option<String>, download: bool) -> Result<ReqwestArtifactFetcher, AppError> {
+    ReqwestArtifactFetcher::with_local_proxy(
+        Duration::from_secs(if download { 300 } else { 15 }),
+        (if download { 512 } else { 8 }) * 1024 * 1024,
+        ["api.github.com", "github.com", "release-assets.githubusercontent.com",
+         "objects.githubusercontent.com"].map(str::to_owned),
+        proxy,
     )
 }
 
@@ -268,9 +254,9 @@ fn bundled_resources_directory() -> Option<PathBuf> {
     Some(parent.to_path_buf())
 }
 
-/// 运行实例版本：读自己 bundle 的 Info.plist；非 .app 运行返回 None。
+/// Report the running build even when the bundle on disk has been replaced.
 fn current_app_version() -> Option<String> {
-    current_app_bundle().and_then(|bundle| bundle_short_version(&bundle).ok())
+    Some(env!("CARGO_PKG_VERSION").to_owned())
 }
 
 mod dev;
@@ -338,7 +324,7 @@ struct Backend {
     update_scheduler: UpdateScheduler,
     profile_fetcher: ReqwestProfileFetcher,
     /// 应用自身更新专用下载器（host 白名单含 api.github.com，限额更大）。
-    app_fetcher: ReqwestArtifactFetcher,
+    pending_install: Option<updates::Pending>,
     /// RestartApplication 请求重启，事件循环收尾后再拉起新进程。
     restart_requested: bool,
     /// QuitApplication 请求完整退出，事件循环收尾时恢复代理并停止内核。
@@ -500,16 +486,7 @@ impl Backend {
             proxy_job_operation: None,
             update_scheduler: UpdateScheduler::default(),
             profile_fetcher: ReqwestProfileFetcher::new(Duration::from_secs(20), 8 * 1024 * 1024)?,
-            app_fetcher: ReqwestArtifactFetcher::new(
-                Duration::from_secs(300),
-                512 * 1024 * 1024,
-                [
-                    "api.github.com".to_owned(),
-                    "github.com".to_owned(),
-                    "release-assets.githubusercontent.com".to_owned(),
-                    "objects.githubusercontent.com".to_owned(),
-                ],
-            )?,
+            pending_install: None,
             restart_requested: false,
             quit_requested: false,
             startup_updates_pending: true,
@@ -2531,15 +2508,10 @@ impl Backend {
                     summary: "Application update status loaded".into(),
                 });
             }
-            AppCommand::UpdateApplication { version } => {
-                let version = self.update_application(version)?;
-                return Ok(AppCommandResult {
-                    output: AppCommandOutput::ApplicationUpdated {
-                        version,
-                        restart_required: true,
-                    },
-                    summary: "Application updated; restart to apply".into(),
-                });
+            AppCommand::UpdateApplication { .. } => {
+                // Installs are allowed only through the reviewed asynchronous IPC path.
+                return Err(AppError::new(ErrorCode::PlatformFailed,
+                    "application update requires a packaged Verge.app or a supported desktop installation"));
             }
             AppCommand::RestartApplication => {
                 self.request_restart()?;
@@ -4307,53 +4279,6 @@ impl Backend {
         }
     }
 
-    /// 应用自身更新事务：非 .app 运行直接给可读错误，其余见
-    /// `crate::application::app_update` 的模块注释（校验、签名、替换与回滚策略）。
-    fn update_application(&mut self, version: &str) -> Result<String, AppError> {
-        let bundle = current_app_bundle().ok_or_else(|| {
-            AppError::new(
-                ErrorCode::PlatformFailed,
-                "application update requires a packaged Verge.app; build one with apps/verge/scripts/build-macos-app.sh first",
-            )
-        })?;
-        self.log_app("info", "开始下载并校验应用更新…");
-        let mut archiver = DittoArchiver::new(ProcessRunner);
-        let mut signer = MacCodesign;
-        let staging = self.config.paths().updates_dir().join("app");
-        let staged = stage_application_update(
-            &mut self.app_fetcher,
-            &mut archiver,
-            &mut signer,
-            &bundle,
-            &staging,
-            Some(version),
-        )?;
-        self.apply_staged_app_update(&bundle, &staging, &staged)
-    }
-
-    fn apply_staged_app_update(
-        &mut self,
-        bundle: &std::path::Path,
-        staging: &std::path::Path,
-        staged: &StagedAppUpdate,
-    ) -> Result<String, AppError> {
-        let mut archiver = DittoArchiver::new(ProcessRunner);
-        let mut runner = ProcessRunner;
-        let outcome = install_staged_application_update(
-            &mut archiver,
-            &mut runner,
-            bundle,
-            staging,
-            staged,
-            current_uid(),
-        )?;
-        self.log_app(
-            "info",
-            format!("应用更新 v{} 已就位，重启后生效", outcome.version),
-        );
-        Ok(outcome.version)
-    }
-
     /// 校验重启目标并标记退出。事件循环清理内核与 IPC 后再启动 GUI，
     /// 避免新进程连接旧守护、被判定为重复实例后退出。
     fn request_restart(&mut self) -> Result<(), AppError> {
@@ -4996,7 +4921,7 @@ pub fn run_daemon() {
         config.data_dir.display()
     );
     let socket = daemon_socket_path(&config.data_dir);
-    let _single_instance = match SingleInstance::acquire(&config.data_dir) {
+    let single_instance = match SingleInstance::acquire(&config.data_dir) {
         Ok(instance) => instance,
         Err(error) => {
             eprintln!("Verge daemon is already running: {}", error.message);
@@ -5016,6 +4941,15 @@ pub fn run_daemon() {
     };
     server.spawn_accept();
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let quit = tray_tx.clone();
+        crate::application::portable_update::watch_trial_shutdown(move || {
+            let _ = quit.send(TrayCommand::Quit);
+        });
+    }
+    #[cfg(target_os = "macos")]
+    crate::application::mac_trial::watch_shutdown(tray_tx.clone());
     // NSApplication holds its delegate weakly. Keep it alive for the entire event loop.
     #[cfg(target_os = "macos")]
     let _app_delegate = initialize_daemon_appkit(tray_tx.clone());
@@ -5057,6 +4991,8 @@ pub fn run_daemon() {
     // 主线程终止 AppKit 循环，守护进程真正退出。
     let (hotkey_sync_tx, hotkey_sync_rx) = mpsc::channel::<Option<String>>();
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    #[cfg(target_os = "macos")]
+    let (released, wait_release) = mpsc::channel();
     let backend_thread = std::thread::spawn(move || {
         run_daemon_backend(
             config,
@@ -5067,8 +5003,17 @@ pub fn run_daemon() {
             tray_rx,
             tray_updates_tx,
             hotkey_sync_tx,
-            move |restart| {
-                if restart {
+            move |restart, installed| {
+                #[cfg(target_os = "macos")]
+                if installed.is_some() || restart {
+                    let _ = wait_release.recv_timeout(Duration::from_secs(3));
+                }
+                drop(single_instance);
+                if let Some(installed) = installed {
+                    if let Err(error) = installed.relaunch() {
+                        eprintln!("Verge update restart failed: {}", error.message);
+                    }
+                } else if restart {
                     // The socket and primary GUI must be gone before starting the replacement.
                     // Otherwise it handshakes with this daemon and exits as a duplicate.
                     if let Err(error) = spawn_gui_process() {
@@ -5093,7 +5038,7 @@ pub fn run_daemon() {
             },
         );
     });
-    run_daemon_appkit(tray, hotkey_sync_rx, shutdown_rx);
+    run_daemon_appkit(tray, hotkey_sync_rx, shutdown_rx, #[cfg(target_os = "macos")] released);
     // 主线程返回只发生在 AppKit 终止之后；backend 已完成清理。
     let _ = backend_thread.join();
 }
@@ -5187,7 +5132,7 @@ fn run_daemon_backend(
     tray_rx: Receiver<TrayCommand>,
     tray_updates: TrayUpdateSender,
     hotkey_sync: Sender<Option<String>>,
-    finish_shutdown: impl FnOnce(bool),
+    finish_shutdown: impl FnOnce(bool, Option<updates::Installed>),
 ) {
     let mut backend = match Backend::init(
         config,
@@ -5599,37 +5544,22 @@ fn run_daemon_backend(
                     &mut isolated_jobs,
                 );
             }
-            DaemonEvent::AppUpdateStaged {
-                version,
-                conn_id,
-                envelope,
-                bundle,
-                staging,
-                result,
-            } => {
+            DaemonEvent::AppUpdateStaged {version, conn_id, envelope, result} => {
                 backend.geo_job_running = false;
-                let Some(command_bus) = command_buses.get_mut(&conn_id) else {
-                    if let Ok(staged) = result {
-                        let mut archiver = DittoArchiver::new(ProcessRunner);
-                        let _ = archiver.remove_tree(&staged.download_dir);
-                        let _ = archiver.remove_tree(&staged.extracted_dir);
-                    }
-                    continue;
-                };
+                let Some(command_bus) = command_buses.get_mut(&conn_id) else {continue};
                 let result = result.and_then(|staged| {
-                    backend.optimization.invalidate();
-                    let applied = backend.apply_staged_app_update(&bundle, &staging, &staged);
-                    if applied.is_err() {
-                        let mut archiver = DittoArchiver::new(ProcessRunner);
-                        let _ = archiver.remove_tree(&staged.download_dir);
-                        let _ = archiver.remove_tree(&staged.extracted_dir);
+                    if backend.settings.get().update_channel != staged.channel {
+                        return Err(AppError::new(ErrorCode::Conflict, "Update channel changed. Check for updates again."));
                     }
-                    applied.map(|version| AppCommandResult {
+                    backend.optimization.invalidate();
+                    backend.pending_install = Some(staged);
+                    backend.quit_requested = true;
+                    Ok(AppCommandResult {
                         output: AppCommandOutput::ApplicationUpdated {
-                            version,
-                            restart_required: true,
+                            version: version.clone(),
+                            restart_required: false,
                         },
-                        summary: "Application updated; restart to apply".into(),
+                        summary: "Restarting to finish the verified update".into(),
                     })
                 });
                 let response = UiResponse::Profile {
@@ -6166,7 +6096,20 @@ fn run_daemon_backend(
             ipc_started.elapsed().as_millis()
         ),
     );
-    finish_shutdown(backend.restart_requested);
+    backend.hotkey_sync.take();
+    let installed = backend.pending_install.take().and_then(|pending| {
+        match pending.apply() {
+            Ok(install) => Some(install),
+            Err(error) => {
+                eprintln!("Verge update failed: {}", error.message);
+                let _ = crate::platform::MacNotifier::new(ProcessRunner)
+                    .notify("Verge", &error.message);
+                backend.restart_requested = true;
+                None
+            }
+        }
+    });
+    finish_shutdown(backend.restart_requested, installed);
 }
 
 /// 托盘"显示 Verge"与守护侧全局快捷键共用：有主 GUI 则激活其窗口，
@@ -6740,12 +6683,7 @@ fn handle_daemon_request(
                         "Another update job is already running",
                     ));
                 }
-                current_app_bundle().ok_or_else(|| {
-                    AppError::new(
-                        ErrorCode::PlatformFailed,
-                        "application update requires a packaged Verge.app; build one with apps/verge/scripts/build-macos-app.sh first",
-                    )
-                })
+                updates::verify_install_location()
             });
         match prepare {
             Err(error) => {
@@ -6758,7 +6696,7 @@ fn handle_daemon_request(
                     ))),
                 );
             }
-            Ok(bundle) => {
+            Ok(()) => {
                 backend.geo_job_running = true;
                 backend.log_app("info", "开始下载并校验应用更新…");
                 if !last_in_operation {
@@ -6769,29 +6707,13 @@ fn handle_daemon_request(
                 }
                 let staging = backend.config.paths().updates_dir().join("app");
                 let version = version.clone();
-                let worker_bundle = bundle.clone();
-                let worker_staging = staging.clone();
+                let channel = backend.settings.get().update_channel;
+                let proxy = backend.local_proxy_url();
                 let tx = event_tx.clone();
                 std::thread::spawn(move || {
-                    let result = app_update_download_fetcher().and_then(|mut fetcher| {
-                        let mut archiver = DittoArchiver::new(ProcessRunner);
-                        let mut signer = MacCodesign;
-                        stage_application_update(
-                            &mut fetcher,
-                            &mut archiver,
-                            &mut signer,
-                            &worker_bundle,
-                            &worker_staging,
-                            Some(&version),
-                        )
-                    });
+                    let result = updates::stage(channel, proxy, &version, &staging);
                     let _ = tx.send(DaemonEvent::AppUpdateStaged {
-                        version,
-                        conn_id,
-                        envelope,
-                        bundle,
-                        staging,
-                        result,
+                        version, conn_id, envelope, result,
                     });
                 });
             }
@@ -7079,6 +7001,7 @@ fn run_daemon_appkit(
     _tray: Arc<dispatch2::MainThreadBound<TrayService>>,
     hotkey_sync: Receiver<Option<String>>,
     shutdown: Receiver<()>,
+    released: Sender<()>,
 ) {
     use crate::platform::{GlobalHotKeyBackend, HotkeyRegistration, MacNotifier};
     use dispatch2::MainThreadBound;
@@ -7111,6 +7034,10 @@ fn run_daemon_appkit(
                         );
                     }
                 }
+                registration.get_on_main(|state| {
+                    let _ = state.lock().expect("hotkey registration mutex poisoned").sync(None);
+                });
+                let _ = released.send(());
             });
         }
         Err(error) => {
@@ -7345,9 +7272,7 @@ enum DaemonEvent {
         version: String,
         conn_id: u64,
         envelope: UiRequestEnvelope,
-        bundle: PathBuf,
-        staging: PathBuf,
-        result: Result<StagedAppUpdate, AppError>,
+        result: Result<updates::Pending, AppError>,
     },
     RemoteProfileFetched {
         origin: ProfileFetchOrigin,

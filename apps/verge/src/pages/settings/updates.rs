@@ -94,6 +94,29 @@ pub(super) fn controls(
     let disabled = view.state.connection_notice.is_some()
         || view.is_pending(&["application_settings_write"])
         || (target == UpdateTarget::App && crate::identity::AppChannel::current().is_dev());
+    let section = if target == UpdateTarget::App {
+        let beta = view.state.application_settings.as_ref().is_some_and(|snapshot| {
+            snapshot.settings.update_channel == crate::application::signed_update::Channel::Beta
+        });
+        section.row(
+            field()
+                .label(tr(lang, "updates.beta"))
+                .description(tr(lang, "updates.beta.desc"))
+                .keywords(&["beta", "stable", "更新通道", "测试版"])
+                .child(div().debug_selector(|| "beta-channel".into()).child(Switch::new("beta-channel")
+                    .accessibility_label(tr(lang, "updates.beta"))
+                    .checked(beta)
+                    .disabled(disabled || view.is_pending(&["app_update_write", target.check_key()]))
+                    .on_click(cx.listener(|this, enabled, _, cx| {
+                        use crate::application::signed_update::Channel;
+                        let Some(snapshot) = &this.state.application_settings else { return };
+                        let mut settings = snapshot.settings.clone();
+                        settings.update_channel = if *enabled { Channel::Beta } else { Channel::Stable };
+                        this.state.update_checks.remove(&UpdateTarget::App);
+                        this.dispatch(UiAction::UpdateSettings(settings), cx);
+                    }))))
+        )
+    } else {section};
     section.row(
         field()
             .label(tr(lang, "updates.auto"))
@@ -252,6 +275,8 @@ impl MainView {
                 UpdateTarget::Tap => "updates.tap.impact",
             },
         );
+        let network_warning = target == UpdateTarget::App && self.state.network_settings.as_ref().is_some_and(|n| n.tun_enabled);
+        let capture_warning = target == UpdateTarget::App && self.state.tap_status.running;
         let document = release_notes(status.release_notes.as_deref(), lang, cx);
         let notes = TextView::new(&document)
             .w_full()
@@ -286,6 +311,8 @@ impl MainView {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(impact),
                         )
+                        .when(network_warning, |stack| stack.child(div().text_sm().text_color(cx.theme().danger).child(tr(lang,"updates.tun"))))
+                        .when(capture_warning, |stack| stack.child(div().text_sm().text_color(cx.theme().danger).child(tr(lang,"updates.capture"))))
                         .child(
                             div()
                                 .text_sm()
@@ -323,6 +350,14 @@ impl MainView {
                                 .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     owner.update(cx, |this, cx| {
+                                        if target == UpdateTarget::App {
+                                            this.stash_active_editor_draft(cx);
+                                            let mitm = this.mitm_page.read(cx);
+                                            if !this.profiles_page.drafts.is_empty() || (mitm.rules_loaded && mitm.is_rules_dirty(cx)) {
+                                                window.push_notification(Notification::warning(tr(lang,"updates.unsaved")), cx);
+                                                return;
+                                            }
+                                        }
                                         this.install_reviewed(target, &expected, cx);
                                     });
                                     window.close_dialog(cx);
@@ -382,13 +417,13 @@ mod tests {
     }
 
     #[test]
-    fn update_preferences_are_independent_and_legacy_settings_default_to_off() {
+    fn app_checks_default_on_and_engine_preferences_remain_independent() {
         let mut old = serde_json::to_value(ApplicationSettings::default()).unwrap();
         old.as_object_mut().unwrap().remove("auto_update_checks");
         let mut settings: ApplicationSettings = serde_json::from_value(old).unwrap();
         assert_eq!(settings.auto_update_checks, Default::default());
         for target in [UpdateTarget::App, UpdateTarget::Tap, UpdateTarget::Mihomo] {
-            assert!(!settings.auto_update_checks.enabled(target));
+            assert_eq!(settings.auto_update_checks.enabled(target), target == UpdateTarget::App);
             settings.auto_update_checks.set(target, true);
             assert!(settings.auto_update_checks.enabled(target));
             let saved = serde_json::to_vec(&settings).unwrap();
@@ -405,7 +440,11 @@ mod tests {
                 CommandRisk::PrivilegedWrite
             );
         }
+        settings.update_channel=crate::application::signed_update::Channel::Beta;
+        let saved = serde_json::to_vec(&settings).unwrap();
+        assert_eq!(serde_json::from_slice::<ApplicationSettings>(&saved).unwrap().update_channel,crate::application::signed_update::Channel::Beta);
         settings.reset_scope(SettingsScope::System);
+        assert_eq!(settings.update_channel,crate::application::signed_update::Channel::Stable);
         assert_eq!(settings.auto_update_checks, Default::default());
     }
 }

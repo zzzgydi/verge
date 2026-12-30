@@ -4,6 +4,116 @@ use crate::application::{ArtifactFetcher, app_update::SemanticVersion};
 use crate::domain::{AppUpdateStatus, UpdateTarget};
 use std::path::Path;
 
+const BUILD: &str = env!("CARGO_PKG_VERSION");
+
+fn asset_name() -> Result<String, AppError> {
+    #[cfg(target_os = "macos")]
+    {
+        sidecar_target()?;
+        Ok(crate::application::app_update::APP_ASSET_NAME.into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    crate::application::portable_update::asset_name()
+}
+
+pub(super) fn verify_install_location() -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    if current_app_bundle().is_none() {
+        return Err(AppError::new(ErrorCode::PlatformFailed, "Update requires a packaged Verge.app"));
+    }
+    asset_name().map(|_| ())
+}
+
+pub(super) fn check_app(channel: signed_update::Channel, proxy: Option<String>) -> Result<AppUpdateStatus, AppError> {
+    let next = signed_update::check(&mut app_fetcher(proxy, false)?,channel,BUILD,&asset_name()?)?;
+    Ok(match next {
+        Some(update) => AppUpdateStatus {
+            current_version: Some(BUILD.to_owned()),
+            latest_version: update.version,
+            update_available: true,
+            asset_url: update.url,
+            release_notes: update.notes,
+        },
+        None => AppUpdateStatus {
+            current_version: Some(BUILD.to_owned()),
+            latest_version: BUILD.to_owned(),
+            update_available: false,
+            asset_url: String::new(),
+            release_notes: None,
+        },
+    })
+}
+
+pub(super) struct Pending {
+    pub channel: signed_update::Channel,
+    directory: tempfile::TempDir,
+    #[cfg(target_os = "macos")]
+    staged: crate::application::app_update::StagedAppUpdate,
+    #[cfg(not(target_os = "macos"))]
+    update: signed_update::VerifiedUpdate,
+}
+
+pub(super) fn stage(channel:signed_update::Channel, proxy: Option<String>, version:&str, staging:&Path) -> Result<Pending,AppError> {
+    let update = signed_update::check(&mut app_fetcher(proxy.clone(), false)?,channel,BUILD,&asset_name()?)?
+        .filter(|u|u.version==version)
+        .ok_or_else(||AppError::new(ErrorCode::Conflict, "Release changed. Check for updates again."))?;
+    let directory = DataPaths::ensure_private_dir(staging)
+        .and_then(|_|tempfile::Builder::new().prefix("release-").tempdir_in(staging))
+        .map_err(|e|AppError::new(ErrorCode::StorageFailed,e.to_string()))?;
+    let path = directory.path().join(&update.asset_name);
+    signed_update::download(&mut app_fetcher(proxy,true)?, &update, &path)?;
+    #[cfg(target_os = "macos")]
+    let staged = {
+        use crate::application::app_update::{DittoArchiver,MacCodesign,unpack_verified};
+        let bundle=current_app_bundle().ok_or_else(||AppError::new(ErrorCode::PlatformFailed, "Missing Verge.app"))?;
+        unpack_verified(&mut DittoArchiver::new(ProcessRunner),&mut MacCodesign,&bundle,directory.path(),&path,&update.version)?
+    };
+    Ok(Pending {
+        channel, directory,
+        #[cfg(target_os = "macos")]
+        staged,
+        #[cfg(not(target_os = "macos"))]
+        update,
+    })
+}
+
+pub(super) struct Installed {
+    #[cfg(target_os = "macos")]
+    trial: crate::application::mac_trial::Trial,
+    #[cfg(not(target_os = "macos"))]
+    package: Option<String>,
+}
+
+impl Pending {
+    pub(super) fn apply(self) -> Result<Installed,AppError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Installed { trial: crate::application::mac_trial::Trial::install(self.directory, &self.staged)? })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use crate::application::portable_update;
+            portable_update::prepare(&self.directory.path().join(self.update.asset_name), &self.update.sha256, &self.update.version)?;
+            Ok(Installed { package:portable_update::is_system_package().then_some(self.update.version) })
+        }
+    }
+}
+
+impl Installed {
+    pub(super) fn relaunch(self) -> Result<(),AppError> {
+        #[cfg(target_os = "macos")]
+        return self.trial.launch();
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Other formats have their own out-of-process worker waiting for exit.
+            if let Some(version) = self.package {
+                return crate::application::portable_update::relaunch_system_package(&version);
+            }
+            Ok(())
+        }
+    }
+}
+
 const PIN_URL: &str =
     "https://raw.githubusercontent.com/zzzgydi/verge/refs/heads/main/assets/mihomo/manifest.json";
 
@@ -39,7 +149,7 @@ pub(super) fn active_manifest(bundled: PathBuf, data: &Path, target: &str) -> Pa
 }
 
 pub(super) enum Check {
-    App(Option<String>),
+    App(signed_update::Channel, Option<String>),
     Tap(Option<String>),
     Mihomo(PathBuf, Option<String>),
 }
@@ -47,7 +157,7 @@ pub(super) enum Check {
 impl Backend {
     pub(super) fn version_check(&mut self, target: UpdateTarget) -> Check {
         match target {
-            UpdateTarget::App => Check::App(current_app_version()),
+            UpdateTarget::App => Check::App(self.settings.get().update_channel, self.local_proxy_url()),
             UpdateTarget::Mihomo => {
                 Check::Mihomo(self.config.manifest.clone(), self.local_proxy_url())
             }
@@ -59,10 +169,7 @@ impl Backend {
 impl Check {
     pub(super) fn run(self) -> Result<Option<AppUpdateStatus>, AppError> {
         match self {
-            Self::App(version) => crate::application::app_update::check_published_release(
-                &mut app_update_check_fetcher()?,
-                version.as_deref(),
-            ),
+            Self::App(channel, proxy) => check_app(channel,proxy).map(Some),
             Self::Tap(version) => crate::tap::sidecar::check_tap_core_update(version.as_deref()),
             Self::Mihomo(path, proxy) => {
                 let current = SidecarManifest::load(&path)?;

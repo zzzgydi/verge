@@ -728,9 +728,7 @@ mod desktop {
     #[cfg(target_os = "linux")]
     impl NativeDesktopAutoLaunch {
         fn build() -> Result<auto_launch::AutoLaunch, AppError> {
-            let exe = std::env::current_exe()
-                .map(crate::identity::clean_windows_path)
-                .map_err(|error| login_item_error("resolve executable", &error.to_string()))?;
+            let exe = crate::application::portable_update::restart_path()?;
             let raw_path = exe.to_str().ok_or_else(|| {
                 login_item_error("resolve executable", "executable path is not valid UTF-8")
             })?;

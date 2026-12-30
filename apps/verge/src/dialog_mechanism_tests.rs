@@ -8988,7 +8988,10 @@ fn core_checks_only_install_the_reviewed_version_after_explicit_click(cx: &mut T
             v.state.page = Page::Settings;
             v.settings_category = SettingsCategory::Core;
             v.state.application_settings = Some(ApplicationSettingsSnapshot {
-                settings: ApplicationSettings::default(),
+                settings: ApplicationSettings {
+                    auto_update_checks: crate::domain::AutomaticChecks { app: false, ..Default::default() },
+                    ..Default::default()
+                },
                 data_directory: "/tmp/verge-test".into(),
                 app_version: Some("0.1.0".into()),
                 network_scene_status: Default::default(),

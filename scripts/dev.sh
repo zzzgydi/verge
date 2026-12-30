@@ -57,8 +57,7 @@ cp "$repo_dir/apps/verge/macos/Info.plist" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleName Verge Dev' "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Verge Dev' "$contents/Info.plist"
 version=$(/usr/bin/sed -n 's/^version = "\(.*\)"/\1/p' "$repo_dir/apps/verge/Cargo.toml" | /usr/bin/head -1)
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$contents/Info.plist"
+python3 "$repo_dir/scripts/set-bundle-version.py" "$contents/Info.plist" "$version"
 if [ -f "$contents/Resources/bin/verge-tapd" ]; then
     /usr/bin/codesign --force --sign - "$contents/Resources/bin/verge-tapd"
 fi

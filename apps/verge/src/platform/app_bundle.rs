@@ -26,7 +26,7 @@ pub fn current_app_bundle() -> Option<PathBuf> {
         .then(|| bundle.to_owned())
 }
 
-/// 读取 `.app` 的 `CFBundleShortVersionString`。
+/// Return the full updater version, including any prerelease identifier.
 ///
 /// 构建脚本产出的 Info.plist 是固定模板的 XML plist，这里做最小的
 /// `<key>…</key>` → 紧随的 `<string>…</string>` 提取，不引入 plist 解析依赖。
@@ -38,7 +38,7 @@ pub fn bundle_short_version(bundle: &Path) -> Result<String, AppError> {
             format!("cannot read {}: {error}", plist.display()),
         )
     })?;
-    plist_string_value(&text, "CFBundleShortVersionString").ok_or_else(|| {
+    plist_string_value(&text, "VergeReleaseVersion").or_else(|| plist_string_value(&text, "CFBundleShortVersionString")).ok_or_else(|| {
         AppError::new(
             ErrorCode::PlatformFailed,
             format!("{} has no CFBundleShortVersionString", plist.display()),

@@ -1,3 +1,5 @@
+#[cfg(target_os="linux")]
+use gpui_kit::component::WindowExt as _;
 use super::updates::{check_button, controls};
 use crate::domain::UpdateTarget;
 
@@ -180,6 +182,31 @@ fn build_app_update_section(
                         )),
                 ),
         );
+    #[cfg(target_os = "linux")]
+    let section = if !crate::identity::AppChannel::current().is_dev()
+        && crate::application::portable_update::can_install_for_user()
+    {
+        section.row(field().label(tr(lang, "updates.user_install"))
+            .description(tr(lang,"updates.user_install.desc"))
+            .child(Button::new("install-for-user")
+                .small().outline().cursor_pointer()
+                .label(tr(lang,"updates.install_here"))
+                .on_click(move |_, window, cx| {
+                    let task = cx.background_executor().spawn(async {
+                        crate::application::portable_update::install_for_user()
+                    });
+                    window.spawn(cx, async move |cx| {
+                        let result = task.await;
+                        let _ = cx.update(|window, cx| {
+                            let notice = match result {
+                                Ok(()) => gpui_kit::component::notification::Notification::success(tr(lang,"updates.user_installed")),
+                                Err(error) => gpui_kit::component::notification::Notification::error(error.message),
+                            };
+                            window.push_notification(notice, cx);
+                        });
+                    }).detach();
+                })))
+    } else {section};
     controls(section, UpdateTarget::App, view, lang, cx)
         .when_some_row(view.state.app_update_installed.clone(), |version| {
             let pending_label = muted(i18n::fmt_pending_restart(lang, &version), cx);

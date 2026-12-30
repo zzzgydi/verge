@@ -25,6 +25,11 @@ use crate::mihomo::{
 use crate::platform::SystemProxyPlatform;
 
 pub mod app_update;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod portable_update;
+pub mod signed_update;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_trial;
 pub mod geodata;
 mod network;
 #[cfg(test)]

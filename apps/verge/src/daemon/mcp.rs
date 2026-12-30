@@ -3648,16 +3648,10 @@ pub(super) fn handle_task(
             let _ = reply.send(result);
         }
         DaemonMcpTask::CheckAppUpdate(reply) => {
-            let current_version = super::current_app_version();
+            let channel = backend.settings.get().update_channel;
+            let proxy = backend.local_proxy_url();
             thread::spawn(move || {
-                let result = super::ReqwestArtifactFetcher::new(
-                    Duration::from_secs(10),
-                    1024 * 1024,
-                    ["api.github.com".to_owned()],
-                )
-                .and_then(|mut fetcher| {
-                    super::check_app_update(&mut fetcher, current_version.as_deref())
-                })
+                let result = super::updates::check_app(channel, proxy)
                 .map(|status| McpAppUpdateStatusOutput {
                     current_version: status.current_version,
                     latest_version: status.latest_version,

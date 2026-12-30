@@ -891,6 +891,8 @@ pub struct ApplicationSettings {
     pub log_limit: u16,
     #[serde(default)]
     pub auto_update_checks: AutomaticChecks,
+    #[serde(default)]
+    pub update_channel: crate::application::signed_update::Channel,
     /// 登录时自动启动（macOS SMAppService 登录项）。
     #[serde(default)]
     pub launch_at_login: bool,
@@ -1047,6 +1049,7 @@ impl Default for ApplicationSettings {
             language: default_language(),
             log_limit: default_log_limit(),
             auto_update_checks: Default::default(),
+            update_channel: Default::default(),
             launch_at_login: false,
             global_hotkey: None,
             network_scenes: Vec::new(),
@@ -1096,6 +1099,7 @@ impl ApplicationSettings {
             SettingsScope::System => {
                 self.log_limit = defaults.log_limit;
                 self.auto_update_checks = AutomaticChecks::default();
+                self.update_channel = Default::default();
                 self.launch_at_login = defaults.launch_at_login;
                 self.global_hotkey = defaults.global_hotkey.clone();
                 self.network_scenes = defaults.network_scenes;
@@ -1281,7 +1285,7 @@ const fn default_log_limit() -> u16 {
 pub struct ApplicationSettingsSnapshot {
     pub settings: ApplicationSettings,
     pub data_directory: String,
-    /// 运行实例的版本（打包 .app 读 Info.plist；非打包运行为 None）。
+    /// 运行实例的构建版本。
     #[serde(default)]
     pub app_version: Option<String>,
     /// 最近一次网络上下文探测与场景命中状态。
@@ -1297,12 +1301,18 @@ pub enum UpdateTarget {
     Tap,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutomaticChecks {
     pub app: bool,
     pub mihomo: bool,
     pub tap: bool,
+}
+
+impl Default for AutomaticChecks {
+    fn default() -> Self {
+        Self { app: true, mihomo: false, tap: false }
+    }
 }
 
 impl AutomaticChecks {

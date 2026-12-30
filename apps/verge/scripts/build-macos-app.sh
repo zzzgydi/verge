@@ -65,8 +65,7 @@ fi
 /bin/cp "$app_dir/macos/Info.plist" "$contents/Info.plist"
 # Cargo.toml is the source of truth for the version; write it into Info.plist for in-app updates.
 version=$(/usr/bin/sed -n 's/^version = "\(.*\)"/\1/p' "$app_dir/Cargo.toml" | /usr/bin/head -1)
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$contents/Info.plist"
+python3 "$repo_dir/scripts/set-bundle-version.py" "$contents/Info.plist" "$version"
 
 signing_identity=${VERGE_CODESIGN_IDENTITY:--}
 # Strip only the bundled Rust binaries; preserve Cargo outputs for profiling.
