@@ -1,4 +1,7 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use futures::StreamExt;
 use gpui_kit::component::{
@@ -21,7 +24,7 @@ use crate::i18n::{self, Lang, tr};
 use crate::ipc::{ClientEvent, ConnectError, IpcClient};
 use crate::pages::settings::SettingsCategory;
 use crate::platform::{
-    MacNotifier, ProcessRunner, daemon_socket_path, redirect_stderr_to_log, spawn_daemon,
+    MacNotifier, ProcessRunner, daemon_socket_path, redirect_stderr_to_log, spawn_daemon_child,
 };
 use crate::tap::{TapCommand, TapCommandOutput, TapCoreUpdateStatus, sidecar::TAP_GITHUB_URL};
 use crate::ui::{Page, UiAction, UiRequest, UiResponse};
@@ -74,40 +77,115 @@ fn with_main_view(
     true
 }
 
-fn open_data_directory() {
-    let Ok(directory) = crate::daemon::data_directory() else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(&directory);
+pub(crate) fn open_directory(directory: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = std::process::Command::new("/usr/bin/open");
-        command.arg(&directory);
+        command.arg(directory);
         command
     };
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut command = std::process::Command::new("xdg-open");
-        command.arg(&directory);
+        command.arg(directory);
         command
     };
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = std::process::Command::new("explorer");
-        command.arg(&directory);
+        command.arg(directory);
         command
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = directory;
-        return;
+        return Err("opening directories is not supported on this platform".into());
     }
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    if let Ok(mut child) = command.spawn() {
+    {
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
+        Ok(())
     }
+}
+
+pub(crate) fn resolve_validated_backup_directory(
+    data_dir: &Path,
+    backup_dir: &Path,
+) -> Result<PathBuf, String> {
+    let backups_root = crate::config::DataPaths::new(data_dir).backups_dir();
+    let backups_meta = std::fs::symlink_metadata(&backups_root)
+        .map_err(|error| format!("backups directory is unavailable: {error}"))?;
+    if backups_meta.file_type().is_symlink() || !backups_meta.file_type().is_dir() {
+        return Err("backups directory cannot be a symlink or non-directory".into());
+    }
+    let canonical_root = dunce::canonicalize(&backups_root)
+        .map_err(|error| format!("backups directory is unavailable: {error}"))?;
+
+    // Reject symlinks on `backup_dir` itself and on every component under `<data_dir>/backups/`.
+    if let Ok(rel) = backup_dir.strip_prefix(&backups_root) {
+        let mut cursor = backups_root.clone();
+        for component in rel.components() {
+            match component {
+                std::path::Component::Normal(part) => {
+                    cursor.push(part);
+                    let meta = std::fs::symlink_metadata(&cursor)
+                        .map_err(|error| format!("backup folder not found: {error}"))?;
+                    if meta.file_type().is_symlink() {
+                        return Err("backup path cannot contain symlinks".into());
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err("backup path is outside Verge backups directory".into()),
+            }
+        }
+    } else if let Ok(rel) = backup_dir.strip_prefix(&canonical_root) {
+        let mut cursor = canonical_root.clone();
+        for component in rel.components() {
+            match component {
+                std::path::Component::Normal(part) => {
+                    cursor.push(part);
+                    let meta = std::fs::symlink_metadata(&cursor)
+                        .map_err(|error| format!("backup folder not found: {error}"))?;
+                    if meta.file_type().is_symlink() {
+                        return Err("backup path cannot contain symlinks".into());
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err("backup path is outside Verge backups directory".into()),
+            }
+        }
+    } else {
+        return Err("backup path is outside Verge backups directory".into());
+    }
+
+    let canonical_target = dunce::canonicalize(backup_dir)
+        .map_err(|error| format!("backup folder not found: {error}"))?;
+    if !canonical_target.is_dir() {
+        return Err("backup path is not a directory".into());
+    }
+    if canonical_target == canonical_root || !canonical_target.starts_with(&canonical_root) {
+        return Err("backup path is outside Verge backups directory".into());
+    }
+    Ok(canonical_target)
+}
+
+pub(crate) fn open_quarantine_backup_directory(
+    data_dir: &Path,
+    backup_dir: &Path,
+) -> Result<(), String> {
+    let validated = resolve_validated_backup_directory(data_dir, backup_dir)?;
+    open_directory(&validated)
+}
+
+fn open_data_directory() {
+    let Ok(directory) = crate::daemon::data_directory() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&directory);
+    let _ = open_directory(&directory);
 }
 
 /// 使用平台默认方式打开外部链接，并在后台线程 `.wait()` 回收子进程防僵尸。
@@ -450,23 +528,46 @@ pub fn run() {
     let data_directory = match crate::daemon::data_directory() {
         Ok(directory) => directory,
         Err(error) => {
-            eprintln!("failed to resolve Verge data directory: {}", error.message);
+            let reason = format!("failed to resolve Verge data directory: {}", error.message);
+            eprintln!("{reason}");
+            show_fatal_startup_dialog(startup_dialog_lang(None), &reason, None);
             return;
         }
     };
     // 双击启动没有终端，GUI 进程 stderr 也落盘到数据目录日志。
-    if let Err(error) = redirect_stderr_to_log(&data_directory) {
-        eprintln!("failed to redirect GUI stderr to log: {error}");
-    }
+    let gui_stderr_log = match redirect_stderr_to_log(&data_directory) {
+        Ok(log) => Some(log),
+        Err(error) => {
+            eprintln!("failed to redirect GUI stderr to log: {error}");
+            None
+        }
+    };
     // 守护优先：先连守护进程，不在则拉起并等待就绪。
-    let client = match connect_or_start_daemon(&daemon_socket_path(&data_directory)) {
+    let socket = daemon_socket_path(&data_directory);
+    let client = match connect_or_start_daemon(&data_directory, &socket) {
         Ok(client) => client,
-        Err(message) => {
-            eprintln!("{message}");
+        Err(ConnectDaemonError::Duplicate) => {
+            eprintln!("已有 Verge 主窗口在运行，本实例退出。");
+            if let Some(log) = &gui_stderr_log {
+                let _ = log.flush(Duration::from_millis(500));
+            }
+            return;
+        }
+        Err(ConnectDaemonError::Fatal(message)) => {
+            eprintln!("[verge] [error] GUI fatal startup error: {message}");
+            if let Some(log) = &gui_stderr_log {
+                let _ = log.flush(Duration::from_millis(500));
+            }
+            let logs_dir = crate::config::DataPaths::new(&data_directory).logs_dir();
+            show_fatal_startup_dialog(
+                startup_dialog_lang(Some(&data_directory)),
+                &message,
+                Some(&logs_dir),
+            );
             return;
         }
     };
-    let socket = daemon_socket_path(&data_directory);
+    let _gui_stderr_log = gui_stderr_log;
     let request_tx = client.request_sender();
     let quit_sender = std::sync::Arc::new(std::sync::Mutex::new(Some(request_tx.clone())));
     let mut events = client.into_events();
@@ -1120,55 +1221,173 @@ fn windows_shell_open(target: &str) {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ConnectDaemonError {
+    Duplicate,
+    Fatal(String),
+}
+
 /// 连接守护进程；未运行时拉起并等待就绪。
-fn connect_or_start_daemon(socket: &Path) -> Result<IpcClient, String> {
+fn connect_or_start_daemon(
+    data_dir: &Path,
+    socket: &Path,
+) -> Result<IpcClient, ConnectDaemonError> {
     const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
     // 先试连：守护可能在跑。只有连接失败说明"无守护进程/正在启动"（Io）时才拉起；
     // Duplicate / 版本不匹配 / 被拒都是明确结论，直接返回，绝不能动 socket。
     match IpcClient::connect(socket, APP_VERSION) {
         Ok(client) => return Ok(client),
-        Err(ConnectError::Duplicate) => {
-            return Err("已有 Verge 主窗口在运行，本实例退出。".into());
-        }
+        Err(ConnectError::Duplicate) => return Err(ConnectDaemonError::Duplicate),
         Err(ConnectError::VersionMismatch { server, client }) => {
-            return Err(format!(
-                "Verge 版本不匹配：守护进程协议 {server}，本构建协议 {client}，请重启应用。"
-            ));
+            return Err(ConnectDaemonError::Fatal(format!(
+                "Verge version mismatch: daemon protocol {server}, GUI protocol {client}"
+            )));
         }
         Err(ConnectError::Closed { reason }) => {
-            return Err(format!("Verge 守护进程拒绝连接：{reason}"));
+            return Err(ConnectDaemonError::Fatal(format!(
+                "Verge daemon refused connection: {reason}"
+            )));
         }
         Err(ConnectError::Io(error))
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
             ) => {}
-        Err(error) => return Err(format!("Verge daemon connection failed: {error:?}")),
+        Err(error) => {
+            return Err(ConnectDaemonError::Fatal(format!(
+                "Verge daemon connection failed: {error:?}"
+            )));
+        }
     }
+    // Clear any stale error from a prior launch so this attempt only reports its own failure.
+    crate::daemon::clear_daemon_startup_error(data_dir);
     // Binding and stale-socket cleanup belong to the daemon after acquiring its lock.
-    if let Err(error) = spawn_daemon() {
-        return Err(format!("failed to start Verge daemon: {error}"));
-    }
+    let mut child = spawn_daemon_child().map_err(|error| {
+        ConnectDaemonError::Fatal(format!("failed to start Verge daemon: {error}"))
+    })?;
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(100));
         match IpcClient::connect(socket, APP_VERSION) {
             Ok(client) => return Ok(client),
             Err(ConnectError::VersionMismatch { server, client }) => {
-                return Err(format!(
+                return Err(ConnectDaemonError::Fatal(format!(
                     "Verge version mismatch: daemon speaks protocol {server}, this build speaks {client}"
-                ));
+                )));
             }
             Err(ConnectError::Closed { reason }) => {
-                return Err(format!("Verge daemon refused the connection: {reason}"));
+                return Err(ConnectDaemonError::Fatal(format!(
+                    "Verge daemon refused the connection: {reason}"
+                )));
             }
             Err(ConnectError::Duplicate) => {
                 // 已有主 GUI 实例，守护已通知旧实例激活窗口；本实例直接退出。
-                return Err("Verge 主窗口已在运行，本实例退出。".into());
+                return Err(ConnectDaemonError::Duplicate);
             }
-            Err(ConnectError::Io(_) | ConnectError::Protocol(_)) => continue,
+            Err(ConnectError::Io(_) | ConnectError::Protocol(_)) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // Another daemon instance may have won the lock race; try connecting once more.
+                    match IpcClient::connect(socket, APP_VERSION) {
+                        Ok(client) => return Ok(client),
+                        Err(ConnectError::Duplicate) => return Err(ConnectDaemonError::Duplicate),
+                        Err(_) => {}
+                    }
+                    let detail =
+                        crate::daemon::read_daemon_startup_error(data_dir).unwrap_or_else(|| {
+                            format!("Verge daemon exited during startup ({status})")
+                        });
+                    return Err(ConnectDaemonError::Fatal(detail));
+                }
+            }
         }
     }
-    Err("Verge daemon did not become ready in time".into())
+    let detail = crate::daemon::read_daemon_startup_error(data_dir)
+        .unwrap_or_else(|| "Verge daemon did not become ready in time".into());
+    Err(ConnectDaemonError::Fatal(detail))
+}
+
+fn startup_dialog_lang(data_dir: Option<&Path>) -> Lang {
+    if let Some(dir) = data_dir
+        && let Ok(store) = crate::config::FileSettingsStore::open(dir)
+    {
+        return Lang::from_code(&store.get().language);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::NSLocale;
+        let languages = NSLocale::preferredLanguages();
+        if let Some(first) = languages.firstObject()
+            && first.to_string().to_ascii_lowercase().starts_with("zh")
+        {
+            return Lang::ZhCn;
+        }
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key)
+            && val.to_ascii_lowercase().starts_with("zh")
+        {
+            return Lang::ZhCn;
+        }
+    }
+    Lang::En
+}
+
+fn format_fatal_startup_dialog(
+    lang: Lang,
+    reason: &str,
+    logs_dir: Option<&Path>,
+) -> (String, String) {
+    let title = tr(lang, "startup.fatal.title").to_owned();
+    let clean_reason = crate::config::quarantine::sanitize_log_reason(reason);
+    let log_dir_display = logs_dir
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "-".into());
+    let body = i18n::fmt(
+        lang,
+        "startup.fatal.body",
+        &[("reason", &clean_reason), ("log_dir", &log_dir_display)],
+    );
+    (title, body)
+}
+
+fn show_fatal_startup_dialog(lang: Lang, reason: &str, logs_dir: Option<&Path>) {
+    let (title, body) = format_fatal_startup_dialog(lang, reason, logs_dir);
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy};
+        use objc2_foundation::NSString;
+
+        if let Some(marker) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(marker);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            let alert = NSAlert::new(marker);
+            alert.setAlertStyle(NSAlertStyle::Critical);
+            alert.setMessageText(&NSString::from_str(&title));
+            alert.setInformativeText(&NSString::from_str(&body));
+            alert.addButtonWithTitle(&NSString::from_str(tr(lang, "startup.fatal.ok")));
+            alert.runModal();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                body_wide.as_ptr(),
+                title_wide.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        eprintln!("{title}: {body}");
+    }
 }
 
 fn notification_for(lang: Lang, response: &UiResponse) -> Option<(&'static str, &'static str)> {
@@ -1653,5 +1872,88 @@ mod tests {
                 assert_eq!(notification.margins, expected);
             }
         });
+    }
+
+    #[test]
+    fn resolve_validated_backup_directory_accepts_backup_subdir_and_rejects_escapes() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "verge-gui-backup-check-{}-{}",
+            std::process::id(),
+            hex::encode(nonce)
+        ));
+        let backups = root.join("backups");
+        let valid = backups.join("incompatible-20261230-120000");
+        let config_dir = root.join("config");
+        let outside = std::env::temp_dir();
+        std::fs::create_dir_all(&valid).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let regular_file = backups.join("not-a-dir.txt");
+        std::fs::write(&regular_file, "x").unwrap();
+
+        assert_eq!(
+            super::resolve_validated_backup_directory(&root, &valid).unwrap(),
+            dunce::canonicalize(&valid).unwrap()
+        );
+        assert!(super::resolve_validated_backup_directory(&root, &backups).is_err());
+        assert!(super::resolve_validated_backup_directory(&root, &config_dir).is_err());
+        assert!(
+            super::resolve_validated_backup_directory(&root, &backups.join("../config")).is_err()
+        );
+        assert!(super::resolve_validated_backup_directory(&root, &outside).is_err());
+        assert!(super::resolve_validated_backup_directory(&root, &regular_file).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = std::env::temp_dir().join(format!(
+                "verge-gui-backup-ext-{}-{}",
+                std::process::id(),
+                hex::encode(nonce)
+            ));
+            let ext_sub = external.join("incompatible-fake");
+            std::fs::create_dir_all(&ext_sub).unwrap();
+            let linked_sub = backups.join("incompatible-linked");
+            symlink(&ext_sub, &linked_sub).unwrap();
+            assert!(
+                super::resolve_validated_backup_directory(&root, &linked_sub).is_err(),
+                "symlink inside backups/ must be rejected"
+            );
+
+            let linked_root = root.join("linked-root");
+            std::fs::create_dir_all(&linked_root).unwrap();
+            symlink(&external, linked_root.join("backups")).unwrap();
+            assert!(
+                super::resolve_validated_backup_directory(
+                    &linked_root,
+                    &linked_root.join("backups").join("incompatible-fake"),
+                )
+                .is_err(),
+                "symlinked backups/ root must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&external);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_fatal_startup_dialog_localizes_and_sanitizes() {
+        let logs = std::path::Path::new("/tmp/verge/runtime/logs");
+        let (title_en, body_en) = super::format_fatal_startup_dialog(
+            Lang::En,
+            "failed opening https://secret@example.com/a\nPermissionDenied",
+            Some(logs),
+        );
+        assert_eq!(title_en, tr(Lang::En, "startup.fatal.title"));
+        assert!(!body_en.contains("example.com"));
+        assert!(body_en.contains("PermissionDenied"));
+        assert!(body_en.contains("/tmp/verge/runtime/logs"));
+
+        let (title_zh, body_zh) =
+            super::format_fatal_startup_dialog(Lang::ZhCn, "PermissionDenied", Some(logs));
+        assert_eq!(title_zh, tr(Lang::ZhCn, "startup.fatal.title"));
+        assert!(body_zh.contains("日志目录：/tmp/verge/runtime/logs"));
     }
 }

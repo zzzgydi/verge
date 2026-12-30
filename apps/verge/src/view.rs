@@ -1501,6 +1501,7 @@ impl MainView {
         self.state.application_settings = Some(initial.application_settings);
         self.state.runtime_settings = initial.runtime_settings;
         self.state.tun_failure_alert = initial.tun_failure_alert;
+        self.state.startup_config_quarantine = initial.startup_config_quarantine;
         self.state.desktop_capabilities = initial.desktop_capabilities;
         self.state.global_hotkey_status = initial.global_hotkey_status;
         self.state.mihomo_version = initial.mihomo_version;
@@ -1958,6 +1959,31 @@ impl MainView {
     }
 }
 
+const MAX_VISIBLE_QUARANTINE_FILES: usize = 3;
+
+pub(crate) fn format_quarantined_files_summary(lang: Lang, files: &[String]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let sep = if lang == Lang::ZhCn { "、" } else { ", " };
+    let display = if files.len() <= MAX_VISIBLE_QUARANTINE_FILES {
+        files.join(sep)
+    } else {
+        let head = files[..MAX_VISIBLE_QUARANTINE_FILES].join(sep);
+        let more = (files.len() - MAX_VISIBLE_QUARANTINE_FILES).to_string();
+        i18n::fmt(
+            lang,
+            "startup.quarantine.files_more",
+            &[("files", &head), ("more", &more)],
+        )
+    };
+    Some(i18n::fmt(
+        lang,
+        "startup.quarantine.files",
+        &[("files", &display)],
+    ))
+}
+
 pub(crate) fn format_tun_alert_summary(
     lang: Lang,
     alert: &crate::domain::TunFailureAlert,
@@ -2004,6 +2030,132 @@ impl MainView {
             notices.push(self.render_tun_failure_banner(alert, cx).into_any_element());
         }
         notices
+    }
+
+    /// Floating bottom-right toast for startup config quarantine (zero layout shift).
+    fn render_startup_config_quarantine_toast(
+        &self,
+        notice: &crate::domain::StartupConfigQuarantineNotice,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.lang();
+        let warning = cx.theme().warning;
+        let backup_dir = notice.backup_dir.clone();
+        let files_text = format_quarantined_files_summary(lang, &notice.files);
+
+        div()
+            .id("startup-config-quarantine-toast")
+            .debug_selector(|| "startup-config-quarantine-toast".into())
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
+            .border_1()
+            .border_color(warning.opacity(0.4))
+            .bg(cx.theme().background)
+            .shadow(crate::appearance::panel_shadows(cx))
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(15.))
+                                            .mt(px(2.))
+                                            .text_color(warning)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap(px(4.))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(tr(lang, "startup.quarantine.banner")),
+                                            )
+                                            .when_some(files_text, |col, text| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(text),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("startup-quarantine-dismiss")
+                                    .debug_selector(|| "startup-quarantine-dismiss".into())
+                                    .accessibility_label(tr(lang, "startup.quarantine.dismiss"))
+                                    .tooltip(tr(lang, "startup.quarantine.dismiss"))
+                                    .icon(IconName::Close)
+                                    .xsmall()
+                                    .ghost()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.startup_config_quarantine = None;
+                                        this.dispatch(UiAction::DismissStartupConfigQuarantine, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex().items_center().justify_end().gap(px(8.)).child(
+                            Button::new("startup-quarantine-open-backup")
+                                .debug_selector(|| "startup-quarantine-open-backup".into())
+                                .icon(IconName::ExternalLink)
+                                .label(tr(lang, "startup.quarantine.open_backup"))
+                                .xsmall()
+                                .outline()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let data_dir = this
+                                        .state
+                                        .application_settings
+                                        .as_ref()
+                                        .map(|s| s.data_directory.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(std::path::PathBuf::from)
+                                        .or_else(|| crate::daemon::data_directory().ok());
+                                    let result = match data_dir {
+                                        Some(dir) => crate::gui::open_quarantine_backup_directory(
+                                            &dir,
+                                            std::path::Path::new(&backup_dir),
+                                        ),
+                                        None => Err("data directory unavailable".into()),
+                                    };
+                                    if let Err(error) = result {
+                                        let message = i18n::fmt(
+                                            this.lang(),
+                                            "startup.quarantine.open_failed",
+                                            &[("error", &error)],
+                                        );
+                                        gpui_kit::component::WindowExt::push_notification(
+                                            window,
+                                            gpui_kit::component::notification::Notification::error(
+                                                message,
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        ),
+                    ),
+            )
     }
 
     fn render_tun_failure_banner(
@@ -2344,32 +2496,59 @@ impl Render for MainView {
                         pane.children(self.render_runtime_notices(cx))
                     })
                     .child(content_area)
-                    .when_some(error, |this, error| {
-                        this.child(
-                            div()
-                                .debug_selector(|| "global-operation-error-overlay".into())
-                                .absolute()
-                                .bottom(px(16.))
-                                .right(px(16.))
-                                .w(px(420.))
-                                .max_w(px(420.))
-                                .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
-                                .bg(cx.theme().background)
-                                .shadow(crate::appearance::panel_shadows(cx))
-                                .child(
-                                    Alert::error("global-operation-error", error.message.clone())
-                                        .title(i18n::fmt_alert_title(
-                                            self.lang(),
-                                            &format!("{:?}", error.code),
-                                        ))
-                                        .on_close(cx.listener(|this, _, _, cx| {
-                                            this.state.clear_error();
-                                            this.suppressed_error_overlay = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
+                    .when(
+                        self.state.startup_config_quarantine.is_some() || error.is_some(),
+                        |this| {
+                            this.child(
+                                v_flex()
+                                    .id("floating-bottom-right-overlays")
+                                    .absolute()
+                                    .bottom(px(16.))
+                                    .right(px(16.))
+                                    .w(px(420.))
+                                    .max_w(px(420.))
+                                    .gap(px(8.))
+                                    .when_some(
+                                        self.state.startup_config_quarantine.as_ref(),
+                                        |stack, notice| {
+                                            stack.child(
+                                                self.render_startup_config_quarantine_toast(
+                                                    notice, cx,
+                                                ),
+                                            )
+                                        },
+                                    )
+                                    .when_some(error, |stack, error| {
+                                        stack.child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "global-operation-error-overlay".into()
+                                                })
+                                                .rounded(px(
+                                                    crate::appearance::metrics::PANEL_RADIUS,
+                                                ))
+                                                .bg(cx.theme().background)
+                                                .shadow(crate::appearance::panel_shadows(cx))
+                                                .child(
+                                                    Alert::error(
+                                                        "global-operation-error",
+                                                        error.message.clone(),
+                                                    )
+                                                    .title(i18n::fmt_alert_title(
+                                                        self.lang(),
+                                                        &format!("{:?}", error.code),
+                                                    ))
+                                                    .on_close(cx.listener(|this, _, _, cx| {
+                                                        this.state.clear_error();
+                                                        this.suppressed_error_overlay = None;
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
                     .child(pages::components::content_pane_corner_mask(
                         cx.theme().sidebar,
                         px(crate::appearance::metrics::CONTENT_RADIUS),

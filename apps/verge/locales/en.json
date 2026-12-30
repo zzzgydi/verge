@@ -2239,5 +2239,14 @@
   "settings.global_hotkey.status.failed_detail": "Failed to register global shortcut: {error}",
   "settings.global_hotkey.status.pending": "Waiting for system shortcut authorization…",
   "settings.global_hotkey.status.unsupported": "Global shortcuts are not supported by the current desktop session (XDG GlobalShortcuts portal unavailable).",
-  "settings.global_hotkey.wayland_desc": "Show or hide the main window via the system GlobalShortcuts portal (no elevated privileges required)"
+  "settings.global_hotkey.wayland_desc": "Show or hide the main window via the system GlobalShortcuts portal (no elevated privileges required)",
+  "startup.quarantine.banner": "Some incompatible configuration files were backed up and reset so Verge could start normally.",
+  "startup.quarantine.files": "Backed-up files: {files}",
+  "startup.quarantine.open_backup": "Open backup folder",
+  "startup.quarantine.open_failed": "Could not open backup folder: {error}",
+  "startup.quarantine.dismiss": "Dismiss",
+  "startup.fatal.title": "Verge Failed to Start",
+  "startup.fatal.body": "{reason}\n\nLog directory: {log_dir}",
+  "startup.fatal.ok": "OK",
+  "startup.quarantine.files_more": "{files} (+{more} more)"
 }

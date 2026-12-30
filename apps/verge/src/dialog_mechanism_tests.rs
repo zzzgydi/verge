@@ -5857,9 +5857,8 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
                 }),
                 system_proxy_unified: true,
             });
-            v.state.helper_status = Some(HelperStatus::ready(
-                verge_helper_protocol::PROTOCOL_VERSION,
-            ));
+            v.state.helper_status =
+                Some(HelperStatus::ready(verge_helper_protocol::PROTOCOL_VERSION));
             v.state.mihomo_version = Some("v1.19.0".into());
             v.sync_form_inputs(window, cx);
             cx.notify();
@@ -7801,9 +7800,8 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
     // Ready helper hides install/repair buttons and renders the TUN switch to the right of the gear.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.state.helper_status = Some(HelperStatus::ready(
-                verge_helper_protocol::PROTOCOL_VERSION,
-            ));
+            v.state.helper_status =
+                Some(HelperStatus::ready(verge_helper_protocol::PROTOCOL_VERSION));
             cx.notify();
         });
     });
@@ -7922,9 +7920,8 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         window.close_dialog(cx);
         view.update(cx, |v, cx| {
-            v.state.helper_status = Some(HelperStatus::ready(
-                verge_helper_protocol::PROTOCOL_VERSION,
-            ));
+            v.state.helper_status =
+                Some(HelperStatus::ready(verge_helper_protocol::PROTOCOL_VERSION));
             cx.notify();
         });
     });
@@ -8130,9 +8127,8 @@ fn sidebar_spacing_home_proxy_gap_and_helper_uninstall_entry(cx: &mut TestAppCon
     // Ready hides install-helper and shows uninstall-helper; clicking opens confirmation dialog.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.state.helper_status = Some(HelperStatus::ready(
-                verge_helper_protocol::PROTOCOL_VERSION,
-            ));
+            v.state.helper_status =
+                Some(HelperStatus::ready(verge_helper_protocol::PROTOCOL_VERSION));
             cx.notify();
         });
     });
@@ -9121,7 +9117,10 @@ fn core_checks_only_install_the_reviewed_version_after_explicit_click(cx: &mut T
             v.settings_category = SettingsCategory::Core;
             v.state.application_settings = Some(ApplicationSettingsSnapshot {
                 settings: ApplicationSettings {
-                    auto_update_checks: crate::domain::AutomaticChecks { app: false, ..Default::default() },
+                    auto_update_checks: crate::domain::AutomaticChecks {
+                        app: false,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 data_directory: "/tmp/verge-test".into(),
@@ -9775,9 +9774,9 @@ fn unknown_linux_desktop_disables_system_proxy_and_offers_copy_and_tun_guidance(
     cx: &mut TestAppContext,
 ) {
     use crate::domain::{
-        ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,
-        DesktopCapabilities, DesktopEnvironmentKind, NetworkSettings, ProxyEndpoint,
-        RuntimeSettings, SystemProxyCommand,
+        ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings, DesktopCapabilities,
+        DesktopEnvironmentKind, NetworkSettings, ProxyEndpoint, RuntimeSettings,
+        SystemProxyCommand,
     };
     use crate::ipc::InitialSnapshot;
     use crate::ui::{Page, UiRequest};
@@ -9873,7 +9872,10 @@ fn unknown_linux_desktop_disables_system_proxy_and_offers_copy_and_tun_guidance(
     cx.run_until_parked();
     let on_settings = cx.update(|_, app| view.read(app).state.page == Page::Settings);
     assert!(on_settings);
-    assert!(cx.debug_bounds("settings-system-proxy-unsupported").is_some());
+    assert!(
+        cx.debug_bounds("settings-system-proxy-unsupported")
+            .is_some()
+    );
 
     // Clicking Enable TUN in the Settings degraded card dispatches TUN enable without touching system proxy.
     let enable_tun = cx
@@ -9883,16 +9885,20 @@ fn unknown_linux_desktop_disables_system_proxy_and_offers_copy_and_tun_guidance(
     cx.run_until_parked();
     let dispatched: Vec<_> = rx.try_iter().collect();
     assert!(
-        !dispatched
-            .iter()
-            .any(|env| matches!(env.request, UiRequest::SystemProxy(SystemProxyCommand::SetEnabled { .. }))),
+        !dispatched.iter().any(|env| matches!(
+            env.request,
+            UiRequest::SystemProxy(SystemProxyCommand::SetEnabled { .. })
+        )),
         "unsupported desktop must not dispatch SetSystemProxy"
     );
     assert!(
         dispatched.iter().any(|env| matches!(
             env.request,
             UiRequest::Runtime(crate::domain::RuntimeCommand::SetNetworkSettings {
-                settings: NetworkSettings { tun_enabled: true, .. }
+                settings: NetworkSettings {
+                    tun_enabled: true,
+                    ..
+                }
             })
         )),
         "TUN guidance action must enable TUN"
@@ -9911,7 +9917,10 @@ fn unknown_linux_desktop_disables_system_proxy_and_offers_copy_and_tun_guidance(
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("settings-system-proxy-unsupported").is_none());
+    assert!(
+        cx.debug_bounds("settings-system-proxy-unsupported")
+            .is_none()
+    );
 }
 
 #[gpui_kit::test]
@@ -10001,4 +10010,183 @@ fn global_hotkey_portal_status_renders_feedback_in_settings(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-global-hotkey-status").is_none());
+}
+
+#[gpui_kit::test]
+fn startup_config_quarantine_toast_floats_without_layout_shift_and_dismisses(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        domain::{
+            AppCommand, ApplicationSettings, ApplicationSettingsSnapshot,
+            StartupConfigQuarantineNotice,
+        },
+        ipc::InitialSnapshot,
+        ui::{Page, UiRequest},
+    };
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1160.), gpui_kit::px(700.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let baseline_topbar = cx.debug_bounds("home-topbar").unwrap();
+    let baseline_body = cx.debug_bounds("home-body").unwrap();
+    assert!(cx.debug_bounds("startup-config-quarantine-toast").is_none());
+
+    let initial = InitialSnapshot {
+        application_settings: ApplicationSettingsSnapshot {
+            settings: ApplicationSettings {
+                language: "zh-CN".into(),
+                ..Default::default()
+            },
+            data_directory: "/tmp/verge".into(),
+            app_version: None,
+            network_scene_status: Default::default(),
+        },
+        startup_config_quarantine: Some(StartupConfigQuarantineNotice {
+            backup_dir: "/tmp/verge/backups/incompatible-20261230-120000".into(),
+            files: vec![
+                "profiles/profiles.json".into(),
+                "profiles/nodes.json".into(),
+            ],
+        }),
+        ..Default::default()
+    };
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_initial_snapshot(initial, window, cx);
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Zero layout shift: Home topbar and body keep exact same bounds!
+    assert_eq!(cx.debug_bounds("home-topbar").unwrap(), baseline_topbar);
+    assert_eq!(cx.debug_bounds("home-body").unwrap(), baseline_body);
+
+    let pane = cx.debug_bounds("content-pane").unwrap();
+    let toast = cx
+        .debug_bounds("startup-config-quarantine-toast")
+        .expect("floating startup quarantine toast must be rendered");
+    assert!(
+        (pane.right() - toast.right() - gpui_kit::px(16.)).abs() <= gpui_kit::px(2.),
+        "toast must be anchored to bottom-right of content-pane"
+    );
+    assert!(
+        (pane.bottom() - toast.bottom() - gpui_kit::px(16.)).abs() <= gpui_kit::px(2.),
+        "toast must be anchored to bottom-right of content-pane"
+    );
+    assert!(cx.debug_bounds("startup-quarantine-open-backup").is_some());
+
+    // Clicking Dismiss clears the toast and dispatches DismissStartupConfigQuarantine.
+    let dismiss = cx
+        .debug_bounds("startup-quarantine-dismiss")
+        .expect("dismiss button");
+    cx.simulate_click(dismiss.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("startup-config-quarantine-toast").is_none());
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    assert!(
+        dispatched.iter().any(|env| {
+            env.request == UiRequest::Profile(AppCommand::DismissStartupConfigQuarantine)
+        }),
+        "dismissing toast must notify daemon to clear startup quarantine notice"
+    );
+}
+
+#[gpui_kit::test]
+fn startup_config_quarantine_toast_stays_compact_and_dismissible_with_many_files(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        domain::{
+            AppCommand, ApplicationSettings, ApplicationSettingsSnapshot,
+            StartupConfigQuarantineNotice,
+        },
+        i18n::Lang,
+        ipc::InitialSnapshot,
+        ui::{Page, UiRequest},
+        view::format_quarantined_files_summary,
+    };
+
+    let files: Vec<String> = (1..=40)
+        .map(|idx| format!("profiles/profile-{idx:02}/pipeline.yaml"))
+        .collect();
+    let en_summary = format_quarantined_files_summary(Lang::En, &files).unwrap();
+    assert!(en_summary.contains("(+37 more)"));
+    let zh_summary = format_quarantined_files_summary(Lang::ZhCn, &files).unwrap();
+    assert!(zh_summary.contains("另有 37 个"));
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1160.), gpui_kit::px(620.)));
+
+    let initial = InitialSnapshot {
+        application_settings: ApplicationSettingsSnapshot {
+            settings: ApplicationSettings {
+                language: "en".into(),
+                ..Default::default()
+            },
+            data_directory: "/tmp/verge".into(),
+            app_version: None,
+            network_scene_status: Default::default(),
+        },
+        startup_config_quarantine: Some(StartupConfigQuarantineNotice {
+            backup_dir: "/tmp/verge/backups/incompatible-20261230-120000".into(),
+            files,
+        }),
+        ..Default::default()
+    };
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_initial_snapshot(initial, window, cx);
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let pane = cx.debug_bounds("content-pane").unwrap();
+    let toast = cx.debug_bounds("startup-config-quarantine-toast").unwrap();
+    let dismiss = cx.debug_bounds("startup-quarantine-dismiss").unwrap();
+    let open_btn = cx.debug_bounds("startup-quarantine-open-backup").unwrap();
+
+    // Compact toast stays well inside content-pane and never clips Dismiss or Open Backup Folder.
+    assert!(toast.top() >= pane.top());
+    assert!(toast.bottom() <= pane.bottom());
+    assert!(toast.size.height < gpui_kit::px(220.));
+    assert!(dismiss.top() >= pane.top() && dismiss.bottom() <= pane.bottom());
+    assert!(open_btn.top() >= pane.top() && open_btn.bottom() <= pane.bottom());
+
+    cx.simulate_click(dismiss.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("startup-config-quarantine-toast").is_none());
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    assert!(dispatched.iter().any(|env| {
+        env.request == UiRequest::Profile(AppCommand::DismissStartupConfigQuarantine)
+    }));
 }
