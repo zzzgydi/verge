@@ -145,6 +145,11 @@ binary in the data directory, followed by the bundled binary.
 
 ## Testing
 
+If GitHub fails to assign a Mac, the default branch's `Retry unassigned macOS CI`
+workflow can rerun that job up to twice while the commit is current. It requires
+a failed CI run, no runner or steps, and an explicit acquisition failure annotation.
+It leaves cancelled workflows, test failures, and releases alone.
+
 ```bash
 # Full Rust workspace test suite + strict Clippy (-D warnings)
 ./scripts/check-rust-workspaces.sh
