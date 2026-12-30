@@ -1495,20 +1495,21 @@ impl MainView {
             }
             cx.notify();
         });
-        if is_save {
-            match result {
-                Ok(TapCommandOutput::Rules(_)) => {
-                    let key = if running {
-                        "mitm.rules.saved"
-                    } else {
-                        "mitm.rules.saved_offline"
-                    };
-                    window.push_notification(Notification::success(tr(lang, key)), cx);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    window.push_notification(Notification::error(error.message.clone()), cx);
-                }
+        match result {
+            Ok(TapCommandOutput::Rules(_)) if is_save => {
+                let key = if running {
+                    "mitm.rules.saved"
+                } else {
+                    "mitm.rules.saved_offline"
+                };
+                window.push_notification(Notification::success(tr(lang, key)), cx);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(error.message.clone()).autohide(false),
+                    cx,
+                );
             }
         }
     }

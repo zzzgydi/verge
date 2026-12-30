@@ -1,7 +1,6 @@
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     WindowExt as _,
-    alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
@@ -124,16 +123,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                 ),
                         ),
                 )
-                .when_some(error, |col, err| {
-                    col.child(
-                        div()
-                            .px(px(14.))
-                            .py(px(8.))
-                            .border_b_1()
-                            .border_color(hairline)
-                            .child(Alert::error("mitm-rules-error", err)),
-                    )
-                })
                 .child(
                     h_flex()
                         .w_full()
@@ -183,6 +172,36 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                 .font_family(mono)
                                 .disabled(busy)
                                 .h_full(),
+                        )
+                        .into_any_element()
+                } else if !rules_loaded && let Some(err) = error {
+                    div()
+                        .debug_selector(|| "mitm-rules-load-error-empty".into())
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_6()
+                        .child(
+                            EmptyState::new(
+                                IconName::TriangleAlert,
+                                tr(lang, "alert.op_failed"),
+                                err,
+                            )
+                            .action(
+                                Button::new("mitm-rules-retry")
+                                    .debug_selector(|| "mitm-rules-retry".into())
+                                    .outline()
+                                    .small()
+                                    .disabled(busy)
+                                    .when(!busy, |btn| btn.cursor_pointer())
+                                    .icon(IconName::RefreshCw)
+                                    .label(tr(lang, "mitm.action.refresh"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_mitm_rules(cx);
+                                    })),
+                            ),
                         )
                         .into_any_element()
                 } else {
