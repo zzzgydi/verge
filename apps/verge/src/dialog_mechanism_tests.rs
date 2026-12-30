@@ -10229,3 +10229,147 @@ fn startup_config_quarantine_toast_stays_compact_and_dismissible_with_many_files
         env.request == UiRequest::Profile(AppCommand::DismissStartupConfigQuarantine)
     }));
 }
+
+#[gpui_kit::test]
+fn stacked_runtime_overlays_with_long_error_stay_bounded_and_keep_tun_actions_reachable(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        domain::{
+            AppCommand, AppError, ApplicationSettings, ApplicationSettingsSnapshot, ErrorCode,
+            NetworkSettings, StartupConfigQuarantineNotice, TunFailureAlert, TunFailureReason,
+        },
+        ipc::InitialSnapshot,
+        ui::{Page, UiRequest},
+    };
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    // Minimum supported desktop viewport (960x640).
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let baseline_topbar = cx.debug_bounds("home-topbar").unwrap();
+    let baseline_body = cx.debug_bounds("home-body").unwrap();
+
+    let diagnostics =
+        "Verge TUN Recovery Failure Diagnostics (Redacted)\nreason: managed_core_exited\n"
+            .to_owned();
+    let long_error = (1..=40)
+        .map(|i| format!("line {i:02}: subsystem failure while syncing routes and listeners"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let alert = TunFailureAlert {
+        id: 77,
+        reason: TunFailureReason::ManagedCoreExited,
+        initial_detail: "TUN-managed Mihomo core exited with code 1".into(),
+        last_error: "Elevated Mihomo core exited before becoming healthy ".repeat(12),
+        attempts: 3,
+        backoff_seconds: vec![1, 3, 5],
+        occurred_at: 1_735_280_000,
+        diagnostics: diagnostics.clone(),
+    };
+    let initial = InitialSnapshot {
+        application_settings: ApplicationSettingsSnapshot {
+            settings: ApplicationSettings {
+                language: "en".into(),
+                ..Default::default()
+            },
+            data_directory: "/tmp/verge".into(),
+            app_version: None,
+            network_scene_status: Default::default(),
+        },
+        tun_failure_alert: Some(alert),
+        startup_config_quarantine: Some(StartupConfigQuarantineNotice {
+            backup_dir: "/tmp/verge/backups/incompatible-20261230-120000".into(),
+            files: vec![
+                "profiles/profiles.json".into(),
+                "profiles/nodes.json".into(),
+            ],
+        }),
+        ..Default::default()
+    };
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_initial_snapshot(initial, window, cx);
+            v.state.network_settings = Some(NetworkSettings {
+                tun_enabled: false,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            });
+            v.state.connection_notice = Some("Reconnecting to daemon…".into());
+            v.state
+                .set_error(AppError::new(ErrorCode::PlatformFailed, long_error));
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Zero layout shift even with all floating cards stacked simultaneously.
+    assert_eq!(cx.debug_bounds("home-topbar").unwrap(), baseline_topbar);
+    assert_eq!(cx.debug_bounds("home-body").unwrap(), baseline_body);
+
+    let pane = cx.debug_bounds("content-pane").unwrap();
+    let stack = cx
+        .debug_bounds("floating-bottom-right-overlays")
+        .expect("bounded overlay stack");
+    assert!(
+        stack.top() >= pane.top(),
+        "overlay stack must not overflow above content-pane"
+    );
+    assert!(
+        stack.bottom() <= pane.bottom(),
+        "overlay stack must stay inside content-pane"
+    );
+
+    // TUN banner and all its action controls remain inside content-pane and reachable.
+    for selector in [
+        "tun-failure-banner",
+        "tun-alert-copy-diagnostics",
+        "tun-alert-open-settings",
+        "tun-alert-dismiss",
+    ] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} must be rendered"));
+        assert!(
+            bounds.top() >= pane.top() && bounds.bottom() <= pane.bottom(),
+            "{selector} must remain visible within content-pane in 960x640 window"
+        );
+    }
+    if let Some(retry) = cx.debug_bounds("tun-alert-retry") {
+        assert!(retry.top() >= pane.top() && retry.bottom() <= pane.bottom());
+    }
+
+    let copy_btn = cx.debug_bounds("tun-alert-copy-diagnostics").unwrap();
+    cx.simulate_click(copy_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some(diagnostics.as_str()));
+
+    let dismiss_btn = cx.debug_bounds("tun-alert-dismiss").unwrap();
+    cx.simulate_click(dismiss_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tun-failure-banner").is_none());
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    assert!(
+        dispatched
+            .iter()
+            .any(|env| env.request == UiRequest::Profile(AppCommand::DismissTunFailureAlert))
+    );
+}

@@ -1054,6 +1054,7 @@ impl Panel {
         Some(
             h_flex()
                 .debug_selector(|| "health-operation-error".into())
+                .block_mouse_except_scroll()
                 .absolute()
                 .bottom(px(16.))
                 .left(px(16.))

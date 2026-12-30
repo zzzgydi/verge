@@ -17,6 +17,7 @@ use gpui_kit::component::{
     color_picker::{ColorPickerEvent, ColorPickerState},
     h_flex,
     input::{EditorState, InputEvent, InputState},
+    scroll::ScrollableElement as _,
     table::TableState,
     theme::{Theme, ThemeMode},
     v_flex,
@@ -2042,19 +2043,17 @@ pub(crate) fn format_tun_alert_summary(
 }
 
 const MAX_TUN_ALERT_DETAIL_CHARS: usize = 180;
+const MAX_OPERATION_ERROR_CHARS: usize = 280;
 
-fn compact_tun_alert_detail(raw: &str) -> Option<String> {
+fn compact_overlay_text(raw: &str, max_chars: usize) -> Option<String> {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
     let mut chars = collapsed.chars();
-    let prefix: String = chars.by_ref().take(MAX_TUN_ALERT_DETAIL_CHARS).collect();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
-        let shortened: String = prefix
-            .chars()
-            .take(MAX_TUN_ALERT_DETAIL_CHARS.saturating_sub(1))
-            .collect();
+        let shortened: String = prefix.chars().take(max_chars.saturating_sub(1)).collect();
         Some(format!("{shortened}…"))
     } else {
         Some(prefix)
@@ -2071,6 +2070,7 @@ impl MainView {
             notices.push(
                 div()
                     .debug_selector(|| "helper-authorization-notice".into())
+                    .block_mouse_except_scroll()
                     .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
                     .bg(cx.theme().background)
                     .shadow(crate::appearance::panel_shadows(cx))
@@ -2085,6 +2085,7 @@ impl MainView {
             notices.push(
                 div()
                     .debug_selector(|| "daemon-connection-notice".into())
+                    .block_mouse_except_scroll()
                     .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
                     .bg(cx.theme().background)
                     .shadow(crate::appearance::panel_shadows(cx))
@@ -2112,6 +2113,7 @@ impl MainView {
         div()
             .id("startup-config-quarantine-toast")
             .debug_selector(|| "startup-config-quarantine-toast".into())
+            .block_mouse_except_scroll()
             .px(px(14.))
             .py(px(12.))
             .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
@@ -2233,7 +2235,7 @@ impl MainView {
         let lang = self.lang();
         let summary = format_tun_alert_summary(lang, alert);
         let suggestion = tr(lang, alert.reason.suggestion_key()).to_owned();
-        let detail = compact_tun_alert_detail(&alert.last_error)
+        let detail = compact_overlay_text(&alert.last_error, MAX_TUN_ALERT_DETAIL_CHARS)
             .map(|error| i18n::fmt(lang, "tun.alert.detail", &[("error", &error)]));
         let diagnostics = alert.diagnostics.clone();
         let tun_busy = self.is_pending(&["network_settings_write"]);
@@ -2251,6 +2253,7 @@ impl MainView {
         div()
             .id("tun-failure-banner")
             .debug_selector(|| "tun-failure-banner".into())
+            .block_mouse_except_scroll()
             .px(px(14.))
             .py(px(12.))
             .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
@@ -2560,54 +2563,92 @@ impl Render for MainView {
                             || self.state.startup_config_quarantine.is_some()
                             || error.is_some(),
                         |this| {
+                            let overlay_max_h =
+                                (window.viewport_size().height - px(96.)).max(px(220.));
                             this.child(
-                                v_flex()
-                                    .id("floating-bottom-right-overlays")
+                                div()
+                                    .debug_selector(|| "floating-bottom-right-overlays".into())
                                     .absolute()
                                     .bottom(px(16.))
                                     .right(px(16.))
                                     .w(px(420.))
                                     .max_w(px(420.))
-                                    .gap(px(8.))
-                                    .children(runtime_notices)
-                                    .when_some(
-                                        self.state.startup_config_quarantine.as_ref(),
-                                        |stack, notice| {
-                                            stack.child(
-                                                self.render_startup_config_quarantine_toast(
-                                                    notice, cx,
-                                                ),
-                                            )
-                                        },
-                                    )
-                                    .when_some(error, |stack, error| {
-                                        stack.child(
-                                            div()
-                                                .debug_selector(|| {
-                                                    "global-operation-error-overlay".into()
-                                                })
-                                                .rounded(px(
-                                                    crate::appearance::metrics::PANEL_RADIUS,
-                                                ))
-                                                .bg(cx.theme().background)
-                                                .shadow(crate::appearance::panel_shadows(cx))
-                                                .child(
-                                                    Alert::error(
-                                                        "global-operation-error",
-                                                        error.message.clone(),
+                                    .max_h(overlay_max_h)
+                                    .flex()
+                                    .flex_col()
+                                    .min_h_0()
+                                    .child(
+                                        v_flex()
+                                            .id("floating-bottom-right-overlays-scroll")
+                                            .w_full()
+                                            .h_auto()
+                                            .max_h(overlay_max_h)
+                                            .min_h_0()
+                                            .overflow_y_scrollbar()
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap(px(8.))
+                                                    .children(runtime_notices)
+                                                    .when_some(
+                                                        self.state
+                                                            .startup_config_quarantine
+                                                            .as_ref(),
+                                                        |stack, notice| {
+                                                            stack.child(
+                                                                self.render_startup_config_quarantine_toast(
+                                                                    notice, cx,
+                                                                ),
+                                                            )
+                                                        },
                                                     )
-                                                    .title(i18n::fmt_alert_title(
-                                                        self.lang(),
-                                                        &format!("{:?}", error.code),
-                                                    ))
-                                                    .on_close(cx.listener(|this, _, _, cx| {
-                                                        this.state.clear_error();
-                                                        this.suppressed_error_overlay = None;
-                                                        cx.notify();
-                                                    })),
-                                                ),
-                                        )
-                                    }),
+                                                    .when_some(error, |stack, error| {
+                                                        let message = compact_overlay_text(
+                                                            &error.message,
+                                                            MAX_OPERATION_ERROR_CHARS,
+                                                        )
+                                                        .unwrap_or_else(|| error.message.clone());
+                                                        stack.child(
+                                                            div()
+                                                                .debug_selector(|| {
+                                                                    "global-operation-error-overlay"
+                                                                        .into()
+                                                                })
+                                                                .block_mouse_except_scroll()
+                                                                .rounded(px(
+                                                                    crate::appearance::metrics::PANEL_RADIUS,
+                                                                ))
+                                                                .bg(cx.theme().background)
+                                                                .shadow(
+                                                                    crate::appearance::panel_shadows(
+                                                                        cx,
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    Alert::error(
+                                                                        "global-operation-error",
+                                                                        message,
+                                                                    )
+                                                                    .title(i18n::fmt_alert_title(
+                                                                        self.lang(),
+                                                                        &format!(
+                                                                            "{:?}",
+                                                                            error.code
+                                                                        ),
+                                                                    ))
+                                                                    .on_close(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.state
+                                                                                .clear_error();
+                                                                            this.suppressed_error_overlay = None;
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                                ),
+                                                        )
+                                                    }),
+                                            ),
+                                    ),
                             )
                         },
                     )
