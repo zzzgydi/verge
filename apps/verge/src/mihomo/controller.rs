@@ -253,8 +253,13 @@ impl<T: ControllerTransport> MihomoClient<T> {
 
     /// Read the same metadata as the connection WebSocket, on demand.
     pub fn connections(&mut self) -> Result<crate::domain::ConnectionSnapshot, AppError> {
-        let response: serde_json::Value = self.json("GET", "/connections", None)?;
-        super::realtime::parse_connections(&response.to_string())
+        let response = self.transport.send(ControllerRequest {
+            method: "GET",
+            path: "/connections".into(),
+            body: None,
+            response_timeout: None,
+        })?;
+        super::realtime::parse_connections(ensure_success(&response)?)
     }
 
     /// Query the running core's resolver, not the OS resolver or an arbitrary URL.
@@ -593,6 +598,41 @@ impl<T: ControllerTransport> MihomoClient<T> {
     }
 
     pub fn delay(&mut self, proxy: &str, test_url: &str, timeout_ms: u32) -> Result<u32, AppError> {
+        self.request_delay(None, proxy, test_url, timeout_ms)
+    }
+
+    /// Test delay of a single read-only proxy node inside a Mihomo proxy provider
+    /// via `GET /providers/proxies/{provider}/{proxy}/healthcheck`.
+    /// Never modifies production proxy groups or selectors.
+    pub fn provider_proxy_delay(
+        &mut self,
+        provider: &str,
+        proxy: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32, AppError> {
+        if provider.trim().is_empty() || provider.chars().any(char::is_control) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "provider name is empty or contains control characters",
+            ));
+        }
+        if proxy.trim().is_empty() || proxy.chars().any(char::is_control) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "provider proxy name is empty or contains control characters",
+            ));
+        }
+        self.request_delay(Some(provider), proxy, test_url, timeout_ms)
+    }
+
+    fn request_delay(
+        &mut self,
+        provider: Option<&str>,
+        proxy: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32, AppError> {
         #[derive(Deserialize)]
         struct DelayResponse {
             delay: u32,
@@ -611,7 +651,14 @@ impl<T: ControllerTransport> MihomoClient<T> {
         }
         let proxy = encode_path_segment(proxy);
         let url = utf8_percent_encode(test_url, NON_ALPHANUMERIC);
-        let path = format!("/proxies/{proxy}/delay?timeout={timeout_ms}&url={url}");
+        let path = if let Some(provider) = provider {
+            let provider = encode_path_segment(provider);
+            format!(
+                "/providers/proxies/{provider}/{proxy}/healthcheck?timeout={timeout_ms}&url={url}"
+            )
+        } else {
+            format!("/proxies/{proxy}/delay?timeout={timeout_ms}&url={url}")
+        };
         let response = self.transport.send(ControllerRequest {
             method: "GET",
             path,
@@ -629,7 +676,12 @@ impl<T: ControllerTransport> MihomoClient<T> {
                     ErrorCode::ProxyDelayFailed
                 },
                 format!(
-                    "Proxy delay test returned HTTP {}: {}",
+                    "{} delay test returned HTTP {}: {}",
+                    if provider.is_some() {
+                        "Provider proxy"
+                    } else {
+                        "Proxy"
+                    },
                     response.status,
                     response.body.trim()
                 ),
@@ -638,83 +690,10 @@ impl<T: ControllerTransport> MihomoClient<T> {
         let response: DelayResponse = serde_json::from_str(&response.body).map_err(|error| {
             AppError::new(
                 ErrorCode::ProxyDelayFailed,
-                format!("Invalid proxy delay response: {error}"),
-            )
-        })?;
-        Ok(response.delay)
-    }
-
-    /// Test delay of a single read-only proxy node inside a Mihomo proxy provider
-    /// via `GET /providers/proxies/{provider}/{proxy}/healthcheck`.
-    /// Never modifies production proxy groups or selectors.
-    pub fn provider_proxy_delay(
-        &mut self,
-        provider: &str,
-        proxy: &str,
-        test_url: &str,
-        timeout_ms: u32,
-    ) -> Result<u32, AppError> {
-        #[derive(Deserialize)]
-        struct DelayResponse {
-            delay: u32,
-        }
-        if provider.trim().is_empty() || provider.chars().any(char::is_control) {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "provider name is empty or contains control characters",
-            ));
-        }
-        if proxy.trim().is_empty() || proxy.chars().any(char::is_control) {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "provider proxy name is empty or contains control characters",
-            ));
-        }
-        if !(test_url.starts_with("http://") || test_url.starts_with("https://")) {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "delay test URL must use HTTP or HTTPS",
-            ));
-        }
-        if !(1..=60_000).contains(&timeout_ms) {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "delay test timeout must be between 1 and 60000 ms",
-            ));
-        }
-        let provider = encode_path_segment(provider);
-        let proxy = encode_path_segment(proxy);
-        let url = utf8_percent_encode(test_url, NON_ALPHANUMERIC);
-        let path = format!(
-            "/providers/proxies/{provider}/{proxy}/healthcheck?timeout={timeout_ms}&url={url}"
-        );
-        let response = self.transport.send(ControllerRequest {
-            method: "GET",
-            path,
-            body: None,
-            // Allow Mihomo to finish its provider node test and return the result (including timeout).
-            response_timeout: Some(
-                Duration::from_millis(u64::from(timeout_ms)) + Duration::from_secs(2),
-            ),
-        })?;
-        if !(200..300).contains(&response.status) {
-            return Err(AppError::new(
-                if response.status == 504 {
-                    ErrorCode::RequestTimeout
-                } else {
-                    ErrorCode::ProxyDelayFailed
-                },
                 format!(
-                    "Provider proxy delay test returned HTTP {}: {}",
-                    response.status,
-                    response.body.trim()
+                    "Invalid {}proxy delay response: {error}",
+                    if provider.is_some() { "provider " } else { "" }
                 ),
-            ));
-        }
-        let response: DelayResponse = serde_json::from_str(&response.body).map_err(|error| {
-            AppError::new(
-                ErrorCode::ProxyDelayFailed,
-                format!("Invalid provider proxy delay response: {error}"),
             )
         })?;
         Ok(response.delay)
@@ -1064,6 +1043,20 @@ mod tests {
                 && request.response_timeout == Some(Duration::from_secs(7))
         }));
         assert_eq!(requests[3].response_timeout, None);
+    }
+
+    #[test]
+    fn connections_checks_http_status_before_decoding_the_snapshot() {
+        let body = r#"{"uploadTotal":7,"downloadTotal":9,"connections":[{"id":"one"}]}"#;
+        let mut client = MihomoClient::new(FakeTransport::new([
+            response(503, body),
+            response(200, body),
+        ]));
+        assert!(client.connections().is_err());
+        let snapshot = client.connections().unwrap();
+        assert_eq!(snapshot.connection_count, 1);
+        assert_eq!(snapshot.connections[0].id, "one");
+        assert_eq!(client.transport.requests[1].path, "/connections");
     }
 
     #[test]

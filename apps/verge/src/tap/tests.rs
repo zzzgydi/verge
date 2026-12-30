@@ -1367,7 +1367,7 @@ fn save_tap_rules_locked_dual_writes_on_live_success_and_preserves_config_on_rej
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let api_addr = listener.local_addr().unwrap().to_string();
-    let token = "dual-write-test-token-123456".to_owned();
+    let client = TapClient::new(api_addr, "dual-write-test-token-123456").unwrap();
     let server_body = expected_first_body.clone();
 
     let server = thread::spawn(move || {
@@ -1419,9 +1419,8 @@ fn save_tap_rules_locked_dual_writes_on_live_success_and_preserves_config_on_rej
     });
 
     // 1. Live PUT succeeds -> returned ruleset is persisted to authoritative config/tap/rules.json.
-    let saved =
-        super::rules::save_tap_rules_locked(&config_dir, Some((&api_addr, &token)), &first_ruleset)
-            .expect("live dual-write should succeed");
+    let saved = super::rules::save_tap_rules_locked(&config_dir, Some(&client), &first_ruleset)
+        .expect("live dual-write should succeed");
     assert_eq!(saved, first_ruleset);
     assert_eq!(
         super::rules::read_offline_rules(&config_dir).expect("read persisted config rules"),
@@ -1439,12 +1438,8 @@ fn save_tap_rules_locked_dual_writes_on_live_success_and_preserves_config_on_rej
     }
 
     // 2. Live PUT fails -> error is returned and config/tap/rules.json remains untouched.
-    let err = super::rules::save_tap_rules_locked(
-        &config_dir,
-        Some((&api_addr, &token)),
-        &rejected_ruleset,
-    )
-    .expect_err("sidecar rejection must fail live dual-write");
+    let err = super::rules::save_tap_rules_locked(&config_dir, Some(&client), &rejected_ruleset)
+        .expect_err("sidecar rejection must fail live dual-write");
     assert_eq!(err.code, ErrorCode::InvalidInput);
     assert_eq!(
         super::rules::read_offline_rules(&config_dir).expect("config rules must stay intact"),
@@ -1569,7 +1564,7 @@ fn save_tap_rules_locked_rolls_back_live_sidecar_if_atomic_rename_fails() {
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let api_addr = listener.local_addr().unwrap().to_string();
-    let token = "rollback-test-token-123456".to_owned();
+    let client = TapClient::new(api_addr, "rollback-test-token-123456").unwrap();
 
     let server = thread::spawn(move || {
         let mut received_bodies = Vec::new();
@@ -1615,9 +1610,8 @@ fn save_tap_rules_locked_rolls_back_live_sidecar_if_atomic_rename_fails() {
         received_bodies
     });
 
-    let err =
-        super::rules::save_tap_rules_locked(&config_dir, Some((&api_addr, &token)), &next_ruleset)
-            .expect_err("atomic rename failure must return StorageFailed");
+    let err = super::rules::save_tap_rules_locked(&config_dir, Some(&client), &next_ruleset)
+        .expect_err("atomic rename failure must return StorageFailed");
     assert_eq!(err.code, ErrorCode::StorageFailed);
 
     let received = server.join().unwrap();

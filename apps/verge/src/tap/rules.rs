@@ -975,10 +975,9 @@ fn persist_rules_file(target_dir: &Path, ruleset: &TapRuleset) -> Result<(), App
 /// stopped reads authoritative `config/tap/rules.json`.
 pub fn load_tap_rules_locked(
     tap_config_dir: &Path,
-    live_credentials: Option<(&str, &str)>,
+    live_client: Option<&TapClient>,
 ) -> Result<TapRuleset, AppError> {
-    if let Some((api_addr, ui_token)) = live_credentials {
-        let client = TapClient::new(api_addr.to_owned(), ui_token.to_owned())?;
+    if let Some(client) = live_client {
         return client.get_rules();
     }
     read_offline_rules(tap_config_dir)
@@ -1044,14 +1043,13 @@ impl Drop for StagedRulesFile {
 
 pub fn save_tap_rules_locked(
     tap_config_dir: &Path,
-    live_credentials: Option<(&str, &str)>,
+    live_client: Option<&TapClient>,
     ruleset: &TapRuleset,
 ) -> Result<TapRuleset, AppError> {
-    if let Some((api_addr, ui_token)) = live_credentials {
+    if let Some(client) = live_client {
         let normalized = normalize_and_validate_offline_ruleset(ruleset)?;
         let previous = read_offline_rules(tap_config_dir)?;
         let staged = StagedRulesFile::stage(tap_config_dir, &normalized)?;
-        let client = TapClient::new(api_addr.to_owned(), ui_token.to_owned())?;
         let saved = client.put_rules(&normalized)?;
         let commit_result = if saved == normalized {
             staged.commit()

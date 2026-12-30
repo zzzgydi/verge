@@ -1,7 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::*;
@@ -27,7 +27,16 @@ use crate::{
     },
 };
 use diagnosis::Diagnosis;
-use std::time::Instant;
+
+const CA_TRUST_TTL: Duration = Duration::from_secs(30);
+
+struct CaTrust {
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+    checked_at: Instant,
+    trusted: Option<bool>,
+}
 
 #[derive(Default)]
 pub(crate) struct TapManager {
@@ -35,12 +44,14 @@ pub(crate) struct TapManager {
     diagnosis: Option<Diagnosis>,
     retry_route_cleanup: Option<Instant>,
     process: Option<TapdProcess>,
+    client: Option<TapClient>,
+    ca_trust: Option<CaTrust>,
     running_binary: Option<PathBuf>,
     running_diagnostics: TapDiagnosticsCapability,
     paused: bool,
     retained_logs: Vec<TapLogEntry>,
     last_error: Option<String>,
-    rules_lock: Arc<Mutex<Option<(String, String)>>>,
+    rules_lock: Arc<Mutex<Option<TapClient>>>,
 }
 
 fn env_tapd_override() -> Option<PathBuf> {
@@ -64,20 +75,7 @@ impl TapManager {
         if let Some(process) = self.process.as_mut()
             && !process.is_alive()
         {
-            let mut live_creds = self
-                .rules_lock
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *live_creds = None;
-            if let Some(mut exited) = self.process.take() {
-                exited.stop();
-                self.retained_logs = exited.logs();
-            }
-            self.instance_id = None;
-            self.diagnosis = None;
-            self.running_binary = None;
-            self.running_diagnostics = TapDiagnosticsCapability::Unknown;
-            self.paused = false;
+            self.stop();
             self.last_error = Some("verge-tapd exited unexpectedly".into());
             return true;
         }
@@ -116,19 +114,13 @@ impl TapManager {
         Some((ready.api_addr.clone(), ready.ui_token.clone()))
     }
 
-    pub(crate) fn running_ports_and_credentials(&mut self) -> Option<(u16, u16, String, String)> {
-        self.reap_if_exited();
-        let process = self.process.as_ref()?;
-        let ready = process.ready();
-        Some((
-            process.proxy_port(),
-            process.return_port(),
-            ready.api_addr.clone(),
-            ready.ui_token.clone(),
-        ))
+    fn client(&self) -> Result<&TapClient, AppError> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| AppError::new(ErrorCode::Conflict, "MitM capture is not running"))
     }
 
-    pub(crate) fn rules_lock(&self) -> Arc<Mutex<Option<(String, String)>>> {
+    pub(crate) fn rules_lock(&self) -> Arc<Mutex<Option<TapClient>>> {
         Arc::clone(&self.rules_lock)
     }
 
@@ -142,6 +134,38 @@ impl TapManager {
         ca_cert_path(data_dir)
     }
 
+    fn ca_trusted(
+        &mut self,
+        path: &Path,
+        verify: impl FnOnce(&Path) -> Option<bool>,
+    ) -> Option<bool> {
+        let Ok(metadata) = path.metadata() else {
+            self.ca_trust = None;
+            return None;
+        };
+        let Ok(modified) = metadata.modified() else {
+            self.ca_trust = None;
+            return verify(path);
+        };
+        if let Some(entry) = &self.ca_trust
+            && entry.path == path
+            && entry.modified == modified
+            && entry.len == metadata.len()
+            && entry.checked_at.elapsed() < CA_TRUST_TTL
+        {
+            return entry.trusted;
+        }
+        let trusted = verify(path);
+        self.ca_trust = Some(CaTrust {
+            path: path.to_owned(),
+            modified,
+            len: metadata.len(),
+            checked_at: Instant::now(),
+            trusted,
+        });
+        trusted
+    }
+
     pub(crate) fn status(
         &mut self,
         data_dir: &Path,
@@ -151,7 +175,7 @@ impl TapManager {
         self.reap_if_exited();
         let binary = resolve_tapd_binary(env_tapd_override(), data_dir, bundled_resources);
         let ca_path = self.ca_path(data_dir);
-        let ca_trusted = check_ca_trusted(&ca_path);
+        let ca_trusted = self.ca_trusted(&ca_path, check_ca_trusted);
         let probed_version = binary.as_deref().and_then(tap_version);
         let diagnostics_capability = if self.process.is_some() {
             self.running_diagnostics
@@ -215,19 +239,25 @@ impl TapManager {
         }
     }
 
-    pub(crate) fn set_process_locked(
+    #[cfg(test)]
+    fn set_process_locked(&mut self, live_client: &mut Option<TapClient>, process: TapdProcess) {
+        let ready = process.ready();
+        let client = TapClient::new(&ready.api_addr, &ready.ui_token).unwrap();
+        self.register_process_locked(live_client, process, client);
+    }
+
+    fn register_process_locked(
         &mut self,
-        live_creds: &mut Option<(String, String)>,
+        live_client: &mut Option<TapClient>,
         process: TapdProcess,
+        client: TapClient,
     ) {
         self.stop_unlocked();
-        let ready = process.ready();
-        *live_creds = Some((ready.api_addr.clone(), ready.ui_token.clone()));
+        // Both handles share the HTTP pool initialized for this process's ready credentials.
+        *live_client = Some(client.clone());
+        self.client = Some(client);
         self.retained_logs.clear();
         self.process = Some(process);
-        self.running_binary = None;
-        self.running_diagnostics = TapDiagnosticsCapability::Unknown;
-        self.paused = false;
         self.last_error = None;
     }
 
@@ -252,6 +282,8 @@ impl TapManager {
     }
 
     fn stop_unlocked(&mut self) {
+        self.client = None;
+        self.ca_trust = None;
         self.instance_id = None;
         self.diagnosis = None;
         self.running_binary = None;
@@ -265,10 +297,10 @@ impl TapManager {
 
     pub(crate) fn stop(&mut self) {
         let rules_lock = Arc::clone(&self.rules_lock);
-        let mut live_creds = rules_lock
+        let mut live_client = rules_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *live_creds = None;
+        *live_client = None;
         self.stop_unlocked();
     }
 
@@ -280,7 +312,7 @@ impl TapManager {
 #[derive(Clone)]
 pub(super) struct TapRulesHandle {
     tap_config_dir: PathBuf,
-    live_credentials: Arc<Mutex<Option<(String, String)>>>,
+    live_client: Arc<Mutex<Option<TapClient>>>,
 }
 
 impl TapRulesHandle {
@@ -296,16 +328,13 @@ impl TapRulesHandle {
 
     pub(super) fn with_locked_rules<T>(
         &self,
-        f: impl FnOnce(&Path, Option<(&str, &str)>) -> Result<T, AppError>,
+        f: impl FnOnce(&Path, Option<&TapClient>) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         let guard = self
-            .live_credentials
+            .live_client
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let live_ref = guard
-            .as_ref()
-            .map(|(addr, token)| (addr.as_str(), token.as_str()));
-        f(&self.tap_config_dir, live_ref)
+        f(&self.tap_config_dir, guard.as_ref())
     }
 }
 
@@ -348,23 +377,19 @@ impl Backend {
             .diagnosis
             .as_ref()
             .is_some_and(|d| d.expired(Instant::now()));
-        if expired && let Some(process) = self.tap.process.as_ref() {
-            let ready = process.ready();
-            if let Err(error) =
-                TapClient::new(&ready.api_addr, &ready.ui_token).and_then(|client| {
-                    client.patch_settings(&TapSettingsPatch {
-                        bypass_hosts: None,
-                        paused: Some(true),
-                        storage_mb: None,
-                    })
-                })
-            {
-                self.log_app(
-                    "warning",
-                    format!("Failed to pause expired capture: {}", error.message),
-                );
-                self.tap.stop();
-            }
+        if expired
+            && let Some(client) = self.tap.client.as_ref()
+            && let Err(error) = client.patch_settings(&TapSettingsPatch {
+                bypass_hosts: None,
+                paused: Some(true),
+                storage_mb: None,
+            })
+        {
+            self.log_app(
+                "warning",
+                format!("Failed to pause expired capture: {}", error.message),
+            );
+            self.tap.stop();
         }
         let exited = self.tap.reap_if_exited()
             || (!self.tap.is_running_snapshot() && self.profiles.tap_injection().is_some());
@@ -562,7 +587,7 @@ impl Backend {
         // read through live process registration) against offline rule reads/writes and
         // MCP undo operations.
         let rules_lock = self.tap.rules_lock();
-        let mut live_creds = rules_lock
+        let mut live_client = rules_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if !temporary && let Err(error) = sync_tap_config_to_runtime(&self.config.data_dir) {
@@ -570,6 +595,8 @@ impl Backend {
             return Err(error);
         }
         let instance_id = generate_secret()?;
+        // The sidecar may generate a new CA even if startup subsequently fails.
+        self.tap.ca_trust = None;
         let mut process = if temporary {
             TapdProcess::spawn_with_mode(&binary, &runtime_dir, return_port, &config, true)?
         } else {
@@ -671,7 +698,8 @@ impl Backend {
         }
 
         let proxy_addr = process.ready().proxy_addr.clone();
-        self.tap.set_process_locked(&mut live_creds, process);
+        self.tap
+            .register_process_locked(&mut live_client, process, client);
         self.tap.running_binary = Some(binary);
         self.tap.running_diagnostics = observed_capability;
         self.tap.retry_route_cleanup = None;
@@ -679,9 +707,9 @@ impl Backend {
         self.tap.diagnosis = diagnosis.map(|lease| lease.activated(Instant::now()));
         if temporary {
             // Keep normal rules edits on disk, separate from the temporary rules store.
-            *live_creds = None;
+            *live_client = None;
         }
-        drop(live_creds);
+        drop(live_client);
         self.log_app(
             "info",
             format!("Started MitM capture sidecar on {proxy_addr} (return_port={return_port})"),
@@ -731,11 +759,12 @@ impl Backend {
     }
 
     fn apply_tap_config_to_running(&mut self, config: &TapCaptureConfig) -> Result<(), AppError> {
-        let Some((tap_proxy_port, return_port, api_addr, ui_token)) =
-            self.tap.running_ports_and_credentials()
-        else {
+        self.tap.reap_if_exited();
+        let Some(process) = self.tap.process.as_ref() else {
             return Ok(());
         };
+        let tap_proxy_port = process.proxy_port();
+        let return_port = process.return_port();
         let previous_injection = self.profiles.tap_injection().cloned();
         let next_injection = TapRuntimeInjection {
             diagnostic_intersection: false,
@@ -763,7 +792,7 @@ impl Backend {
             self.tap.set_last_error(Some(error.message.clone()));
             return Err(error);
         }
-        let patch_result = TapClient::new(api_addr, ui_token).and_then(|client| {
+        let patch_result = self.tap.client().and_then(|client| {
             client.patch_settings(&TapSettingsPatch {
                 bypass_hosts: Some(config.bypass_hosts.clone()),
                 paused: None,
@@ -785,6 +814,7 @@ impl Backend {
     fn install_tap_ca_cert(&mut self) -> Result<TapSessionStatus, AppError> {
         self.reap_tap_if_exited();
         let cert_path = self.tap.ca_path(&self.config.data_dir);
+        self.tap.ca_trust = None;
         install_and_trust_ca(&cert_path)?;
         self.tap.set_last_error(None);
         Ok(self.tap_status())
@@ -794,7 +824,7 @@ impl Backend {
         self.reap_tap_if_exited();
         TapRulesHandle {
             tap_config_dir: tap_config_dir(&self.config.data_dir),
-            live_credentials: self.tap.rules_lock(),
+            live_client: self.tap.rules_lock(),
         }
     }
 
@@ -818,6 +848,7 @@ impl Backend {
             ));
         }
         let cert_path = self.tap.ca_path(&self.config.data_dir);
+        self.tap.ca_trust = None;
         let exported = export_ca_pem(&cert_path, Path::new(trimmed))?;
         Ok(TapCommandOutput::Exported {
             path: exported.display().to_string(),
@@ -826,13 +857,7 @@ impl Backend {
 
     pub(super) fn set_tap_paused(&mut self, paused: bool) -> Result<TapSessionStatus, AppError> {
         self.reap_tap_if_exited();
-        let Some((api_addr, ui_token)) = self.tap.api_credentials() else {
-            return Err(AppError::new(
-                ErrorCode::Conflict,
-                "MitM capture is not running",
-            ));
-        };
-        TapClient::new(api_addr, ui_token)?.patch_settings(&TapSettingsPatch {
+        self.tap.client()?.patch_settings(&TapSettingsPatch {
             bypass_hosts: None,
             paused: Some(paused),
             storage_mb: None,
@@ -1036,9 +1061,30 @@ impl Backend {
 }
 
 #[cfg(test)]
-mod log_tests {
+mod tests {
     use super::*;
     use crate::domain::LogSource;
+
+    #[test]
+    fn ca_trust_cache_expires_and_tracks_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        let mut tap = TapManager::default();
+        std::fs::write(&path, "first").unwrap();
+        assert_eq!(tap.ca_trusted(&path, |_| Some(true)), Some(true));
+        assert_eq!(
+            tap.ca_trusted(&path, |_| panic!("unexpected verification")),
+            Some(true)
+        );
+
+        tap.ca_trust.as_mut().unwrap().checked_at -= CA_TRUST_TTL;
+        assert_eq!(tap.ca_trusted(&path, |_| Some(false)), Some(false));
+        std::fs::write(&path, "replacement").unwrap();
+        assert_eq!(tap.ca_trusted(&path, |_| Some(true)), Some(true));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(tap.ca_trusted(&path, |_| panic!("missing CA")), None);
+        assert!(tap.ca_trust.is_none());
+    }
 
     #[test]
     fn stopped_tap_logs_are_explicit_filtered_and_redacted() {

@@ -514,9 +514,49 @@ impl LogBuffer {
     }
 }
 
+// Only the expected configuration is reusable. Never cache live probe results.
+struct HealthConfig {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    listener: Option<port_guard::ConfiguredProxyListener>,
+    #[cfg(unix)]
+    controller: Option<(SocketAddr, String)>,
+    #[cfg(unix)]
+    tun_device: Option<String>,
+}
+
+#[cfg(unix)]
+fn external_controller(
+    value: &serde_yaml::Value,
+) -> Result<Option<(SocketAddr, String)>, AppError> {
+    let Some(address) = value
+        .get("external-controller")
+        .and_then(serde_yaml::Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut address: SocketAddr = address
+        .parse()
+        .map_err(|_| core_error("invalid external controller address"))?;
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let secret = value
+        .get("secret")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or_default();
+    Ok(Some((address, secret.to_owned())))
+}
+
 pub struct CoreSupervisor {
     config: MihomoConfig,
     config_path: PathBuf,
+    health_config: Mutex<Option<Arc<HealthConfig>>>,
     #[cfg(unix)]
     internal_socket: Option<PathBuf>,
     child: Option<Child>,
@@ -555,6 +595,7 @@ impl CoreSupervisor {
         Ok(Self {
             config,
             config_path,
+            health_config: Mutex::new(None),
             #[cfg(unix)]
             internal_socket: None,
             child: None,
@@ -585,6 +626,7 @@ impl CoreSupervisor {
         #[cfg(unix)]
         {
             self.internal_socket = Some(path);
+            *self.health_config.get_mut().unwrap() = None;
         }
     }
 
@@ -649,7 +691,7 @@ impl CoreSupervisor {
 
     fn verify_configured_proxy_listener(
         &self,
-        listener: Option<port_guard::ConfiguredProxyListener>,
+        listener: Option<&port_guard::ConfiguredProxyListener>,
     ) -> Result<(), AppError> {
         if let Some(listener) = listener {
             self.verify_proxy_port(
@@ -698,37 +740,55 @@ impl CoreSupervisor {
         self.start()
     }
 
+    fn health_config(&self) -> Result<Arc<HealthConfig>, AppError> {
+        let metadata = std::fs::metadata(&self.config_path).map_err(core_io_error)?;
+        let modified = metadata.modified().ok();
+        let mut cache = self.health_config.lock().unwrap();
+        if let Some(config) = cache.as_ref()
+            && modified.is_some()
+            && config.modified == modified
+            && config.len == metadata.len()
+        {
+            return Ok(Arc::clone(config));
+        }
+
+        let yaml = std::fs::read_to_string(&self.config_path).map_err(core_io_error)?;
+        let value: serde_yaml::Value =
+            serde_yaml::from_str(&yaml).map_err(|_| core_error("invalid runtime config"))?;
+        let config = Arc::new(HealthConfig {
+            len: metadata.len(),
+            modified,
+            listener: port_guard::configured_listener(&value),
+            #[cfg(unix)]
+            controller: if self.internal_socket.is_some() {
+                external_controller(&value)?
+            } else {
+                None
+            },
+            #[cfg(unix)]
+            tun_device: value
+                .get("tun")
+                .filter(|tun| tun["enable"].as_bool() == Some(true))
+                .and_then(|tun| tun.get("device"))
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::to_owned),
+        });
+        *cache = Some(Arc::clone(&config));
+        Ok(config)
+    }
+
     pub fn health(&self, timeout: Duration) -> Result<CoreHealth, AppError> {
         #[cfg(unix)]
         if let Some(path) = &self.internal_socket {
             let transport = TcpControllerTransport::unix(path.clone(), timeout)?;
+            let mut client = MihomoClient::new(transport);
             let health = CoreHealth {
-                version: MihomoClient::new(transport).version()?,
+                version: client.version()?,
             };
             // The Unix listener can be healthy even when the external TCP port failed to bind.
-            let yaml = std::fs::read_to_string(&self.config_path).map_err(core_io_error)?;
-            let value: serde_yaml::Value =
-                serde_yaml::from_str(&yaml).map_err(|_| core_error("invalid runtime config"))?;
-            if let Some(address) = value
-                .get("external-controller")
-                .and_then(serde_yaml::Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let mut address: SocketAddr = address
-                    .parse()
-                    .map_err(|_| core_error("invalid external controller address"))?;
-                if address.ip().is_unspecified() {
-                    address.set_ip(if address.is_ipv4() {
-                        std::net::Ipv4Addr::LOCALHOST.into()
-                    } else {
-                        std::net::Ipv6Addr::LOCALHOST.into()
-                    });
-                }
-                let secret = value
-                    .get("secret")
-                    .and_then(serde_yaml::Value::as_str)
-                    .unwrap_or_default();
-                let endpoint = ControllerEndpoint::Tcp(address);
+            let config = self.health_config()?;
+            if let Some((address, secret)) = &config.controller {
+                let endpoint = ControllerEndpoint::Tcp(*address);
                 let mut stream = endpoint.connect(timeout).map_err(core_io_error)?;
                 use std::io::Write as _;
                 write!(stream, "GET /version HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n").map_err(core_io_error)?;
@@ -741,22 +801,14 @@ impl CoreSupervisor {
                     return Err(core_error("external controller health check failed"));
                 }
             }
-            if let Some(device) = value
-                .get("tun")
-                .filter(|tun| tun["enable"].as_bool() == Some(true))
-                .and_then(|tun| tun.get("device"))
-                .and_then(serde_yaml::Value::as_str)
-            {
-                let transport = TcpControllerTransport::unix(path.clone(), timeout)?;
-                MihomoClient::new(transport).verify_tun(device)?;
+            if let Some(device) = config.tun_device.as_deref() {
+                client.verify_tun(device)?;
             }
-            self.verify_configured_proxy_listener(port_guard::configured_listener(&value))?;
+            self.verify_configured_proxy_listener(config.listener.as_ref())?;
             return Ok(health);
         }
         let health = probe_health(self.config.controller, &self.config.secret, timeout)?;
-        self.verify_configured_proxy_listener(port_guard::configured_proxy_listener_from_file(
-            &self.config_path,
-        )?)?;
+        self.verify_configured_proxy_listener(self.health_config()?.listener.as_ref())?;
         Ok(health)
     }
 
@@ -771,6 +823,7 @@ impl CoreSupervisor {
                 "Mihomo is already running",
             ));
         }
+        *self.health_config.get_mut().unwrap() = None;
         if let Some(listener) = port_guard::configured_proxy_listener_from_file(&self.config_path)?
         {
             port_guard::ensure_port_available_for_start(
@@ -1179,6 +1232,41 @@ mod tests {
             stop_timeout: Duration::from_millis(200),
             log_capacity: 2,
         }
+    }
+
+    #[test]
+    fn health_config_reuses_unchanged_metadata_and_reloads_changed_yaml() {
+        let directory = TestDir::new("health-config");
+        let path = directory.0.join("config.yaml");
+        fs::write(
+            &path,
+            "mixed-port: 7890
+external-controller: 0.0.0.0:9090
+secret: test
+tun: {enable: true, device: utun7}
+",
+        )
+        .unwrap();
+        let mut supervisor = CoreSupervisor::new(config(&directory.0), path.clone()).unwrap();
+        supervisor.set_internal_socket(directory.0.join("controller.sock"));
+        let first = supervisor.health_config().unwrap();
+        assert!(Arc::ptr_eq(&first, &supervisor.health_config().unwrap()));
+        assert_eq!(first.listener.as_ref().unwrap().port, 7890);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                first.controller,
+                Some(("127.0.0.1:9090".parse().unwrap(), "test".into()))
+            );
+            assert_eq!(first.tun_device.as_deref(), Some("utun7"));
+        }
+        fs::write(&path, "mixed-port: 7891\n").unwrap();
+        let updated = supervisor.health_config().unwrap();
+        assert_eq!(updated.listener.as_ref().unwrap().port, 7891);
+        #[cfg(unix)]
+        assert!(updated.controller.is_none() && updated.tun_device.is_none());
+        fs::write(&path, "mixed-port: [").unwrap();
+        assert!(supervisor.health_config().is_err());
     }
 
     #[test]

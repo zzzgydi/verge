@@ -335,7 +335,7 @@ impl Service {
         self.state.lock().unwrap().snapshot.revision
     }
     pub fn verifying(&self) -> bool {
-        self.snapshot().phase == Phase::Verifying
+        self.state.lock().unwrap().snapshot.phase == Phase::Verifying
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -357,17 +357,18 @@ impl Service {
 
     pub fn observations(&self) -> (Option<usize>, Option<usize>) {
         let state = self.state.lock().unwrap();
+        let timestamp = now();
         (
             state.snapshot.observe.then(|| {
                 state
                     .observed_errors
                     .iter()
-                    .filter(|t| now().saturating_sub(**t) <= 300)
+                    .filter(|t| timestamp.saturating_sub(**t) <= 300)
                     .count()
             }),
             state
                 .connections
-                .filter(|(t, _)| now().saturating_sub(*t) <= 10)
+                .filter(|(t, _)| timestamp.saturating_sub(*t) <= 10)
                 .map(|(_, n)| n),
         )
     }
@@ -394,33 +395,43 @@ impl Service {
     }
 
     pub fn observe(&self, event: &crate::domain::RealtimeEvent) {
+        self.observe_batch(std::slice::from_ref(event));
+    }
+
+    pub fn observe_batch(&self, events: &[crate::domain::RealtimeEvent]) {
+        if events.is_empty() {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if !state.snapshot.observe {
             return;
         }
-        match event {
-            crate::domain::RealtimeEvent::Log(log) if network_failure(log) => {
-                while state
-                    .observed_errors
-                    .front()
-                    .is_some_and(|t| now().saturating_sub(*t) > 300)
-                {
-                    state.observed_errors.pop_front();
+        let timestamp = now();
+        for event in events {
+            match event {
+                crate::domain::RealtimeEvent::Log(log) if network_failure(log) => {
+                    while state
+                        .observed_errors
+                        .front()
+                        .is_some_and(|t| timestamp.saturating_sub(*t) > 300)
+                    {
+                        state.observed_errors.pop_front();
+                    }
+                    state.observed_errors.push_back(timestamp);
+                    while state.observed_errors.len() > 100 {
+                        state.observed_errors.pop_front();
+                    }
+                    if state.observed_errors.len() == 3 {
+                        state.next_check = state
+                            .next_check
+                            .min(Instant::now() + Duration::from_secs(60));
+                    }
                 }
-                state.observed_errors.push_back(now());
-                while state.observed_errors.len() > 100 {
-                    state.observed_errors.pop_front();
+                crate::domain::RealtimeEvent::Connections(sample) => {
+                    state.connections = Some((timestamp, sample.connection_count))
                 }
-                if state.observed_errors.len() == 3 {
-                    state.next_check = state
-                        .next_check
-                        .min(Instant::now() + Duration::from_secs(60));
-                }
+                _ => {}
             }
-            crate::domain::RealtimeEvent::Connections(sample) => {
-                state.connections = Some((now(), sample.connection_count))
-            }
-            _ => {}
         }
     }
 
@@ -582,7 +593,10 @@ impl Service {
             .as_ref()
             .map(checks::ordered_rule_targets)
             .filter(|targets| !targets.is_empty());
-        let tailscale_exit_nodes = context.profiles.tailscale_exit_nodes();
+        let tailscale_exit_nodes = active_yaml
+            .as_ref()
+            .map(crate::config::tailscale_exit_node_map)
+            .unwrap_or_else(|| context.profiles.tailscale_exit_nodes());
         let shared = self.state.clone();
         let epoch = self.epoch.clone();
         let directory = self.directory.clone();
@@ -721,10 +735,10 @@ impl Service {
                 return Ok(self.snapshot());
             }
             Command::Configure { observe } => {
-                if self.snapshot().busy() {
+                let mut state = self.state.lock().unwrap();
+                if state.snapshot.busy() {
                     return Err(error("optimization.busy"));
                 }
-                let mut state = self.state.lock().unwrap();
                 let saved = AutomationPolicyFile {
                     observe_enabled: observe,
                     ..policy_state(&state)
@@ -1295,15 +1309,13 @@ mod tests {
             state.next_check = Instant::now() + Duration::from_secs(900);
             state.observed_errors.extend([now() - 301; 3]);
         }
-        for _ in 0..3 {
-            service.observe(&crate::domain::RealtimeEvent::Log(
-                crate::domain::LogEvent {
-                    source: crate::domain::LogSource::Mihomo,
-                    level: "warning".into(),
-                    payload: "[TCP] dial Proxy error: timeout".into(),
-                },
-            ));
-        }
+        let warning = crate::domain::RealtimeEvent::Log(crate::domain::LogEvent {
+            source: crate::domain::LogSource::Mihomo,
+            level: "warning".into(),
+            payload: "[TCP] dial Proxy error: timeout".into(),
+        });
+        service.observe(&warning);
+        service.observe_batch(&[warning.clone(), warning]);
         assert_eq!(service.observations().0, Some(3));
         assert!(
             service.state.lock().unwrap().next_check <= Instant::now() + Duration::from_secs(60)
