@@ -2136,6 +2136,7 @@
   "profiles.nodepool.probe_row": "Probe IP",
   "profiles.nodepool.probe_selected": "Probe Exit IP",
   "profiles.nodepool.provider_readonly": "Read-only · No credentials",
+  "profiles.nodepool.provider_readonly_compact": "Read-only",
   "profiles.nodepool.provider_readonly_tip": "Provider nodes are runtime read-only and cannot be selected for isolated probing or edited.",
   "profiles.nodepool.ref_prefix": "Chain → {target}",
   "profiles.nodepool.restore": "Restore",

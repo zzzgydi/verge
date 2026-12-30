@@ -4671,27 +4671,85 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
             );
         }
 
-        let headers = [
-            ("id", h_id),
-            ("name", h_name),
-            ("source", h_source),
-            ("exit", h_exit),
-            ("refs", h_refs),
-            ("delay", h_delay),
-            ("actions", h_actions),
+        struct RowSelectors {
+            row: &'static str,
+            id_cell: &'static str,
+            id_badge: &'static str,
+            name_cell: &'static str,
+            name: &'static str,
+            protocol: &'static str,
+            source_cell: &'static str,
+            source: &'static str,
+            exit_cell: &'static str,
+            refs_cell: &'static str,
+            delay_cell: &'static str,
+            actions_cell: &'static str,
+        }
+
+        const ROWS: [RowSelectors; 3] = [
+            RowSelectors {
+                row: "nodepool-row-0",
+                id_cell: "nodepool-id-cell-0",
+                id_badge: "nodepool-id-0",
+                name_cell: "nodepool-name-cell-0",
+                name: "nodepool-name-0",
+                protocol: "nodepool-protocol-0",
+                source_cell: "nodepool-source-cell-0",
+                source: "nodepool-source-0",
+                exit_cell: "nodepool-exit-cell-0",
+                refs_cell: "nodepool-refs-cell-0",
+                delay_cell: "nodepool-delay-cell-0",
+                actions_cell: "nodepool-actions-cell-0",
+            },
+            RowSelectors {
+                row: "nodepool-row-1",
+                id_cell: "nodepool-id-cell-1",
+                id_badge: "nodepool-id-1",
+                name_cell: "nodepool-name-cell-1",
+                name: "nodepool-name-1",
+                protocol: "nodepool-protocol-1",
+                source_cell: "nodepool-source-cell-1",
+                source: "nodepool-source-1",
+                exit_cell: "nodepool-exit-cell-1",
+                refs_cell: "nodepool-refs-cell-1",
+                delay_cell: "nodepool-delay-cell-1",
+                actions_cell: "nodepool-actions-cell-1",
+            },
+            RowSelectors {
+                row: "nodepool-row-2",
+                id_cell: "nodepool-id-cell-2",
+                id_badge: "nodepool-id-2",
+                name_cell: "nodepool-name-cell-2",
+                name: "nodepool-name-2",
+                protocol: "nodepool-protocol-2",
+                source_cell: "nodepool-source-cell-2",
+                source: "nodepool-source-2",
+                exit_cell: "nodepool-exit-cell-2",
+                refs_cell: "nodepool-refs-cell-2",
+                delay_cell: "nodepool-delay-cell-2",
+                actions_cell: "nodepool-actions-cell-2",
+            },
         ];
 
-        for idx in 0..3 {
-            let row = cx.debug_bounds(&format!("nodepool-row-{idx}")).unwrap();
+        for (idx, sel) in ROWS.iter().enumerate() {
+            let row = cx.debug_bounds(sel.row).unwrap();
             assert!(
                 row.size.height <= gpui_kit::px(60.),
                 "row {idx} at {width}x{height} must stay compact without 3rd-line wrapping: {row:?}"
             );
 
-            for (col_key, header_bounds) in headers {
-                let cell_selector = format!("nodepool-{col_key}-cell-{idx}");
+            let col_pairs = [
+                ("id", sel.id_cell, h_id),
+                ("name", sel.name_cell, h_name),
+                ("source", sel.source_cell, h_source),
+                ("exit", sel.exit_cell, h_exit),
+                ("refs", sel.refs_cell, h_refs),
+                ("delay", sel.delay_cell, h_delay),
+                ("actions", sel.actions_cell, h_actions),
+            ];
+            for (col_key, cell_selector, header_bounds) in col_pairs {
                 let cell = cx
-                    .debug_bounds(&cell_selector)
+                    .debug_bounds(cell_selector)
                     .unwrap_or_else(|| panic!("missing cell {cell_selector}"));
                 assert!(
                     (cell.origin.x - header_bounds.origin.x).abs() <= gpui_kit::px(0.5),
@@ -4704,8 +4762,8 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
             }
 
             // Col 1: single-line non-wrapping ID badge / muted em-dash inside ID cell.
-            let id_cell = cx.debug_bounds(&format!("nodepool-id-cell-{idx}")).unwrap();
-            let id_badge = cx.debug_bounds(&format!("nodepool-id-{idx}")).unwrap();
+            let id_cell = cx.debug_bounds(sel.id_cell).unwrap();
+            let id_badge = cx.debug_bounds(sel.id_badge).unwrap();
             assert!(
                 id_badge.size.height <= gpui_kit::px(22.),
                 "row {idx} ID must stay single-line: {id_badge:?}"
@@ -4717,13 +4775,9 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
             );
 
             // Col 2: display name + protocol pill inside Node column.
-            let name_cell = cx
-                .debug_bounds(&format!("nodepool-name-cell-{idx}"))
-                .unwrap();
-            let name_el = cx.debug_bounds(&format!("nodepool-name-{idx}")).unwrap();
-            let proto_el = cx
-                .debug_bounds(&format!("nodepool-protocol-{idx}"))
-                .unwrap();
+            let name_cell = cx.debug_bounds(sel.name_cell).unwrap();
+            let name_el = cx.debug_bounds(sel.name).unwrap();
+            let proto_el = cx.debug_bounds(sel.protocol).unwrap();
             assert!(
                 name_el.left() >= name_cell.left() - gpui_kit::px(0.5)
                     && name_el.right() <= name_cell.right() + gpui_kit::px(0.5)
@@ -4733,10 +4787,8 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
             );
 
             // Col 3: Manual / Subscription / Provider pill inside Source column.
-            let source_cell = cx
-                .debug_bounds(&format!("nodepool-source-cell-{idx}"))
-                .unwrap();
-            let source_el = cx.debug_bounds(&format!("nodepool-source-{idx}")).unwrap();
+            let source_cell = cx.debug_bounds(sel.source_cell).unwrap();
+            let source_el = cx.debug_bounds(sel.source).unwrap();
             assert!(
                 source_el.left() >= source_cell.left() - gpui_kit::px(0.5)
                     && source_el.right() <= source_cell.right() + gpui_kit::px(0.5),

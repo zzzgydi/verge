@@ -44,6 +44,7 @@ const PROBE_DEFAULT_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Clone, Copy)]
 struct TableLayout {
+    compact: bool,
     checkbox: f32,
     id: f32,
     name_min: f32,
@@ -57,6 +58,7 @@ struct TableLayout {
 fn table_layout_for_width(content_width: f32) -> TableLayout {
     if content_width < COMPACT_TABLE_BREAKPOINT {
         TableLayout {
+            compact: true,
             checkbox: 18.,
             id: 76.,
             name_min: 104.,
@@ -68,6 +70,7 @@ fn table_layout_for_width(content_width: f32) -> TableLayout {
         }
     } else if content_width < STANDARD_TABLE_BREAKPOINT {
         TableLayout {
+            compact: false,
             checkbox: 22.,
             id: 78.,
             name_min: 136.,
@@ -79,6 +82,7 @@ fn table_layout_for_width(content_width: f32) -> TableLayout {
         }
     } else {
         TableLayout {
+            compact: false,
             checkbox: CHECKBOX_COL_WIDTH,
             id: ID_COL_WIDTH,
             name_min: 168.,
@@ -2740,7 +2744,7 @@ fn render_node_row(
     let id_col = render_id_column(idx, node, layout.id, &mono, cx);
     let name_col = render_name_column(idx, node, layout.name_min, &mono, lang, cx);
     let source_col = render_source_column(idx, node, layout.source, lang, cx);
-    let exit_col = render_exit_column(idx, node, view, layout.exit, &mono, cx);
+    let exit_col = render_exit_column(idx, node, view, layout, &mono, cx);
     let refs_col = render_references_column(idx, &node.references, layout.refs, lang, cx);
     let delay_col = render_delay_column(idx, node, view, cx);
     let actions_col = render_actions_column(idx, node, view, layout.actions, cx);
@@ -2864,6 +2868,7 @@ fn render_name_column(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
+    let dark = cx.theme().is_dark();
     let protocol = node.protocol.trim().to_ascii_uppercase();
     let protocol_opt = (!protocol.is_empty()).then_some(protocol);
 
@@ -2927,12 +2932,26 @@ fn render_name_column(
                             .child(protocol),
                     )
                 })
-                .children(
-                    node.tags
-                        .iter()
-                        .take(2)
-                        .map(|tag| tag_pill(tag.clone(), false, cx)),
-                ),
+                .children(node.tags.iter().take(2).enumerate().map(|(tag_idx, tag)| {
+                    let tag_tip = tag.clone();
+                    div()
+                        .id(SharedString::from(format!("nodepool-tag-{idx}-{tag_idx}")))
+                        .debug_selector(move || format!("nodepool-tag-{idx}-{tag_idx}"))
+                        .min_w_0()
+                        .truncate()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .font_medium()
+                        .border_1()
+                        .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .text_color(cx.theme().muted_foreground)
+                        .tooltip(move |window, cx| Tooltip::new(tag_tip.clone()).build(window, cx))
+                        .child(tag.clone())
+                })),
         )
         .into_any_element()
 }
@@ -3052,14 +3071,22 @@ fn render_exit_column(
     idx: usize,
     node: &McpNodePoolEntry,
     view: &MainView,
-    col_width: f32,
+    layout: TableLayout,
     mono: &SharedString,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
+    let col_width = layout.exit;
 
     if is_provider_readonly(node) {
+        let full_label = tr(lang, "profiles.nodepool.provider_readonly").to_owned();
+        let visible_label = if layout.compact {
+            tr(lang, "profiles.nodepool.provider_readonly_compact")
+        } else {
+            tr(lang, "profiles.nodepool.provider_readonly")
+        };
         return div()
+            .id(SharedString::from(format!("nodepool-exit-readonly-{idx}")))
             .debug_selector(move || format!("nodepool-exit-cell-{idx}"))
             .w(px(col_width))
             .flex_shrink_0()
@@ -3067,7 +3094,8 @@ fn render_exit_column(
             .truncate()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(tr(lang, "profiles.nodepool.provider_readonly"))
+            .tooltip(move |window, cx| Tooltip::new(full_label.clone()).build(window, cx))
+            .child(visible_label)
             .into_any_element();
     }
 

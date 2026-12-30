@@ -2136,6 +2136,7 @@
   "profiles.nodepool.probe_row": "查 IP",
   "profiles.nodepool.probe_selected": "独立探针查 IP",
   "profiles.nodepool.provider_readonly": "只读 · 不保存凭据",
+  "profiles.nodepool.provider_readonly_compact": "只读",
   "profiles.nodepool.provider_readonly_tip": "Provider 节点仅在运行态只读展示，不支持勾选探测或本地编辑。",
   "profiles.nodepool.ref_prefix": "链 → {target}",
   "profiles.nodepool.restore": "恢复",
