@@ -430,6 +430,7 @@ pub struct ValidatedTun {
     unit: Option<u32>,
     address: Ipv4Addr,
     netmask: Ipv4Addr,
+    ipv6: bool,
     mtu: u16,
     routes: Vec<(Ipv4Addr, u8)>,
 }
@@ -460,7 +461,7 @@ fn parse_utun_unit(device: &str) -> Result<u32, HelperFailure> {
     Ok(unit)
 }
 
-fn validate_tun_config(config: &TunConfig) -> Result<ValidatedTun, String> {
+fn validate_tun_config(config: &TunConfig, ipv6: bool) -> Result<ValidatedTun, String> {
     let unit = config
         .device
         .as_deref()
@@ -502,6 +503,7 @@ fn validate_tun_config(config: &TunConfig) -> Result<ValidatedTun, String> {
         unit,
         address,
         netmask,
+        ipv6,
         mtu: config.mtu,
         routes,
     })
@@ -1211,6 +1213,23 @@ fn configure_utun(device: &str, config: &ValidatedTun) -> Result<(), HelperFailu
         ],
         batch_deadline,
     )?;
+    // Mihomo binds the IPv6 listener as soon as it receives the descriptor.
+    // The point-to-point address must be usable then, before routes or DNS move.
+    if config.ipv6 {
+        run_fixed_until(
+            "ip",
+            &[
+                "-6".into(),
+                "addr".into(),
+                "replace".into(),
+                "fdfe:dcba:9876::1/126".into(),
+                "dev".into(),
+                device.into(),
+                "nodad".into(),
+            ],
+            batch_deadline,
+        )?;
+    }
     for (network, prefix) in &config.routes {
         run_fixed_until(
             "ip",
@@ -1717,7 +1736,7 @@ mod tests {
             },
         ] {
             assert!(
-                validate_tun_config(&config).is_err(),
+                validate_tun_config(&config, false).is_err(),
                 "config must be rejected"
             );
         }

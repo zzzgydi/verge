@@ -33,7 +33,7 @@ pub(super) fn serve_with_timeout(
         config.routes.clear();
         // Mihomo derives its TUN address from fake-ip-range with a /30 prefix.
         config.netmask = "255.255.255.252".into();
-        let validated = validate_tun_config(&config).map_err(validated_failure)?;
+        let validated = validate_tun_config(&config, ipv6).map_err(validated_failure)?;
         let device = backend.create_lease(lease_id, &validated)?;
         match backend.lease_descriptor(lease_id, &device) {
             Ok(fd) => Ok((device, fd)),
@@ -166,20 +166,6 @@ pub(super) fn activate(
     owned: &mut Vec<(String, bool)>,
 ) -> Result<(), HelperFailure> {
     let batch_deadline = Instant::now() + OPERATION_DEADLINE;
-    if ipv6 {
-        run_fixed_until(
-            "ip",
-            &[
-                "-6".into(),
-                "addr".into(),
-                "replace".into(),
-                "fdfe:dcba:9876::1/126".into(),
-                "dev".into(),
-                device.into(),
-            ],
-            batch_deadline,
-        )?;
-    }
     for (route, v6) in [
         ("0.0.0.0/1", false),
         ("128.0.0.0/1", false),
@@ -258,6 +244,7 @@ mod tests {
         }
         fn enable_tun(&mut self, config: &ValidatedTun) -> Result<String, HelperFailure> {
             assert!(config.routes.is_empty());
+            assert!(config.ipv6, "IPv6 must reach the preparation stage");
             assert_eq!(config.netmask.to_string(), "255.255.255.252");
             self.calls.lock().unwrap().push("prepare");
             Ok("utun7".into())
