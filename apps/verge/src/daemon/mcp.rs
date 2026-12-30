@@ -9385,9 +9385,11 @@ pub(super) fn handle_nodes_list(
     }
 
     let sub_entries = if want_subscription {
-        backend
+        let (entries, sub_warnings) = backend
             .profiles
-            .subscription_nodes(filter_profile.as_ref())?
+            .subscription_nodes_lenient(filter_profile.as_ref())?;
+        warnings.extend(sub_warnings);
+        entries
     } else {
         Vec::new()
     };
@@ -9426,7 +9428,9 @@ pub(super) fn handle_nodes_list(
                             .any(|dialer_id| !node_meta_by_id.contains_key(dialer_id))
                     })
             }));
-    if needs_extra_sub_meta && let Ok(all_subs) = backend.profiles.subscription_nodes(None) {
+    if needs_extra_sub_meta
+        && let Ok((all_subs, _)) = backend.profiles.subscription_nodes_lenient(None)
+    {
         for entry in all_subs {
             node_meta_by_id
                 .entry(entry.node_id)
@@ -10946,4 +10950,111 @@ pub(super) fn prepare_node_delay_batch(
         immediate_errors,
         requested_count,
     })
+}
+
+#[cfg(test)]
+mod node_list_tests {
+    use std::fs;
+
+    use crate::{
+        config::{DataPaths, UpsertManualNodeInput, lock},
+        domain::{Profile, ProfileId, ProfileSource, UpdatePolicy},
+    };
+
+    #[test]
+    fn handle_nodes_list_degrades_per_profile_when_one_profile_is_unindexed_or_corrupt() {
+        let (mut backend, dir) = super::super::tests::test_backend("nodes-list-lenient");
+
+        let manual = backend
+            .profiles
+            .upsert_manual_node(
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Manual-Exit".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: serde_yaml::from_str(
+                        "type: socks5\nserver: 198.51.100.9\nport: 1080\npassword: manual-secret\n",
+                    )
+                    .unwrap(),
+                },
+                None,
+                100,
+            )
+            .unwrap();
+
+        let healthy_id = ProfileId::parse("healthy_sub").unwrap();
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    healthy_id.clone(),
+                    "Healthy Sub",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "proxies:\n  - name: HK-Good\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n    password: p1\n",
+            )
+            .unwrap();
+
+        let broken_id = ProfileId::parse("broken_sub").unwrap();
+        let broken_yaml = "proxies:\n  - name: Broken-Node\n    type: socks5\n    server: 198.51.100.20\n    port: 1080\n    password: p2\n";
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    broken_id.clone(),
+                    "Broken Sub",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                broken_yaml,
+            )
+            .unwrap();
+
+        let paths = DataPaths::new(&dir);
+        let broken_lock_path = paths.profile_lock_file(broken_id.as_str());
+
+        // Case 1: unindexed legacy lock.json (missing `node_ids`) on one profile.
+        let unindexed_lock = serde_json::json!({
+            "version": 1,
+            "source_sha256": lock::sha256_hex(broken_yaml.as_bytes()),
+            "refreshed_at": 100,
+        });
+        fs::write(
+            &broken_lock_path,
+            serde_json::to_vec(&unindexed_lock).unwrap(),
+        )
+        .unwrap();
+
+        let out = super::handle_nodes_list(&mut backend, "all", None, false).unwrap();
+        assert_eq!(out.nodes.len(), 2);
+        assert!(
+            out.nodes
+                .iter()
+                .any(|node| node.node_id.as_deref() == Some(manual.node_id.as_str()))
+        );
+        assert!(out.nodes.iter().any(|node| node.name == "HK-Good"));
+        assert!(!out.nodes.iter().any(|node| node.name == "Broken-Node"));
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("Broken Sub"));
+        assert!(out.warnings[0].contains("Missing node ID"));
+
+        // Case 2: corrupt lock.json on that profile still preserves healthy profiles + manual nodes.
+        fs::write(&broken_lock_path, b"{not valid json").unwrap();
+        let out_corrupt = super::handle_nodes_list(&mut backend, "all", None, false).unwrap();
+        assert_eq!(out_corrupt.nodes.len(), 2);
+        assert!(out_corrupt.nodes.iter().any(|node| node.name == "HK-Good"));
+        assert_eq!(out_corrupt.warnings.len(), 1);
+        assert!(out_corrupt.warnings[0].contains("Broken Sub"));
+
+        backend.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

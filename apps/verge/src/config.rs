@@ -1500,7 +1500,7 @@ impl FileProfileStore {
                 (next_profile_instance, profile.updated_at),
             );
         }
-        Ok(Self {
+        let store = Self {
             root,
             manifest,
             nodes,
@@ -1520,7 +1520,82 @@ impl FileProfileStore {
             dev_mode: false,
             profile_instances,
             next_profile_instance,
-        })
+        };
+        store.backfill_missing_profile_lock_node_ids();
+        Ok(store)
+    }
+
+    fn backfill_missing_profile_lock_node_ids(&self) {
+        let paths = self.paths();
+        for profile in &self.manifest.profiles {
+            if profile.is_composed() {
+                continue;
+            }
+            let Ok(raw_bytes) = fs::read(self.profile_path(&profile.id)) else {
+                continue;
+            };
+            let Ok(raw_yaml) = String::from_utf8(raw_bytes) else {
+                continue;
+            };
+            let Some(proxy_names) = extract_source_proxy_names(&raw_yaml) else {
+                continue;
+            };
+            if proxy_names.is_empty() {
+                continue;
+            }
+
+            let lock_path = paths.profile_lock_file(profile.id.as_str());
+            let (old_lock_bytes, refreshed_at) = match fs::read(&lock_path) {
+                Ok(bytes) => match lock::parse_profile_lock_bytes(&bytes) {
+                    Ok(existing) => {
+                        let missing_any = proxy_names
+                            .iter()
+                            .any(|name| !existing.node_ids.contains_key(name));
+                        if !missing_any {
+                            continue;
+                        }
+                        (Some(bytes), existing.refreshed_at)
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[verge] warning: skipping startup node_ids backfill for profile '{}' ({}): invalid lock.json: {}",
+                            profile.name,
+                            profile.id.as_str(),
+                            error.message
+                        );
+                        continue;
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, profile.updated_at),
+                Err(error) => {
+                    eprintln!(
+                        "[verge] warning: skipping startup node_ids backfill for profile '{}' ({}): failed to read lock.json: {error}",
+                        profile.name,
+                        profile.id.as_str(),
+                    );
+                    continue;
+                }
+            };
+
+            if let Err(error) = self
+                .build_profile_lock(
+                    &profile.id,
+                    false,
+                    Some(raw_yaml.as_bytes()),
+                    old_lock_bytes.as_deref(),
+                    &raw_yaml,
+                    refreshed_at,
+                )
+                .and_then(|new_lock| lock::save_profile_lock(&lock_path, &new_lock))
+            {
+                eprintln!(
+                    "[verge] warning: failed to backfill lock.json node_ids for profile '{}' ({}): {}",
+                    profile.name,
+                    profile.id.as_str(),
+                    error.message
+                );
+            }
+        }
     }
 
     pub fn set_tap_injection(&mut self, injection: Option<crate::tap::TapRuntimeInjection>) {
@@ -2040,6 +2115,93 @@ impl FileProfileStore {
         Ok(out)
     }
 
+    fn subscription_node_targets(
+        &self,
+        profile_id: Option<&ProfileId>,
+    ) -> Result<Vec<&Profile>, AppError> {
+        if let Some(pid) = profile_id {
+            let idx = self.profile_index(pid)?;
+            let profile = &self.manifest.profiles[idx];
+            if profile.is_composed() {
+                return Ok(Vec::new());
+            }
+            Ok(vec![profile])
+        } else {
+            Ok(self
+                .manifest
+                .profiles
+                .iter()
+                .filter(|profile| !profile.is_composed())
+                .collect())
+        }
+    }
+
+    fn subscription_nodes_for_profile(
+        &self,
+        profile: &Profile,
+        paths: &DataPaths,
+    ) -> Result<Vec<SubscriptionNodeEntry>, AppError> {
+        let Ok(raw_yaml) = fs::read_to_string(self.profile_path(&profile.id)) else {
+            return Ok(Vec::new());
+        };
+        let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml);
+        let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(cleaned) else {
+            return Ok(Vec::new());
+        };
+        let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
+            return Ok(Vec::new());
+        };
+        let lock_ids = lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))?
+            .map(|l| l.node_ids)
+            .unwrap_or_default();
+        let mut entries = Vec::with_capacity(proxies.len());
+        for item in proxies {
+            let Some(map) = item.as_mapping() else {
+                continue;
+            };
+            let Some(name) = map
+                .get(serde_yaml::Value::String("name".to_owned()))
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let protocol = map
+                .get(serde_yaml::Value::String("type".to_owned()))
+                .and_then(serde_yaml::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned());
+            let content_fp = nodes::compute_proxy_content_fingerprint(map);
+            let endpoint_fp = nodes::compute_endpoint_fingerprint(map);
+            let node_id = lock_ids.get(name).cloned().ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!(
+                        "Missing node ID for '{}' in profile '{}'. Refresh or save this profile.",
+                        name, profile.name
+                    ),
+                )
+            })?;
+            let node_ref = subscription_node_ref(profile.id.as_str(), &node_id);
+            let hidden = self.nodes.is_ref_hidden(&node_ref);
+            entries.push(SubscriptionNodeEntry {
+                node_id,
+                node_ref,
+                profile_id: profile.id.as_str().to_owned(),
+                profile_name: profile.name.clone(),
+                name: name.to_owned(),
+                protocol,
+                content_fp,
+                endpoint_fp,
+                hidden,
+                proxy: item.clone(),
+            });
+        }
+        Ok(entries)
+    }
+
     /// List static proxy nodes parsed from `profiles/<id>/source.yaml` across
     /// one or all non-Composed profiles, pairing each node with its stable 8-char
     /// `node_id` from `lock.json`, `node_ref = sub:<profile_id>:<node_id>`,
@@ -2048,78 +2210,40 @@ impl FileProfileStore {
         &self,
         profile_id: Option<&ProfileId>,
     ) -> Result<Vec<SubscriptionNodeEntry>, AppError> {
-        let targets: Vec<&Profile> = if let Some(pid) = profile_id {
-            let idx = self.profile_index(pid)?;
-            let profile = &self.manifest.profiles[idx];
-            if profile.is_composed() {
-                return Ok(Vec::new());
-            }
-            vec![profile]
-        } else {
-            self.manifest
-                .profiles
-                .iter()
-                .filter(|profile| !profile.is_composed())
-                .collect()
-        };
-
+        let targets = self.subscription_node_targets(profile_id)?;
         let paths = self.paths();
         let mut entries = Vec::new();
         for profile in targets {
-            let Ok(raw_yaml) = fs::read_to_string(self.profile_path(&profile.id)) else {
-                continue;
-            };
-            let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml);
-            let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(cleaned) else {
-                continue;
-            };
-            let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
-                continue;
-            };
-            let lock_ids = lock::load_profile_lock(&paths.profile_lock_file(profile.id.as_str()))?
-                .map(|l| l.node_ids)
-                .unwrap_or_default();
-            for item in proxies {
-                let Some(map) = item.as_mapping() else {
-                    continue;
-                };
-                let Some(name) = map
-                    .get(serde_yaml::Value::String("name".to_owned()))
-                    .and_then(serde_yaml::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let protocol = map
-                    .get(serde_yaml::Value::String("type".to_owned()))
-                    .and_then(serde_yaml::Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "unknown".to_owned());
-                let content_fp = nodes::compute_proxy_content_fingerprint(map);
-                let endpoint_fp = nodes::compute_endpoint_fingerprint(map);
-                let node_id = lock_ids
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| AppError::new(ErrorCode::StorageFailed, format!("Missing node ID for '{}' in profile '{}'. Refresh or save this profile.",name,profile.name)))?;
-                let node_ref = subscription_node_ref(profile.id.as_str(), &node_id);
-                let hidden = self.nodes.is_ref_hidden(&node_ref);
-                entries.push(SubscriptionNodeEntry {
-                    node_id,
-                    node_ref,
-                    profile_id: profile.id.as_str().to_owned(),
-                    profile_name: profile.name.clone(),
-                    name: name.to_owned(),
-                    protocol,
-                    content_fp,
-                    endpoint_fp,
-                    hidden,
-                    proxy: item.clone(),
-                });
-            }
+            entries.extend(self.subscription_nodes_for_profile(profile, &paths)?);
         }
         Ok(entries)
+    }
+
+    /// Lenient per-profile variant of [`Self::subscription_nodes`] for node pool
+    /// listing: if a single profile has a missing/unindexed or corrupt `lock.json`,
+    /// skip only that profile and return a warning instead of aborting the whole pool.
+    pub fn subscription_nodes_lenient(
+        &self,
+        profile_id: Option<&ProfileId>,
+    ) -> Result<(Vec<SubscriptionNodeEntry>, Vec<String>), AppError> {
+        let targets = self.subscription_node_targets(profile_id)?;
+        let paths = self.paths();
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        for profile in targets {
+            match self.subscription_nodes_for_profile(profile, &paths) {
+                Ok(profile_entries) => entries.extend(profile_entries),
+                Err(error) => {
+                    warnings.push(format!(
+                        "Skipped profile '{}' ({}): {}",
+                        profile.name,
+                        profile.id.as_str(),
+                        error.message
+                    ));
+                }
+            }
+        }
+        Ok((entries, warnings))
     }
 
     /// Execute a `PipelineConfig` with Verge's real 9-op compiler context
@@ -3528,7 +3652,7 @@ impl FileProfileStore {
             if profile.is_composed() || exclude_profile == Some(&profile.id) {
                 continue;
             }
-            if let Some(lock) = self.profile_lock(&profile.id)? {
+            if let Ok(Some(lock)) = self.profile_lock(&profile.id) {
                 used.extend(lock.node_ids.into_values());
             }
         }
@@ -3557,7 +3681,13 @@ impl FileProfileStore {
         if old_source_bytes == Some(new_yaml.as_bytes())
             && let Some(prev_lock) = &old_lock
             && prev_lock.source_sha256 == lock::sha256_hex(new_yaml.as_bytes())
-            && (!prev_lock.node_ids.is_empty() || !new_yaml.contains("proxies:"))
+            && extract_source_proxy_names(new_yaml).is_some_and(|names| {
+                let mut seen = HashSet::with_capacity(names.len());
+                names.len() == prev_lock.node_ids.len()
+                    && names.iter().all(|name| {
+                        seen.insert(name.as_str()) && prev_lock.node_ids.contains_key(name)
+                    })
+            })
             && prev_lock
                 .node_ids
                 .values()
@@ -4539,6 +4669,43 @@ fn extract_yaml_proxy_group_names(root: &serde_yaml::Value) -> HashSet<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn extract_source_proxy_names(raw_yaml: &str) -> Option<Vec<String>> {
+    let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(raw_yaml);
+    if cleaned.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let root = serde_yaml::from_str::<serde_yaml::Value>(cleaned).ok()?;
+    let map = match root {
+        serde_yaml::Value::Null => return Some(Vec::new()),
+        serde_yaml::Value::Mapping(map) => map,
+        _ => return None,
+    };
+    let Some(proxies_value) = map.get("proxies") else {
+        return Some(Vec::new());
+    };
+    let items = match proxies_value {
+        serde_yaml::Value::Null => return Some(Vec::new()),
+        serde_yaml::Value::Sequence(items) => items,
+        _ => return None,
+    };
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(proxy) = item.as_mapping() else {
+            continue;
+        };
+        let Some(name) = proxy
+            .get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        names.push(name.to_owned());
+    }
+    Some(names)
 }
 
 #[cfg(test)]
@@ -6960,5 +7127,229 @@ proxies:
         );
         fs::remove_dir(&manifest_path).unwrap();
         fs::write(&manifest_path, saved_manifest).unwrap();
+    }
+
+    #[test]
+    fn startup_open_backfills_legacy_and_missing_locks_idempotently() {
+        let dir = TestDir::new("startup-backfill-locks");
+        let paths = DataPaths::new(&dir.0);
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+
+        let manual = store
+            .upsert_manual_node(
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Manual-Exit".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: serde_yaml::from_str(
+                        "type: socks5\nserver: 198.51.100.9\nport: 1080\npassword: manual-secret\n",
+                    )
+                    .unwrap(),
+                },
+                None,
+                100,
+            )
+            .unwrap();
+
+        let legacy_id = ProfileId::parse("legacy-dog").unwrap();
+        let legacy_yaml = r#"
+proxies:
+  - name: "Legacy-A"
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: aes-128-gcm
+    password: "p1"
+  - name: "Legacy-B"
+    type: socks5
+    server: 198.51.100.12
+    port: 1080
+    password: "p2"
+"#;
+        store
+            .import(profile("legacy-dog", UpdatePolicy::Manual), legacy_yaml)
+            .unwrap();
+
+        let partial_id = ProfileId::parse("partial-sub").unwrap();
+        let partial_yaml = r#"
+proxies:
+  - name: "Keep-Me"
+    type: ss
+    server: 198.51.100.21
+    port: 8388
+    cipher: aes-128-gcm
+    password: "p3"
+  - name: "Missing-Me"
+    type: socks5
+    server: 198.51.100.22
+    port: 1080
+    password: "p4"
+"#;
+        store
+            .import(profile("partial-sub", UpdatePolicy::Manual), partial_yaml)
+            .unwrap();
+        let original_keep_id = store
+            .profile_lock(&partial_id)
+            .unwrap()
+            .unwrap()
+            .node_ids
+            .get("Keep-Me")
+            .cloned()
+            .unwrap();
+
+        let missing_id = ProfileId::parse("missing-lock").unwrap();
+        let missing_yaml = r#"
+proxies:
+  - name: "No-Lock-Node"
+    type: ss
+    server: 198.51.100.31
+    port: 8388
+    cipher: aes-128-gcm
+    password: "p5"
+"#;
+        store
+            .import(profile("missing-lock", UpdatePolicy::Manual), missing_yaml)
+            .unwrap();
+
+        // Simulate legacy v1 lock without `node_ids`, partially populated lock, and missing lock.
+        let legacy_lock_json = serde_json::json!({
+            "version": 1,
+            "source_sha256": lock::sha256_hex(legacy_yaml.as_bytes()),
+            "refreshed_at": 123,
+        });
+        fs::write(
+            paths.profile_lock_file(legacy_id.as_str()),
+            serde_json::to_vec(&legacy_lock_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut partial_ids = BTreeMap::new();
+        partial_ids.insert("Keep-Me".to_owned(), original_keep_id.clone());
+        let partial_lock =
+            lock::ProfileLock::for_source_with_node_ids(partial_yaml.as_bytes(), 456, partial_ids);
+        lock::save_profile_lock(&paths.profile_lock_file(partial_id.as_str()), &partial_lock)
+            .unwrap();
+
+        fs::remove_file(paths.profile_lock_file(missing_id.as_str())).unwrap();
+
+        // Reopen triggers automatic startup backfill without aborting.
+        let reopened = FileProfileStore::open(&dir.0).unwrap();
+
+        let legacy_lock = reopened.profile_lock(&legacy_id).unwrap().unwrap();
+        assert_eq!(legacy_lock.refreshed_at, 123);
+        assert_eq!(legacy_lock.node_ids.len(), 2);
+        assert!(legacy_lock.node_ids.contains_key("Legacy-A"));
+        assert!(legacy_lock.node_ids.contains_key("Legacy-B"));
+
+        let partial_lock_after = reopened.profile_lock(&partial_id).unwrap().unwrap();
+        assert_eq!(partial_lock_after.refreshed_at, 456);
+        assert_eq!(
+            partial_lock_after
+                .node_ids
+                .get("Keep-Me")
+                .map(String::as_str),
+            Some(original_keep_id.as_str())
+        );
+        assert!(partial_lock_after.node_ids.contains_key("Missing-Me"));
+
+        let missing_lock_after = reopened.profile_lock(&missing_id).unwrap().unwrap();
+        assert_eq!(missing_lock_after.node_ids.len(), 1);
+        assert!(missing_lock_after.node_ids.contains_key("No-Lock-Node"));
+
+        // All backfilled IDs + manual node ID must be valid and globally unique.
+        let all_sub = reopened.subscription_nodes(None).unwrap();
+        assert_eq!(all_sub.len(), 5);
+        let mut seen_ids = HashSet::new();
+        assert!(seen_ids.insert(manual.node_id.clone()));
+        for entry in &all_sub {
+            assert!(is_valid_node_id(&entry.node_id));
+            assert!(seen_ids.insert(entry.node_id.clone()));
+        }
+
+        // Second reopen is strictly idempotent.
+        let reopened_again = FileProfileStore::open(&dir.0).unwrap();
+        assert_eq!(
+            reopened_again
+                .profile_lock(&legacy_id)
+                .unwrap()
+                .unwrap()
+                .node_ids,
+            legacy_lock.node_ids
+        );
+        assert_eq!(
+            reopened_again
+                .profile_lock(&partial_id)
+                .unwrap()
+                .unwrap()
+                .node_ids,
+            partial_lock_after.node_ids
+        );
+        assert_eq!(
+            reopened_again
+                .profile_lock(&missing_id)
+                .unwrap()
+                .unwrap()
+                .node_ids,
+            missing_lock_after.node_ids
+        );
+    }
+
+    #[test]
+    fn build_profile_lock_fast_path_reconciles_partially_missing_node_ids() {
+        let dir = TestDir::new("fast-path-partial-ids");
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+
+        let id = ProfileId::parse("partial-fastpath").unwrap();
+        let yaml = r#"
+proxies:
+  - name: "Node-A"
+    type: ss
+    server: 198.51.100.41
+    port: 8388
+    cipher: aes-128-gcm
+    password: "pa"
+  - name: "Node-B"
+    type: socks5
+    server: 198.51.100.42
+    port: 1080
+    password: "pb"
+"#;
+        store
+            .import(profile("partial-fastpath", UpdatePolicy::Manual), yaml)
+            .unwrap();
+
+        let full_lock = store.profile_lock(&id).unwrap().unwrap();
+        let node_a_id = full_lock.node_ids.get("Node-A").cloned().unwrap();
+
+        let mut partial_ids = BTreeMap::new();
+        partial_ids.insert("Node-A".to_owned(), node_a_id.clone());
+        let partial_lock =
+            lock::ProfileLock::for_source_with_node_ids(yaml.as_bytes(), 100, partial_ids);
+        let partial_bytes = serde_json::to_vec(&partial_lock).unwrap();
+
+        // Identical source bytes + matching source_sha256 + non-empty node_ids,
+        // but Node-B is missing: fast-path MUST NOT skip reconcile.
+        let rebuilt = store
+            .build_profile_lock(
+                &id,
+                false,
+                Some(yaml.as_bytes()),
+                Some(&partial_bytes),
+                yaml,
+                200,
+            )
+            .unwrap();
+        assert_eq!(rebuilt.node_ids.len(), 2);
+        assert_eq!(
+            rebuilt.node_ids.get("Node-A").map(String::as_str),
+            Some(node_a_id.as_str())
+        );
+        let node_b_id = rebuilt
+            .node_ids
+            .get("Node-B")
+            .expect("Node-B must be backfilled");
+        assert!(is_valid_node_id(node_b_id));
+        assert_ne!(node_b_id, &node_a_id);
     }
 }
