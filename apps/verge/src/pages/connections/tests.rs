@@ -447,14 +447,17 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
     cx.simulate_click(confirm.center(), Modifiers::default());
     cx.run_until_parked();
 
-    let first_req = rx.try_recv().expect("pin request dispatched").request;
+    let first_env = rx.try_recv().expect("pin request dispatched");
     assert!(matches!(
-        first_req,
+        &first_env.request,
         crate::ui::UiRequest::Profile(crate::domain::AppCommand::PinConnectionRule { request })
             if request.match_kind == crate::domain::PinMatchKind::Domain
                 && request.pattern == "api.github.com"
                 && request.target == "DIRECT"
     ));
+    let crate::ui::UiRequest::Profile(first_cmd) = first_env.request.clone() else {
+        unreachable!();
+    };
     while rx.try_recv().is_ok() {}
 
     // 2) Applying PinnedRule response shows floating Undo notification with zero layout shift,
@@ -471,23 +474,21 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             let rule = "DOMAIN-SUFFIX,github.com,DIRECT".to_owned();
-            v.state.apply_profile(
-                &crate::domain::AppCommand::PinConnectionRule {
-                    request: crate::domain::PinRuleRequest {
-                        match_kind: crate::domain::PinMatchKind::DomainSuffix,
-                        pattern: "github.com".into(),
-                        target: "DIRECT".into(),
+            v.state
+                .apply_response_envelope(crate::ui::UiResponseEnvelope::for_request(
+                    &first_env,
+                    crate::ui::UiResponse::Profile {
+                        request: first_cmd,
+                        result: Ok(crate::domain::AppCommandResult {
+                            output: crate::domain::AppCommandOutput::PinnedRule {
+                                rule: rule.clone(),
+                                profile_id: None,
+                                enabled: Some(true),
+                            },
+                            summary: "Pinned".into(),
+                        }),
                     },
-                },
-                crate::domain::AppCommandResult {
-                    output: crate::domain::AppCommandOutput::PinnedRule {
-                        rule: rule.clone(),
-                        profile_id: None,
-                        enabled: Some(true),
-                    },
-                    summary: "Pinned".into(),
-                },
-            );
+                ));
             v.push_pinned_rule_notification(
                 rule,
                 super::pin::PinnedRuleNoticeKind::Normal,

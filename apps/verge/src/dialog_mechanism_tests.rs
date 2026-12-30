@@ -10362,6 +10362,16 @@ fn stacked_runtime_overlays_with_long_error_stay_bounded_and_keep_tun_actions_re
     let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(copied.as_deref(), Some(diagnostics.as_str()));
 
+    // Once daemon reconnects (`connection_notice` clears), dismissing the TUN alert
+    // dispatches DismissTunFailureAlert while the other overlays remain stacked.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.connection_notice = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
     let dismiss_btn = cx.debug_bounds("tun-alert-dismiss").unwrap();
     cx.simulate_click(dismiss_btn.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
