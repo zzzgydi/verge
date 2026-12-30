@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::StreamExt;
@@ -1371,8 +1371,11 @@ fn connect_or_start_daemon(
     let mut child = spawn_daemon_child().map_err(|error| {
         ConnectDaemonError::Fatal(format!("failed to start Verge daemon: {error}"))
     })?;
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(100));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut delay = Duration::from_millis(10);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(Duration::from_millis(100));
         match IpcClient::connect(socket, APP_VERSION) {
             Ok(client) => return Ok(client),
             Err(ConnectError::VersionMismatch { server, client }) => {

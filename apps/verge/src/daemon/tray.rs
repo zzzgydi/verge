@@ -148,10 +148,10 @@ impl TrayState {
                 },
             );
             self.system_proxy = Some(state);
+            self.menu_dirty = true;
         }
-        if self.mode != result.mode
-            && let Some(mode) = result.mode
-        {
+        let mode_changed = self.mode != result.mode;
+        if mode_changed && let Some(mode) = result.mode {
             send_response(
                 server,
                 UiResponse::Runtime {
@@ -163,9 +163,11 @@ impl TrayState {
                 },
             );
         }
-        self.menu_dirty = true;
-        self.mode = result.mode;
-        self.proxies = result.proxies;
+        if mode_changed || self.proxies != result.proxies {
+            self.menu_dirty = true;
+            self.mode = result.mode;
+            self.proxies = result.proxies;
+        }
     }
 
     pub(super) fn publish(&mut self, backend: &Backend, send: impl FnOnce(TraySnapshot)) {
@@ -176,6 +178,7 @@ impl TrayState {
         }
         if self.menu_dirty {
             let selected_profile = backend.profiles.selected().cloned();
+            let runtime = backend.runtime_settings_snapshot();
             let menu = TrayMenuState {
                 language: backend.settings.get().language.clone(),
                 system_proxy_enabled: self
@@ -184,10 +187,12 @@ impl TrayState {
                     .is_some_and(SystemProxyState::unified_enabled),
                 can_enable_system_proxy: backend.desktop_capabilities.system_proxy_supported
                     && backend.engine.is_some()
-                    && backend
-                        .runtime_settings_snapshot()
-                        .is_some_and(|settings| settings.supports_system_proxy()),
-                proxy_env_command: proxy_env_command_for_backend(backend),
+                    && runtime
+                        .as_ref()
+                        .is_some_and(RuntimeSettings::supports_system_proxy),
+                proxy_env_command: runtime
+                    .as_ref()
+                    .and_then(crate::format::proxy_env_command_for_runtime),
                 can_restart_application: cfg!(not(target_os = "macos"))
                     || current_app_bundle().is_some(),
                 mode: self.mode,
@@ -225,6 +230,12 @@ impl TrayState {
             }
             self.menu_dirty = false;
         }
+        // Only the macOS status item displays traffic rates.
+        let traffic = if cfg!(target_os = "macos") {
+            backend.last_traffic.as_ref()
+        } else {
+            None
+        };
         let snapshot = TraySnapshot {
             menu: self.menu.clone(),
             indicator: TrayIndicator::from_state(
@@ -237,8 +248,8 @@ impl TrayState {
                         .as_ref()
                         .is_some_and(crate::platform::TunLease::connected),
             ),
-            upload_bytes_per_second: backend.last_traffic.as_ref().map_or(0, |t| t.up),
-            download_bytes_per_second: backend.last_traffic.as_ref().map_or(0, |t| t.down),
+            upload_bytes_per_second: traffic.map_or(0, |t| t.up),
+            download_bytes_per_second: traffic.map_or(0, |t| t.down),
             completed_system_proxy_request: self.completed_system_proxy_request,
         };
         if self.last_sent.as_ref() != Some(&snapshot) {
@@ -527,6 +538,60 @@ fn proxy_env_command_for_backend(backend: &Backend) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_refresh_keeps_the_menu_clean_until_state_changes() {
+        let (server, _) = IpcServer::bind(
+            &super::super::tests::temp_socket_dir()
+                .join(format!("verge-tray-refresh-{}.sock", std::process::id())),
+        )
+        .unwrap();
+        let mut state = TrayState::new();
+        let refresh = || RefreshResult {
+            generation: 0,
+            mode: Some(RunMode::Rule),
+            proxies: ProxySnapshot::default(),
+            system_proxy: Some(SystemProxyState {
+                services: vec![],
+                recovery_pending: false,
+            }),
+        };
+        state.accept(refresh(), &server);
+        state.menu_dirty = false;
+        state.accept(refresh(), &server);
+        assert!(!state.menu_dirty);
+
+        let mut changed = refresh();
+        changed
+            .proxies
+            .proxies
+            .insert("node".into(), Default::default());
+        state.accept(changed, &server);
+        assert!(state.menu_dirty);
+        server.shutdown();
+    }
+
+    #[test]
+    fn traffic_changes_only_trigger_tray_updates_on_macos() {
+        let (mut backend, directory) = super::super::tests::test_backend("tray-traffic");
+        let mut state = TrayState::new();
+        state.publish(&backend, |_| {});
+        backend.last_traffic = Some(TrafficEvent { up: 10, down: 20 });
+        let mut update = None;
+        state.publish(&backend, |snapshot| update = Some(snapshot));
+        #[cfg(target_os = "macos")]
+        {
+            let snapshot = update.unwrap();
+            assert_eq!(snapshot.upload_bytes_per_second, 10);
+            assert_eq!(snapshot.download_bytes_per_second, 20);
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(update.is_none());
+
+        drop(backend);
+        let _ = fs::remove_dir_all(directory);
+    }
+
     #[test]
     fn completed_proxy_write_updates_tray_without_waiting_for_os_refresh() {
         let (backend, directory) = super::super::tests::test_backend("tray-proxy-result");

@@ -60,36 +60,26 @@ pub use helper_install::{
     run_privileged_script, shell_quote,
 };
 
+mod tray_types;
+pub use tray_types::{TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TraySnapshot};
 #[cfg(target_os = "macos")]
 mod tray;
 #[cfg(target_os = "macos")]
-pub use tray::{
-    TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
-    TrayUpdateSender,
-};
+pub use tray::{TrayService, TrayUpdateSender};
 #[cfg(target_os = "windows")]
 mod tray_windows;
 #[cfg(any(target_os = "windows", test))]
 mod tray_windows_icon;
 #[cfg(target_os = "windows")]
-pub use tray_windows::{
-    TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
-    TrayUpdateSender,
-};
+pub use tray_windows::{TrayService, TrayUpdateSender};
 #[cfg(target_os = "linux")]
 mod tray_linux;
 #[cfg(target_os = "linux")]
-pub use tray_linux::{
-    TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
-    TrayUpdateSender,
-};
+pub use tray_linux::{TrayService, TrayUpdateSender};
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod tray_stub;
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-pub use tray_stub::{
-    TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
-    TrayUpdateSender,
-};
+pub use tray_stub::{TrayService, TrayUpdateSender};
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod hotkey;
@@ -2431,14 +2421,7 @@ fn write_recovery(path: &Path, state: &SystemProxyState) -> Result<(), AppError>
         serde_json::to_vec_pretty(state).map_err(storage_error)?,
     )
     .map_err(storage_error)?;
-    #[cfg(windows)]
-    {
-        atomic_replace_file(&temporary, path).map_err(storage_error)
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(temporary, path).map_err(storage_error)
-    }
+    fs::rename(temporary, path).map_err(storage_error)
 }
 
 #[cfg(target_os = "macos")]

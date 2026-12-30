@@ -1,10 +1,11 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use crate::domain::{AppError, ErrorCode, ProfileId, ProxyGroup, RunMode};
+use super::tray_types::{TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TraySnapshot};
+use crate::domain::{AppError, ErrorCode, ProxyGroup, RunMode};
 use crate::i18n::{self, Lang, tr};
 use muda::{
     CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind,
@@ -101,93 +102,6 @@ impl TapIndicator {
                 opacity: op_out,
             },
         ])
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum TrayIndicator {
-    #[default]
-    None,
-    SystemProxy,
-    Tun,
-}
-
-impl TrayIndicator {
-    pub fn from_state(system_proxy: bool, tun: bool) -> Self {
-        if tun {
-            Self::Tun
-        } else if system_proxy {
-            Self::SystemProxy
-        } else {
-            Self::None
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TrayCommand {
-    ShowMainWindow,
-    SetSystemProxy { enabled: bool, request_id: u64 },
-    CopyProxyEnv,
-    SetMode(RunMode),
-    SelectProfile(ProfileId),
-    SelectProxy { group: String, proxy: String },
-    UpdateCurrentProfile,
-    StartMitm,
-    StopMitm,
-    SetMitmPaused { paused: bool },
-    OpenMitmPage,
-    OpenDirectory(TrayDirectory),
-    RestartCore,
-    RestartApplication,
-    Quit,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TrayDirectory {
-    Data,
-    Profiles,
-    Logs,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TrayMenuState {
-    pub language: String,
-    pub system_proxy_enabled: bool,
-    pub can_enable_system_proxy: bool,
-    pub proxy_env_command: Option<String>,
-    pub mode: Option<RunMode>,
-    pub profiles: Vec<(ProfileId, String)>,
-    pub selected_profile: Option<ProfileId>,
-    pub can_update_profile: bool,
-    pub can_restart_application: bool,
-    pub groups: Vec<ProxyGroup>,
-    pub mitm_running: bool,
-    pub mitm_paused: bool,
-    pub can_start_mitm: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TraySnapshot {
-    pub menu: Arc<TrayMenuState>,
-    pub indicator: TrayIndicator,
-    pub upload_bytes_per_second: u64,
-    pub download_bytes_per_second: u64,
-    pub completed_system_proxy_request: u64,
-}
-
-impl TrayMenuState {
-    fn same_structure(&self, other: &Self) -> bool {
-        self.language == other.language
-            && self.mode == other.mode
-            && self.profiles == other.profiles
-            && self.selected_profile == other.selected_profile
-            && self.can_update_profile == other.can_update_profile
-            && self.can_restart_application == other.can_restart_application
-            && self.groups == other.groups
-            && self.mitm_running == other.mitm_running
-            && self.mitm_paused == other.mitm_paused
-            && self.can_start_mitm == other.can_start_mitm
     }
 }
 
@@ -651,11 +565,13 @@ fn native_item(
     })
 }
 
+type IconCache = HashMap<(TrayIndicator, TapIndicator, Frame), Retained<NSImage>>;
+
 pub struct TrayService {
     status: Retained<NSStatusItem>,
     button: Retained<NSStatusBarButton>,
     menu: RefCell<Menu>,
-    icons: HashMap<(TrayIndicator, TapIndicator, Frame), Retained<NSImage>>,
+    icons: RefCell<IconCache>,
     indicator: Cell<TrayIndicator>,
     tap_indicator: Cell<TapIndicator>,
     animation_generation: Cell<u64>,
@@ -820,16 +736,20 @@ impl TrayService {
 
     pub fn new() -> Result<Self, AppError> {
         let marker = MainThreadMarker::new().expect("tray requires the main thread");
-        let mut icons = HashMap::new();
-        for indicator in [
+        let indicators = [
             TrayIndicator::None,
             TrayIndicator::SystemProxy,
             TrayIndicator::Tun,
-        ] {
+        ];
+        let mut icons = IconCache::with_capacity(
+            indicators.len() * TapIndicator::ALL.len() * Frame::all().count(),
+        );
+        for indicator in indicators {
             for tap in TapIndicator::ALL {
-                for frame in Frame::all() {
-                    icons.insert((indicator, tap, frame), render_icon(indicator, tap, frame)?);
-                }
+                icons.insert(
+                    (indicator, tap, Frame::REST),
+                    render_icon(indicator, tap, Frame::REST)?,
+                );
             }
         }
         let status =
@@ -845,7 +765,7 @@ impl TrayService {
             status,
             button,
             menu: RefCell::new(Menu::new()),
-            icons,
+            icons: RefCell::new(icons),
             indicator: Cell::new(TrayIndicator::None),
             tap_indicator: Cell::new(TapIndicator::Off),
             animation_generation: Cell::new(0),
@@ -1055,10 +975,17 @@ impl TrayService {
         tap: TapIndicator,
         frame: Frame,
     ) -> Result<(), AppError> {
-        let icon = self.icons.get(&(indicator, tap, frame)).ok_or_else(|| {
-            AppError::new(ErrorCode::InvalidInput, "missing tray icon animation frame")
-        })?;
-        self.button.setImage(Some(icon));
+        let key = (indicator, tap, frame);
+        let cached = self.icons.borrow().get(&key).cloned();
+        let icon = match cached {
+            Some(icon) => icon,
+            None => {
+                let icon = render_icon(indicator, tap, frame)?;
+                self.icons.borrow_mut().insert(key, icon.clone());
+                icon
+            }
+        };
+        self.button.setImage(Some(&icon));
         Ok(())
     }
 
@@ -1182,25 +1109,38 @@ fn tap_wave_alpha(x: u32, y: u32, arcs: [TapWaveArc; 2]) -> f64 {
     (inner + outer * (1.0 - inner)).clamp(0.0, 1.0)
 }
 
+fn base_icon(indicator: TrayIndicator) -> Result<&'static image::RgbaImage, AppError> {
+    static NORMAL: OnceLock<Result<image::RgbaImage, AppError>> = OnceLock::new();
+    static SYSTEM_PROXY: OnceLock<Result<image::RgbaImage, AppError>> = OnceLock::new();
+    static TUN: OnceLock<Result<image::RgbaImage, AppError>> = OnceLock::new();
+
+    let (cache, png) = match indicator {
+        TrayIndicator::None => (&NORMAL, TRAY_ICON),
+        TrayIndicator::SystemProxy => (&SYSTEM_PROXY, SYSTEM_PROXY_ICON),
+        TrayIndicator::Tun => (&TUN, TUN_ICON),
+    };
+    cache
+        .get_or_init(|| {
+            let image = image::load_from_memory(png)
+                .map_err(tray_error)?
+                .into_rgba8();
+            if image.dimensions() != (TRAY_BASE_SIZE, TRAY_BASE_SIZE) {
+                return Err(tray_error(
+                    "tray animation requires the original 32px artwork",
+                ));
+            }
+            Ok(image)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 fn icon_image(
     indicator: TrayIndicator,
     tap: TapIndicator,
     frame: Frame,
 ) -> Result<image::RgbaImage, AppError> {
-    let base = match indicator {
-        TrayIndicator::None => TRAY_ICON,
-        TrayIndicator::SystemProxy => SYSTEM_PROXY_ICON,
-        TrayIndicator::Tun => TUN_ICON,
-    };
-    let image = image::load_from_memory(base)
-        .map_err(tray_error)?
-        .into_rgba8();
-    if image.dimensions() != (TRAY_BASE_SIZE, TRAY_BASE_SIZE) {
-        return Err(tray_error(
-            "tray animation requires the original 32px artwork",
-        ));
-    }
-    let animated = animation::render(&image, frame);
+    let animated = animation::render(base_icon(indicator)?, frame);
     let Some(arcs) = tap.wave_arcs(frame) else {
         return Ok(animated);
     };
