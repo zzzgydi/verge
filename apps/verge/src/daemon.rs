@@ -33,6 +33,7 @@ use crate::domain::{
 use crate::ipc::{
     ClientMessage, InitialSnapshot, IpcServer, IpcServerEvent, PROTOCOL_VERSION, ServerError,
 };
+use crate::mihomo::probe;
 use crate::mihomo::{
     CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest,
     TcpControllerTransport, install_verified_artifact, managed_sidecar_path,
@@ -1453,23 +1454,17 @@ impl Backend {
         let requested = rows.len();
         std::thread::spawn(move || {
             let _guard = guard;
-            let result = crate::mihomo::probe::run_probe_batch(
+            let result = probe::run_probe_batch_with_concurrency(
                 &worker,
                 &binary,
                 &compiled_dir,
                 &specs,
+                ip_probe_concurrency(&provider),
                 |endpoint| {
-                    let delay = crate::network_test::probe_delay_via_proxy(
-                        &endpoint.proxy_url,
-                        "https://www.gstatic.com/generate_204",
-                        5000,
-                    );
-                    let ip = crate::network_test::probe_exit_ip_via_proxy(
+                    crate::network_test::probe_route_delay_and_ip_via_proxy(
                         &endpoint.proxy_url,
                         &provider,
-                        Duration::from_secs(15),
-                    );
-                    (delay, ip)
+                    )
                 },
             )
             .map(|samples| {
@@ -1531,76 +1526,49 @@ impl Backend {
             let targets = prepared.targets;
             std::thread::spawn(move || {
                 let timeout = Duration::from_secs(timeout_secs);
-                let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
-                    targets.iter().map(|target| target.spec.clone()).collect();
-                let provider_fallback = provider_label.clone();
-                let batch_result = crate::mihomo::probe::run_probe_batch(
+                run_node_probe_chunks(
                     &worker,
                     &binary,
                     &compiled_dir,
-                    &specs,
-                    |endpoint| match crate::network_test::probe_exit_ip_via_proxy(
-                        &endpoint.proxy_url,
-                        &provider_settings,
-                        timeout,
-                    ) {
-                        Ok(result) => result,
-                        Err(error) => crate::network_test::NodeIpProbeResult {
-                            ipv4: None,
-                            ipv6: None,
-                            ipv4_error: Some(error.message.clone()),
-                            ipv6_error: Some(error.message),
-                            provider_id: provider_fallback.clone(),
-                        },
+                    &targets,
+                    ip_probe_concurrency(&provider_settings),
+                    |endpoint| {
+                        crate::network_test::probe_exit_ip_via_proxy(
+                            &endpoint.proxy_url,
+                            &provider_settings,
+                            timeout,
+                        )
+                    },
+                    |batch, batch_error| {
+                        let items = batch
+                            .into_iter()
+                            .map(|(target, result)| {
+                                let probe = result.unwrap_or_else(|error| {
+                                    crate::network_test::NodeIpProbeResult {
+                                        ipv4_error: Some(error.message.clone()),
+                                        ipv6_error: Some(error.message),
+                                        provider_id: provider_label.clone(),
+                                        ..Default::default()
+                                    }
+                                });
+                                crate::domain::NodeProbeCompletedItem {
+                                    node_ref: target.node_ref.clone(),
+                                    node_id: target.node_id.clone(),
+                                    dialers: target.dialers.clone(),
+                                    ipv4: probe.ipv4,
+                                    ipv6: probe.ipv6,
+                                    ipv4_error: probe.ipv4_error,
+                                    ipv6_error: probe.ipv6_error,
+                                    probed_at,
+                                    provider_id: probe.provider_id,
+                                    revision: target.node_revision.clone(),
+                                }
+                            })
+                            .collect();
+                        let _ =
+                            event_tx.send(DaemonEvent::NodeProbeCompleted { items, batch_error });
                     },
                 );
-                let (items, batch_error): (
-                    Vec<crate::domain::NodeProbeCompletedItem>,
-                    Option<String>,
-                ) = match batch_result {
-                    Ok(observations) => (
-                        targets
-                            .into_iter()
-                            .zip(observations)
-                            .map(|(target, probe)| crate::domain::NodeProbeCompletedItem {
-                                node_ref: target.node_ref,
-                                node_id: target.node_id,
-                                dialers: target.dialers,
-                                ipv4: probe.ipv4,
-                                ipv6: probe.ipv6,
-                                ipv4_error: probe.ipv4_error,
-                                ipv6_error: probe.ipv6_error,
-                                probed_at,
-                                provider_id: probe.provider_id,
-                                revision: target.node_revision,
-                            })
-                            .collect(),
-                        None,
-                    ),
-                    Err(error) => {
-                        let batch_error = format!("[{:?}] {}", error.code, error.message);
-                        let message = error.message;
-                        (
-                            targets
-                                .into_iter()
-                                .map(|target| crate::domain::NodeProbeCompletedItem {
-                                    node_ref: target.node_ref,
-                                    node_id: target.node_id,
-                                    dialers: target.dialers,
-                                    ipv4: None,
-                                    ipv6: None,
-                                    ipv4_error: Some(message.clone()),
-                                    ipv6_error: Some(message.clone()),
-                                    probed_at,
-                                    provider_id: provider_fallback.clone(),
-                                    revision: target.node_revision,
-                                })
-                                .collect(),
-                            Some(batch_error),
-                        )
-                    }
-                };
-                let _ = event_tx.send(DaemonEvent::NodeProbeCompleted { items, batch_error });
             });
         }
         Ok(AppCommandOutput::NodeProbeStarted { requested, summary })
@@ -1717,28 +1685,23 @@ impl Backend {
                     });
                 }
                 if !provider_targets.is_empty() {
-                    let items = run_provider_delay_batch(
+                    let items = probe::run_bounded_with_state(
                         &provider_targets,
-                        crate::mihomo::probe::MAX_CONCURRENT_PROBE_REQUESTS,
-                        |target| match config.build_runtime().and_then(|mut runtime| {
-                            crate::application::RuntimeControl::provider_proxy_delay(
-                                &mut runtime,
-                                &target.provider,
-                                &target.proxy,
-                                &test_url,
-                                timeout_ms,
-                            )
-                        }) {
-                            Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
-                                node_ref: target.node_ref.clone(),
-                                delay_ms: Some(delay_ms),
-                                error: None,
-                            },
-                            Err(error) => crate::domain::NodeDelayCompletedItem {
-                                node_ref: target.node_ref.clone(),
-                                delay_ms: None,
-                                error: Some(error),
-                            },
+                        probe::MAX_CONCURRENT_PROBE_REQUESTS,
+                        || config.build_runtime(),
+                        |runtime, target| {
+                            let delay = runtime.as_mut().map_err(|error| error.clone()).and_then(
+                                |runtime| {
+                                    crate::application::RuntimeControl::provider_proxy_delay(
+                                        runtime,
+                                        &target.provider,
+                                        &target.proxy,
+                                        &test_url,
+                                        timeout_ms,
+                                    )
+                                },
+                            );
+                            node_delay_item(&target.node_ref, delay)
                         },
                     );
                     let _ = event_tx.send(DaemonEvent::NodeDelayCompleted {
@@ -1746,93 +1709,45 @@ impl Backend {
                         metrics: Vec::new(),
                     });
                 }
-                // Group targets by effective DNS fingerprint before chunking into
-                // <= 8-target streaming batches so mixed-subscription delay runs
-                // never spawn redundant ephemeral cores or mix conflicting policies.
-                let mut grouped_indices: Vec<Vec<usize>> = Vec::new();
-                let mut group_by_fp: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
-                for (idx, target) in ephemeral_targets.iter().enumerate() {
-                    let fp = crate::mihomo::probe::dns_config_fingerprint(target.spec.dns.as_ref());
-                    if let Some(&group_idx) = group_by_fp.get(&fp) {
-                        grouped_indices[group_idx].push(idx);
-                    } else {
-                        let group_idx = grouped_indices.len();
-                        group_by_fp.insert(fp, group_idx);
-                        grouped_indices.push(vec![idx]);
-                    }
-                }
-                for group in grouped_indices {
-                    for index_chunk in
-                        group.chunks(crate::mihomo::probe::MAX_TARGETS_PER_EPHEMERAL_CORE)
-                    {
-                        let chunk: Vec<&mcp::PreparedProbeTarget> = index_chunk
-                            .iter()
-                            .map(|&idx| &ephemeral_targets[idx])
+                run_node_probe_chunks(
+                    &worker,
+                    &binary,
+                    &compiled_dir,
+                    &ephemeral_targets,
+                    probe::MAX_CONCURRENT_DELAY_REQUESTS,
+                    |endpoint| {
+                        crate::network_test::probe_delay_via_proxy(
+                            &endpoint.proxy_url,
+                            &test_url,
+                            timeout_ms,
+                        )
+                    },
+                    |batch, _| {
+                        let mut metrics = Vec::new();
+                        let items = batch
+                            .into_iter()
+                            .map(|(target, result)| {
+                                let item = node_delay_item(&target.node_ref, result);
+                                if let Some(delay_ms) = item.delay_ms.filter(|&delay| delay > 0) {
+                                    metrics.push((
+                                        target.node_ref.starts_with("manual:"),
+                                        crate::config::NodeMetricsEntry {
+                                            node_id: target.node_id.clone(),
+                                            dialers: target.dialers.clone(),
+                                            revision: target.node_revision.clone(),
+                                            ipv4: None,
+                                            ipv6: None,
+                                            delay_ms: Some(delay_ms),
+                                            probed_at,
+                                        },
+                                    ));
+                                }
+                                item
+                            })
                             .collect();
-                        let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
-                            chunk.iter().map(|target| target.spec.clone()).collect();
-                        let batch_result = crate::mihomo::probe::run_probe_batch(
-                            &worker,
-                            &binary,
-                            &compiled_dir,
-                            &specs,
-                            |endpoint| match crate::network_test::probe_delay_via_proxy(
-                                &endpoint.proxy_url,
-                                &test_url,
-                                timeout_ms,
-                            ) {
-                                Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
-                                    node_ref: endpoint.target_id.clone(),
-                                    delay_ms: Some(delay_ms),
-                                    error: None,
-                                },
-                                Err(error) => crate::domain::NodeDelayCompletedItem {
-                                    node_ref: endpoint.target_id.clone(),
-                                    delay_ms: None,
-                                    error: Some(error),
-                                },
-                            },
-                        );
-                        let (items, metrics) = match batch_result {
-                            Ok(items) => {
-                                let metrics: Vec<(bool, crate::config::NodeMetricsEntry)> = chunk
-                                    .iter()
-                                    .zip(items.iter())
-                                    .filter_map(|(target, item)| {
-                                        let delay_ms = item.delay_ms.filter(|&d| d > 0)?;
-                                        let is_manual = target.node_ref.starts_with("manual:");
-                                        Some((
-                                            is_manual,
-                                            crate::config::NodeMetricsEntry {
-                                                node_id: target.node_id.clone(),
-                                                dialers: target.dialers.clone(),
-                                                revision: target.node_revision.clone(),
-                                                ipv4: None,
-                                                ipv6: None,
-                                                delay_ms: Some(delay_ms),
-                                                probed_at,
-                                            },
-                                        ))
-                                    })
-                                    .collect();
-                                (items, metrics)
-                            }
-                            Err(error) => (
-                                chunk
-                                    .iter()
-                                    .map(|target| crate::domain::NodeDelayCompletedItem {
-                                        node_ref: target.node_ref.clone(),
-                                        delay_ms: None,
-                                        error: Some(error.clone()),
-                                    })
-                                    .collect(),
-                                Vec::new(),
-                            ),
-                        };
                         let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items, metrics });
-                    }
-                }
+                    },
+                );
             });
         }
         Ok(AppCommandOutput::NodeDelayStarted { requested, summary })
@@ -4877,7 +4792,7 @@ impl Backend {
         {
             sensitive.push(settings.external_controller.secret);
         }
-        if let Some(token) = self.mcp.snapshot().static_token {
+        if let Some(token) = self.mcp.shared_state().static_token() {
             sensitive.push(token);
         }
         sensitive
@@ -6495,10 +6410,8 @@ fn run_daemon_backend(
                     }
                 }
                 let events = backend.drain_realtime_events();
-                for event in &events {
-                    backend.optimization.observe(event);
-                }
                 if !events.is_empty() {
+                    backend.optimization.observe_batch(&events);
                     server.broadcast_realtime(&events);
                 }
             }
@@ -7972,55 +7885,73 @@ fn try_acquire_node_delay_slot(
     Ok(ActiveNodeDelayJobGuard(Arc::clone(counter)))
 }
 
-/// Runs `probe_fn` across provider delay targets using at most `max_concurrency`
-/// scoped worker threads (bounded by `MAX_CONCURRENT_PROBE_REQUESTS`), returning
-/// results in exact input order.
-fn run_provider_delay_batch<T, F>(
-    targets: &[mcp::PreparedProviderDelayTarget],
-    max_concurrency: usize,
-    probe_fn: F,
-) -> Vec<T>
-where
-    T: Send,
-    F: Fn(&mcp::PreparedProviderDelayTarget) -> T + Sync,
-{
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use probe::run_bounded as run_provider_delay_batch;
 
-    if targets.is_empty() {
-        return Vec::new();
+fn node_delay_item(
+    node_ref: &str,
+    result: Result<u32, AppError>,
+) -> crate::domain::NodeDelayCompletedItem {
+    crate::domain::NodeDelayCompletedItem {
+        node_ref: node_ref.to_owned(),
+        delay_ms: result.as_ref().ok().copied(),
+        error: result.err(),
     }
-    let worker_count = max_concurrency.clamp(1, targets.len());
-    if worker_count == 1 {
-        return targets.iter().map(probe_fn).collect();
+}
+
+fn ip_probe_concurrency(provider: &IpProviderSettings) -> usize {
+    if provider.active == crate::domain::IpProviderKind::Custom {
+        probe::MAX_CONCURRENT_CUSTOM_IP_PROBE_REQUESTS
+    } else {
+        probe::MAX_CONCURRENT_IP_PROBE_REQUESTS
     }
+}
 
-    let next_index = AtomicUsize::new(0);
-    let slots: Mutex<Vec<Option<T>>> = Mutex::new((0..targets.len()).map(|_| None).collect());
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                loop {
-                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
-                    if idx >= targets.len() {
-                        break;
-                    }
-                    let output = probe_fn(&targets[idx]);
-                    slots
-                        .lock()
-                        .expect("provider delay result slot mutex poisoned")[idx] = Some(output);
-                }
-            });
+/// Map completion order back to the original target metadata. Startup failures
+/// cover only that chunk and cannot overwrite results already sent to the GUI.
+fn run_node_probe_chunks<T: Send>(
+    worker: &probe::ProbeWorker,
+    binary: &std::path::Path,
+    compiled_dir: &std::path::Path,
+    targets: &[mcp::PreparedProbeTarget],
+    concurrency: usize,
+    probe_fn: impl Fn(&probe::ProbeEndpoint) -> Result<T, AppError> + Sync,
+    mut on_batch: impl FnMut(Vec<(&mcp::PreparedProbeTarget, Result<T, AppError>)>, Option<String>),
+) {
+    let groups = probe::group_indices_by_dns_fingerprint(targets.iter().map(|target| &target.spec));
+    for group in groups {
+        for indices in group.chunks(probe::MAX_TARGETS_PER_EPHEMERAL_CORE) {
+            let specs: Vec<_> = indices
+                .iter()
+                .map(|&idx| targets[idx].spec.clone())
+                .collect();
+            let result = probe::run_probe_chunk_streaming(
+                worker,
+                binary,
+                compiled_dir,
+                &specs,
+                concurrency,
+                &probe_fn,
+                |batch| {
+                    let completed = batch
+                        .into_iter()
+                        .map(|(idx, result)| (&targets[indices[idx]], result))
+                        .collect();
+                    on_batch(completed, None);
+                },
+            );
+            if let Err(error) = result {
+                let failed = indices
+                    .iter()
+                    .map(|&idx| (&targets[idx], Err(error.clone())))
+                    .collect();
+                on_batch(
+                    failed,
+                    Some(format!("[{:?}] {}", error.code, error.message)),
+                );
+            }
         }
-    });
-
-    slots
-        .into_inner()
-        .expect("provider delay result slot mutex poisoned")
-        .into_iter()
-        .map(|slot| slot.expect("every provider delay target produced a result"))
-        .collect()
+    }
 }
 
 fn is_isolated_runtime_request(request: &UiRequest) -> bool {
@@ -10840,6 +10771,54 @@ mod tests {
 
         drop(backend);
         let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn failed_probe_chunks_report_every_requested_target_once() {
+        let worker = probe::ProbeWorker::default();
+        let count = probe::MAX_TARGETS_PER_EPHEMERAL_CORE + 1;
+        let targets: Vec<_> = (0..count)
+            .map(|idx| mcp::PreparedProbeTarget {
+                node_ref: format!("manual:{idx}"),
+                node_id: idx.to_string(),
+                name: String::new(),
+                dialers: Vec::new(),
+                node_revision: String::new(),
+                spec: probe::ProbeTargetSpec {
+                    id: idx.to_string(),
+                    target_proxy_name: String::new(),
+                    proxies: Vec::new(),
+                    dns: None,
+                },
+            })
+            .collect();
+        let mut reported = Vec::new();
+        let mut sizes = Vec::new();
+        let missing = std::path::Path::new("");
+        run_node_probe_chunks(
+            &worker,
+            missing,
+            missing,
+            &targets,
+            probe::MAX_CONCURRENT_IP_PROBE_REQUESTS,
+            |_| -> Result<(), AppError> { panic!("missing binary cannot spawn a core") },
+            |batch, error| {
+                assert!(error.is_some());
+                sizes.push(batch.len());
+                for (target, result) in batch {
+                    assert!(result.is_err());
+                    reported.push(target.node_ref.clone());
+                }
+            },
+        );
+        assert_eq!(sizes, [probe::MAX_TARGETS_PER_EPHEMERAL_CORE, 1]);
+        assert_eq!(
+            reported,
+            targets
+                .into_iter()
+                .map(|target| target.node_ref)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const IPV6_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_SITE_PROBE_CONCURRENCY: usize = 6;
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
@@ -218,6 +219,33 @@ pub fn parse_cloudflare_trace(body: &str) -> CloudflareTrace {
     trace
 }
 
+fn parse_provider_json<T: serde::de::DeserializeOwned>(
+    body: &str,
+    provider: &str,
+) -> Result<T, String> {
+    serde_json::from_str(body).map_err(|error| format!("invalid {provider} response: {error}"))
+}
+
+fn valid_provider_ip(ip: Option<String>, provider: &str) -> Result<String, String> {
+    ip.filter(|value| value.parse::<IpAddr>().is_ok())
+        .ok_or_else(|| format!("{provider} response missing valid ip"))
+}
+
+fn provider_country_code(code: Option<String>, fallback: Option<String>) -> Option<String> {
+    code.or_else(|| {
+        fallback.filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+    })
+    .map(|code| code.to_ascii_uppercase())
+}
+
+fn provider_asn_org(asn: Option<String>, org: Option<String>) -> (Option<String>, Option<String>) {
+    if asn.is_some() {
+        (asn, org)
+    } else {
+        split_asn_org(org.as_deref())
+    }
+}
+
 #[derive(Deserialize)]
 struct IpinfoPayload {
     ip: Option<String>,
@@ -227,26 +255,15 @@ struct IpinfoPayload {
 }
 
 pub fn parse_ipinfo_json(body: &str) -> Result<IpEndpointInfo, String> {
-    let payload: IpinfoPayload =
-        serde_json::from_str(body).map_err(|error| format!("invalid ipinfo response: {error}"))?;
-    let ip = payload
-        .ip
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "ipinfo response missing ip".to_owned())?;
+    let payload: IpinfoPayload = parse_provider_json(body, "ipinfo")?;
+    let ip = clean_opt_text(payload.ip).ok_or_else(|| "ipinfo response missing ip".to_owned())?;
     let (asn, isp) = split_asn_org(payload.org.as_deref());
-    let country_code = payload
-        .country
-        .map(|value| value.trim().to_ascii_uppercase())
-        .filter(|value| !value.is_empty());
+    let country_code = provider_country_code(clean_opt_text(payload.country), None);
     Ok(IpEndpointInfo {
         ip,
         country: None,
         country_code,
-        city: payload
-            .city
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
+        city: clean_opt_text(payload.city),
         asn,
         isp,
         latency_ms: None,
@@ -297,44 +314,26 @@ struct IpwhoPayload {
 }
 
 pub fn parse_ipwho_json(body: &str) -> Result<IpEndpointInfo, String> {
-    let payload: IpwhoPayload =
-        serde_json::from_str(body).map_err(|error| format!("invalid ipwho response: {error}"))?;
+    let payload: IpwhoPayload = parse_provider_json(body, "ipwho")?;
     if !payload.success {
         return Err(payload
             .message
             .unwrap_or_else(|| "ipwho probe returned failure".into()));
     }
-    let ip = payload
-        .ip
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "ipwho response missing ip".to_owned())?;
+    let ip = clean_opt_text(payload.ip).ok_or_else(|| "ipwho response missing ip".to_owned())?;
     let (asn, isp) = match payload.connection {
         Some(conn) => {
             let asn = conn.asn.and_then(parse_asn_json_value);
-            let isp = conn
-                .isp
-                .or(conn.org)
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty());
+            let isp = clean_opt_text(conn.isp.or(conn.org));
             (asn, isp)
         }
         None => (None, None),
     };
     Ok(IpEndpointInfo {
         ip,
-        country: payload
-            .country
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
-        country_code: payload
-            .country_code
-            .map(|value| value.trim().to_ascii_uppercase())
-            .filter(|value| !value.is_empty()),
-        city: payload
-            .city
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
+        country: clean_opt_text(payload.country),
+        country_code: provider_country_code(clean_opt_text(payload.country_code), None),
+        city: clean_opt_text(payload.city),
         asn,
         isp,
         latency_ms: None,
@@ -356,12 +355,9 @@ struct IpSbPayload {
 }
 
 pub fn parse_ipsb_json(body: &str) -> Result<IpEndpointInfo, String> {
-    let payload: IpSbPayload =
-        serde_json::from_str(body).map_err(|error| format!("invalid ip.sb response: {error}"))?;
-    let ip = clean_opt_text(payload.ip)
-        .filter(|value| value.parse::<IpAddr>().is_ok())
-        .ok_or_else(|| "ip.sb response missing valid ip".to_owned())?;
-    let country_code = clean_opt_text(payload.country_code).map(|value| value.to_ascii_uppercase());
+    let payload: IpSbPayload = parse_provider_json(body, "ip.sb")?;
+    let ip = valid_provider_ip(clean_opt_text(payload.ip), "ip.sb")?;
+    let country_code = provider_country_code(clean_opt_text(payload.country_code), None);
     let city = clean_opt_text(payload.city).or_else(|| clean_opt_text(payload.region));
     let asn = payload.asn.and_then(parse_asn_json_value);
     let isp = clean_opt_text(payload.isp)
@@ -396,34 +392,22 @@ struct IpApiCoPayload {
 }
 
 pub fn parse_ipapico_json(body: &str) -> Result<IpEndpointInfo, String> {
-    let payload: IpApiCoPayload = serde_json::from_str(body)
-        .map_err(|error| format!("invalid ipapi.co response: {error}"))?;
+    let payload: IpApiCoPayload = parse_provider_json(body, "ipapi.co")?;
     if payload.error {
         return Err(clean_opt_text(payload.message)
             .or_else(|| clean_opt_text(payload.reason))
             .unwrap_or_else(|| "ipapi.co probe returned failure".into()));
     }
-    let ip = clean_opt_text(payload.ip)
-        .filter(|value| value.parse::<IpAddr>().is_ok())
-        .ok_or_else(|| "ipapi.co response missing valid ip".to_owned())?;
-    let country_code = clean_opt_text(payload.country_code)
-        .or_else(|| {
-            clean_opt_text(payload.country)
-                .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
-        })
-        .map(|value| value.to_ascii_uppercase());
+    let ip = valid_provider_ip(clean_opt_text(payload.ip), "ipapi.co")?;
+    let country_code = provider_country_code(
+        clean_opt_text(payload.country_code),
+        clean_opt_text(payload.country),
+    );
     let city = clean_opt_text(payload.city).or_else(|| clean_opt_text(payload.region));
-    let mut asn = payload.asn.and_then(parse_asn_json_value);
-    let org = clean_opt_text(payload.org);
-    let isp = match (asn.is_none(), org) {
-        (true, Some(raw)) => {
-            let (parsed_asn, parsed_isp) = split_asn_org(Some(&raw));
-            asn = parsed_asn;
-            parsed_isp
-        }
-        (false, Some(raw)) => Some(raw),
-        (_, None) => None,
-    };
+    let (asn, isp) = provider_asn_org(
+        payload.asn.and_then(parse_asn_json_value),
+        clean_opt_text(payload.org),
+    );
     Ok(IpEndpointInfo {
         ip,
         country: clean_opt_text(payload.country_name),
@@ -462,9 +446,10 @@ pub fn split_asn_org(org: Option<&str>) -> (Option<String>, Option<String>) {
     let Some(trimmed) = org.map(str::trim).filter(|value| !value.is_empty()) else {
         return (None, None);
     };
-    if let Some((first, rest)) = trimmed.split_once(' ')
+    let (first, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    if let Some(prefix) = first.get(..2)
+        && prefix.eq_ignore_ascii_case("AS")
         && first.len() > 2
-        && first[..2].eq_ignore_ascii_case("AS")
         && first[2..].bytes().all(|byte| byte.is_ascii_digit())
     {
         let isp = rest.trim();
@@ -472,12 +457,6 @@ pub fn split_asn_org(org: Option<&str>) -> (Option<String>, Option<String>) {
             Some(first.to_ascii_uppercase()),
             (!isp.is_empty()).then(|| isp.to_owned()),
         );
-    }
-    if trimmed.len() > 2
-        && trimmed[..2].eq_ignore_ascii_case("AS")
-        && trimmed[2..].bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return (Some(trimmed.to_ascii_uppercase()), None);
     }
     (None, Some(trimmed.to_owned()))
 }
@@ -945,7 +924,7 @@ pub struct NodeIpProbeResult {
 /// - Builds a dedicated `reqwest::blocking::Client` with `.no_proxy()` and an
 ///   explicit `reqwest::Proxy::all(proxy_url)?.no_proxy(None)` — never inherits
 ///   OS/env proxy settings, PAC, or `NO_PROXY`, and never falls back to direct.
-/// - At most three requests (one per family plus one Auto IPv4 fallback),
+/// - At most four requests (three Auto IPv4 attempts plus one IPv6 request),
 ///   no redirects or retries, a shared deadline and bounded reads (`<= 64 KiB`).
 /// - Redacts any credentials from `proxy_url` out of all returned errors.
 pub fn probe_exit_ip_via_proxy(
@@ -960,48 +939,49 @@ pub fn probe_exit_ip_via_proxy(
         ));
     }
 
-    let trimmed_proxy = proxy_url.trim();
-    let parsed_proxy = validate_explicit_proxy_url(trimmed_proxy)?;
-    let redactor = ProxyCredentialRedactor::from_proxy_url(trimmed_proxy, Some(&parsed_proxy));
-    let normalized_provider = normalize_ip_provider_settings(provider_settings)?;
-    let client = build_strict_explicit_proxy_client(trimmed_proxy, timeout, &redactor)?;
+    let provider = normalize_ip_provider_settings(provider_settings)?;
+    let (client, redactor) = explicit_proxy_session(proxy_url, timeout)?;
+    Ok(probe_exit_ip_with_client(
+        &client, &redactor, &provider, timeout,
+    ))
+}
 
+fn probe_exit_ip_with_client(
+    client: &reqwest::blocking::Client,
+    redactor: &ProxyCredentialRedactor,
+    normalized_provider: &IpProviderSettings,
+    timeout: Duration,
+) -> NodeIpProbeResult {
     let deadline = Instant::now() + timeout;
     let probed_at = current_unix_timestamp();
 
-    let result = match normalized_provider.active {
-        IpProviderKind::Auto => probe_auto_observations(&client, deadline, probed_at, &redactor),
+    match normalized_provider.active {
+        IpProviderKind::Auto => probe_auto_observations(client, deadline, probed_at, redactor),
         IpProviderKind::Cloudflare => {
-            probe_cloudflare_observations(&client, deadline, probed_at, &redactor)
+            probe_cloudflare_observations(client, deadline, probed_at, redactor)
         }
-        IpProviderKind::IpSb => probe_ipsb_observations(&client, deadline, probed_at, &redactor),
+        IpProviderKind::IpSb => probe_ipsb_observations(client, deadline, probed_at, redactor),
         IpProviderKind::IpInfo => probe_single_observation_endpoint(
-            &client,
+            client,
             "https://ipinfo.io/json",
             "ipinfo",
             deadline,
-            &redactor,
+            redactor,
             |body| parse_ipinfo_observation(body, probed_at),
         ),
         IpProviderKind::IpApiCo => probe_single_observation_endpoint(
-            &client,
+            client,
             "https://ipapi.co/json/",
             "ipapi_co",
             deadline,
-            &redactor,
+            redactor,
             |body| parse_ipapico_observation(body, probed_at),
         ),
-        IpProviderKind::Ipify => probe_ipify_observations(&client, deadline, probed_at, &redactor),
-        IpProviderKind::Custom => probe_custom_observations(
-            &client,
-            &normalized_provider,
-            deadline,
-            probed_at,
-            &redactor,
-        ),
-    };
-
-    Ok(result)
+        IpProviderKind::Ipify => probe_ipify_observations(client, deadline, probed_at, redactor),
+        IpProviderKind::Custom => {
+            probe_custom_observations(client, normalized_provider, deadline, probed_at, redactor)
+        }
+    }
 }
 
 /// Measure HTTP round-trip delay in milliseconds strictly through `proxy_url`.
@@ -1034,21 +1014,52 @@ pub fn probe_delay_via_proxy(
         ));
     }
 
-    let trimmed_proxy = proxy_url.trim();
-    let parsed_proxy = validate_explicit_proxy_url(trimmed_proxy)?;
-    let redactor = ProxyCredentialRedactor::from_proxy_url(trimmed_proxy, Some(&parsed_proxy));
     let timeout = Duration::from_millis(u64::from(timeout_ms));
-    let client = build_strict_explicit_proxy_client(trimmed_proxy, timeout, &redactor)?;
+    let (client, redactor) = explicit_proxy_session(proxy_url, timeout)?;
+    probe_delay_with_client(&client, &redactor, trimmed_url, timeout)
+}
 
+/// A single route owns a single authenticated listener. Keep the client local
+/// to that route, with independent time budgets for delay and IP metadata.
+pub(crate) fn probe_route_delay_and_ip_via_proxy(
+    proxy_url: &str,
+    provider_settings: &IpProviderSettings,
+) -> (Result<u32, AppError>, Result<NodeIpProbeResult, AppError>) {
+    let timeout = crate::mihomo::probe::DEFAULT_PROBE_TIMEOUT;
+    let (client, redactor) = match explicit_proxy_session(proxy_url, timeout) {
+        Ok(session) => session,
+        Err(error) => return (Err(error.clone()), Err(error)),
+    };
+    let delay = probe_delay_with_client(
+        &client,
+        &redactor,
+        "https://www.gstatic.com/generate_204",
+        PROBE_TIMEOUT,
+    );
+    let ip = normalize_ip_provider_settings(provider_settings)
+        .map(|provider| probe_exit_ip_with_client(&client, &redactor, &provider, timeout));
+    (delay, ip)
+}
+
+fn probe_delay_with_client(
+    client: &reqwest::blocking::Client,
+    redactor: &ProxyCredentialRedactor,
+    trimmed_url: &str,
+    timeout: Duration,
+) -> Result<u32, AppError> {
     let started = Instant::now();
-    let response = client.get(trimmed_url).send().map_err(|error| {
-        let code = if error.is_timeout() {
-            ErrorCode::RequestTimeout
-        } else {
-            ErrorCode::ProxyDelayFailed
-        };
-        AppError::new(code, redactor.redact(&sanitize_reqwest_error(error)))
-    })?;
+    let response = client
+        .get(trimmed_url)
+        .timeout(timeout)
+        .send()
+        .map_err(|error| {
+            let code = if error.is_timeout() {
+                ErrorCode::RequestTimeout
+            } else {
+                ErrorCode::ProxyDelayFailed
+            };
+            AppError::new(code, redactor.redact(&sanitize_reqwest_error(error)))
+        })?;
     let status = response.status().as_u16();
     if !(200..400).contains(&status) {
         let code = if status == 504 {
@@ -1095,11 +1106,13 @@ fn validate_explicit_proxy_url(proxy_url: &str) -> Result<url::Url, AppError> {
     Ok(parsed)
 }
 
-fn build_strict_explicit_proxy_client(
+fn explicit_proxy_session(
     proxy_url: &str,
     timeout: Duration,
-    redactor: &ProxyCredentialRedactor,
-) -> Result<reqwest::blocking::Client, AppError> {
+) -> Result<(reqwest::blocking::Client, ProxyCredentialRedactor), AppError> {
+    let proxy_url = proxy_url.trim();
+    let parsed = validate_explicit_proxy_url(proxy_url)?;
+    let redactor = ProxyCredentialRedactor::from_proxy_url(proxy_url, Some(&parsed));
     let proxy = reqwest::Proxy::all(proxy_url)
         .map_err(|error| {
             AppError::new(
@@ -1108,7 +1121,7 @@ fn build_strict_explicit_proxy_client(
             )
         })?
         .no_proxy(None);
-    reqwest::blocking::Client::builder()
+    let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .proxy(proxy)
         .connect_timeout(timeout)
@@ -1122,7 +1135,8 @@ fn build_strict_explicit_proxy_client(
                 ErrorCode::PlatformFailed,
                 redactor.redact(&sanitize_reqwest_error(error)),
             )
-        })
+        })?;
+    Ok((client, redactor))
 }
 
 /// Scrubs credentials associated with `proxy_url` (and any `scheme://userinfo@`
@@ -1425,19 +1439,12 @@ pub(crate) fn parse_custom_observation(
                 parse_country_pair(extract_json_dot_path(&root, &mapping.country_path));
             let region = extract_json_dot_path(&root, &mapping.region_path);
             let city = extract_json_dot_path(&root, &mapping.city_path);
-            let mut asn = extract_json_dot_path(&root, &mapping.asn_path)
-                .as_deref()
-                .and_then(normalize_asn_token);
-            let org_raw = extract_json_dot_path(&root, &mapping.org_path);
-            let org = match (asn.is_none(), org_raw) {
-                (true, Some(raw)) => {
-                    let (parsed_asn, parsed_org) = split_asn_org(Some(&raw));
-                    asn = parsed_asn;
-                    parsed_org
-                }
-                (false, Some(raw)) => Some(raw),
-                (_, None) => None,
-            };
+            let (asn, org) = provider_asn_org(
+                extract_json_dot_path(&root, &mapping.asn_path)
+                    .as_deref()
+                    .and_then(normalize_asn_token),
+                extract_json_dot_path(&root, &mapping.org_path),
+            );
             let ip_type = extract_ip_type_from_json(&root, mapping.ip_type_path.as_deref());
             Ok(IpFamilyObservation {
                 ip,
@@ -1456,11 +1463,8 @@ pub(crate) fn parse_custom_observation(
 }
 
 fn parse_ipinfo_observation(body: &str, probed_at: i64) -> Result<IpFamilyObservation, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| format!("invalid ipinfo response: {error}"))?;
-    let ip = extract_json_dot_path(&root, "ip")
-        .filter(|value| value.parse::<IpAddr>().is_ok())
-        .ok_or_else(|| "ipinfo response missing valid ip".to_owned())?;
+    let root: serde_json::Value = parse_provider_json(body, "ipinfo")?;
+    let ip = valid_provider_ip(extract_json_dot_path(&root, "ip"), "ipinfo")?;
     let (country, country_code) = parse_country_pair(extract_json_dot_path(&root, "country"));
     let region = extract_json_dot_path(&root, "region");
     let city = extract_json_dot_path(&root, "city");
@@ -1491,18 +1495,15 @@ fn parse_ipinfo_observation(body: &str, probed_at: i64) -> Result<IpFamilyObserv
 }
 
 fn parse_ipwho_observation(body: &str, probed_at: i64) -> Result<IpFamilyObservation, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| format!("invalid ipwho response: {error}"))?;
+    let root: serde_json::Value = parse_provider_json(body, "ipwho")?;
     if root.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
         let message = extract_json_dot_path(&root, "message")
             .unwrap_or_else(|| "ipwho probe returned failure".to_owned());
         return Err(message);
     }
-    let ip = extract_json_dot_path(&root, "ip")
-        .filter(|value| value.parse::<IpAddr>().is_ok())
-        .ok_or_else(|| "ipwho response missing valid ip".to_owned())?;
+    let ip = valid_provider_ip(extract_json_dot_path(&root, "ip"), "ipwho")?;
     let country = extract_json_dot_path(&root, "country");
-    let country_code = extract_json_dot_path(&root, "country_code").map(|v| v.to_ascii_uppercase());
+    let country_code = provider_country_code(extract_json_dot_path(&root, "country_code"), None);
     let region = extract_json_dot_path(&root, "region");
     let city = extract_json_dot_path(&root, "city");
     let asn = extract_json_dot_path(&root, "connection.asn")
@@ -1526,13 +1527,10 @@ fn parse_ipwho_observation(body: &str, probed_at: i64) -> Result<IpFamilyObserva
 }
 
 fn parse_ipsb_observation(body: &str, probed_at: i64) -> Result<IpFamilyObservation, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| format!("invalid ip.sb response: {error}"))?;
-    let ip = extract_json_dot_path(&root, "ip")
-        .filter(|value| value.parse::<IpAddr>().is_ok())
-        .ok_or_else(|| "ip.sb response missing valid ip".to_owned())?;
+    let root: serde_json::Value = parse_provider_json(body, "ip.sb")?;
+    let ip = valid_provider_ip(extract_json_dot_path(&root, "ip"), "ip.sb")?;
     let country = extract_json_dot_path(&root, "country");
-    let country_code = extract_json_dot_path(&root, "country_code").map(|v| v.to_ascii_uppercase());
+    let country_code = provider_country_code(extract_json_dot_path(&root, "country_code"), None);
     let region = extract_json_dot_path(&root, "region");
     let city = extract_json_dot_path(&root, "city");
     let asn = extract_json_dot_path(&root, "asn")
@@ -1557,39 +1555,27 @@ fn parse_ipsb_observation(body: &str, probed_at: i64) -> Result<IpFamilyObservat
 }
 
 fn parse_ipapico_observation(body: &str, probed_at: i64) -> Result<IpFamilyObservation, String> {
-    let root: serde_json::Value = serde_json::from_str(body)
-        .map_err(|error| format!("invalid ipapi.co response: {error}"))?;
+    let root: serde_json::Value = parse_provider_json(body, "ipapi.co")?;
     if root.get("error").and_then(serde_json::Value::as_bool) == Some(true) {
         let message = extract_json_dot_path(&root, "message")
             .or_else(|| extract_json_dot_path(&root, "reason"))
             .unwrap_or_else(|| "ipapi.co probe returned failure".to_owned());
         return Err(message);
     }
-    let ip = extract_json_dot_path(&root, "ip")
-        .filter(|value| value.parse::<IpAddr>().is_ok())
-        .ok_or_else(|| "ipapi.co response missing valid ip".to_owned())?;
+    let ip = valid_provider_ip(extract_json_dot_path(&root, "ip"), "ipapi.co")?;
     let country = extract_json_dot_path(&root, "country_name");
-    let country_code = extract_json_dot_path(&root, "country_code")
-        .or_else(|| {
-            extract_json_dot_path(&root, "country")
-                .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
-        })
-        .map(|v| v.to_ascii_uppercase());
+    let country_code = provider_country_code(
+        extract_json_dot_path(&root, "country_code"),
+        extract_json_dot_path(&root, "country"),
+    );
     let region = extract_json_dot_path(&root, "region");
     let city = extract_json_dot_path(&root, "city");
-    let mut asn = extract_json_dot_path(&root, "asn")
-        .as_deref()
-        .and_then(normalize_asn_token);
-    let org_raw = extract_json_dot_path(&root, "org");
-    let org = match (asn.is_none(), org_raw) {
-        (true, Some(raw)) => {
-            let (parsed_asn, parsed_org) = split_asn_org(Some(&raw));
-            asn = parsed_asn;
-            parsed_org
-        }
-        (false, Some(raw)) => Some(raw),
-        (_, None) => None,
-    };
+    let (asn, org) = provider_asn_org(
+        extract_json_dot_path(&root, "asn")
+            .as_deref()
+            .and_then(normalize_asn_token),
+        extract_json_dot_path(&root, "org"),
+    );
     let ip_type = extract_known_provider_ip_type(&root);
     Ok(IpFamilyObservation {
         ip,
@@ -1716,12 +1702,17 @@ where
     })
 }
 
+fn ipv6_probe_deadline(deadline: Instant) -> Instant {
+    deadline.min(Instant::now() + IPV6_PROBE_MAX_TIMEOUT)
+}
+
 fn probe_cloudflare_observations(
     client: &reqwest::blocking::Client,
     deadline: Instant,
     probed_at: i64,
     redactor: &ProxyCredentialRedactor,
 ) -> NodeIpProbeResult {
+    let ipv6_deadline = ipv6_probe_deadline(deadline);
     probe_dual_family_observations(
         "cloudflare",
         || {
@@ -1741,7 +1732,7 @@ fn probe_cloudflare_observations(
             let body = fetch_text_until_deadline(
                 client,
                 "https://[2606:4700:4700::1111]/cdn-cgi/trace",
-                deadline,
+                ipv6_deadline,
                 redactor,
             )?;
             let obs = parse_cloudflare_observation(&body, probed_at)?;
@@ -1759,6 +1750,7 @@ fn probe_ipsb_observations(
     probed_at: i64,
     redactor: &ProxyCredentialRedactor,
 ) -> NodeIpProbeResult {
+    let ipv6_deadline = ipv6_probe_deadline(deadline);
     probe_dual_family_observations(
         "ip_sb",
         || {
@@ -1778,7 +1770,7 @@ fn probe_ipsb_observations(
             let body = fetch_text_until_deadline(
                 client,
                 "https://api-ipv6.ip.sb/geoip",
-                deadline,
+                ipv6_deadline,
                 redactor,
             )?;
             let obs = parse_ipsb_observation(&body, probed_at)?;
@@ -1796,6 +1788,7 @@ fn probe_ipify_observations(
     probed_at: i64,
     redactor: &ProxyCredentialRedactor,
 ) -> NodeIpProbeResult {
+    let ipv6_deadline = ipv6_probe_deadline(deadline);
     probe_dual_family_observations(
         "ipify",
         || {
@@ -1808,8 +1801,12 @@ fn probe_ipify_observations(
             Ok(obs)
         },
         || {
-            let body =
-                fetch_text_until_deadline(client, "https://api6.ipify.org", deadline, redactor)?;
+            let body = fetch_text_until_deadline(
+                client,
+                "https://api6.ipify.org",
+                ipv6_deadline,
+                redactor,
+            )?;
             let obs = parse_ipify_observation(&body, probed_at)?;
             if obs.ip.parse::<Ipv6Addr>().is_err() {
                 return Err("no IPv6 address returned".to_owned());
@@ -1873,6 +1870,7 @@ fn probe_auto_observations_with_endpoints(
     probed_at: i64,
     redactor: &ProxyCredentialRedactor,
 ) -> NodeIpProbeResult {
+    let ipv6_deadline = ipv6_probe_deadline(deadline);
     std::thread::scope(|scope| {
         let v4_handle = scope.spawn(|| {
             let mut retained_v6: Option<IpFamilyObservation> = None;
@@ -1920,7 +1918,7 @@ fn probe_auto_observations_with_endpoints(
 
         let v6_handle = scope.spawn(|| {
             let body =
-                fetch_text_until_deadline(client, endpoints.ipify_v6_url, deadline, redactor)?;
+                fetch_text_until_deadline(client, endpoints.ipify_v6_url, ipv6_deadline, redactor)?;
             let obs = parse_ipify_observation(&body, probed_at)?;
             if obs.ip.parse::<Ipv6Addr>().is_err() {
                 return Err("no IPv6 address returned".to_owned());
@@ -2310,22 +2308,23 @@ pub fn probe_site(
     proxies: &ProxySnapshot,
     mode: Option<RunMode>,
 ) -> SingleSiteProbeSample {
-    let resolved = classify_route(rules, proxies, mode, &site.url);
-    let client = match client_for_verge_proxy(proxy_url, core_running) {
-        Ok(client) => client,
-        Err(error) => {
-            return SingleSiteProbeSample {
-                site_id: site.id.clone(),
-                latency_ms: None,
-                ok: false,
-                error: Some(error),
-                route_kind: resolved.route_kind,
-                route_label: resolved.route_label,
-            };
-        }
-    };
+    let client = client_for_verge_proxy(proxy_url, core_running);
+    probe_site_with_client(site, &client, rules, proxies, mode)
+}
 
-    match probe_http_latency(&client, &site.url) {
+fn probe_site_with_client(
+    site: &NetworkTestSite,
+    client: &Result<reqwest::blocking::Client, String>,
+    rules: &[RuleEntry],
+    proxies: &ProxySnapshot,
+    mode: Option<RunMode>,
+) -> SingleSiteProbeSample {
+    let resolved = classify_route(rules, proxies, mode, &site.url);
+    let result = client
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|client| probe_http_latency(client, &site.url));
+    match result {
         Ok((code, rtt)) if code < 500 => SingleSiteProbeSample {
             site_id: site.id.clone(),
             latency_ms: Some(rtt),
@@ -2367,19 +2366,18 @@ pub fn probe_sites_batch_with_callback<F>(
     if sites.is_empty() {
         return;
     }
+    let client = client_for_verge_proxy(proxy_url, core_running);
     let worker_count = sites.len().min(MAX_SITE_PROBE_CONCURRENCY);
     let next_index = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
-            let next_index = &next_index;
-            let on_sample = &on_sample;
-            scope.spawn(move || {
+            scope.spawn(|| {
                 loop {
                     let index = next_index.fetch_add(1, Ordering::Relaxed);
                     let Some(site) = sites.get(index) else {
                         break;
                     };
-                    let sample = probe_site(site, proxy_url, core_running, rules, proxies, mode);
+                    let sample = probe_site_with_client(site, &client, rules, proxies, mode);
                     on_sample(sample);
                 }
             });
@@ -3597,6 +3595,27 @@ mod tests {
     }
 
     #[test]
+    fn shared_provider_fields_preserve_display_and_observation_contracts() {
+        let body = r#"{"ip":"203.0.113.9","country":"jp","region":"Tokyo","org":"AS64512 Example","hosting":true}"#;
+        let display = parse_ipapico_json(body).unwrap();
+        let observation = parse_ipapico_observation(body, 123).unwrap();
+        assert_eq!(display.country_code.as_deref(), Some("JP"));
+        assert_eq!(display.country_code, observation.country_code);
+        assert_eq!(display.asn, observation.asn);
+        assert_eq!(display.isp, observation.org);
+        assert_eq!(display.city, observation.region);
+        assert_eq!(observation.city, None);
+        assert_eq!(observation.ip_type.as_deref(), Some("hosting"));
+        assert_eq!(observation.probed_at, 123);
+        let invalid_ip = r#"{"ip":"unknown","org":"示例网络"}"#;
+        assert_eq!(
+            parse_ipinfo_json(invalid_ip).unwrap().isp.as_deref(),
+            Some("示例网络")
+        );
+        assert!(parse_ipinfo_observation(invalid_ip, 123).is_err());
+    }
+
+    #[test]
     fn probes_custom_plaintext_and_json_providers_over_local_http() {
         use crate::domain::{CustomIpFieldMapping, CustomIpProviderConfig, CustomIpResponseFormat};
         use std::io::Write;
@@ -4342,6 +4361,16 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         assert_eq!(err.code, ErrorCode::ProxyDelayFailed);
         assert!(!err.message.contains("delay_user"));
         assert!(!err.message.contains("delay_secret"));
+    }
+
+    #[test]
+    fn ipv6_budget_respects_both_deadlines() {
+        let now = Instant::now();
+        let short = now + Duration::from_millis(200);
+        assert_eq!(ipv6_probe_deadline(short), short);
+        let capped = ipv6_probe_deadline(now + Duration::from_secs(15));
+        assert!(capped >= now + Duration::from_secs(3));
+        assert!(capped <= Instant::now() + Duration::from_secs(3));
     }
 
     #[test]

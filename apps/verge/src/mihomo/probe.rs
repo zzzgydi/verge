@@ -6,7 +6,7 @@
 //! the production core.
 //!
 //! Key invariants:
-//! - Up to [`MAX_TARGETS_PER_EPHEMERAL_CORE`] (8) targets share one ephemeral
+//! - Up to [`MAX_TARGETS_PER_EPHEMERAL_CORE`] targets share one ephemeral
 //!   `verge-mihomo` process, amortizing Go runtime RAM and startup latency.
 //! - Each target receives its own authenticated `127.0.0.1` `mixed` listener
 //!   bound directly to `proxy: <target>` (`SpecialProxy`), independent of the
@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -44,11 +44,15 @@ use crate::domain::{AppError, ErrorCode};
 
 /// Maximum number of probe targets multiplexed onto a single ephemeral
 /// `verge-mihomo` process (1x Go runtime memory & startup cost per chunk).
-pub const MAX_TARGETS_PER_EPHEMERAL_CORE: usize = 8;
+pub const MAX_TARGETS_PER_EPHEMERAL_CORE: usize = 32;
+pub const MAX_CONCURRENT_EPHEMERAL_CORES: usize = 4;
+pub const MAX_CONCURRENT_DELAY_REQUESTS: usize = 16;
+pub const MAX_CONCURRENT_IP_PROBE_REQUESTS: usize = 6;
+pub const MAX_CONCURRENT_CUSTOM_IP_PROBE_REQUESTS: usize = 4;
 
-/// Maximum number of concurrent HTTP probe workers executing against an
-/// ephemeral core chunk at any instant.
+/// Conservative default for callers that do not specify the provider.
 pub const MAX_CONCURRENT_PROBE_REQUESTS: usize = 3;
+const MAX_CONCURRENT_READINESS_CHECKS: usize = 8;
 
 /// Default end-to-end probe request timeout for callers driving endpoints.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1033,20 +1037,26 @@ impl EphemeralProbeCore {
                 return Err(core_error(message));
             }
 
-            for (idx, &port) in ports.iter().enumerate() {
-                if ready[idx] {
-                    continue;
-                }
+            let pending: Vec<_> = ports
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &port)| (!ready[idx]).then_some((idx, port)))
+                .collect();
+            let checks = run_bounded(&pending, MAX_CONCURRENT_READINESS_CHECKS, |&(idx, port)| {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let connect_timeout = remaining.min(READINESS_CONNECT_TIMEOUT);
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-                if authenticate_listener(addr, connect_timeout, session_user, session_pass).is_ok()
-                {
-                    ready[idx] = true;
-                }
+                let authenticated = !remaining.is_zero()
+                    && authenticate_listener(
+                        addr,
+                        remaining.min(READINESS_CONNECT_TIMEOUT),
+                        session_user,
+                        session_pass,
+                    )
+                    .is_ok();
+                (idx, authenticated)
+            });
+            for (idx, authenticated) in checks {
+                ready[idx] = authenticated;
             }
 
             if ready.iter().all(|&is_ready| is_ready) {
@@ -1116,11 +1126,19 @@ impl Drop for EphemeralProbeCore {
 #[derive(Default)]
 struct ActiveProbes {
     closed: bool,
+    // Includes reservations during startup and cores still being reaped.
+    active_slots: usize,
     cores: HashMap<u32, EphemeralProbeCore>,
 }
 
+#[derive(Default)]
+struct ProbePool {
+    active: Mutex<ActiveProbes>,
+    available: Condvar,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct ProbeWorker(Arc<Mutex<ActiveProbes>>);
+pub(crate) struct ProbeWorker(Arc<ProbePool>);
 
 #[derive(Default)]
 pub(crate) struct ProbeSupervisor {
@@ -1131,42 +1149,77 @@ impl Drop for ProbeSupervisor {
     fn drop(&mut self) {
         let mut active = self.worker.active();
         active.closed = true;
-        active.cores.clear();
+        let cores = std::mem::take(&mut active.cores);
+        drop(active);
+        self.worker.0.available.notify_all();
+        drop(cores);
     }
 }
 
 impl ProbeWorker {
     fn active(&self) -> std::sync::MutexGuard<'_, ActiveProbes> {
         self.0
+            .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reserve(&self) -> Result<ProbeLease<'_>, AppError> {
+        let mut active = self
+            .0
+            .available
+            .wait_while(self.active(), |active| {
+                !active.closed && active.active_slots >= MAX_CONCURRENT_EPHEMERAL_CORES
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.closed {
+            return Err(core_error("probe cancelled during daemon shutdown"));
+        }
+        active.active_slots += 1;
+        Ok(ProbeLease {
+            worker: self,
+            pid: None,
+        })
     }
 
     fn start(
         &self,
         spawn: impl FnOnce() -> Result<EphemeralProbeCore, AppError>,
     ) -> Result<(ProbeLease<'_>, Vec<ProbeEndpoint>), AppError> {
+        // The lease owns the slot even if startup fails or unwinds. Never hold
+        // the pool lock during startup, listener authentication or shutdown.
+        let mut lease = self.reserve()?;
+        let core = spawn()?;
+        let pid = core.pid().expect("ready probe child");
+        let endpoints = core.endpoints().to_vec();
         let mut active = self.active();
         if active.closed {
             return Err(core_error("probe cancelled during daemon shutdown"));
         }
-        let core = spawn()?;
-        let pid = core.pid().expect("ready probe child");
-        let endpoints = core.endpoints().to_vec();
         active.cores.insert(pid, core);
-        Ok((ProbeLease { worker: self, pid }, endpoints))
+        lease.pid = Some(pid);
+        Ok((lease, endpoints))
     }
 }
 
 struct ProbeLease<'a> {
     worker: &'a ProbeWorker,
-    pid: u32,
+    pid: Option<u32>,
 }
 
 impl Drop for ProbeLease<'_> {
     fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            let core = self.worker.active().cores.remove(&pid);
+            drop(core);
+        }
         let mut active = self.worker.active();
-        active.cores.remove(&self.pid);
+        active.active_slots -= 1;
+        if active.closed {
+            self.worker.0.available.notify_all();
+        } else {
+            self.worker.0.available.notify_one();
+        }
     }
 }
 
@@ -1190,17 +1243,147 @@ where
     T: Send,
     F: Fn(&ProbeEndpoint) -> T + Sync,
 {
+    run_probe_batch_with_concurrency(
+        worker,
+        binary,
+        compiled_dir,
+        targets,
+        MAX_CONCURRENT_PROBE_REQUESTS,
+        probe_fn,
+    )
+}
+
+pub(crate) fn run_probe_batch_with_concurrency<T, F>(
+    worker: &ProbeWorker,
+    binary: &Path,
+    compiled_dir: &Path,
+    targets: &[ProbeTargetSpec],
+    max_concurrency: usize,
+    probe_fn: F,
+) -> Result<Vec<T>, AppError>
+where
+    T: Send,
+    F: Fn(&ProbeEndpoint) -> T + Sync,
+{
     run_probe_batch_with_spawner(
         targets,
         MAX_TARGETS_PER_EPHEMERAL_CORE,
-        MAX_CONCURRENT_PROBE_REQUESTS,
+        max_concurrency,
         |chunk| worker.start(|| EphemeralProbeCore::spawn(binary, compiled_dir, chunk)),
         probe_fn,
     )
 }
 
-/// Executes `probe_fn` over `endpoints` using at most `max_concurrency` scoped
-/// worker threads and returns results in exact input order.
+/// Run one already DNS-grouped chunk. Report completed endpoints in small
+/// batches without waiting for the slowest endpoint or restarting the core.
+pub(crate) fn run_probe_chunk_streaming<T: Send>(
+    worker: &ProbeWorker,
+    binary: &Path,
+    compiled_dir: &Path,
+    chunk: &[ProbeTargetSpec],
+    max_concurrency: usize,
+    probe_fn: impl Fn(&ProbeEndpoint) -> T + Sync,
+    on_batch: impl FnMut(Vec<(usize, T)>),
+) -> Result<(), AppError> {
+    let (_lease, endpoints) =
+        worker.start(|| EphemeralProbeCore::spawn(binary, compiled_dir, chunk))?;
+    run_endpoints_streaming(&endpoints, max_concurrency, probe_fn, on_batch);
+    Ok(())
+}
+
+fn run_endpoints_streaming<T: Send>(
+    endpoints: &[ProbeEndpoint],
+    max_concurrency: usize,
+    probe_fn: impl Fn(&ProbeEndpoint) -> T + Sync,
+    mut on_batch: impl FnMut(Vec<(usize, T)>),
+) {
+    let concurrency = max_concurrency.clamp(1, MAX_CONCURRENT_DELAY_REQUESTS);
+    let mut batch = Vec::with_capacity(concurrency);
+    for_each_bounded(
+        endpoints,
+        concurrency,
+        || (),
+        |_, ep| probe_fn(ep),
+        |index, result| {
+            batch.push((index, result));
+            if batch.len() == concurrency {
+                on_batch(std::mem::take(&mut batch));
+            }
+        },
+    );
+    if !batch.is_empty() {
+        on_batch(batch);
+    }
+}
+
+/// Each worker owns its mutable state. Deliver results to the calling thread
+/// in completion order, with their original indices for ordered consumers.
+fn for_each_bounded<I: Sync, S, T: Send>(
+    inputs: &[I],
+    max_concurrency: usize,
+    init: impl Fn() -> S + Sync,
+    probe: impl Fn(&mut S, &I) -> T + Sync,
+    mut on_result: impl FnMut(usize, T),
+) {
+    let workers = max_concurrency.max(1).min(inputs.len());
+    if workers == 0 {
+        return;
+    }
+    if workers == 1 {
+        let mut state = init();
+        for (idx, item) in inputs.iter().enumerate() {
+            on_result(idx, probe(&mut state, item));
+        }
+        return;
+    }
+    let next_index = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let (tx, next_index, init, probe) = (tx.clone(), &next_index, &init, &probe);
+            scope.spawn(move || {
+                let mut state = init();
+                loop {
+                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                    let Some(input) = inputs.get(idx) else { break };
+                    if tx.send((idx, probe(&mut state, input))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (index, value) in rx {
+            on_result(index, value);
+        }
+    });
+}
+
+pub(crate) fn run_bounded_with_state<I: Sync, S, T: Send>(
+    inputs: &[I],
+    max_concurrency: usize,
+    init: impl Fn() -> S + Sync,
+    probe: impl Fn(&mut S, &I) -> T + Sync,
+) -> Vec<T> {
+    let mut results: Vec<_> = (0..inputs.len()).map(|_| None).collect();
+    for_each_bounded(inputs, max_concurrency, init, probe, |idx, value| {
+        results[idx] = Some(value)
+    });
+    results
+        .into_iter()
+        .map(|slot| slot.expect("every probe produced a result"))
+        .collect()
+}
+
+pub(crate) fn run_bounded<I: Sync, T: Send>(
+    inputs: &[I],
+    max_concurrency: usize,
+    probe: impl Fn(&I) -> T + Sync,
+) -> Vec<T> {
+    run_bounded_with_state(inputs, max_concurrency, || (), |_, input| probe(input))
+}
+
+/// Executes probes with bounded concurrency, preserving exact input order.
 pub fn run_endpoints_bounded<T, F>(
     endpoints: &[ProbeEndpoint],
     max_concurrency: usize,
@@ -1210,38 +1393,24 @@ where
     T: Send,
     F: Fn(&ProbeEndpoint) -> T + Sync,
 {
-    if endpoints.is_empty() {
-        return Vec::new();
+    run_bounded(endpoints, max_concurrency, probe_fn)
+}
+
+/// Group before chunking to preserve conflicting DNS policies and first-seen order.
+pub(crate) fn group_indices_by_dns_fingerprint<'a>(
+    targets: impl IntoIterator<Item = &'a ProbeTargetSpec>,
+) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_fingerprint = HashMap::new();
+    for (idx, target) in targets.into_iter().enumerate() {
+        let fp = dns_config_fingerprint(target.dns.as_ref());
+        let group = by_fingerprint.entry(fp).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*group].push(idx);
     }
-    let worker_count = max_concurrency.clamp(1, endpoints.len());
-    if worker_count == 1 {
-        return endpoints.iter().map(probe_fn).collect();
-    }
-
-    let next_index = AtomicUsize::new(0);
-    let slots: Mutex<Vec<Option<T>>> = Mutex::new((0..endpoints.len()).map(|_| None).collect());
-
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                loop {
-                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
-                    if idx >= endpoints.len() {
-                        break;
-                    }
-                    let output = probe_fn(&endpoints[idx]);
-                    slots.lock().expect("probe result slot mutex poisoned")[idx] = Some(output);
-                }
-            });
-        }
-    });
-
-    slots
-        .into_inner()
-        .expect("probe result slot mutex poisoned")
-        .into_iter()
-        .map(|slot| slot.expect("every probe endpoint produced a result"))
-        .collect()
+    groups
 }
 
 fn run_probe_batch_with_spawner<C, S, T, F>(
@@ -1260,24 +1429,8 @@ where
         return Ok(Vec::new());
     }
     let chunk_size = max_targets_per_core.clamp(1, MAX_TARGETS_PER_EPHEMERAL_CORE);
-    let concurrency = max_concurrency.clamp(1, MAX_CONCURRENT_PROBE_REQUESTS);
-
-    // Group targets by effective DNS fingerprint in deterministic first-seen
-    // order BEFORE chunking into `<= chunk_size` targets per ephemeral core so
-    // mixed-subscription batches never overwrite conflicting policies or hosts.
-    let mut grouped_indices: Vec<Vec<usize>> = Vec::new();
-    let mut group_by_fp: HashMap<String, usize> = HashMap::new();
-    for (idx, target) in targets.iter().enumerate() {
-        let fp = dns_config_fingerprint(target.dns.as_ref());
-        if let Some(&group_idx) = group_by_fp.get(&fp) {
-            grouped_indices[group_idx].push(idx);
-        } else {
-            let group_idx = grouped_indices.len();
-            group_by_fp.insert(fp, group_idx);
-            grouped_indices.push(vec![idx]);
-        }
-    }
-
+    let concurrency = max_concurrency.clamp(1, MAX_CONCURRENT_DELAY_REQUESTS);
+    let grouped_indices = group_indices_by_dns_fingerprint(targets);
     let mut ordered_results: Vec<Option<T>> = (0..targets.len()).map(|_| None).collect();
     for group in grouped_indices {
         for index_chunk in group.chunks(chunk_size) {
@@ -3306,10 +3459,78 @@ mod tests {
     }
 
     #[test]
+    fn reservation_releases_on_failure_and_does_not_lock_during_spawn() {
+        let worker = ProbeWorker::default();
+        let result = worker.start(|| {
+            assert_eq!(worker.0.active.try_lock().unwrap().active_slots, 1);
+            Err(core_error("startup failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(worker.active().active_slots, 0);
+    }
+
+    #[test]
+    fn shutdown_cancels_waiters_even_if_all_slots_are_reserved() {
+        let supervisor = ProbeSupervisor::default();
+        let worker = supervisor.worker.clone();
+        let leases: Vec<_> = (0..MAX_CONCURRENT_EPHEMERAL_CORES)
+            .map(|_| worker.reserve().unwrap())
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                tx.send(worker.reserve().is_err()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+            drop(supervisor);
+            let cancelled = rx.recv_timeout(Duration::from_secs(2));
+            drop(leases);
+            assert!(cancelled.unwrap());
+        });
+        assert_eq!(worker.active().active_slots, 0);
+    }
+
+    #[test]
+    fn streaming_batches_cover_each_endpoint_once_including_the_tail() {
+        let count = 2 * MAX_CONCURRENT_IP_PROBE_REQUESTS + 1;
+        let endpoints: Vec<_> = (0..count)
+            .map(|idx| ProbeEndpoint {
+                target_id: idx.to_string(),
+                proxy_url: String::new(),
+                listen_port: 30000 + idx as u16,
+            })
+            .collect();
+        let mut sizes = Vec::new();
+        let mut completed = Vec::new();
+        run_endpoints_streaming(
+            &endpoints,
+            MAX_CONCURRENT_IP_PROBE_REQUESTS,
+            |ep| ep.target_id.clone(),
+            |batch| {
+                sizes.push(batch.len());
+                for (idx, id) in batch {
+                    assert_eq!(id, endpoints[idx].target_id);
+                    completed.push(idx);
+                }
+            },
+        );
+        assert_eq!(
+            sizes,
+            [
+                MAX_CONCURRENT_IP_PROBE_REQUESTS,
+                MAX_CONCURRENT_IP_PROBE_REQUESTS,
+                1
+            ]
+        );
+        completed.sort_unstable();
+        assert_eq!(completed, (0..count).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn bounded_concurrency_batch_runner_chunks_respects_limit_and_preserves_order() {
-        // 19 targets -> 3 chunks of sizes [8, 8, 3], each chunk's core dropped
-        // before the next chunk is spawned, and concurrency strictly <= 3.
-        let targets: Vec<ProbeTargetSpec> = (0..19)
+        let cap = MAX_TARGETS_PER_EPHEMERAL_CORE;
+        let count = 2 * cap + 3;
+        let targets: Vec<ProbeTargetSpec> = (0..count)
             .map(|idx| {
                 let name = format!("Node-{idx}");
                 ProbeTargetSpec {
@@ -3364,13 +3585,15 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(chunk_sizes, vec![8, 8, 3]);
+        assert_eq!(chunk_sizes, vec![cap, cap, 3]);
         assert_eq!(active_cores.load(Ordering::SeqCst), 0);
         assert_eq!(max_active_cores.load(Ordering::SeqCst), 1);
         assert!(peak_probes.load(Ordering::SeqCst) <= MAX_CONCURRENT_PROBE_REQUESTS);
         assert!(peak_probes.load(Ordering::SeqCst) >= 2);
 
-        let expected: Vec<String> = (0..19).map(|idx| format!("manual:nd_{idx:02}")).collect();
+        let expected: Vec<String> = (0..count)
+            .map(|idx| format!("manual:nd_{idx:02}"))
+            .collect();
         assert_eq!(results, expected);
     }
 
