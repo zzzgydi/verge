@@ -193,7 +193,49 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+// Ubuntu creates ~/.local and its children with umask 002 and a group
+// dedicated to the account. A shared group must not control our launcher.
+fn private_group(uid: u32, gid: u32, users: &str, group: &str) -> bool {
+    let mut accounts = users.lines().filter_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let account = fields.nth(1)?.parse::<u32>().ok()?;
+        let primary = fields.next()?.parse::<u32>().ok()?;
+        (primary == gid).then_some((name, account))
+    });
+    let Some((name, account)) = accounts.next() else {
+        return false;
+    };
+    if account != uid || accounts.next().is_some() || name.is_empty() {
+        return false;
+    }
+    let mut fields = group.trim_end().split(':');
+    fields.next() == Some(name)
+        && fields.nth(1).and_then(|id| id.parse::<u32>().ok()) == Some(gid)
+        && fields
+            .next()
+            .is_some_and(|members| members.is_empty() || members == name)
+        && fields.next().is_none()
+}
+
+fn private_primary_group() -> bool {
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let lookup = |args: &[&str]| {
+        let out = Command::new("/usr/bin/getent").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).ok())
+            .flatten()
+    };
+    match (lookup(&["passwd"]), lookup(&["group", &gid.to_string()])) {
+        (Some(users), Some(group)) => private_group(uid, gid, &users, &group),
+        _ => false,
+    }
+}
+
 fn ensure_directories(local: &Path, create: bool) -> io::Result<()> {
+    let mut private = None;
     for sub in [
         "",
         "opt",
@@ -210,7 +252,23 @@ fn ensure_directories(local: &Path, create: bool) -> io::Result<()> {
         } else {
             local.join(sub)
         };
-        if optional(owned_directory(&path))?.is_none() && create {
+        if let Some(meta) = optional(checked(&path, true))? {
+            let writable_by_group = meta.mode() & 0o020 != 0;
+            if meta.uid() != unsafe { libc::geteuid() }
+                || meta.mode() & 0o002 != 0
+                || (writable_by_group
+                    && (meta.gid() != unsafe { libc::getegid() }
+                        || !*private.get_or_insert_with(private_primary_group)))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Verge needs a user-owned installation directory without shared write access: {}",
+                        path.display()
+                    ),
+                ));
+            }
+        } else if create {
             fs::DirBuilder::new().mode(0o755).create(&path)?;
         }
     }
@@ -444,6 +502,22 @@ fn uninstall_at(local: &Path, xdg: Option<&Path>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_group_requires_a_single_owner_and_no_other_members() {
+        let users = "demo:x:1000:1200::/:/bin/sh";
+        let group = "demo:x:1200:";
+        assert!(private_group(1000, 1200, users, group));
+        assert!(!private_group(1000, 1200, users, "demo:x:1200:other"));
+        assert!(!private_group(1000, 1200, users, "staff:x:1200:"));
+        assert!(!private_group(
+            1000,
+            1200,
+            &format!("{users}\nother:x:1100:1200::/:/bin/sh"),
+            group
+        ));
+        assert!(!private_group(1000, 1200, "", group));
+    }
 
     fn bundle(root: &Path) {
         for name in FILES.iter().chain(DOCS) {
