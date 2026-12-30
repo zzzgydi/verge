@@ -1607,52 +1607,6 @@ pub fn render_node_pool(
         cx,
     );
 
-    let probe_failed_banner = view
-        .state
-        .node_probe_failed_batch_count
-        .map(|failed_count| {
-            let count_str = failed_count.to_string();
-            h_flex()
-                .debug_selector(|| "nodepool-probe-failed-notice".into())
-                .w_full()
-                .flex_shrink_0()
-                .px(px(metrics::PAGE_INSET))
-                .py(px(6.))
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .bg(cx.theme().warning.opacity(0.08))
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(cx.theme().warning)
-                        .child(i18n::fmt(
-                            lang,
-                            "profiles.nodepool.probe_all_failed",
-                            &[("count", count_str.as_str())],
-                        )),
-                )
-                .child(
-                    Button::new("nodepool-dismiss-probe-failed")
-                        .debug_selector(|| "nodepool-dismiss-probe-failed".into())
-                        .ghost()
-                        .xsmall()
-                        .w(px(22.))
-                        .h(px(22.))
-                        .icon(IconName::Close)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.node_probe_failed_batch_count = None;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
-        });
-
     let selection_bar = (selected_non_provider_count > 0)
         .then(|| render_selection_bar(view, selected_non_provider_count, hairline, cx));
 
@@ -1681,7 +1635,6 @@ pub fn render_node_pool(
         .min_h_0()
         .w_full()
         .overflow_hidden()
-        .when_some(probe_failed_banner, |root, banner| root.child(banner))
         .child(filter_toolbar)
         .when_some(selection_bar, |root, bar| root.child(bar))
         .when(!view.state.route_comparison.is_empty(), |panel| {
@@ -2577,6 +2530,13 @@ fn render_exit_column(
             .into_any_element();
     }
 
+    let probe_error = view
+        .state
+        .node_probe_errors
+        .get(&node.node_ref)
+        .filter(|msg| !msg.trim().is_empty())
+        .cloned();
+
     if let Some(metrics) = &node.metrics
         && let Some(primary) = metrics.ipv4.as_ref().or(metrics.ipv6.as_ref())
     {
@@ -2672,6 +2632,9 @@ fn render_exit_column(
                             )
                             .debug_selector(move || format!("nodepool-stale-{idx}")),
                         )
+                    })
+                    .when_some(probe_error, |row, err| {
+                        row.child(render_probe_error_indicator(idx, err, cx))
                     }),
             )
             .into_any_element();
@@ -2679,18 +2642,22 @@ fn render_exit_column(
 
     let probing = view.state.node_probe_pending;
     let node_ref = node.node_ref.clone();
+    let button_error_tip = probe_error.clone();
 
     h_flex()
         .w(px(col_width))
         .flex_shrink_0()
         .items_center()
         .gap_2()
-        .child(
+        .child(if let Some(err) = probe_error {
+            render_probe_error_indicator(idx, err, cx)
+        } else {
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("—"),
-        )
+                .child("—")
+                .into_any_element()
+        })
         .child(
             div()
                 .id(SharedString::from(format!("nodepool-probe-cell-{idx}")))
@@ -2705,6 +2672,7 @@ fn render_exit_column(
                         .px(px(6.))
                         .disabled(probing)
                         .when(!probing, |b| b.cursor_pointer())
+                        .when_some(button_error_tip, |b, tip| b.tooltip(tip))
                         .label(tr(lang, "profiles.nodepool.probe_row"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(
@@ -2717,6 +2685,21 @@ fn render_exit_column(
                             );
                         })),
                 ),
+        )
+        .into_any_element()
+}
+
+fn render_probe_error_indicator(idx: usize, err: String, cx: &App) -> AnyElement {
+    h_flex()
+        .id(SharedString::from(format!("nodepool-probe-error-{idx}")))
+        .debug_selector(move || format!("nodepool-probe-error-{idx}"))
+        .flex_shrink_0()
+        .items_center()
+        .tooltip(move |window, cx| Tooltip::new(err.clone()).build(window, cx))
+        .child(
+            Icon::new(IconName::TriangleAlert)
+                .size(px(12.))
+                .text_color(cx.theme().danger),
         )
         .into_any_element()
 }

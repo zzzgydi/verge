@@ -4763,7 +4763,34 @@ fn nodepool_hidden_preference_hidden_count_and_loading_probe_error_states(cx: &m
             assert!(!v.state.nodes_loading);
             assert!(!v.state.node_probe_pending);
 
-            // 3) All-failed non-empty NodeProbeCompleted surfaces concise localized notice.
+            cx.notify();
+        });
+    });
+
+    // 3) All-failed non-empty NodeProbeCompleted records per-row probe errors without
+    // rendering a layout-shifting inline banner.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.nodes = vec![sample_node_entry(
+                "manual",
+                Some("nd_vis"),
+                "manual:nd_vis",
+                "Visible Exit",
+                "socks5",
+            )];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let toolbar_before = cx
+        .debug_bounds("nodepool-source-tabs")
+        .expect("nodepool filter toolbar must render");
+    let row_before = cx
+        .debug_bounds("nodepool-row-0")
+        .expect("nodepool row 0 must render");
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
             v.state
                 .apply_realtime(crate::domain::RealtimeEvent::NodeProbeCompleted {
                     revision: 5,
@@ -4780,14 +4807,39 @@ fn nodepool_hidden_preference_hidden_count_and_loading_probe_error_states(cx: &m
                         revision: "0123456789abcdef".into(),
                     }],
                 });
-            assert_eq!(v.state.node_probe_failed_batch_count, Some(1));
+            assert!(
+                v.state.node_probe_errors.get("manual:nd_vis").is_some(),
+                "failed NodeProbeCompleted item must record per-row probe error"
+            );
             cx.notify();
         });
     });
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("nodepool-probe-failed-notice").is_some(),
-        "all-failed NodeProbeCompleted batch must render concise notice banner"
+        cx.debug_bounds("nodepool-probe-failed-notice").is_none(),
+        "failed NodeProbeCompleted batch must not render an inline layout-shifting banner"
+    );
+    assert!(
+        cx.debug_bounds("nodepool-probe-error-0").is_some(),
+        "failed probe row must render compact inline error indicator"
+    );
+    let toolbar_after = cx
+        .debug_bounds("nodepool-source-tabs")
+        .expect("nodepool filter toolbar must stay visible");
+    let row_after = cx
+        .debug_bounds("nodepool-row-0")
+        .expect("nodepool row 0 must stay visible");
+    assert!(
+        (toolbar_after.origin.y - toolbar_before.origin.y).abs() <= gpui_kit::px(0.5),
+        "probe failure must not shift filter toolbar vertically"
+    );
+    assert!(
+        (row_after.origin.y - row_before.origin.y).abs() <= gpui_kit::px(0.5),
+        "probe failure must not shift table rows vertically"
+    );
+    assert!(
+        (row_after.size.height - row_before.size.height).abs() <= gpui_kit::px(0.5),
+        "per-row probe error indicator must preserve row height"
     );
 }
 
