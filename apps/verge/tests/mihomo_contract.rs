@@ -468,6 +468,7 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
             "pass-direct",
             None,
         )],
+        dns: None,
     };
 
     // Target 2: 2-hop chained node (Landing -> Relay-JP).
@@ -485,6 +486,7 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
             ),
             relay_jp,
         ],
+        dns: None,
     };
 
     // Target 3: colliding proxy name with distinct server & SS protocol, proving
@@ -500,6 +502,7 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
         id: "sub:airport:fp_collision".into(),
         target_proxy_name: "US-Home".into(),
         proxies: vec![ss_proxy],
+        dns: None,
     };
 
     let plan = verge::mihomo::probe::build_ephemeral_probe_yaml(&[
@@ -594,6 +597,7 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
                     "pass-direct",
                     None,
                 )],
+                dns: None,
             },
             verge::mihomo::probe::ProbeTargetSpec {
                 id: "manual:nd_live_2".into(),
@@ -608,6 +612,7 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
                     ),
                     socks5("Relay-JP", "198.51.100.20", 1080, "pass-relay", None),
                 ],
+                dns: None,
             },
         ],
     )
@@ -621,6 +626,135 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
         !probe_work_dir.exists(),
         "EphemeralProbeCore Drop must delete temporary probe-* directory"
     );
+}
+
+#[test]
+fn real_mihomo_validates_ephemeral_probe_yaml_with_inherited_dns_policy_and_hosts() {
+    let Some(binary) = resolve_contract_mihomo_binary() else {
+        eprintln!(
+            "skipping real_mihomo_validates_ephemeral_probe_yaml_with_inherited_dns_policy_and_hosts: no MIHOMO_BIN or .cache/mihomo binary found"
+        );
+        return;
+    };
+
+    let sub_yaml = r#"
+mode: rule
+hosts:
+  "edge.probe-contract.example": 198.51.100.10
+  "cluster.probe-contract.example":
+    - 198.51.100.11
+    - 198.51.100.12
+  "geosite:cn": 198.51.100.99
+dns:
+  enable: true
+  listen: 127.0.0.1:5335
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  ipv6: true
+  respect-rules: true
+  prefer-h3: true
+  default-nameserver:
+    - system
+    - 180.76.76.76
+    - "2400:3200::1"
+    - https://doh.pub/dns-query
+    - dhcp://eth999
+  nameserver:
+    - https://dns.probe-contract.example/dns-query#skip-cert-verify=true&h3=true
+    - https://proxied.probe-contract.example/dns-query#PROXY
+  nameserver-policy:
+    "+.nodes.probe-contract.example":
+      - https://doh1.probe-contract.example:2096/dns-query/00000000-1111-2222-3333-444444444444#skip-cert-verify=true
+      - https://doh2.probe-contract.example:2096/dns-query/00000000-1111-2222-3333-444444444444#skip-cert-verify=true
+    "geosite:cn":
+      - 223.5.5.5
+    "rule-set:direct":
+      - 223.5.5.5
+  fallback-filter:
+    geoip: true
+proxies:
+  - name: Sub-Node-1
+    type: socks5
+    server: s1.nodes.probe-contract.example
+    port: 1080
+    password: dummy-probe-password
+"#;
+
+    let dns = verge::mihomo::probe::extract_probe_dns_config(sub_yaml);
+    assert!(
+        dns.proxy_server_nameserver_policy
+            .contains_key("+.nodes.probe-contract.example")
+    );
+    assert!(
+        !dns.proxy_server_nameserver_policy
+            .keys()
+            .any(|k| k.contains("geosite:") || k.contains("rule-set:"))
+    );
+    assert!(dns.hosts.contains_key("edge.probe-contract.example"));
+
+    let mut proxy = serde_yaml::Mapping::new();
+    proxy.insert("name".into(), "Sub-Node-1".into());
+    proxy.insert("type".into(), "socks5".into());
+    proxy.insert("server".into(), "s1.nodes.probe-contract.example".into());
+    proxy.insert("port".into(), serde_yaml::Value::Number(1080u16.into()));
+    proxy.insert("password".into(), "dummy-probe-password".into());
+
+    let target = verge::mihomo::probe::ProbeTargetSpec {
+        id: "sub:contract:nd_1".into(),
+        target_proxy_name: "Sub-Node-1".into(),
+        proxies: vec![proxy],
+        dns: Some(dns),
+    };
+
+    let plan = verge::mihomo::probe::build_ephemeral_probe_yaml(&[target.clone()])
+        .expect("build_ephemeral_probe_yaml with inherited DNS must succeed");
+    let parsed: serde_yaml::Value =
+        serde_yaml::from_str(&plan.yaml).expect("probe YAML must parse");
+    assert_eq!(parsed["geodata-mode"].as_bool(), Some(false));
+    assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+    assert_eq!(parsed["dns"]["ipv6"].as_bool(), Some(false));
+    assert_eq!(parsed["dns"]["use-hosts"].as_bool(), Some(true));
+    assert_eq!(parsed["dns"]["prefer-h3"].as_bool(), Some(true));
+    assert!(parsed["dns"].get("listen").is_none());
+    assert!(parsed["dns"].get("respect-rules").is_none());
+    assert!(parsed["dns"].get("fallback-filter").is_none());
+    assert!(
+        parsed["dns"]["proxy-server-nameserver-policy"]
+            .get("+.nodes.probe-contract.example")
+            .is_some()
+    );
+    assert_eq!(
+        parsed["hosts"]["edge.probe-contract.example"].as_str(),
+        Some("198.51.100.10")
+    );
+
+    let dir = TestDir::new();
+    let probe_yaml_path = dir.0.join("probe-sub-dns.yaml");
+    fs::write(&probe_yaml_path, &plan.yaml).unwrap();
+
+    let output = std::process::Command::new(&binary)
+        .arg("-t")
+        .arg("-d")
+        .arg(&dir.0)
+        .arg("-f")
+        .arg(&probe_yaml_path)
+        .output()
+        .expect("failed to execute real verge-mihomo -t");
+    assert!(
+        output.status.success(),
+        "real verge-mihomo -t rejected inherited-DNS probe YAML:\nstdout: {}\nstderr: {}\nyaml:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        plan.yaml
+    );
+
+    let compiled_dir = dir.0.join("compiled");
+    let core = verge::mihomo::probe::EphemeralProbeCore::spawn(&binary, &compiled_dir, &[target])
+        .expect("real EphemeralProbeCore::spawn with inherited DNS policy & hosts must start");
+    assert_eq!(core.endpoints().len(), 1);
+    let probe_work_dir = core.working_dir().to_path_buf();
+    drop(core);
+    assert!(!probe_work_dir.exists());
 }
 
 #[test]

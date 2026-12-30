@@ -26,7 +26,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -37,6 +37,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use sha2::{Digest, Sha256};
 
 use crate::domain::{AppError, ErrorCode};
 
@@ -71,6 +73,177 @@ const RESERVED_BUILTIN_NAMES: [&str; 6] = [
     "GLOBAL",
 ];
 
+const BASELINE_DEFAULT_NAMESERVERS: [&str; 3] = ["system", "223.5.5.5", "119.29.29.29"];
+const BASELINE_PROXY_SERVER_NAMESERVERS: [&str; 3] = [
+    "system",
+    "https://223.5.5.5/dns-query",
+    "https://doh.pub/dns-query",
+];
+
+/// Minimal sanitized proxy-server-bootstrap DNS and static `hosts` subset
+/// inherited from a profile (or global DNS override) for resolving proxy server
+/// domains inside an isolated [`EphemeralProbeCore`].
+///
+/// Rendering always enforces hard isolation invariants (`enhanced-mode: redir-host`,
+/// `dns.ipv6: false`, `nameserver: ["system"]`, no `dns.listen`, no
+/// `respect-rules`, no `fallback-filter`, `geodata-mode: false`, and
+/// `rules: ["MATCH,REJECT"]`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProbeDnsConfig {
+    /// Additional bootstrap nameservers (`system` or IP-based) merged with
+    /// [`BASELINE_DEFAULT_NAMESERVERS`].
+    pub default_nameserver: Vec<String>,
+    /// Additional direct-capable nameservers (from `dns.proxy-server-nameserver`
+    /// and direct entries in `dns.nameserver`) merged with
+    /// [`BASELINE_PROXY_SERVER_NAMESERVERS`].
+    pub proxy_server_nameserver: Vec<String>,
+    /// Domain-pattern policies emitted under `dns.proxy-server-nameserver-policy`
+    /// (with `geosite:*`, `rule-set:*`, and proxy-group-routed upstreams stripped).
+    pub proxy_server_nameserver_policy: BTreeMap<String, Vec<String>>,
+    /// Safe static `hosts:` entries emitted at top-level `hosts:` with
+    /// `dns.use-hosts: true`.
+    pub hosts: BTreeMap<String, Vec<String>>,
+    /// Optional `dns.prefer-h3` boolean passthrough.
+    pub prefer_h3: Option<bool>,
+}
+
+impl ProbeDnsConfig {
+    /// Returns `true` when no profile/override DNS or static `hosts` overrides
+    /// are present (meaning pure baseline DNS will be emitted).
+    pub fn is_empty(&self) -> bool {
+        self.default_nameserver.is_empty()
+            && self.proxy_server_nameserver.is_empty()
+            && self.proxy_server_nameserver_policy.is_empty()
+            && self.hosts.is_empty()
+            && self.prefer_h3.is_none()
+    }
+
+    /// Overlays a global `settings_network.dns_yaml` override onto `self`,
+    /// matching main-core `dns_override == true` semantics: replaces DNS fields
+    /// from `dns_yaml` while preserving top-level static `hosts`.
+    ///
+    /// If `dns_yaml` is not a valid YAML mapping, `self` is returned unchanged.
+    pub fn with_dns_override(&self, dns_yaml: &str) -> Self {
+        let cleaned = dns_yaml.strip_prefix('\u{FEFF}').unwrap_or(dns_yaml);
+        let Ok(serde_yaml::Value::Mapping(map)) =
+            serde_yaml::from_str::<serde_yaml::Value>(cleaned)
+        else {
+            return self.clone();
+        };
+        let mut overlaid = extract_probe_dns_from_dns_mapping(&map);
+        overlaid.hosts = self.hosts.clone();
+        overlaid
+    }
+
+    /// Merges `other` into `self` with `self` taking precedence on conflicting
+    /// policy keys, `hosts` keys, and `prefer_h3`.
+    pub fn merge_with(&self, other: &Self) -> Self {
+        let mut merged = self.clone();
+        for item in &other.default_nameserver {
+            push_unique_dns_entry(&mut merged.default_nameserver, item.clone());
+        }
+        for item in &other.proxy_server_nameserver {
+            push_unique_dns_entry(&mut merged.proxy_server_nameserver, item.clone());
+        }
+        for (domain, servers) in &other.proxy_server_nameserver_policy {
+            merged
+                .proxy_server_nameserver_policy
+                .entry(domain.clone())
+                .or_insert_with(|| servers.clone());
+        }
+        for (host, values) in &other.hosts {
+            merged
+                .hosts
+                .entry(host.clone())
+                .or_insert_with(|| values.clone());
+        }
+        if merged.prefer_h3.is_none() {
+            merged.prefer_h3 = other.prefer_h3;
+        }
+        merged
+    }
+
+    /// Returns a deterministic SHA-256 fingerprint over the effective rendered
+    /// DNS + `hosts` configuration for safe multi-profile batch grouping.
+    pub fn fingerprint(&self) -> String {
+        dns_config_fingerprint(Some(self))
+    }
+}
+
+/// Extracts the minimal sanitized proxy-server-bootstrap DNS and static `hosts`
+/// subset from a full Mihomo profile YAML document.
+pub fn extract_probe_dns_config(yaml: &str) -> ProbeDnsConfig {
+    let cleaned = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
+    let Ok(serde_yaml::Value::Mapping(root)) = serde_yaml::from_str::<serde_yaml::Value>(cleaned)
+    else {
+        return ProbeDnsConfig::default();
+    };
+    let mut config = root
+        .get(yaml_key("dns"))
+        .and_then(serde_yaml::Value::as_mapping)
+        .map(extract_probe_dns_from_dns_mapping)
+        .unwrap_or_default();
+    if let Some(hosts_value) = root.get(yaml_key("hosts")) {
+        config.hosts = sanitize_hosts_mapping(hosts_value);
+    }
+    config
+}
+
+/// Extracts a sanitized [`ProbeDnsConfig`] directly from a standalone
+/// `settings_network.dns_yaml` mapping document (no top-level `dns:` wrapper).
+pub fn extract_probe_dns_override(dns_yaml: &str) -> ProbeDnsConfig {
+    let cleaned = dns_yaml.strip_prefix('\u{FEFF}').unwrap_or(dns_yaml);
+    let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(cleaned)
+    else {
+        return ProbeDnsConfig::default();
+    };
+    extract_probe_dns_from_dns_mapping(&map)
+}
+
+/// Computes a deterministic SHA-256 fingerprint over the effective rendered
+/// probe DNS + `hosts` configuration so targets with identical effective DNS
+/// share one ephemeral core while conflicting profiles are isolated.
+pub fn dns_config_fingerprint(dns: Option<&ProbeDnsConfig>) -> String {
+    let effective = effective_probe_dns(dns);
+    let mut hasher = Sha256::new();
+    let hash_str = |h: &mut Sha256, value: &str| {
+        h.update((value.len() as u64).to_be_bytes());
+        h.update(value.as_bytes());
+    };
+    hasher.update(b"verge-probe-dns-v1");
+    hasher.update((effective.default_nameserver.len() as u64).to_be_bytes());
+    for entry in &effective.default_nameserver {
+        hash_str(&mut hasher, entry);
+    }
+    hasher.update((effective.proxy_server_nameserver.len() as u64).to_be_bytes());
+    for entry in &effective.proxy_server_nameserver {
+        hash_str(&mut hasher, entry);
+    }
+    hasher.update((effective.proxy_server_nameserver_policy.len() as u64).to_be_bytes());
+    for (domain, servers) in &effective.proxy_server_nameserver_policy {
+        hash_str(&mut hasher, domain);
+        hasher.update((servers.len() as u64).to_be_bytes());
+        for server in servers {
+            hash_str(&mut hasher, server);
+        }
+    }
+    hasher.update((effective.hosts.len() as u64).to_be_bytes());
+    for (host, values) in &effective.hosts {
+        hash_str(&mut hasher, host);
+        hasher.update((values.len() as u64).to_be_bytes());
+        for val in values {
+            hash_str(&mut hasher, val);
+        }
+    }
+    let prefer_h3_tag = match effective.prefer_h3 {
+        None => 0u8,
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+    };
+    hasher.update([prefer_h3_tag]);
+    hex::encode(hasher.finalize())
+}
+
 /// Input description for a single node to probe inside an [`EphemeralProbeCore`].
 #[derive(Clone, Debug)]
 pub struct ProbeTargetSpec {
@@ -80,6 +253,9 @@ pub struct ProbeTargetSpec {
     pub target_proxy_name: String,
     /// Target proxy plus its transitive `dialer-proxy` ancestor closure ONLY.
     pub proxies: Vec<serde_yaml::Mapping>,
+    /// Optional sanitized DNS / static `hosts` configuration inherited from the
+    /// target's source profile or global DNS override.
+    pub dns: Option<ProbeDnsConfig>,
 }
 
 /// Live authenticated loopback proxy endpoint for one [`ProbeTargetSpec`].
@@ -446,14 +622,24 @@ fn build_ephemeral_probe_yaml_with(
         });
     }
 
-    let yaml_strings = |items: &[&str]| {
+    let batch_dns = merge_batch_dns_config(targets);
+    let effective_dns = effective_probe_dns(batch_dns.as_ref());
+    let yaml_owned_strings = |items: &[String]| {
         serde_yaml::Value::Sequence(
             items
                 .iter()
-                .map(|item| serde_yaml::Value::String((*item).to_owned()))
+                .map(|item| serde_yaml::Value::String(item.clone()))
                 .collect(),
         )
     };
+    let yaml_scalar_or_seq = |items: &[String]| {
+        if items.len() == 1 {
+            serde_yaml::Value::String(items[0].clone())
+        } else {
+            yaml_owned_strings(items)
+        }
+    };
+
     let mut dns = serde_yaml::Mapping::new();
     dns.insert(yaml_key("enable"), serde_yaml::Value::Bool(true));
     dns.insert(
@@ -461,19 +647,34 @@ fn build_ephemeral_probe_yaml_with(
         serde_yaml::Value::String("redir-host".to_owned()),
     );
     dns.insert(yaml_key("ipv6"), serde_yaml::Value::Bool(false));
+    if !effective_dns.hosts.is_empty() {
+        dns.insert(yaml_key("use-hosts"), serde_yaml::Value::Bool(true));
+    }
+    if let Some(prefer_h3) = effective_dns.prefer_h3 {
+        dns.insert(yaml_key("prefer-h3"), serde_yaml::Value::Bool(prefer_h3));
+    }
     dns.insert(
         yaml_key("default-nameserver"),
-        yaml_strings(&["system", "223.5.5.5", "119.29.29.29"]),
+        yaml_owned_strings(&effective_dns.default_nameserver),
     );
     dns.insert(
         yaml_key("proxy-server-nameserver"),
-        yaml_strings(&[
-            "system",
-            "https://223.5.5.5/dns-query",
-            "https://doh.pub/dns-query",
-        ]),
+        yaml_owned_strings(&effective_dns.proxy_server_nameserver),
     );
-    dns.insert(yaml_key("nameserver"), yaml_strings(&["system"]));
+    if !effective_dns.proxy_server_nameserver_policy.is_empty() {
+        let mut policy_map = serde_yaml::Mapping::new();
+        for (domain, servers) in &effective_dns.proxy_server_nameserver_policy {
+            policy_map.insert(yaml_key(domain), yaml_scalar_or_seq(servers));
+        }
+        dns.insert(
+            yaml_key("proxy-server-nameserver-policy"),
+            serde_yaml::Value::Mapping(policy_map),
+        );
+    }
+    dns.insert(
+        yaml_key("nameserver"),
+        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("system".to_owned())]),
+    );
 
     let mut root = serde_yaml::Mapping::new();
     root.insert(
@@ -487,6 +688,13 @@ fn build_ephemeral_probe_yaml_with(
     );
     root.insert(yaml_key("ipv6"), serde_yaml::Value::Bool(true));
     root.insert(yaml_key("geodata-mode"), serde_yaml::Value::Bool(false));
+    if !effective_dns.hosts.is_empty() {
+        let mut hosts_map = serde_yaml::Mapping::new();
+        for (host, values) in &effective_dns.hosts {
+            hosts_map.insert(yaml_key(host), yaml_scalar_or_seq(values));
+        }
+        root.insert(yaml_key("hosts"), serde_yaml::Value::Mapping(hosts_map));
+    }
     root.insert(yaml_key("dns"), serde_yaml::Value::Mapping(dns));
     root.insert(
         yaml_key("listeners"),
@@ -1034,14 +1242,42 @@ where
     let chunk_size = max_targets_per_core.clamp(1, MAX_TARGETS_PER_EPHEMERAL_CORE);
     let concurrency = max_concurrency.clamp(1, MAX_CONCURRENT_PROBE_REQUESTS);
 
-    let mut results = Vec::with_capacity(targets.len());
-    for chunk in targets.chunks(chunk_size) {
-        let (core_guard, endpoints) = spawn_chunk(chunk)?;
-        let chunk_results = run_endpoints_bounded(&endpoints, concurrency, &probe_fn);
-        drop(core_guard);
-        results.extend(chunk_results);
+    // Group targets by effective DNS fingerprint in deterministic first-seen
+    // order BEFORE chunking into `<= chunk_size` targets per ephemeral core so
+    // mixed-subscription batches never overwrite conflicting policies or hosts.
+    let mut grouped_indices: Vec<Vec<usize>> = Vec::new();
+    let mut group_by_fp: HashMap<String, usize> = HashMap::new();
+    for (idx, target) in targets.iter().enumerate() {
+        let fp = dns_config_fingerprint(target.dns.as_ref());
+        if let Some(&group_idx) = group_by_fp.get(&fp) {
+            grouped_indices[group_idx].push(idx);
+        } else {
+            let group_idx = grouped_indices.len();
+            group_by_fp.insert(fp, group_idx);
+            grouped_indices.push(vec![idx]);
+        }
     }
-    Ok(results)
+
+    let mut ordered_results: Vec<Option<T>> = (0..targets.len()).map(|_| None).collect();
+    for group in grouped_indices {
+        for index_chunk in group.chunks(chunk_size) {
+            let chunk: Vec<ProbeTargetSpec> = index_chunk
+                .iter()
+                .map(|&idx| targets[idx].clone())
+                .collect();
+            let (core_guard, endpoints) = spawn_chunk(&chunk)?;
+            let chunk_results = run_endpoints_bounded(&endpoints, concurrency, &probe_fn);
+            drop(core_guard);
+            for (&orig_idx, result) in index_chunk.iter().zip(chunk_results) {
+                ordered_results[orig_idx] = Some(result);
+            }
+        }
+    }
+
+    Ok(ordered_results
+        .into_iter()
+        .map(|slot| slot.expect("every probe target produced a result"))
+        .collect())
 }
 
 /// Removes leftover `probe-*` subdirectories inside `compiled_dir` from a prior
@@ -1387,6 +1623,465 @@ fn complete_pipe_bytes(output: &CapturedPipeOutput) -> &[u8] {
     }
 }
 
+fn yaml_string_list(value: &serde_yaml::Value) -> Vec<&str> {
+    match value {
+        serde_yaml::Value::String(text) => vec![text.as_str()],
+        serde_yaml::Value::Sequence(items) => {
+            items.iter().filter_map(serde_yaml::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn push_unique_dns_entry(list: &mut Vec<String>, candidate: String) {
+    let already_present = if candidate.eq_ignore_ascii_case("system") {
+        list.iter()
+            .any(|existing| existing.eq_ignore_ascii_case("system"))
+    } else {
+        list.iter().any(|existing| existing == &candidate)
+    };
+    if !already_present {
+        list.push(candidate);
+    }
+}
+
+fn sanitize_dns_upstream(raw: &str, require_ip_or_system: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("system") {
+        return Some("system".to_owned());
+    }
+
+    let (base, fragment) = match trimmed.split_once('#') {
+        Some((base, frag)) => (base, Some(frag)),
+        None => (trimmed, None),
+    };
+    if base.is_empty() {
+        return None;
+    }
+    if let Some(frag) = fragment {
+        if frag.is_empty() {
+            return None;
+        }
+        for segment in frag.split('&') {
+            let seg = segment.trim();
+            if seg.is_empty() {
+                return None;
+            }
+            if let Some((key, val)) = seg.split_once('=') {
+                let key = key.trim();
+                let val = val.trim();
+                if key.is_empty() || val.is_empty() {
+                    return None;
+                }
+                if key.eq_ignore_ascii_case("proxy") && !val.eq_ignore_ascii_case("DIRECT") {
+                    return None;
+                }
+            } else if !seg.eq_ignore_ascii_case("DIRECT") {
+                // Non-DIRECT bare fragment names a proxy/group or `RULES`, which
+                // cannot resolve in the isolated probe core.
+                return None;
+            }
+        }
+    }
+
+    if base.eq_ignore_ascii_case("system") {
+        return Some("system".to_owned());
+    }
+
+    if let Some((scheme, _)) = base.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if !matches!(
+            lower_scheme.as_str(),
+            "udp" | "tcp" | "tls" | "https" | "h3" | "quic"
+        ) {
+            return None;
+        }
+        let parsed = url::Url::parse(base).ok()?;
+        let host = parsed.host()?;
+        if require_ip_or_system && !matches!(host, url::Host::Ipv4(_) | url::Host::Ipv6(_)) {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+
+    if base.parse::<IpAddr>().is_ok() || base.parse::<SocketAddr>().is_ok() {
+        return Some(trimmed.to_owned());
+    }
+    if require_ip_or_system {
+        return None;
+    }
+
+    let parsed = url::Url::parse(&format!("udp://{base}")).ok()?;
+    parsed.host()?;
+    Some(trimmed.to_owned())
+}
+
+fn is_valid_mihomo_domain_pattern(pattern: &str) -> bool {
+    let (is_prefixed, body) = if let Some((prefix, rest)) = pattern.split_once(':') {
+        if !(prefix.eq_ignore_ascii_case("domain") || prefix.eq_ignore_ascii_case("full")) {
+            return false;
+        }
+        if rest.is_empty() || rest.contains(':') {
+            return false;
+        }
+        (true, rest)
+    } else {
+        (false, pattern)
+    };
+
+    let body = body.strip_prefix('.').unwrap_or(body);
+    if body.is_empty() {
+        return false;
+    }
+    for label in body.split('.') {
+        if label.is_empty() {
+            return false;
+        }
+        if label == "*" || label == "+" {
+            if is_prefixed {
+                return false;
+            }
+            continue;
+        }
+        if label.contains('*') || label.contains('+') {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_policy_domain_keys(raw_key: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for part in raw_key.split(',') {
+        let candidate = part.trim();
+        if candidate.is_empty()
+            || candidate.chars().any(char::is_control)
+            || candidate.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        if !is_valid_mihomo_domain_pattern(candidate) {
+            continue;
+        }
+        keys.push(candidate.to_owned());
+    }
+    keys
+}
+
+fn collect_policy_entries(
+    raw_policy: &serde_yaml::Value,
+    target: &mut BTreeMap<String, Vec<String>>,
+    overwrite_existing: bool,
+) {
+    let Some(map) = raw_policy.as_mapping() else {
+        return;
+    };
+    for (key, value) in map {
+        let Some(raw_key) = key.as_str() else {
+            continue;
+        };
+        let domain_keys = sanitize_policy_domain_keys(raw_key);
+        if domain_keys.is_empty() {
+            continue;
+        }
+        let mut servers = Vec::new();
+        for item in yaml_string_list(value) {
+            if let Some(sanitized) = sanitize_dns_upstream(item, false) {
+                push_unique_dns_entry(&mut servers, sanitized);
+            }
+        }
+        if servers.is_empty() {
+            continue;
+        }
+        for domain in domain_keys {
+            if overwrite_existing || !target.contains_key(&domain) {
+                target.insert(domain, servers.clone());
+            }
+        }
+    }
+}
+
+fn is_plain_hostname(val: &str) -> bool {
+    if val.is_empty()
+        || val.len() > 253
+        || val.starts_with('.')
+        || val.ends_with('.')
+        || val.contains(':')
+        || val.contains('/')
+        || val.contains('?')
+        || val.contains('#')
+    {
+        return false;
+    }
+    val.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+fn sanitize_host_target_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if trimmed.parse::<IpAddr>().is_ok() || is_plain_hostname(trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_hosts_mapping(hosts_value: &serde_yaml::Value) -> BTreeMap<String, Vec<String>> {
+    let mut result = BTreeMap::new();
+    let Some(map) = hosts_value.as_mapping() else {
+        return result;
+    };
+    for (key, value) in map {
+        let Some(raw_key) = key.as_str() else {
+            continue;
+        };
+        let host_key = raw_key.trim();
+        if host_key.is_empty()
+            || host_key.chars().any(char::is_control)
+            || host_key.chars().any(char::is_whitespace)
+            || host_key.contains(':')
+            || !is_valid_mihomo_domain_pattern(host_key)
+        {
+            continue;
+        }
+        let mut values = Vec::new();
+        for item in yaml_string_list(value) {
+            if let Some(sanitized) = sanitize_host_target_value(item)
+                && !values.contains(&sanitized)
+            {
+                values.push(sanitized);
+            }
+        }
+        if !values.is_empty() {
+            result.insert(host_key.to_owned(), values);
+        }
+    }
+    result
+}
+
+fn extract_probe_dns_from_dns_mapping(dns_map: &serde_yaml::Mapping) -> ProbeDnsConfig {
+    if dns_map
+        .get(yaml_key("enable"))
+        .and_then(serde_yaml::Value::as_bool)
+        == Some(false)
+    {
+        return ProbeDnsConfig::default();
+    }
+
+    let mut config = ProbeDnsConfig::default();
+
+    if let Some(raw_default) = dns_map.get(yaml_key("default-nameserver")) {
+        for item in yaml_string_list(raw_default) {
+            if let Some(sanitized) = sanitize_dns_upstream(item, true) {
+                push_unique_dns_entry(&mut config.default_nameserver, sanitized);
+            }
+        }
+    }
+
+    // Prefer explicit `proxy-server-nameserver`, then append direct-capable
+    // entries from `nameserver` (stripping `#PROXY` / group-routed upstreams).
+    for key in ["proxy-server-nameserver", "nameserver"] {
+        if let Some(raw_servers) = dns_map.get(yaml_key(key)) {
+            for item in yaml_string_list(raw_servers) {
+                if let Some(sanitized) = sanitize_dns_upstream(item, false) {
+                    push_unique_dns_entry(&mut config.proxy_server_nameserver, sanitized);
+                }
+            }
+        }
+    }
+
+    // Prefer `proxy-server-nameserver-policy`, then fold domain-pattern entries
+    // from `nameserver-policy` (skipping `geosite:*`, `rule-set:*`, and
+    // proxy-group-routed upstreams so offline startup never fails).
+    if let Some(raw_policy) = dns_map.get(yaml_key("proxy-server-nameserver-policy")) {
+        collect_policy_entries(raw_policy, &mut config.proxy_server_nameserver_policy, true);
+    }
+    if let Some(raw_policy) = dns_map.get(yaml_key("nameserver-policy")) {
+        collect_policy_entries(
+            raw_policy,
+            &mut config.proxy_server_nameserver_policy,
+            false,
+        );
+    }
+
+    if let Some(prefer_h3) = dns_map
+        .get(yaml_key("prefer-h3"))
+        .and_then(serde_yaml::Value::as_bool)
+    {
+        config.prefer_h3 = Some(prefer_h3);
+    }
+
+    config
+}
+
+fn merge_batch_dns_config(targets: &[ProbeTargetSpec]) -> Option<ProbeDnsConfig> {
+    let mut merged: Option<ProbeDnsConfig> = None;
+    for target in targets {
+        if let Some(dns) = &target.dns {
+            merged = Some(match merged {
+                None => dns.clone(),
+                Some(existing) => existing.merge_with(dns),
+            });
+        }
+    }
+    merged
+}
+
+fn effective_probe_dns(dns: Option<&ProbeDnsConfig>) -> ProbeDnsConfig {
+    let mut effective = ProbeDnsConfig::default();
+
+    if let Some(cfg) = dns {
+        for item in &cfg.default_nameserver {
+            if let Some(sanitized) = sanitize_dns_upstream(item, true) {
+                push_unique_dns_entry(&mut effective.default_nameserver, sanitized);
+            }
+        }
+        for item in &cfg.proxy_server_nameserver {
+            if let Some(sanitized) = sanitize_dns_upstream(item, false) {
+                push_unique_dns_entry(&mut effective.proxy_server_nameserver, sanitized);
+            }
+        }
+        for (raw_domain, raw_servers) in &cfg.proxy_server_nameserver_policy {
+            let domain_keys = sanitize_policy_domain_keys(raw_domain);
+            if domain_keys.is_empty() {
+                continue;
+            }
+            let mut servers = Vec::new();
+            for item in raw_servers {
+                if let Some(sanitized) = sanitize_dns_upstream(item, false) {
+                    push_unique_dns_entry(&mut servers, sanitized);
+                }
+            }
+            if servers.is_empty() {
+                continue;
+            }
+            for domain in domain_keys {
+                effective
+                    .proxy_server_nameserver_policy
+                    .entry(domain)
+                    .or_insert_with(|| servers.clone());
+            }
+        }
+        for (raw_host, raw_values) in &cfg.hosts {
+            let host_key = raw_host.trim();
+            if host_key.is_empty()
+                || host_key.chars().any(char::is_control)
+                || host_key.chars().any(char::is_whitespace)
+                || host_key.contains(':')
+                || !is_valid_mihomo_domain_pattern(host_key)
+            {
+                continue;
+            }
+            let mut values = Vec::new();
+            for item in raw_values {
+                if let Some(sanitized) = sanitize_host_target_value(item)
+                    && !values.contains(&sanitized)
+                {
+                    values.push(sanitized);
+                }
+            }
+            if !values.is_empty() {
+                effective.hosts.insert(host_key.to_owned(), values);
+            }
+        }
+        effective.prefer_h3 = cfg.prefer_h3;
+    }
+
+    for baseline in BASELINE_DEFAULT_NAMESERVERS {
+        push_unique_dns_entry(&mut effective.default_nameserver, baseline.to_owned());
+    }
+    for baseline in BASELINE_PROXY_SERVER_NAMESERVERS {
+        push_unique_dns_entry(&mut effective.proxy_server_nameserver, baseline.to_owned());
+    }
+
+    effective
+}
+
+fn collect_dns_url_secrets(raw: &str, secrets: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    let Some((scheme, _)) = trimmed.split_once("://") else {
+        return;
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "https" | "http" | "tls" | "h3" | "quic" | "doh" | "dot" | "doq"
+    ) {
+        return;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return;
+    };
+    if !parsed.username().is_empty() {
+        secrets.push(parsed.username().to_owned());
+    }
+    if let Some(password) = parsed.password()
+        && !password.is_empty()
+    {
+        secrets.push(password.to_owned());
+    }
+    if let Some(query) = parsed.query()
+        && !query.is_empty()
+    {
+        secrets.push(query.to_owned());
+        for (_, val) in parsed.query_pairs() {
+            if val.len() >= 4 {
+                secrets.push(val.into_owned());
+            }
+        }
+    }
+    let path = parsed.path();
+    if !matches!(path, "" | "/" | "/dns-query" | "/dns-query/") {
+        secrets.push(path.to_owned());
+        for segment in path.split('/') {
+            let seg = segment.trim();
+            if seg.len() < 4 {
+                continue;
+            }
+            if matches!(
+                seg.to_ascii_lowercase().as_str(),
+                "dns-query" | "dns" | "query" | "resolve" | "doh"
+            ) {
+                continue;
+            }
+            secrets.push(seg.to_owned());
+        }
+    }
+    if let Some(fragment) = parsed.fragment() {
+        for part in fragment.split('&') {
+            if let Some((key, val)) = part.split_once('=') {
+                let lower = key.to_ascii_lowercase();
+                if (lower.contains("token")
+                    || lower.contains("secret")
+                    || lower.contains("key")
+                    || lower.contains("pass")
+                    || lower.contains("auth"))
+                    && !val.is_empty()
+                {
+                    secrets.push(part.to_owned());
+                    secrets.push(val.to_owned());
+                }
+            }
+        }
+    }
+}
+
 fn collect_proxy_secrets(targets: &[ProbeTargetSpec]) -> Vec<String> {
     const SECRET_KEYS: [&str; 7] = [
         "password",
@@ -1408,7 +2103,22 @@ fn collect_proxy_secrets(targets: &[ProbeTargetSpec]) -> Vec<String> {
                 }
             }
         }
+        if let Some(dns) = &target.dns {
+            for server in &dns.default_nameserver {
+                collect_dns_url_secrets(server, &mut secrets);
+            }
+            for server in &dns.proxy_server_nameserver {
+                collect_dns_url_secrets(server, &mut secrets);
+            }
+            for servers in dns.proxy_server_nameserver_policy.values() {
+                for server in servers {
+                    collect_dns_url_secrets(server, &mut secrets);
+                }
+            }
+        }
     }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
     secrets
 }
 
@@ -1434,10 +2144,13 @@ fn redact_probe_output(
     for secret in proxy_secrets {
         sensitive.push(secret.as_str());
     }
-    // Redact the full available text BEFORE enforcing the final diagnostic length cap
-    // so a secret straddling the truncation boundary can never leak a plaintext prefix.
+    // Redact tokenized DNS URLs and all proxy/DoH secrets across the full
+    // available text BEFORE enforcing the final diagnostic length cap so a
+    // secret straddling the truncation boundary can never leak a plaintext prefix.
+    let dns_redacted = crate::config::redact_dns_urls_in_text(&combined);
     let redacted =
-        crate::application::redact_sensitive_text(&combined, session_pass, &sensitive).into_owned();
+        crate::application::redact_sensitive_text(&dns_redacted, session_pass, &sensitive)
+            .into_owned();
     if redacted.len() <= MAX_STDERR_BYTES {
         return redacted;
     }
@@ -1555,6 +2268,7 @@ mod tests {
                 ),
                 shared_relay.clone(),
             ],
+            dns: None,
         };
         // Same proxy name "Landing" with a DIFFERENT server, plus a colliding
         // "Relay" name inside target B's own chain and sharing "Shared-Relay".
@@ -1571,6 +2285,7 @@ mod tests {
                 ),
                 shared_relay,
             ],
+            dns: None,
         };
         // Third target whose ancestor collides with "Shared-Relay" using a different server.
         let target_c = ProbeTargetSpec {
@@ -1586,6 +2301,7 @@ mod tests {
                 ),
                 socks5_proxy("Shared-Relay", "198.51.100.99", 2080, "other-r", None),
             ],
+            dns: None,
         };
 
         let plan = build_ephemeral_probe_yaml(&[target_a, target_b, target_c]).unwrap();
@@ -1723,6 +2439,7 @@ mod tests {
                 id: "manual:one".into(),
                 target_proxy_name: "Shared".into(),
                 proxies: vec![socks5_proxy("Shared", "203.0.113.1", 1080, "pw", None)],
+                dns: None,
             };
             let first = target.clone();
             target.id = "manual:two".into();
@@ -1756,6 +2473,7 @@ mod tests {
                     id: format!("manual:nd_{idx}"),
                     target_proxy_name: name.clone(),
                     proxies: vec![socks5_proxy(&name, "203.0.113.1", 1080, "pw", None)],
+                    dns: None,
                 }
             })
             .collect();
@@ -2000,6 +2718,7 @@ mod tests {
                 "pw",
                 None,
             )],
+            dns: None,
         };
 
         let start = Instant::now();
@@ -2053,6 +2772,7 @@ mod tests {
                 "super-secret-node-pw",
                 None,
             )],
+            dns: None,
         };
 
         let err = EphemeralProbeCore::spawn_with_timeout(
@@ -2101,6 +2821,7 @@ mod tests {
                 "super-secret-stdout-pw",
                 None,
             )],
+            dns: None,
         };
 
         let err = EphemeralProbeCore::spawn_with_timeout(
@@ -2194,6 +2915,7 @@ mod tests {
                 "pw-inherit",
                 None,
             )],
+            dns: None,
         };
 
         let started = Instant::now();
@@ -2230,6 +2952,7 @@ mod tests {
                     id: format!("manual:nd_{idx:02}"),
                     target_proxy_name: name.clone(),
                     proxies: vec![socks5_proxy(&name, "203.0.113.1", 1080, "pw", None)],
+                    dns: None,
                 }
             })
             .collect();
@@ -2285,5 +3008,427 @@ mod tests {
 
         let expected: Vec<String> = (0..19).map(|idx| format!("manual:nd_{idx:02}")).collect();
         assert_eq!(results, expected);
+    }
+
+    #[test]
+    fn extract_probe_dns_config_inherits_policy_hosts_and_strips_unsafe_fields() {
+        let profile_yaml = r#"
+mode: rule
+hosts:
+  "edge.example.com": 198.51.100.10
+  "cluster.example.com":
+    - 198.51.100.11
+    - 198.51.100.12
+  "geosite:cn": 198.51.100.99
+  "rule-set:direct": 198.51.100.98
+dns:
+  enable: true
+  listen: 127.0.0.1:5335
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  ipv6: true
+  respect-rules: true
+  prefer-h3: true
+  default-nameserver:
+    - system
+    - 180.76.76.76
+    - "2400:3200::1"
+    - https://doh.pub/dns-query
+    - dhcp://eth99
+    - 8.8.8.8#PROXY
+  proxy-server-nameserver:
+    - https://bootstrap.example.net/dns-query#DIRECT&h3=true
+    - https://blocked.example.net/dns-query#PROXY
+  nameserver:
+    - https://direct.example.net/dns-query#skip-cert-verify=true&h3=true
+    - https://proxied.example.net/dns-query#PROXY
+    - https://via-rules.example.net/dns-query#RULES
+    - rcode://refused
+  proxy-server-nameserver-policy:
+    "+.override.example.com":
+      - https://doh-primary.example.net:2096/dns-query/11111111-2222-3333-4444-555555555555#skip-cert-verify=true
+  nameserver-policy:
+    "+.override.example.com":
+      - https://doh-lower-priority.example.net/dns-query
+    "+.sub.example.com":
+      - https://doh1.example.net:2096/dns-query/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#skip-cert-verify=true
+      - https://doh-proxy-only.example.net/dns-query#PROXY
+    "geosite:cn,+.mixed.example.com":
+      - https://doh-mixed.example.net/dns-query#DIRECT
+    "geosite:geolocation-!cn":
+      - https://1.1.1.1/dns-query
+    "rule-set:direct":
+      - 223.5.5.5
+    "+.only-proxy.example.com":
+      - https://8.8.8.8/dns-query#PROXY
+  fallback:
+    - https://1.1.1.1/dns-query
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+proxies:
+  - name: Node-Sub
+    type: socks5
+    server: node1.sub.example.com
+    port: 1080
+"#;
+
+        let extracted = extract_probe_dns_config(profile_yaml);
+        assert_eq!(
+            extracted.default_nameserver,
+            vec!["system", "180.76.76.76", "2400:3200::1"]
+        );
+        assert_eq!(
+            extracted.proxy_server_nameserver,
+            vec![
+                "https://bootstrap.example.net/dns-query#DIRECT&h3=true",
+                "https://direct.example.net/dns-query#skip-cert-verify=true&h3=true",
+            ]
+        );
+        assert_eq!(extracted.prefer_h3, Some(true));
+        assert_eq!(
+            extracted
+                .proxy_server_nameserver_policy
+                .get("+.override.example.com"),
+            Some(&vec![
+                "https://doh-primary.example.net:2096/dns-query/11111111-2222-3333-4444-555555555555#skip-cert-verify=true"
+                    .to_owned()
+            ])
+        );
+        assert_eq!(
+            extracted
+                .proxy_server_nameserver_policy
+                .get("+.sub.example.com"),
+            Some(&vec![
+                "https://doh1.example.net:2096/dns-query/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#skip-cert-verify=true"
+                    .to_owned()
+            ])
+        );
+        assert_eq!(
+            extracted
+                .proxy_server_nameserver_policy
+                .get("+.mixed.example.com"),
+            Some(&vec![
+                "https://doh-mixed.example.net/dns-query#DIRECT".to_owned()
+            ])
+        );
+        assert!(
+            !extracted
+                .proxy_server_nameserver_policy
+                .keys()
+                .any(|k| k.contains("geosite:") || k.contains("rule-set:"))
+        );
+        assert!(
+            !extracted
+                .proxy_server_nameserver_policy
+                .contains_key("+.only-proxy.example.com")
+        );
+        assert_eq!(
+            extracted.hosts.get("edge.example.com"),
+            Some(&vec!["198.51.100.10".to_owned()])
+        );
+        assert_eq!(
+            extracted.hosts.get("cluster.example.com"),
+            Some(&vec![
+                "198.51.100.11".to_owned(),
+                "198.51.100.12".to_owned(),
+            ])
+        );
+        assert!(!extracted.hosts.contains_key("geosite:cn"));
+        assert!(!extracted.hosts.contains_key("rule-set:direct"));
+
+        let target = ProbeTargetSpec {
+            id: "sub:airport:nd_1".to_owned(),
+            target_proxy_name: "Node-Sub".to_owned(),
+            proxies: vec![socks5_proxy(
+                "Node-Sub",
+                "node1.sub.example.com",
+                1080,
+                "pw",
+                None,
+            )],
+            dns: Some(extracted),
+        };
+        let plan = build_ephemeral_probe_yaml(&[target]).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&plan.yaml).unwrap();
+
+        // Hard isolation invariants MUST hold regardless of profile DNS fields.
+        assert_eq!(doc["geodata-mode"].as_bool(), Some(false));
+        assert_eq!(doc["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(doc["dns"]["use-hosts"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["prefer-h3"].as_bool(), Some(true));
+        assert!(doc["dns"].get("listen").is_none());
+        assert!(doc["dns"].get("respect-rules").is_none());
+        assert!(doc["dns"].get("fallback").is_none());
+        assert!(doc["dns"].get("fallback-filter").is_none());
+        assert!(doc["dns"].get("fake-ip-range").is_none());
+        assert_eq!(
+            doc["dns"]["nameserver"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter_map(serde_yaml::Value::as_str)
+                .collect::<Vec<_>>(),
+            vec!["system"]
+        );
+
+        let default_ns: Vec<&str> = doc["dns"]["default-nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            default_ns,
+            vec![
+                "system",
+                "180.76.76.76",
+                "2400:3200::1",
+                "223.5.5.5",
+                "119.29.29.29",
+            ]
+        );
+
+        let proxy_ns: Vec<&str> = doc["dns"]["proxy-server-nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            proxy_ns,
+            vec![
+                "https://bootstrap.example.net/dns-query#DIRECT&h3=true",
+                "https://direct.example.net/dns-query#skip-cert-verify=true&h3=true",
+                "system",
+                "https://223.5.5.5/dns-query",
+                "https://doh.pub/dns-query",
+            ]
+        );
+
+        let policy = doc["dns"]["proxy-server-nameserver-policy"]
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            policy
+                .get(yaml_key("+.sub.example.com"))
+                .and_then(serde_yaml::Value::as_str),
+            Some(
+                "https://doh1.example.net:2096/dns-query/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#skip-cert-verify=true"
+            )
+        );
+        assert_eq!(
+            doc["hosts"]["edge.example.com"].as_str(),
+            Some("198.51.100.10")
+        );
+        assert_eq!(
+            doc["hosts"]["cluster.example.com"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter_map(serde_yaml::Value::as_str)
+                .collect::<Vec<_>>(),
+            vec!["198.51.100.11", "198.51.100.12"]
+        );
+    }
+
+    #[test]
+    fn probe_dns_override_replaces_dns_fields_while_preserving_profile_hosts() {
+        let profile_yaml = r#"
+hosts:
+  "static.example.com": 198.51.100.55
+dns:
+  enable: true
+  nameserver-policy:
+    "+.old.example.com": https://old-doh.example.net/dns-query
+"#;
+        let base = extract_probe_dns_config(profile_yaml);
+        let override_dns_yaml = r#"
+enable: true
+listen: 127.0.0.1:5335
+enhanced-mode: fake-ip
+respect-rules: true
+nameserver:
+  - https://custom-override.example.net/dns-query#DIRECT
+nameserver-policy:
+  "+.new.example.com": https://override-doh.example.net:2096/dns-query/deadbeef-1111-2222-3333-444455556666#skip-cert-verify=true
+"#;
+        let overlaid = base.with_dns_override(override_dns_yaml);
+        assert!(
+            !overlaid
+                .proxy_server_nameserver_policy
+                .contains_key("+.old.example.com")
+        );
+        assert!(
+            overlaid
+                .proxy_server_nameserver_policy
+                .contains_key("+.new.example.com")
+        );
+        assert_eq!(
+            overlaid.proxy_server_nameserver,
+            vec!["https://custom-override.example.net/dns-query#DIRECT"]
+        );
+        // Profile top-level hosts are preserved across DNS override.
+        assert_eq!(
+            overlaid.hosts.get("static.example.com"),
+            Some(&vec!["198.51.100.55".to_owned()])
+        );
+
+        let standalone = extract_probe_dns_override(override_dns_yaml);
+        assert!(
+            standalone
+                .proxy_server_nameserver_policy
+                .contains_key("+.new.example.com")
+        );
+        assert!(standalone.hosts.is_empty());
+
+        let disabled = extract_probe_dns_override("enable: false\nnameserver:\n  - 1.1.1.1\n");
+        assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn doh_url_path_uuid_and_query_tokens_are_redacted_before_truncation() {
+        let private_uuid = "9f8e7d6c-5b4a-3210-fedc-ba9876543210";
+        let private_doh = format!(
+            "https://doh.example.net:2096/dns-query/{private_uuid}?token=topsecret99#skip-cert-verify=true"
+        );
+        let dns = extract_probe_dns_config(&format!(
+            "dns:\n  enable: true\n  nameserver-policy:\n    '+.sub.example.com': '{private_doh}'\n"
+        ));
+        let target = ProbeTargetSpec {
+            id: "sub:airport:nd_secret".to_owned(),
+            target_proxy_name: "Node-Secret".to_owned(),
+            proxies: vec![socks5_proxy(
+                "Node-Secret",
+                "203.0.113.1",
+                1080,
+                "pw1",
+                None,
+            )],
+            dns: Some(dns),
+        };
+
+        let secrets = collect_proxy_secrets(&[target]);
+        assert!(secrets.iter().any(|s| s == private_uuid));
+        assert!(secrets.iter().any(|s| s == "topsecret99"));
+
+        // Verify both full URL form and bare UUID token form are scrubbed before truncation.
+        let stdout = CapturedPipeOutput {
+            bytes: format!(
+                "level=error msg=\"failed to dial {private_doh}\"\nlevel=error msg=\"bad token {private_uuid} topsecret99\"\n"
+            )
+            .into_bytes(),
+            truncated: false,
+        };
+        let redacted = redact_probe_output(
+            &stdout,
+            &CapturedPipeOutput::default(),
+            "vp-user",
+            "vp-pass",
+            &secrets,
+        );
+        assert!(!redacted.contains(private_uuid));
+        assert!(!redacted.contains("topsecret99"));
+        assert!(redacted.contains("https://doh.example.net:2096/[REDACTED]"));
+        assert!(redacted.contains("[REDACTED]"));
+
+        // Verify boundary straddling truncation never leaks a partial UUID prefix.
+        let mut pad = vec![b'x'; MAX_STDERR_BYTES - 12];
+        pad.extend_from_slice(format!("id={private_uuid}").as_bytes());
+        let boundary_out = CapturedPipeOutput {
+            bytes: pad,
+            truncated: false,
+        };
+        let redacted_boundary = redact_probe_output(
+            &boundary_out,
+            &CapturedPipeOutput::default(),
+            "vp-user",
+            "vp-pass",
+            &secrets,
+        );
+        assert!(!redacted_boundary.contains("9f8e7d6c"));
+        assert!(!redacted_boundary.contains(private_uuid));
+        assert!(redacted_boundary.len() <= MAX_STDERR_BYTES);
+    }
+
+    #[test]
+    fn batch_runner_groups_by_dns_fingerprint_and_preserves_input_order() {
+        let dns_a = extract_probe_dns_config(
+            "dns:\n  enable: true\n  nameserver-policy:\n    '+.shared.example.com': https://doh-a.example.net/dns-query\n",
+        );
+        let dns_b = extract_probe_dns_config(
+            "dns:\n  enable: true\n  nameserver-policy:\n    '+.shared.example.com': https://doh-b.example.net/dns-query\n",
+        );
+        assert_ne!(dns_a.fingerprint(), dns_b.fingerprint());
+        assert_eq!(
+            dns_config_fingerprint(None),
+            dns_config_fingerprint(Some(&ProbeDnsConfig::default()))
+        );
+
+        let make_target = |id: &str, dns: Option<ProbeDnsConfig>| ProbeTargetSpec {
+            id: id.to_owned(),
+            target_proxy_name: id.to_owned(),
+            proxies: vec![socks5_proxy(id, "203.0.113.1", 1080, "pw", None)],
+            dns,
+        };
+
+        // Interleaved: [A0, B0, Base0, A1, B1, A2, Base1]
+        let targets = vec![
+            make_target("A0", Some(dns_a.clone())),
+            make_target("B0", Some(dns_b.clone())),
+            make_target("Base0", None),
+            make_target("A1", Some(dns_a.clone())),
+            make_target("B1", Some(dns_b.clone())),
+            make_target("A2", Some(dns_a)),
+            make_target("Base1", Some(ProbeDnsConfig::default())),
+        ];
+
+        let mut spawned_groups: Vec<Vec<String>> = Vec::new();
+        let results = run_probe_batch_with_spawner(
+            &targets,
+            MAX_TARGETS_PER_EPHEMERAL_CORE,
+            MAX_CONCURRENT_PROBE_REQUESTS,
+            |chunk| {
+                // Every target within a spawned chunk MUST share the same DNS fingerprint.
+                let first_fp = dns_config_fingerprint(chunk[0].dns.as_ref());
+                assert!(
+                    chunk
+                        .iter()
+                        .all(|spec| dns_config_fingerprint(spec.dns.as_ref()) == first_fp)
+                );
+                spawned_groups.push(chunk.iter().map(|spec| spec.id.clone()).collect());
+                let endpoints: Vec<ProbeEndpoint> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, spec)| ProbeEndpoint {
+                        target_id: spec.id.clone(),
+                        proxy_url: format!("http://u:p@127.0.0.1:{}", 31000 + i),
+                        listen_port: 31000 + i as u16,
+                    })
+                    .collect();
+                Ok(((), endpoints))
+            },
+            |endpoint| format!("ok:{}", endpoint.target_id),
+        )
+        .unwrap();
+
+        // Grouped into 3 cores (A, B, Baseline) in deterministic first-seen order.
+        assert_eq!(
+            spawned_groups,
+            vec![
+                vec!["A0".to_owned(), "A1".to_owned(), "A2".to_owned()],
+                vec!["B0".to_owned(), "B1".to_owned()],
+                vec!["Base0".to_owned(), "Base1".to_owned()],
+            ]
+        );
+        // Output strictly preserves original input order.
+        assert_eq!(
+            results,
+            vec![
+                "ok:A0", "ok:B0", "ok:Base0", "ok:A1", "ok:B1", "ok:A2", "ok:Base1",
+            ]
+        );
     }
 }
