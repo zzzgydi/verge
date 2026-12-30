@@ -6186,3 +6186,99 @@ fn composer_wizard_missing_node_replace_and_shared_alias_edit_preserves_refs(
         Some("HK-Entry")
     );
 }
+
+#[gpui_kit::test]
+fn nodepool_route_comparison_floats_without_shifting_table_rows(cx: &mut TestAppContext) {
+    let (view, _rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes = vec![
+                sample_node_entry(
+                    "manual",
+                    Some("nd_exit"),
+                    "manual:nd_exit",
+                    "Exit US",
+                    "socks5",
+                ),
+                sample_node_entry(
+                    "manual",
+                    Some("nd_relay"),
+                    "manual:nd_relay",
+                    "Relay HK",
+                    "socks5",
+                ),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let toolbar_before = cx
+        .debug_bounds("nodepool-source-tabs")
+        .expect("filter toolbar must render");
+    let row_before = cx
+        .debug_bounds("nodepool-row-0")
+        .expect("nodepool row 0 must render");
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .apply_realtime(crate::domain::RealtimeEvent::NodeRoutesCompared(Ok(vec![
+                    crate::config::NodeMetricsEntry {
+                        node_id: "nd_exit".into(),
+                        dialers: Vec::new(),
+                        revision: "rev-1".into(),
+                        ipv4: None,
+                        ipv6: None,
+                        delay_ms: Some(120),
+                        probed_at: 100,
+                    },
+                    crate::config::NodeMetricsEntry {
+                        node_id: "nd_exit".into(),
+                        dialers: vec!["nd_relay".into()],
+                        revision: "rev-1".into(),
+                        ipv4: None,
+                        ipv6: None,
+                        delay_ms: Some(85),
+                        probed_at: 100,
+                    },
+                ])));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("nodepool-route-comparison").is_some(),
+        "route comparison floating panel must render when results arrive"
+    );
+    let toolbar_after = cx
+        .debug_bounds("nodepool-source-tabs")
+        .expect("filter toolbar must stay visible");
+    let row_after = cx
+        .debug_bounds("nodepool-row-0")
+        .expect("nodepool row 0 must stay visible");
+    assert!(
+        (toolbar_after.origin.y - toolbar_before.origin.y).abs() <= gpui_kit::px(0.5),
+        "route comparison overlay must not shift filter toolbar"
+    );
+    assert!(
+        (row_after.origin.y - row_before.origin.y).abs() <= gpui_kit::px(0.5),
+        "route comparison overlay must not shift table rows"
+    );
+
+    let close_btn = cx
+        .debug_bounds("dismiss-comparison")
+        .expect("route comparison close button must render");
+    cx.simulate_click(close_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("nodepool-route-comparison").is_none(),
+        "closing route comparison overlay must dismiss it"
+    );
+}

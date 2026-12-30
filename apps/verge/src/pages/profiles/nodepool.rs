@@ -1631,17 +1631,18 @@ pub fn render_node_pool(
 
     v_flex()
         .debug_selector(|| "profiles-nodepool-view".into())
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
         .overflow_hidden()
         .child(filter_toolbar)
         .when_some(selection_bar, |root, bar| root.child(bar))
-        .when(!view.state.route_comparison.is_empty(), |panel| {
-            panel.child(render_route_comparison(view, cx))
-        })
         .child(table_header)
         .child(table_body)
+        .when(!view.state.route_comparison.is_empty(), |panel| {
+            panel.child(render_route_comparison(view, hairline, cx))
+        })
         .into_any_element()
 }
 
@@ -1891,8 +1892,13 @@ fn open_route_comparison(view: &mut MainView, window: &mut Window, cx: &mut Cont
     });
 }
 
-fn render_route_comparison(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+fn render_route_comparison(
+    view: &MainView,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
     let lang = view.lang();
+    let mono = cx.theme().mono_font_family.clone();
     let rows = &view.state.route_comparison;
     let name = |id: &str| {
         view.state
@@ -1905,25 +1911,50 @@ fn render_route_comparison(view: &MainView, cx: &mut Context<MainView>) -> AnyEl
     let exit = name(&rows[0].node_id);
     let unavailable = tr(lang, "profiles.routes.failed");
     v_flex()
-        .w_full()
-        .px_4()
-        .py_2()
-        .gap_1()
-        .bg(cx.theme().group_box)
+        .id("nodepool-route-comparison")
+        .debug_selector(|| "nodepool-route-comparison".into())
+        .absolute()
+        .left(px(metrics::PAGE_INSET))
+        .right(px(metrics::PAGE_INSET))
+        .bottom(px(12.))
+        .occlude()
+        .rounded(px(metrics::PANEL_RADIUS))
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(hairline)
+        .shadow(appearance::panel_shadows(cx))
+        .overflow_hidden()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
+                .w_full()
+                .px_4()
+                .py_2()
+                .gap_2()
                 .justify_between()
                 .items_center()
+                .bg(cx.theme().group_box)
+                .border_b_1()
+                .border_color(hairline)
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .font_semibold()
                         .text_sm()
                         .child(format!("{} · {exit}", tr(lang, "profiles.routes.compare"))),
                 )
                 .child(
                     Button::new("dismiss-comparison")
+                        .debug_selector(|| "dismiss-comparison".into())
                         .xsmall()
                         .ghost()
+                        .cursor_pointer()
+                        .icon(IconName::Close)
                         .label(tr(lang, "common.close"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.state.route_comparison.clear();
@@ -1933,9 +1964,11 @@ fn render_route_comparison(view: &MainView, cx: &mut Context<MainView>) -> AnyEl
         )
         .child(
             v_flex()
-                .max_h(px(145.))
+                .max_h(px(200.))
                 .overflow_y_scrollbar()
-                .gap_1()
+                .px_4()
+                .py_2()
+                .gap_1p5()
                 .children(rows.iter().map(|row| {
                     let relay = row
                         .dialers
@@ -1949,7 +1982,11 @@ fn render_route_comparison(view: &MainView, cx: &mut Context<MainView>) -> AnyEl
                     let ips = [row.ipv4.as_ref(), row.ipv6.as_ref()]
                         .into_iter()
                         .flatten()
-                        .map(|ip| format!("{} {}", ip.ip, ip.asn.as_deref().unwrap_or_default()))
+                        .map(|ip| {
+                            format!("{} {}", ip.ip, ip.asn.as_deref().unwrap_or_default())
+                                .trim()
+                                .to_owned()
+                        })
                         .collect::<Vec<_>>()
                         .join(" · ");
                     h_flex()
@@ -1958,12 +1995,25 @@ fn render_route_comparison(view: &MainView, cx: &mut Context<MainView>) -> AnyEl
                         .gap_3()
                         .items_center()
                         .child(div().flex_1().min_w_0().truncate().child(relay))
-                        .child(div().font_features(appearance::tabular_nums()).child(delay))
-                        .child(div().flex_1().min_w_0().child(if ips.is_empty() {
-                            unavailable.to_owned()
-                        } else {
-                            ips
-                        }))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_features(appearance::tabular_nums())
+                                .child(delay),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if ips.is_empty() {
+                                    unavailable.to_owned()
+                                } else {
+                                    ips
+                                }),
+                        )
                 })),
         )
         .into_any_element()
