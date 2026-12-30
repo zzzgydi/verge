@@ -5402,6 +5402,13 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
         });
     });
     cx.run_until_parked();
+    // Dismiss the step 2 batch-started toast (and flush its 200 ms exit transition)
+    // so the top-right notification overlay does not occlude toolbar clicks when
+    // the desktop title bar shifts the topbar down (e.g. Windows).
+    cx.update(|window, cx| window.clear_notifications(cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
     while rx.try_recv().is_ok() {}
 
     // 4) Online batch delay includes all three distinct node_refs (no display-name deduplication).

@@ -4231,10 +4231,13 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed.local_addr().unwrap();
         drop(closed);
+        // Windows retries refused loopback SYN packets for ~2 s before surfacing
+        // WSAECONNREFUSED, so give the connect attempt enough budget not to race
+        // the OS error and misreport it as RequestTimeout.
         let err = probe_delay_via_proxy(
             &format!("http://delay_user:delay_secret@{closed_addr}"),
             "http://probe.invalid/generate_204",
-            2_000,
+            10_000,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::ProxyDelayFailed);
