@@ -69,6 +69,8 @@ fn isolated_queries_and_delay_use_unix_transport() {
                     Err(error) => panic!("{error}"),
                 }
             };
+            // On macOS accept can inherit O_NONBLOCK from the polling listener.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
