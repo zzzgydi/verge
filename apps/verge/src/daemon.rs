@@ -1610,12 +1610,13 @@ impl Backend {
         batch_error: Option<&str>,
     ) {
         if let Some(batch_err) = batch_error {
+            let redacted = self.redact_log_text(batch_err);
             self.log_app(
                 "warning",
                 format!(
                     "节点出口 IP 探测批次失败 (count={}): {}",
                     items.len(),
-                    sanitize_probe_log_detail(batch_err)
+                    sanitize_probe_log_detail(&redacted)
                 ),
             );
         } else {
@@ -1633,7 +1634,12 @@ impl Backend {
                             .as_deref()
                             .or(item.ipv6_error.as_deref())
                             .unwrap_or("unknown error");
-                        format!("{}: {}", item.node_ref, sanitize_probe_log_detail(reason))
+                        let redacted = self.redact_log_text(reason);
+                        format!(
+                            "{}: {}",
+                            item.node_ref,
+                            sanitize_probe_log_detail(&redacted)
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join("; ");
@@ -10880,6 +10886,53 @@ mod tests {
         assert!(persist_log.payload.contains("保存节点探测指标失败"));
 
         let _ = fs::remove_dir_all(&metrics_path);
+        backend.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_node_probe_completed_redacts_secret_straddling_truncation_boundary() {
+        let (mut backend, dir) = test_backend("probe-log-boundary-redact");
+        backend.config.secret = "Q7W8E9R0_TRUNCATION_SECRET".into();
+        let secret = backend.config.secret.clone();
+        let prefix3 = &secret[..3];
+
+        // Place secret 3 bytes before the 240-byte truncation boundary.
+        let boundary_detail = format!("{}{secret}", "a".repeat(237));
+        let mut item = crate::domain::NodeProbeCompletedItem {
+            node_ref: "sub:airport:aabbccdd".into(),
+            node_id: "aabbccdd".into(),
+            dialers: Vec::new(),
+            ipv4: None,
+            ipv6: None,
+            ipv4_error: Some(boundary_detail.clone()),
+            ipv6_error: None,
+            probed_at: 1_700_000_000,
+            provider_id: "auto".into(),
+            revision: "rev-boundary".into(),
+        };
+
+        // 1. Batch error path: redact BEFORE 240-byte truncation.
+        backend.handle_node_probe_completed(std::slice::from_ref(&item), Some(&boundary_detail));
+        let batch_log = backend.app_log_buffer.back().unwrap();
+        assert!(
+            !batch_log.payload.contains(&secret),
+            "{}",
+            batch_log.payload
+        );
+        assert!(
+            !batch_log.payload.contains(prefix3),
+            "{}",
+            batch_log.payload
+        );
+
+        // 2. Per-item error path: redact BEFORE 240-byte truncation.
+        item.ipv4_error = Some(boundary_detail);
+        backend.handle_node_probe_completed(&[item], None);
+        let item_log = backend.app_log_buffer.back().unwrap();
+        assert!(!item_log.payload.contains(&secret), "{}", item_log.payload);
+        assert!(!item_log.payload.contains(prefix3), "{}", item_log.payload);
+
         backend.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
