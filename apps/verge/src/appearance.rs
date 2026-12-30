@@ -589,6 +589,10 @@ pub fn apply_with_accent(mode: ThemeMode, accent: Option<AccentColor>, cx: &mut 
     theme.mode = mode;
     theme.font_size = px(metrics::REM);
     theme.radius = px(6.);
+    #[cfg(target_os = "linux")]
+    {
+        theme.window_radius = px(12.);
+    }
     theme.radius_lg = px(metrics::PANEL_RADIUS);
     let c = &mut theme.colors;
     c.background = color(0x11131a, 0xfdfeff);
@@ -766,6 +770,19 @@ mod tests {
                 }
                 // Purple and blue remain at least 43 degrees apart.
                 assert!((t.chart_1.h - t.chart_2.h).abs() > 0.12);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn client_frame_keeps_rounded_corners_after_theme_changes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                Theme::change(mode, None, cx);
+                apply(mode, cx);
+                assert_eq!(cx.theme().window_radius, px(12.));
             }
         });
     }

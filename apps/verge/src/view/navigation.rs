@@ -778,7 +778,7 @@ impl MainView {
             .debug_selector(|| "verge-sidebar".into())
             .h_full()
             .flex_shrink_0()
-            .bg(cx.theme().sidebar)
+            // The parent already paints the sidebar through the rounded frame.
             .overflow_hidden()
             .child(drag_strip)
             .child(

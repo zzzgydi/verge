@@ -2151,7 +2151,6 @@ impl Render for MainView {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .bg(cx.theme().background)
                 .text_color(cx.theme().foreground)
                 .child(tr(self.lang(), "updates.installing"))
                 .into_any_element();

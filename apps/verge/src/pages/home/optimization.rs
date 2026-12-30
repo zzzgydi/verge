@@ -355,6 +355,10 @@ pub(crate) fn render_overlay(
                 .inset_0()
                 .occlude()
                 .bg(overlay_scrim_color(cx, progress))
+                .when(cfg!(target_os = "linux"), |scrim| {
+                    let corners = gpui_kit::component::window_corner_radii(window, cx);
+                    scrim.rounded_bl(corners.bottom_left).rounded_br(corners.bottom_right)
+                })
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();

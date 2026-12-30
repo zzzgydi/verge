@@ -540,6 +540,8 @@ pub fn run() {
             }),
             #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
+            #[cfg(target_os = "linux")]
+            window_background: WindowBackgroundAppearance::Transparent,
             app_owns_titlebar_drag: true,
             ..Default::default()
         };
