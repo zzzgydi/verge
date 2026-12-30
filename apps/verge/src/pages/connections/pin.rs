@@ -1,7 +1,7 @@
 use crate::{
     appearance,
     domain::{Connection, ConnectionPinCandidates, PinMatchKind, PinRuleRequest},
-    i18n::{self, Lang, tr},
+    i18n::{self, tr},
     ui::UiAction,
     view::MainView,
 };

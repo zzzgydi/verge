@@ -1051,7 +1051,7 @@ fn build_system_section(
     let data_directory_open = data_directory.clone();
     let data_directory_copy = data_directory.clone();
 
-    let section = SettingsSection::new()
+    SettingsSection::new()
         .id("settings-system")
         .category(tr(lang, "settings.group.system"))
         .title(tr(lang, "settings.group.system"))
@@ -1311,8 +1311,7 @@ fn build_system_section(
                         }),
                     ),
                 ),
-        );
-    section
+        )
 }
 
 #[cfg(test)]

@@ -4808,7 +4808,7 @@ fn nodepool_hidden_preference_hidden_count_and_loading_probe_error_states(cx: &m
                     }],
                 });
             assert!(
-                v.state.node_probe_errors.get("manual:nd_vis").is_some(),
+                v.state.node_probe_errors.contains_key("manual:nd_vis"),
                 "failed NodeProbeCompleted item must record per-row probe error"
             );
             cx.notify();

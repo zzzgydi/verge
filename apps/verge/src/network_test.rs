@@ -1878,7 +1878,8 @@ fn probe_auto_observations_with_endpoints(
             let mut retained_v6: Option<IpFamilyObservation> = None;
             let mut last_error: Option<String> = None;
 
-            let attempts: [(&str, fn(&str, i64) -> Result<IpFamilyObservation, String>); 3] = [
+            type AutoProbeParser = fn(&str, i64) -> Result<IpFamilyObservation, String>;
+            let attempts: [(&str, AutoProbeParser); 3] = [
                 (endpoints.ipinfo_url, parse_ipinfo_observation),
                 (endpoints.ipwho_url, parse_ipwho_observation),
                 (endpoints.cloudflare_v4_url, parse_cloudflare_observation),
