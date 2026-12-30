@@ -8344,6 +8344,7 @@ name = "verge-helper-protocol"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "semver",
  "serde",
  "serde_json",
 ]

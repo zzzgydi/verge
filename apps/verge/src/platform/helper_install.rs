@@ -263,8 +263,7 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let install =
-                install_script(&self.layout, &bundle.binary, &expected_sha256, self.uid)?;
+            let install = install_script(&self.layout, &bundle.binary, &expected_sha256, self.uid)?;
             if let Err(cause) = self.run_privileged(&install) {
                 if is_user_canceled(&cause) {
                     return Err(AppError::new(
@@ -620,6 +619,8 @@ fn probe_helper_ready(
                 ));
             }
         }
+        // A last, time-limited read should not mask the last valid capability response.
+        Err(_) if Instant::now() >= deadline => return ProbeOutcome::DeadlineExceeded,
         Err(_) => {
             return ProbeOutcome::Pending(format!(
                 "helper socket {} not ready yet",
@@ -754,7 +755,6 @@ fn plist_value(path: &Path) -> Result<String, AppError> {
 /// shell 参数校验 + 单引号包裹：绝对路径、无控制字符、无单引号（有则拒绝而非转义）。
 /// 提权脚本的所有路径参数必须经过它（应用更新替换脚本同用）。
 pub fn shell_quote(path: &Path) -> Result<String, AppError> {
-
     let value = path
         .to_str()
         .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "helper path is not valid UTF-8"))?;
@@ -893,7 +893,10 @@ fn run_pkexec_script<R: CommandRunner>(
         ));
     }
     let output = runner
-        .run_status("pkexec", &["/bin/sh".into(), "-c".into(), script.to_owned()])
+        .run_status(
+            "pkexec",
+            &["/bin/sh".into(), "-c".into(), script.to_owned()],
+        )
         .map_err(|cause| {
             AppError::new(
                 ErrorCode::PlatformFailed,
@@ -943,7 +946,10 @@ fn current_windows_user_sid() -> Result<String, AppError> {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
             return Err(AppError::new(
                 ErrorCode::PlatformFailed,
-                format!("OpenProcessToken failed: {}", std::io::Error::last_os_error()),
+                format!(
+                    "OpenProcessToken failed: {}",
+                    std::io::Error::last_os_error()
+                ),
             ));
         }
         let mut needed: u32 = 0;
@@ -967,7 +973,10 @@ fn current_windows_user_sid() -> Result<String, AppError> {
         if ok == 0 {
             return Err(AppError::new(
                 ErrorCode::PlatformFailed,
-                format!("GetTokenInformation failed: {}", std::io::Error::last_os_error()),
+                format!(
+                    "GetTokenInformation failed: {}",
+                    std::io::Error::last_os_error()
+                ),
             ));
         }
         let user = &*(buffer.as_ptr() as *const TOKEN_USER);
@@ -998,7 +1007,9 @@ fn run_elevated_windows_helper(executable: &Path, args: &str) -> Result<(), AppE
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let verb: Vec<u16> = std::ffi::OsStr::new("runas")
@@ -1717,7 +1728,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
-        assert!(error.message.contains("incompatible"));
+        assert!(error.message.contains("incompatible"), "{}", error.message);
     }
 
     #[test]
@@ -2162,9 +2173,6 @@ mod windows_uninstall_tests {
 
         let err = resolve_windows_uninstall_helper(&layout, &resources).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
-        assert!(
-            err.message
-                .contains("separate, complete Verge package")
-        );
+        assert!(err.message.contains("separate, complete Verge package"));
     }
 }

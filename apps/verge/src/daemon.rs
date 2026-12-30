@@ -3813,57 +3813,57 @@ impl Backend {
                 self.config.data_dir.clone(),
             );
         }
-        let active_tun_settings = self.active_tun_settings_for_helper_upgrade();
-        installer.install(&bundle)?;
-        let status = match self.helper_status() {
-            status @ crate::domain::HelperStatus::Ready {
+        let session = self.tun_context_for_helper_change();
+        // The installer also probes readiness after replacing the service. Its
+        // failure can mean the old lease has already been disconnected.
+        let result = installer
+            .install(&bundle)
+            .and_then(|()| self.installed_helper_status());
+        self.finish_helper_upgrade(session, result)
+    }
+
+    fn installed_helper_status(&self) -> Result<crate::domain::HelperStatus, AppError> {
+        use crate::domain::HelperStatus;
+        match self.helper_status() {
+            status @ HelperStatus::Ready {
                 upgrade_available: false,
                 ..
-            } => status,
-            crate::domain::HelperStatus::Ready {
+            } => Ok(status),
+            HelperStatus::Ready {
                 helper_version,
                 bundled_version,
                 upgrade_available: true,
                 ..
-            } => {
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    format!(
-                        "helper upgraded but still reports version {} (expected {})",
-                        helper_version.as_deref().unwrap_or("unknown"),
-                        bundled_version
-                            .as_deref()
-                            .unwrap_or(crate::platform::BUNDLED_HELPER_VERSION),
-                    ),
-                ));
-            }
-            crate::domain::HelperStatus::Incompatible { message, .. } => {
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    format!("helper installed but incompatible: {message}"),
-                ));
-            }
-            crate::domain::HelperStatus::NotInstalled => {
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    "helper installed but did not become ready",
-                ));
-            }
-        };
-        if let Some(tun_settings) = active_tun_settings {
-            self.rebind_tun_after_helper_upgrade(&tun_settings);
+            } => Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!(
+                    "helper upgraded but still reports version {} (expected {})",
+                    helper_version.as_deref().unwrap_or("unknown"),
+                    bundled_version
+                        .as_deref()
+                        .unwrap_or(crate::platform::BUNDLED_HELPER_VERSION),
+                ),
+            )),
+            HelperStatus::Incompatible { message, .. } => Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("helper installed but incompatible: {message}"),
+            )),
+            HelperStatus::NotInstalled => Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                "helper installed but did not become ready",
+            )),
         }
-        Ok(status)
     }
 
-    /// 卸载特权 helper：若 TUN 正在运行则先安全停用，再单次提权移除 LaunchDaemon、二进制与 socket。
+    /// 卸载前安全停用 TUN，提权取消或卸载失败时按原会话恢复。
     fn uninstall_helper(&mut self) -> Result<crate::domain::HelperStatus, AppError> {
-        if self.tun_lease.is_some() || self.tun_recovery_active() {
-            self.stop_tun_for_helper_uninstall()?;
-        }
         let mut installer =
             MacHelperInstaller::new(ProcessRunner, HelperInstallLayout::system(), current_uid())?;
-        installer.uninstall()?;
+        let session = self.tun_context_for_helper_change();
+        if let Some(session) = &session {
+            self.stop_tun_for_helper_change(session, None)?;
+        }
+        self.finish_helper_uninstall(session, installer.uninstall())?;
         Ok(self.helper_status())
     }
 

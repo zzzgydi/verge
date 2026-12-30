@@ -158,20 +158,23 @@ fn parse_version_part(part: &str) -> Option<u64> {
 /// Returns `true` when the installed helper program version is missing/empty or
 /// older than the bundled helper version. Newer installed versions return `false`.
 pub fn helper_version_is_older(installed: Option<&str>, bundled: &str) -> bool {
-    let bundled = bundled.trim();
-    if bundled.is_empty() {
-        return false;
+    fn parse(raw: &str) -> Option<semver::Version> {
+        let raw = raw.trim();
+        let version = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+        semver::Version::parse(version).ok().or_else(|| {
+            // Legacy helpers also reported major.minor.
+            let (major, minor, patch) = parse_helper_version(raw)?;
+            Some(semver::Version::new(major, minor, patch))
+        })
     }
+
+    let Some(bundled) = parse(bundled) else {
+        return false;
+    };
     let Some(installed) = installed.map(str::trim).filter(|value| !value.is_empty()) else {
         return true;
     };
-    match (
-        parse_helper_version(installed),
-        parse_helper_version(bundled),
-    ) {
-        (Some(installed_ver), Some(bundled_ver)) => installed_ver < bundled_ver,
-        _ => installed != bundled,
-    }
+    parse(installed).is_some_and(|version| version.cmp_precedence(&bundled).is_lt())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -384,7 +387,7 @@ mod tests {
         assert!(!helper_version_is_older(Some("0.2.0"), "0.1.0"));
         assert!(!helper_version_is_older(Some("0.1.0"), ""));
 
-        // Unparseable custom versions prompt upgrade only when different from bundled.
+        // Prereleases sort before stable releases with the same numeric version.
         assert!(helper_version_is_older(Some("0.1.0-dev"), "0.1.0"));
         assert!(!helper_version_is_older(Some("0.1.0-dev"), "0.1.0-dev"));
     }

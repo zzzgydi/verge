@@ -159,22 +159,23 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 pub(super) fn helper_status_for_config(config: &BackendConfig) -> HelperStatus {
     let client = MacHelperClient::new(&config.helper_socket);
     match client.status() {
-        HelperStatus::Ready { protocol_version, .. } => match client.capabilities() {
+        HelperStatus::Ready {
+            protocol_version, ..
+        } => match client.capabilities() {
             Ok(caps) => {
                 #[cfg(windows)]
-                let expected_core_sha = SidecarManifest::load(&config.manifest)
-                    .ok()
-                    .and_then(|manifest| {
-                        sidecar_target()
-                            .ok()
-                            .and_then(|id| manifest.target(id).ok())
-                            .map(|entry| entry.executable_sha256.to_ascii_lowercase())
-                    });
+                let expected_core_sha =
+                    SidecarManifest::load(&config.manifest)
+                        .ok()
+                        .and_then(|manifest| {
+                            sidecar_target()
+                                .ok()
+                                .and_then(|id| manifest.target(id).ok())
+                                .map(|entry| entry.executable_sha256.to_ascii_lowercase())
+                        });
                 #[cfg(windows)]
-                let windows_expected = Some((
-                    expected_core_sha.as_deref(),
-                    config.data_dir.as_path(),
-                ));
+                let windows_expected =
+                    Some((expected_core_sha.as_deref(), config.data_dir.as_path()));
                 #[cfg(not(windows))]
                 let windows_expected = None;
                 crate::platform::evaluate_helper_capabilities(
@@ -748,7 +749,7 @@ impl Backend {
         }
     }
 
-    fn begin_tun_recovery(&mut self, reason: TunFailureReason, raw_detail: String, now: Instant) {
+    fn capture_tun_context(&mut self) -> TunSessionContext {
         let latest_baseline = self.tun_baseline().ok();
         let device = self
             .tun_lease
@@ -775,6 +776,11 @@ impl Backend {
             context.baseline = Some(baseline);
         }
 
+        context
+    }
+
+    fn begin_tun_recovery(&mut self, reason: TunFailureReason, raw_detail: String, now: Instant) {
+        let context = self.capture_tun_context();
         // Tear down the broken lease and stop the broken TUN core immediately so
         // CoreSupervisor's own backoff does not race our 1/3/5s recovery schedule
         // and no stale descriptor or route lease remains open.
@@ -1060,7 +1066,13 @@ impl Backend {
                 ipv6_enabled: active.context.settings.ipv6_enabled,
             }));
 
-        let alert = self.build_tun_failure_alert(&active, redacted_fallback_error.as_deref());
+        let alert = self.build_tun_failure_alert(
+            active.reason,
+            &active.initial_detail,
+            &active.last_error,
+            &TUN_RECOVERY_BACKOFFS,
+            redacted_fallback_error.as_deref(),
+        );
         self.tun_failure_alert = Some(alert.clone());
         self.log_app(
             "error",
@@ -1113,16 +1125,16 @@ impl Backend {
 
     fn build_tun_failure_alert(
         &mut self,
-        active: &ActiveTunRecovery,
+        reason: TunFailureReason,
+        initial_detail: &str,
+        last_error: &str,
+        backoffs: &[Duration],
         fallback_error: Option<&str>,
     ) -> TunFailureAlert {
         self.tun_alert_seq = self.tun_alert_seq.wrapping_add(1);
         let occurred_at = unix_timestamp().unwrap_or(0);
-        let attempts = TUN_RECOVERY_BACKOFFS.len() as u32;
-        let backoff_seconds: Vec<u64> = TUN_RECOVERY_BACKOFFS
-            .iter()
-            .map(Duration::as_secs)
-            .collect();
+        let attempts = backoffs.len() as u32;
+        let backoff_seconds: Vec<u64> = backoffs.iter().map(Duration::as_secs).collect();
         let helper_summary = match self.helper_status() {
             HelperStatus::Ready {
                 protocol_version,
@@ -1162,9 +1174,8 @@ impl Backend {
             Some(err) => format!("failed({err})"),
         };
         // Unrelated log entries may contain browsing history or private profile names.
-        let suggestion_en = crate::i18n::tr(crate::i18n::Lang::En, active.reason.suggestion_key());
-        let suggestion_zh =
-            crate::i18n::tr(crate::i18n::Lang::ZhCn, active.reason.suggestion_key());
+        let suggestion_en = crate::i18n::tr(crate::i18n::Lang::En, reason.suggestion_key());
+        let suggestion_zh = crate::i18n::tr(crate::i18n::Lang::ZhCn, reason.suggestion_key());
         let backoff_list = backoff_seconds
             .iter()
             .map(u64::to_string)
@@ -1182,7 +1193,7 @@ impl Backend {
                 "helper_status: {helper_summary}\n",
                 "system_proxy_enabled: {system_proxy_enabled}\n",
                 "fallback_core_status: {fallback_status}\n",
-                "traffic_notice: TUN stopped after automatic recovery failed; system traffic may go direct (no Kill Switch).\n",
+                "traffic_notice: TUN recovery failed; system traffic may go direct (no Kill Switch).\n",
                 "initial_failure: {initial_detail}\n",
                 "last_recovery_error: {last_error}\n",
                 "suggested_action_en: {suggestion_en}\n",
@@ -1192,22 +1203,22 @@ impl Backend {
             os = std::env::consts::OS,
             arch = std::env::consts::ARCH,
             occurred_at = occurred_at,
-            reason = active.reason.as_str(),
+            reason = reason.as_str(),
             attempts = attempts,
             backoff_list = backoff_list,
             helper_summary = helper_summary,
             system_proxy_enabled = system_proxy_enabled,
             fallback_status = fallback_status,
-            initial_detail = active.initial_detail,
-            last_error = active.last_error,
+            initial_detail = initial_detail,
+            last_error = last_error,
             suggestion_en = suggestion_en,
             suggestion_zh = suggestion_zh,
         );
         TunFailureAlert {
             id: self.tun_alert_seq,
-            reason: active.reason,
-            initial_detail: active.initial_detail.clone(),
-            last_error: active.last_error.clone(),
+            reason,
+            initial_detail: initial_detail.to_owned(),
+            last_error: last_error.to_owned(),
             attempts,
             backoff_seconds,
             occurred_at,
@@ -1332,7 +1343,7 @@ impl Backend {
     fn enable_tun_with_baseline(
         &mut self,
         settings: &NetworkSettings,
-        fallback_baseline: Option<RuntimeBaseline>,
+        saved_baseline: Option<RuntimeBaseline>,
     ) -> Result<(), AppError> {
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
         match self.helper_status() {
@@ -1363,9 +1374,15 @@ impl Backend {
             .selected()
             .cloned()
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Select a profile first"))?;
-        let mut baseline = match self.tun_baseline() {
-            Ok(baseline) => baseline,
-            Err(error) => fallback_baseline.ok_or(error)?,
+        if self.engine.is_none() {
+            return Err(AppError::new(
+                ErrorCode::CoreUnavailable,
+                "Core is not running",
+            ));
+        }
+        let mut baseline = match saved_baseline {
+            Some(baseline) => baseline,
+            None => self.tun_baseline()?,
         };
         if settings.ipv6_enabled != baseline.network.ipv6_enabled
             || settings.dns_enabled != baseline.network.dns_enabled
@@ -1545,6 +1562,12 @@ impl Backend {
             .as_ref()
             .and_then(|session| session.baseline.clone());
         let baseline = self.tun_baseline().ok().or(saved_baseline);
+        let stopped = self.close_tun_lease();
+        let restarted = self.restore_non_tun_core(baseline);
+        stopped.and(restarted)
+    }
+
+    fn close_tun_lease(&mut self) -> Result<(), AppError> {
         self.tun_session = None;
         // Cleanup is unconditional. A missing profile, dead controller or stop error
         // must never prevent closing both fd copies and the helper connection.
@@ -1566,29 +1589,9 @@ impl Backend {
             .take()
             .map(|lease| lease.release())
             .transpose();
-        let restarted = (|| {
-            if let Some(selected) = self.profiles.selected().cloned() {
-                let path = self.profiles.materialize_runtime(
-                    &selected,
-                    self.config.controller,
-                    &self.config.secret,
-                )?;
-                if let Some(engine) = &mut self.engine {
-                    let mut core =
-                        SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-                    core.apply_config(&path)?;
-                    core.health()?;
-                    if let Some(mut baseline) = baseline {
-                        baseline.network.tun_enabled = false;
-                        restore_selections(engine, &baseline)?;
-                    }
-                }
-            }
-            Ok::<_, AppError>(())
-        })();
         stopped?;
         released?;
-        restarted
+        Ok(())
     }
 
     #[cfg(all(test, unix))]
@@ -1603,60 +1606,146 @@ impl Backend {
         result
     }
 
-    pub(super) fn active_tun_settings_for_helper_upgrade(&mut self) -> Option<NetworkSettings> {
-        if self.tun_lease.is_none() && !self.tun_recovery_active() {
-            return None;
-        }
+    pub(super) fn tun_context_for_helper_change(&mut self) -> Option<TunSessionContext> {
         if let Some(active) = &self.tun_recovery {
-            return Some(active.context.settings.clone());
+            return Some(active.context.clone());
         }
-        if let Some(session) = &self.tun_session {
-            return Some(session.settings.clone());
-        }
-        self.engine
-            .as_mut()
-            .and_then(|engine| engine.runtime.network_settings().ok())
-            .filter(|settings| settings.tun_enabled)
+        self.tun_lease.is_some().then(|| self.capture_tun_context())
     }
 
-    pub(super) fn rebind_tun_after_helper_upgrade(&mut self, settings: &NetworkSettings) {
-        self.cancel_tun_recovery();
-        self.tun_failure_alert = None;
-        self.optimization.invalidate();
-        if let Err(error) = self.disable_tun() {
-            self.log_app(
-                "warning",
-                format!(
-                    "特权 Helper 升级后清理旧 TUN 租约失败，已尝试继续恢复: {}",
-                    self.redact_tun_text(&error.message)
-                ),
-            );
+    pub(super) fn finish_helper_upgrade(
+        &mut self,
+        session: Option<TunSessionContext>,
+        result: Result<HelperStatus, AppError>,
+    ) -> Result<HelperStatus, AppError> {
+        let Some(session) = session else {
+            return result;
+        };
+        // A refusal or preflight failure need not have disturbed the old service.
+        if let Err(error) = &result
+            && (error.code == ErrorCode::PermissionDenied
+                || self.tun_recovery_active()
+                || self
+                    .tun_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.connected())
+                    && self
+                        .engine
+                        .as_mut()
+                        .is_some_and(|engine| engine.runtime.verify_tun(&session.device).is_ok()))
+        {
+            return result;
         }
-        let mut desired = settings.clone();
-        desired.tun_enabled = true;
-        match self.enable_tun_with_baseline(&desired, None) {
-            Ok(()) => {
-                self.log_app("info", "特权 Helper 升级完成，已自动重新绑定 TUN");
-            }
-            Err(error) => {
-                self.log_app(
-                    "warning",
-                    format!(
-                        "特权 Helper 已升级，但重新启用 TUN 失败，已保留普通代理: {}",
-                        self.redact_tun_text(&error.message)
-                    ),
-                );
-            }
-        }
-    }
-
-    pub(super) fn stop_tun_for_helper_uninstall(&mut self) -> Result<(), AppError> {
-        self.cancel_tun_recovery();
-        self.tun_failure_alert = None;
-        self.optimization.invalidate();
-        let result = self.disable_tun();
-        self.log_app("info", "TUN stopped before uninstalling privileged helper");
+        self.stop_tun_for_helper_change(&session, result.as_ref().err())?;
+        self.restore_tun_after_helper_change(session, "Helper upgrade")?;
         result
+    }
+
+    pub(super) fn finish_helper_uninstall(
+        &mut self,
+        session: Option<TunSessionContext>,
+        result: Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        if let Some(session) = session {
+            if let Err(error) = &result {
+                self.restore_tun_after_helper_change(
+                    session,
+                    &format!("Helper uninstall failed: {error}"),
+                )?;
+            } else {
+                self.tun_failure_alert = None;
+            }
+        }
+        result
+    }
+
+    pub(super) fn stop_tun_for_helper_change(
+        &mut self,
+        session: &TunSessionContext,
+        install_error: Option<&AppError>,
+    ) -> Result<(), AppError> {
+        self.cancel_tun_recovery();
+        self.optimization.invalidate();
+        let cleanup = self.close_tun_lease();
+        let fallback = self.restore_helper_fallback(session);
+        if install_error.is_some() || cleanup.is_err() || fallback.is_err() {
+            let mut detail = install_error.map_or_else(
+                || "Helper change".to_owned(),
+                |error| format!("Helper upgrade failed: {error}"),
+            );
+            if let Err(error) = cleanup {
+                detail.push_str(&format!("; failed to close old TUN lease: {error}"));
+            }
+            return Err(self.helper_tun_failure(&detail, fallback.err()));
+        }
+        Ok(())
+    }
+
+    fn restore_helper_fallback(&mut self, session: &TunSessionContext) -> Result<(), AppError> {
+        if self.profiles.selected().is_none() || self.engine.is_none() {
+            return Err(AppError::new(
+                ErrorCode::CoreUnavailable,
+                "Cannot verify non-TUN core without a profile and engine",
+            ));
+        }
+        self.restore_non_tun_core(session.baseline.clone())?;
+        // With a baseline, restore_selections already checks the full runtime.
+        if session.baseline.is_none() {
+            let mut expected = session.settings.clone();
+            expected.tun_enabled = false;
+            if self.engine.as_mut().unwrap().runtime.network_settings()? != expected {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Non-TUN settings mismatch",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_tun_after_helper_change(
+        &mut self,
+        session: TunSessionContext,
+        operation: &str,
+    ) -> Result<(), AppError> {
+        if let Err(error) =
+            self.enable_tun_with_baseline(&session.settings, session.baseline.clone())
+        {
+            let fallback = self.restore_helper_fallback(&session);
+            return Err(self.helper_tun_failure(
+                &format!("{operation}; failed to re-enable TUN: {error}"),
+                fallback.err(),
+            ));
+        }
+        self.tun_failure_alert = None;
+        self.log_app("info", "特权 Helper 操作后已恢复 TUN");
+        Ok(())
+    }
+
+    pub(super) fn helper_tun_failure(
+        &mut self,
+        detail: &str,
+        fallback_error: Option<AppError>,
+    ) -> AppError {
+        let detail = sanitize_single_line(&self.redact_tun_text(detail));
+        let fallback_error =
+            fallback_error.map(|error| sanitize_single_line(&self.redact_tun_text(&error.message)));
+        let fallback = match &fallback_error {
+            Some(error) => format!("non-TUN core recovery failed: {error}"),
+            None => "non-TUN core verified".to_owned(),
+        };
+        let message = format!("{detail}; TUN unavailable, traffic may go direct; {fallback}");
+        let alert = self.build_tun_failure_alert(
+            TunFailureReason::StateVerificationFailed,
+            &detail,
+            &message,
+            &[],
+            fallback_error.as_deref(),
+        );
+        self.log_app("error", &message);
+        self.tun_failure_alert = Some(alert);
+        // A failed rollback must not be hidden as a dismissed elevation prompt.
+        AppError::new(ErrorCode::PlatformFailed, message)
     }
 }
 
@@ -1795,6 +1884,102 @@ mod tests {
             cancel: Arc::clone(&cancel),
         };
         (generation, attempt_index, cancel)
+    }
+
+    #[test]
+    fn helper_change_keeps_recovery_baseline_and_surfaces_failed_uninstall_rollback() {
+        let (mut backend, dir) = super::super::tests::test_backend("helper-uninstall-rollback");
+        let settings = NetworkSettings {
+            tun_enabled: true,
+            dns_enabled: true,
+            ipv6_enabled: true,
+        };
+        let baseline =
+            RuntimeBaseline::new(RunMode::Global, settings.clone(), ProxySnapshot::default());
+        backend.tun_session = Some(TunSessionContext {
+            settings: settings.clone(),
+            baseline: Some(baseline.clone()),
+            device: "utun7".into(),
+        });
+        backend.begin_tun_recovery(
+            TunFailureReason::HelperDisconnected,
+            "disconnected".into(),
+            Instant::now(),
+        );
+        let saved = backend.tun_context_for_helper_change().unwrap();
+        backend.cancel_tun_recovery();
+        assert_eq!(saved.baseline, Some(baseline));
+        assert_eq!(saved.settings, settings);
+
+        let canceled = AppError::new(
+            ErrorCode::PermissionDenied,
+            "helper uninstall canceled by user",
+        );
+        assert_eq!(
+            backend.finish_helper_uninstall(None, Err(canceled.clone())),
+            Err(canceled.clone())
+        );
+        assert!(backend.tun_failure_alert.is_none());
+        let error = backend
+            .finish_helper_uninstall(Some(saved), Err(canceled))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains("uninstall canceled"));
+        assert!(error.message.contains("failed to re-enable TUN"));
+        let alert = backend.initial_snapshot().tun_failure_alert.unwrap();
+        assert!(alert.diagnostics.contains("fallback_core_status: failed("));
+        assert_eq!(alert.attempts, 0);
+        assert!(alert.backoff_seconds.is_empty());
+        assert_eq!(alert.last_error, error.message);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn helper_upgrade_reports_lost_lease_and_post_install_probe_errors() {
+        for probe_failed in [false, true] {
+            let (mut backend, dir) = super::super::tests::test_backend("helper-upgrade-lost");
+            backend.config.helper_socket = super::super::tests::temp_socket_dir()
+                .join(format!("verge-upgrade-lost-{}.sock", std::process::id()));
+            backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+            let saved = backend.tun_context_for_helper_change();
+            assert!(saved.is_some());
+            let canceled = AppError::new(ErrorCode::PermissionDenied, "helper install canceled");
+            assert_eq!(
+                backend.finish_helper_upgrade(saved.clone(), Err(canceled.clone())),
+                Err(canceled)
+            );
+            assert!(backend.tun_lease.is_some());
+            assert!(backend.tun_failure_alert.is_none());
+
+            let result = if probe_failed {
+                Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("probe failed: {}", backend.config.helper_socket.display()),
+                ))
+            } else {
+                Ok(HelperStatus::Ready {
+                    protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
+                    helper_version: Some("0.2.0".into()),
+                    bundled_version: Some("0.2.0".into()),
+                    upgrade_available: false,
+                })
+            };
+            let error = backend.finish_helper_upgrade(saved, result).unwrap_err();
+            assert!(error.message.contains("failed to close old TUN lease"));
+            assert_eq!(error.message.contains("probe failed"), probe_failed);
+            assert!(
+                !error
+                    .message
+                    .contains(&backend.config.helper_socket.display().to_string())
+            );
+            assert!(backend.tun_lease.is_none());
+            let alert = backend.initial_snapshot().tun_failure_alert.unwrap();
+            assert!(alert.last_error.contains("failed to close old TUN lease"));
+            assert_eq!(alert.last_error.contains("probe failed"), probe_failed);
+            assert!(alert.diagnostics.contains("fallback_core_status: failed("));
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -2282,7 +2467,12 @@ mod tests {
             );
             assert!(backend.tun_recovery_active());
 
-            backend.stop_tun_for_helper_uninstall().unwrap();
+            // No profile or engine in this fixture: do not claim a verified fallback.
+            let session = backend.tun_context_for_helper_change().unwrap();
+            let error = backend
+                .stop_tun_for_helper_change(&session, None)
+                .unwrap_err();
+            assert!(error.message.contains("non-TUN core recovery failed"));
             assert!(!backend.tun_recovery_active());
             assert!(backend.tun_lease.is_none());
             assert_eq!(

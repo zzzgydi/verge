@@ -560,29 +560,41 @@ mod windows_helper_auth_tests {
     #[test]
     fn windows_data_dir_matching_enforces_exact_directory_authorization() {
         let prod = Path::new(r"C:\TestData\Verge");
-        assert!(windows_data_dirs_match(
-            prod,
-            Some(r"C:\TestData\Verge")
-        ));
+        assert!(windows_data_dirs_match(prod, Some(r"C:\TestData\Verge")));
         assert!(windows_data_dirs_match(
             prod,
             Some(r"\\?\C:\TestData\Verge\")
         ));
-        assert!(windows_data_dirs_match(
-            prod,
-            Some(r"c:/testdata/verge")
-        ));
+        assert!(windows_data_dirs_match(prod, Some(r"c:/testdata/verge")));
         // Older helpers without managed_data_dir, preview data dirs, and sibling prefixes must fail.
         assert!(!windows_data_dirs_match(prod, None));
         assert!(!windows_data_dirs_match(
             prod,
             Some(r"C:\TestData\Preview\data")
         ));
-        assert!(!windows_data_dirs_match(
-            prod,
-            Some(r"C:\TestData\Verge2")
-        ));
+        assert!(!windows_data_dirs_match(prod, Some(r"C:\TestData\Verge2")));
         assert!(!windows_data_dirs_match(prod, Some(r"C:\")));
+    }
+
+    #[test]
+    fn helper_upgrade_respects_semver_precedence_and_unknown_versions() {
+        for (installed, bundled, expected) in [
+            ("v0.2.0-rc.2", "0.2.0-rc.10", true),
+            ("0.2.0-rc.1", "0.2.0", true),
+            ("0.2.0", "0.2.0-rc.1", false),
+            ("0.3.0-dev", "0.2.0", false),
+            ("0.2.0+local", "0.2.0+release", false),
+            ("V0.1", "0.2.0", true),
+            ("unknown", "0.2.0", false),
+            ("0.1.0", "unknown", false),
+            ("", "0.2.0", true),
+        ] {
+            assert_eq!(
+                verge_helper_protocol::helper_version_is_older(Some(installed), bundled),
+                expected,
+                "{installed} -> {bundled}"
+            );
+        }
     }
 
     #[test]
