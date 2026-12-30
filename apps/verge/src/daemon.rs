@@ -372,15 +372,15 @@ impl Backend {
     fn new(config: BackendConfig) -> Result<Self, AppError> {
         Self::init(
             config,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             None,
         )
     }
 
     fn init(
         mut config: BackendConfig,
-        #[cfg(target_os = "windows")] proxy_watch: Option<
-            Arc<crate::platform::WindowsProxyWatchController>,
+        #[cfg(any(target_os = "windows", target_os = "linux"))] proxy_watch: Option<
+            Arc<crate::platform::ProxyWatchController>,
         >,
     ) -> Result<Self, AppError> {
         let paths = config.paths();
@@ -478,7 +478,7 @@ impl Backend {
             system_proxy,
             login_item: default_login_item_service(),
             proxy_session: system_proxy::ProxySession {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 recovery_watcher: proxy_watch,
                 ..Default::default()
             },
@@ -4961,9 +4961,9 @@ pub fn run_daemon() {
         }
     };
     #[cfg(target_os = "windows")]
-    let (windows_proxy_watch, windows_shutdown_done) = {
+    let (proxy_watch, windows_shutdown_done) = {
         let controller = (!config.channel.is_dev()).then(|| {
-            Arc::new(crate::platform::WindowsProxyWatchController::new(
+            Arc::new(crate::platform::ProxyWatchController::new(
                 config.recovery_path.clone(),
             ))
         });
@@ -4973,7 +4973,7 @@ pub fn run_daemon() {
         let session_quit_tx = tray_tx.clone();
         tray.set_session_end_handler(move || {
             if let Some(controller) = &session_controller {
-                controller.handle_windows_session_end();
+                controller.handle_session_end();
             }
             let _ = session_quit_tx.send(TrayCommand::Quit);
             let (lock, cvar) = &*session_done;
@@ -4981,6 +4981,25 @@ pub fn run_daemon() {
             let _ = cvar.wait_timeout_while(guard, Duration::from_millis(1500), |done| !*done);
         });
         (controller, shutdown_done)
+    };
+    #[cfg(target_os = "linux")]
+    let proxy_watch = {
+        let controller = (!config.channel.is_dev()).then(|| {
+            Arc::new(crate::platform::ProxyWatchController::new(
+                config.recovery_path.clone(),
+            ))
+        });
+        let signal_controller = controller.clone();
+        let signal_quit_tx = tray_tx.clone();
+        if let Err(error) = crate::platform::spawn_linux_termination_watcher(move || {
+            if let Some(controller) = &signal_controller {
+                controller.handle_session_end();
+            }
+            let _ = signal_quit_tx.send(TrayCommand::Quit);
+        }) {
+            eprintln!("[verge] failed to install Linux termination signal handler: {error}");
+        }
+        controller
     };
     let tray = tray.bind(move |command| {
         let _ = tray_tx.send(command);
@@ -4996,8 +5015,8 @@ pub fn run_daemon() {
     let backend_thread = std::thread::spawn(move || {
         run_daemon_backend(
             config,
-            #[cfg(target_os = "windows")]
-            windows_proxy_watch,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            proxy_watch,
             server,
             server_events,
             tray_rx,
@@ -5121,11 +5140,14 @@ fn follows_queued_write(
 }
 
 /// backend 事件循环：所有事件源投递到统一队列，单线程阻塞消费。
-#[cfg_attr(target_os = "windows", allow(clippy::too_many_arguments))]
+#[cfg_attr(
+    any(target_os = "windows", target_os = "linux"),
+    allow(clippy::too_many_arguments)
+)]
 fn run_daemon_backend(
     config: BackendConfig,
-    #[cfg(target_os = "windows")] windows_proxy_watch: Option<
-        Arc<crate::platform::WindowsProxyWatchController>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))] proxy_watch: Option<
+        Arc<crate::platform::ProxyWatchController>,
     >,
     server: Arc<IpcServer>,
     server_events: Receiver<IpcServerEvent>,
@@ -5136,8 +5158,8 @@ fn run_daemon_backend(
 ) {
     let mut backend = match Backend::init(
         config,
-        #[cfg(target_os = "windows")]
-        windows_proxy_watch,
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        proxy_watch,
     ) {
         Ok(backend) => backend,
         Err(error) => {

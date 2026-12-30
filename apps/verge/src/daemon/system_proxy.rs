@@ -8,20 +8,20 @@ pub(super) struct ProxySession {
     pub target: Option<SystemProxyTarget>,
     pub pac: Option<PacServer>,
     pub last_guard: Option<Instant>,
-    #[cfg(target_os = "windows")]
-    pub recovery_watcher: Option<Arc<crate::platform::WindowsProxyWatchController>>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub recovery_watcher: Option<Arc<crate::platform::ProxyWatchController>>,
 }
 
 impl ProxySession {
     pub(super) fn sync_recovery_watcher(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(watcher) = &self.recovery_watcher {
             watcher.sync_target(self.target.as_ref());
         }
     }
 
     pub(super) fn disarm_recovery_watcher(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(watcher) = &self.recovery_watcher {
             watcher.sync_target(None);
         }

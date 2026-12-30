@@ -106,6 +106,59 @@ fn add_mihomo_paths(command: &mut Command, working_dir: &Path, config: &Path) {
         .arg(dunce::simplified(config));
 }
 
+/// Spawn a child on Linux with `PR_SET_PDEATHSIG(SIGKILL)` from a dedicated
+/// process-lifetime spawner thread.
+///
+/// Linux delivers `PR_SET_PDEATHSIG` when the *spawning thread* exits, not only
+/// when the parent process exits. Routing normal-mode Mihomo spawns through a
+/// single persistent spawner thread guarantees:
+/// - If a short-lived worker thread (such as TUN recovery) spawns Mihomo and
+///   exits, Mihomo stays alive while the daemon process is alive.
+/// - If the daemon process crashes or is killed (`SIGKILL`), all daemon threads
+///   die and the kernel immediately terminates the normal-mode Mihomo child.
+#[cfg(target_os = "linux")]
+fn spawn_with_parent_death_sigkill(command: Command) -> io::Result<Child> {
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::{OnceLock, mpsc};
+
+    type SpawnRequest = (Command, mpsc::SyncSender<io::Result<Child>>);
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnRequest>> = OnceLock::new();
+
+    let tx = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnRequest>();
+        thread::Builder::new()
+            .name("verge-linux-core-spawner".into())
+            .spawn(move || {
+                while let Ok((mut cmd, reply)) = rx.recv() {
+                    let parent_pid = unsafe { libc::getpid() };
+                    // SAFETY: Only async-signal-safe syscalls (`prctl`, `getppid`,
+                    // `_exit`) execute in the child between `fork` and `exec`.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            if libc::getppid() != parent_pid {
+                                libc::_exit(1);
+                            }
+                            Ok(())
+                        });
+                    }
+                    let _ = reply.send(cmd.spawn());
+                }
+            })
+            .expect("failed to spawn Linux core spawner thread");
+        tx
+    });
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send((command, reply_tx))
+        .map_err(|_| io::Error::other("Linux core spawner thread exited"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| io::Error::other("Linux core spawner did not respond"))?
+}
+
 /// Normal-user Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 ///
 /// The handle is non-inheritable so only the daemon owns it: if the daemon crashes or is
@@ -244,6 +297,9 @@ pub(crate) fn validate_config_file_with_timeout(
     }
     #[cfg(windows)]
     let validation_job = WindowsProcessJob::create().map_err(core_io_error)?;
+    #[cfg(target_os = "linux")]
+    let mut child = spawn_with_parent_death_sigkill(command).map_err(core_io_error)?;
+    #[cfg(not(target_os = "linux"))]
     let mut child = command.spawn().map_err(core_io_error)?;
     #[cfg(windows)]
     validation_job.assign(&mut child).map_err(core_io_error)?;
@@ -772,12 +828,18 @@ impl CoreSupervisor {
         add_mihomo_paths(&mut command, &self.config.working_dir, &self.config_path);
         #[cfg(windows)]
         let job = WindowsProcessJob::create().map_err(core_io_error)?;
-        let mut child = command
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(core_io_error)?;
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        let mut child = if self.tun_fd.is_none() {
+            spawn_with_parent_death_sigkill(command).map_err(core_io_error)?
+        } else {
+            command.spawn().map_err(core_io_error)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut child = command.spawn().map_err(core_io_error)?;
         #[cfg(windows)]
         job.assign(&mut child).map_err(core_io_error)?;
         if let Some(stdout) = child.stdout.take() {
@@ -1552,5 +1614,42 @@ rules:
 
         server.join().unwrap();
         drop(occupant);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_normal_mode_child_survives_short_lived_spawner_thread_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TestDir::new("linux-pdeathsig-thread");
+        let candidate = directory.0.join("config.yaml");
+        fs::write(&candidate, "mode: rule\n").unwrap();
+        let script = directory.0.join("stay-alive.sh");
+        fs::write(&script, "#!/bin/sh\nwhile true; do sleep 1; done\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut settings = config(&directory.0);
+        settings.binary = script;
+
+        // Start from a short-lived worker thread and immediately join it:
+        // PR_SET_PDEATHSIG must be anchored to the process-lifetime spawner thread,
+        // NOT the exiting worker thread.
+        let mut supervisor = thread::spawn(move || {
+            let mut supervisor = CoreSupervisor::new(settings, candidate).unwrap();
+            supervisor.start().unwrap();
+            supervisor
+        })
+        .join()
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(120));
+        supervisor.poll(Instant::now()).unwrap();
+        assert!(
+            matches!(supervisor.state(), SupervisorState::Running { .. }),
+            "child died prematurely after worker thread exited: {:?}",
+            supervisor.state()
+        );
+        supervisor.stop().unwrap();
+        assert_eq!(supervisor.state(), &SupervisorState::Stopped);
     }
 }

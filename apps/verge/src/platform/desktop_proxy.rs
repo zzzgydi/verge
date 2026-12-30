@@ -31,7 +31,8 @@ use super::{
 pub const DEFAULT_DESKTOP_SERVICE: &str = "Default";
 
 /// Platform service state paired with Windows-specific `PROXY_TYPE_AUTO_DETECT`
-/// (WPAD) so WinINet flags round-trip losslessly across enable/disable/recovery.
+/// (WPAD) and lossless Linux GNOME/KDE raw snapshots so settings round-trip
+/// cleanly across enable/disable/recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DesktopServiceSnapshot {
     pub service: SystemProxyServiceState,
@@ -39,6 +40,59 @@ pub(crate) struct DesktopServiceSnapshot {
     /// Originating Linux desktop proxy backend (`"gnome"` or `"kde"`) so
     /// crash recovery restores into the exact backend that was snapshotted.
     pub linux_backend: Option<String>,
+    /// Lossless native Linux snapshot (GNOME raw values + explicit override
+    /// flags, or KDE raw keys + original file presence).
+    pub linux_snapshot: Option<LinuxProxySnapshot>,
+}
+
+/// Raw GNOME GSettings key snapshot preserving the exact GVariant literal
+/// (including empty host with GNOME's default HTTP port `8080`) and whether
+/// the key had an explicit dconf override (`Some(true)`), inherited the schema
+/// default (`Some(false)` -> `gsettings reset`), or could not be probed
+/// (`None` when `dconf` CLI is unavailable -> `gsettings set`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GnomeKeySnapshot {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<bool>,
+}
+
+/// Lossless snapshot of all GNOME `org.gnome.system.proxy` keys managed by Verge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GnomeProxySnapshot {
+    pub mode: GnomeKeySnapshot,
+    pub ignore_hosts: GnomeKeySnapshot,
+    pub autoconfig_url: GnomeKeySnapshot,
+    pub http_host: GnomeKeySnapshot,
+    pub http_port: GnomeKeySnapshot,
+    pub https_host: GnomeKeySnapshot,
+    pub https_port: GnomeKeySnapshot,
+    pub socks_host: GnomeKeySnapshot,
+    pub socks_port: GnomeKeySnapshot,
+}
+
+/// Lossless snapshot of KDE `kioslaverc` `[Proxy Settings]` preserving original
+/// file existence, missing keys (`None` -> `--delete` on restore), and exact raw
+/// values (`Some(raw)` -> written back verbatim).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct KdeProxySnapshot {
+    pub file_existed: bool,
+    pub proxy_type: Option<String>,
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub socks_proxy: Option<String>,
+    pub no_proxy_for: Option<String>,
+    pub proxy_config_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversed_exception: Option<String>,
+}
+
+/// Native Linux desktop proxy raw snapshot attached to recovery records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub(crate) enum LinuxProxySnapshot {
+    Gnome(GnomeProxySnapshot),
+    Kde(KdeProxySnapshot),
 }
 
 /// Process-scoped ownership token shared by all `DesktopSystemProxy` handles
@@ -82,9 +136,47 @@ struct DesktopRecoveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linux_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    linux_snapshot: Option<LinuxProxySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_target: Option<SystemProxyTarget>,
+}
+
+fn recovery_lock_path(recovery_path: &Path) -> PathBuf {
+    recovery_path.with_extension("lock")
+}
+
+/// Cross-thread and cross-process exclusive lock stored alongside the recovery
+/// file (in v2 `runtime/system-proxy-recovery.lock`) so daemon operations,
+/// signal handlers, and the `--proxy-watch` helper never race when reading,
+/// writing, or restoring OS proxy settings.
+struct RecoveryFileLock {
+    _file: fs::File,
+}
+
+impl RecoveryFileLock {
+    fn acquire(recovery_path: &Path) -> Result<Self, AppError> {
+        use fs2::FileExt as _;
+        let lock_path = recovery_lock_path(recovery_path);
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                platform_error(format!("failed to create recovery lock dir: {error}"))
+            })?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|error| {
+                platform_error(format!("failed to open proxy recovery lock: {error}"))
+            })?;
+        file.lock_exclusive()
+            .map_err(|error| platform_error(format!("failed to lock proxy recovery: {error}")))?;
+        Ok(Self { _file: file })
+    }
 }
 
 fn write_desktop_recovery(path: &Path, record: &DesktopRecoveryRecord) -> Result<(), AppError> {
@@ -94,11 +186,15 @@ fn write_desktop_recovery(path: &Path, record: &DesktopRecoveryRecord) -> Result
     }
     let payload = serde_json::to_vec_pretty(record)
         .map_err(|error| platform_error(format!("failed to encode proxy recovery: {error}")))?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, &payload)
         .map_err(|error| platform_error(format!("failed to write proxy recovery: {error}")))?;
-    super::atomic_replace_file(&tmp, path)
-        .map_err(|error| platform_error(format!("failed to commit proxy recovery: {error}")))?;
+    if let Err(error) = super::atomic_replace_file(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(platform_error(format!(
+            "failed to commit proxy recovery: {error}"
+        )));
+    }
     Ok(())
 }
 
@@ -166,7 +262,7 @@ impl DesktopProxyBackend for NativeDesktopProxyBackend {
     }
 
     fn write_service(&mut self, snapshot: &DesktopServiceSnapshot) -> Result<(), AppError> {
-        linux_native::write_linux_proxy(&snapshot.service, snapshot.linux_backend.as_deref())
+        linux_native::write_linux_proxy(snapshot)
     }
 }
 
@@ -185,6 +281,7 @@ impl DesktopProxyBackend for NativeDesktopProxyBackend {
             service: empty_service_state(service),
             auto_detect: None,
             linux_backend: None,
+            linux_snapshot: None,
         })
     }
 
@@ -212,7 +309,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         }
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub fn with_owner_id(mut self, owner_id: impl Into<String>) -> Self {
         self.owner_id = Some(owner_id.into());
         self
@@ -252,6 +349,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             },
             windows_auto_detect: snap.auto_detect,
             linux_backend: snap.linux_backend,
+            linux_snapshot: snap.linux_snapshot,
             owner_id: None,
             applied_target: None,
         })
@@ -300,6 +398,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             }
         };
 
+        let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
         let previous = self.read_record(services, None)?;
         let created_record = !self.recovery_path.exists();
         if created_record {
@@ -360,11 +459,14 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             // WPAD never overrides Manual/PAC, and restore the saved flag on disable.
             auto_detect: previous.windows_auto_detect.map(|_| false),
             linux_backend: previous.linux_backend.clone(),
+            linux_snapshot: None,
         };
 
         let apply_result = (|| -> Result<SystemProxyState, AppError> {
             self.backend.write_service(&desired_snapshot)?;
-            let updated = self.state(services)?;
+            let updated = self
+                .read_record(services, previous.linux_backend.as_deref())?
+                .state;
             if !effective_target.matches(&updated) {
                 return Err(platform_error(
                     "system proxy did not match the requested configuration after applying it",
@@ -404,9 +506,10 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             return Err(crate::identity::dev_restriction());
         }
         validate_services(services)?;
+        let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
         if self.recovery_path.is_file() {
             let owner_id = self.owner_id.clone();
-            return match self.recover_pending_if_owned(owner_id.as_deref(), None)? {
+            return match self.recover_pending_if_owned_locked(owner_id.as_deref(), None)? {
                 OwnedRecoveryOutcome::Restored(state)
                 | OwnedRecoveryOutcome::SkippedUserModified(state) => Ok(state),
                 OwnedRecoveryOutcome::OwnedByAnotherInstance
@@ -414,6 +517,14 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             };
         }
         let current = self.read_record(services, None)?;
+        if current.state.services.iter().all(|svc| {
+            !svc.web.enabled
+                && !svc.secure_web.enabled
+                && !svc.socks.enabled
+                && !svc.auto_proxy.enabled
+        }) {
+            return Ok(current.state);
+        }
         let service_name = services
             .first()
             .cloned()
@@ -447,10 +558,13 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
                 bypass: prev.map(|s| s.bypass.clone()).unwrap_or_default(),
             },
             auto_detect: current.windows_auto_detect,
-            linux_backend: current.linux_backend,
+            linux_backend: current.linux_backend.clone(),
+            linux_snapshot: None,
         };
         self.backend.write_service(&disabled)?;
-        let state = self.state(services)?;
+        let state = self
+            .read_record(services, current.linux_backend.as_deref())?
+            .state;
         if state.services.iter().any(|svc| {
             svc.web.enabled
                 || svc.secure_web.enabled
@@ -468,6 +582,13 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         if self.read_only {
             return Err(crate::identity::dev_restriction());
         }
+        if !self.recovery_path.is_file() && !recovery_lock_path(&self.recovery_path).is_file() {
+            return Err(AppError::new(
+                crate::domain::ErrorCode::NotFound,
+                "no pending system proxy recovery record",
+            ));
+        }
+        let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
         let saved = read_desktop_recovery(&self.recovery_path)?;
         self.restore_record_and_verify(&saved)?;
         remove_recovery(&self.recovery_path)?;
@@ -477,7 +598,8 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             .iter()
             .map(|service| service.service.clone())
             .collect();
-        self.state(&services)
+        self.read_record(&services, saved.linux_backend.as_deref())
+            .map(|record| record.state)
     }
 
     /// Restore the saved snapshot only if the recovery record still belongs to
@@ -493,6 +615,18 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         if self.read_only {
             return Err(crate::identity::dev_restriction());
         }
+        if !self.recovery_path.is_file() && !recovery_lock_path(&self.recovery_path).is_file() {
+            return Ok(OwnedRecoveryOutcome::NoPendingRecord);
+        }
+        let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
+        self.recover_pending_if_owned_locked(expected_owner, expected_target)
+    }
+
+    fn recover_pending_if_owned_locked(
+        &mut self,
+        expected_owner: Option<&str>,
+        expected_target: Option<&SystemProxyTarget>,
+    ) -> Result<OwnedRecoveryOutcome, AppError> {
         let saved = match read_desktop_recovery(&self.recovery_path) {
             Ok(saved) => saved,
             Err(error) if error.code == crate::domain::ErrorCode::NotFound => {
@@ -538,7 +672,9 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
 
         self.restore_record_and_verify(&saved)?;
         remove_recovery(&self.recovery_path)?;
-        let restored = self.state(&services)?;
+        let restored = self
+            .read_record(&services, saved.linux_backend.as_deref())?
+            .state;
         Ok(OwnedRecoveryOutcome::Restored(restored))
     }
 
@@ -572,6 +708,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         let Some(target) = state.services.first() else {
             return Ok(());
         };
+        let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
         // Preserve the current live WPAD/backend flags rather than reading the
         // initial pre-Verge recovery record, so mid-session settings-save rollbacks
         // never resurrect WPAD while Verge still owns system proxy.
@@ -580,6 +717,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             service: target.clone(),
             auto_detect: live.as_ref().and_then(|snap| snap.auto_detect),
             linux_backend: live.and_then(|snap| snap.linux_backend),
+            linux_snapshot: None,
         })?;
         if self.recovery_path.is_file()
             && let Some(restored_target) = infer_target_from_service(target)
@@ -600,6 +738,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             service: target.clone(),
             auto_detect: saved.windows_auto_detect,
             linux_backend: saved.linux_backend.clone(),
+            linux_snapshot: saved.linux_snapshot.clone(),
         })?;
         let services: Vec<String> = saved
             .state
@@ -621,6 +760,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         if self.read_only {
             return Err(crate::identity::dev_restriction());
         }
+        let _lock = RecoveryFileLock::acquire(&self.recovery_path)?;
         let current = self.read_record(services, None)?;
         let Some(mut service) = current.state.services.into_iter().next() else {
             return Ok(());
@@ -644,6 +784,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
                 service,
                 auto_detect: current.windows_auto_detect,
                 linux_backend: current.linux_backend,
+                linux_snapshot: None,
             })?;
             if self.recovery_path.is_file()
                 && let Ok(mut saved) = read_desktop_recovery(&self.recovery_path)
@@ -948,6 +1089,205 @@ pub(crate) fn format_gsettings_bypass(domains: &[String]) -> String {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxDesktopBackend {
+    Gnome,
+    Kde,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxDesktopBackend {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gnome => "gnome",
+            Self::Kde => "kde",
+        }
+    }
+
+    pub(crate) fn from_hint(raw: &str) -> Result<Self, AppError> {
+        match raw.trim() {
+            "gnome" => Ok(Self::Gnome),
+            "kde" => Ok(Self::Kde),
+            other => Err(platform_error(format!(
+                "unsupported Linux desktop proxy backend '{other}'"
+            ))),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LinuxDesktopEnv {
+    pub xdg_current_desktop: Option<String>,
+    pub xdg_session_desktop: Option<String>,
+    pub desktop_session: Option<String>,
+    pub kde_full_session: Option<String>,
+    pub kde_session_version: Option<String>,
+    pub gnome_desktop_session_id: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxDesktopEnv {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_process() -> Self {
+        let get = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            xdg_current_desktop: get("XDG_CURRENT_DESKTOP"),
+            xdg_session_desktop: get("XDG_SESSION_DESKTOP"),
+            desktop_session: get("DESKTOP_SESSION"),
+            kde_full_session: get("KDE_FULL_SESSION"),
+            kde_session_version: get("KDE_SESSION_VERSION"),
+            gnome_desktop_session_id: get("GNOME_DESKTOP_SESSION_ID"),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn match_desktop_token(raw: &str) -> Option<LinuxDesktopBackend> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    match token.to_ascii_lowercase().as_str() {
+        "kde" | "plasma" | "plasmawayland" | "plasmax11" | "kde-plasma" | "plasma5"
+        | "plasma6" => Some(LinuxDesktopBackend::Kde),
+        "gnome" | "gnome-xorg" | "gnome-wayland" | "gnome-classic" | "gnome-flashback"
+        | "ubuntu" | "ubuntu-xorg" | "ubuntu-wayland" | "x-cinnamon" | "cinnamon" | "unity"
+        | "pantheon" | "budgie" | "budgie-desktop" | "pop" => Some(LinuxDesktopBackend::Gnome),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_linux_desktop_from_env(
+    env: &LinuxDesktopEnv,
+) -> Result<LinuxDesktopBackend, String> {
+    if let Some(current) = env
+        .xdg_current_desktop
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if current
+            .split(':')
+            .any(|seg| match_desktop_token(seg) == Some(LinuxDesktopBackend::Kde))
+        {
+            return Ok(LinuxDesktopBackend::Kde);
+        }
+        if current
+            .split(':')
+            .any(|seg| match_desktop_token(seg) == Some(LinuxDesktopBackend::Gnome))
+        {
+            return Ok(LinuxDesktopBackend::Gnome);
+        }
+        return Err(format!(
+            "Linux system proxy is only supported on GNOME and KDE desktops (detected XDG_CURRENT_DESKTOP='{current}')"
+        ));
+    }
+    if let Some(session) = env
+        .xdg_session_desktop
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return match_desktop_token(session).ok_or_else(|| {
+            format!(
+                "Linux system proxy is only supported on GNOME and KDE desktops (detected XDG_SESSION_DESKTOP='{session}')"
+            )
+        });
+    }
+    if let Some(session) = env
+        .desktop_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return match_desktop_token(session).ok_or_else(|| {
+            format!(
+                "Linux system proxy is only supported on GNOME and KDE desktops (detected DESKTOP_SESSION='{session}')"
+            )
+        });
+    }
+    let kde_full = env
+        .kde_full_session
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1");
+    let kde_ver = env
+        .kde_session_version
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    if kde_full || kde_ver {
+        return Ok(LinuxDesktopBackend::Kde);
+    }
+    if env
+        .gnome_desktop_session_id
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Ok(LinuxDesktopBackend::Gnome);
+    }
+    Err(
+        "Linux system proxy is only supported on GNOME and KDE desktops (no supported desktop environment detected)"
+            .into(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn evaluate_linux_proxy_support(
+    env: &LinuxDesktopEnv,
+    probe_gnome: impl FnOnce() -> Result<(), String>,
+    probe_kde: impl FnOnce() -> Result<(), String>,
+) -> super::SystemProxySupport {
+    match detect_linux_desktop_from_env(env) {
+        Err(reason) => super::SystemProxySupport {
+            supported: false,
+            backend: None,
+            reason: Some(reason),
+        },
+        Ok(LinuxDesktopBackend::Gnome) => match probe_gnome() {
+            Ok(()) => super::SystemProxySupport {
+                supported: true,
+                backend: Some(LinuxDesktopBackend::Gnome.as_str()),
+                reason: None,
+            },
+            Err(reason) => super::SystemProxySupport {
+                supported: false,
+                backend: None,
+                reason: Some(reason),
+            },
+        },
+        Ok(LinuxDesktopBackend::Kde) => match probe_kde() {
+            Ok(()) => super::SystemProxySupport {
+                supported: true,
+                backend: Some(LinuxDesktopBackend::Kde.as_str()),
+                reason: None,
+            },
+            Err(reason) => super::SystemProxySupport {
+                supported: false,
+                backend: None,
+                reason: Some(reason),
+            },
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_system_proxy_support() -> super::SystemProxySupport {
+    let env = LinuxDesktopEnv::from_process();
+    evaluate_linux_proxy_support(
+        &env,
+        linux_native::probe_gnome_backend,
+        linux_native::probe_kde_backend,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn is_kde_desktop(xdg_current_desktop: &str) -> bool {
     xdg_current_desktop
         .split(':')
@@ -987,6 +1327,8 @@ pub(crate) fn parse_kde_proxy_entry(raw: &str) -> Result<ProxyEndpoint, AppError
     let stripped = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+        .or_else(|| trimmed.strip_prefix("socks4://"))
         .or_else(|| trimmed.strip_prefix("socks://"))
         .unwrap_or(trimmed);
     if let Some((host, port_str)) = stripped.split_once(' ') {
@@ -1000,6 +1342,69 @@ pub(crate) fn parse_kde_proxy_entry(raw: &str) -> Result<ProxyEndpoint, AppError
         });
     }
     parse_host_port(stripped)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn kde_config_has_no_entries(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "[Proxy Settings]" {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn gvariant_values_equal(expected: &str, actual: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        if t == "@as []" || t == "[]" {
+            "[]"
+        } else {
+            t
+        }
+    }
+    norm(expected) == norm(actual)
+}
+
+fn gnome_key_matches(expected: &GnomeKeySnapshot, actual: &GnomeKeySnapshot) -> bool {
+    if !gvariant_values_equal(&expected.value, &actual.value) {
+        return false;
+    }
+    match (expected.explicit, actual.explicit) {
+        (Some(exp), Some(act)) => exp == act,
+        _ => true,
+    }
+}
+
+fn linux_snapshots_match(expected: &LinuxProxySnapshot, actual: &LinuxProxySnapshot) -> bool {
+    match (expected, actual) {
+        (LinuxProxySnapshot::Gnome(exp), LinuxProxySnapshot::Gnome(act)) => {
+            gnome_key_matches(&exp.mode, &act.mode)
+                && gnome_key_matches(&exp.ignore_hosts, &act.ignore_hosts)
+                && gnome_key_matches(&exp.autoconfig_url, &act.autoconfig_url)
+                && gnome_key_matches(&exp.http_host, &act.http_host)
+                && gnome_key_matches(&exp.http_port, &act.http_port)
+                && gnome_key_matches(&exp.https_host, &act.https_host)
+                && gnome_key_matches(&exp.https_port, &act.https_port)
+                && gnome_key_matches(&exp.socks_host, &act.socks_host)
+                && gnome_key_matches(&exp.socks_port, &act.socks_port)
+        }
+        (LinuxProxySnapshot::Kde(exp), LinuxProxySnapshot::Kde(act)) => {
+            exp.proxy_type == act.proxy_type
+                && exp.http_proxy == act.http_proxy
+                && exp.https_proxy == act.https_proxy
+                && exp.socks_proxy == act.socks_proxy
+                && exp.no_proxy_for == act.no_proxy_for
+                && exp.proxy_config_script == act.proxy_config_script
+                && exp.reversed_exception == act.reversed_exception
+        }
+        _ => false,
+    }
 }
 
 fn verify_restored_record(
@@ -1025,7 +1430,12 @@ fn verify_restored_record(
     let bypass_ok = exp.bypass == act.bypass;
     let auto_detect_ok = expected.windows_auto_detect.is_none()
         || expected.windows_auto_detect == actual.windows_auto_detect;
-    if manual_ok && pac_ok && bypass_ok && auto_detect_ok {
+    let linux_snapshot_ok = match (&expected.linux_snapshot, &actual.linux_snapshot) {
+        (Some(exp_linux), Some(act_linux)) => linux_snapshots_match(exp_linux, act_linux),
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    if manual_ok && pac_ok && bypass_ok && auto_detect_ok && linux_snapshot_ok {
         Ok(())
     } else {
         Err(platform_error(
@@ -1154,6 +1564,7 @@ mod windows_native {
             },
             auto_detect: Some(auto_detect),
             linux_backend: None,
+            linux_snapshot: None,
         })
     }
 
@@ -1267,14 +1678,504 @@ mod windows_native {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod linux_backend {
+    use super::*;
+
+    pub const GNOME_PROXY_SCHEMA: &str = "org.gnome.system.proxy";
+
+    pub trait GnomeStore {
+        fn gsettings_get(&mut self, schema: &str, key: &str) -> Result<String, AppError>;
+        fn gsettings_set(&mut self, schema: &str, key: &str, value: &str) -> Result<(), AppError>;
+        fn gsettings_reset(&mut self, schema: &str, key: &str) -> Result<(), AppError>;
+        /// Returns `Some(true)` if explicitly set in dconf, `Some(false)` if unset
+        /// (inheriting schema default), or `None` if `dconf` probing is unavailable.
+        fn dconf_is_set(&mut self, path: &str) -> Option<bool>;
+    }
+
+    pub trait KdeStore {
+        fn config_path(&self) -> Result<PathBuf, AppError>;
+        fn ensure_tools(&self) -> Result<(), AppError>;
+        fn read_key(&mut self, config: &Path, key: &str) -> Result<Option<String>, AppError>;
+        fn write_key(&mut self, config: &Path, key: &str, value: &str) -> Result<(), AppError>;
+        fn delete_key(&mut self, config: &Path, key: &str) -> Result<(), AppError>;
+    }
+
+    pub fn strip_gvariant_quotes(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(trimmed);
+        inner.replace(r"\'", "'").replace(r"\\", r"\")
+    }
+
+    fn read_gnome_key(
+        store: &mut impl GnomeStore,
+        schema: &str,
+        key: &str,
+        dconf_path: &str,
+    ) -> Result<GnomeKeySnapshot, AppError> {
+        let value = store.gsettings_get(schema, key)?;
+        let explicit = store.dconf_is_set(dconf_path);
+        Ok(GnomeKeySnapshot { value, explicit })
+    }
+
+    fn restore_gnome_key(
+        store: &mut impl GnomeStore,
+        schema: &str,
+        key: &str,
+        snap: &GnomeKeySnapshot,
+    ) -> Result<(), AppError> {
+        if snap.explicit == Some(false) {
+            return store.gsettings_reset(schema, key);
+        }
+        let value = if key == "ignore-hosts" && snap.value.trim() == "@as []" {
+            "[]"
+        } else {
+            snap.value.as_str()
+        };
+        store.gsettings_set(schema, key, value)
+    }
+
+    fn parse_gnome_endpoint(
+        host_key: &GnomeKeySnapshot,
+        port_key: &GnomeKeySnapshot,
+    ) -> ProxyEndpoint {
+        let host = strip_gvariant_quotes(&host_key.value);
+        let port = port_key.value.trim().parse::<u16>().unwrap_or(0);
+        // Preserve raw host & port (including GNOME's empty host + default HTTP port 8080)
+        // so readback, PAC switches, and recovery never clobber port 8080 to 0.
+        ProxyEndpoint { host, port }
+    }
+
+    pub fn read_gnome(
+        store: &mut impl GnomeStore,
+        service: &str,
+    ) -> Result<DesktopServiceSnapshot, AppError> {
+        let mode = read_gnome_key(store, GNOME_PROXY_SCHEMA, "mode", "/system/proxy/mode")?;
+        let mode_str = strip_gvariant_quotes(&mode.value);
+        let (manual_enabled, auto_enabled) = parse_gnome_proxy_mode(&mode_str)?;
+
+        let http_host = read_gnome_key(
+            store,
+            "org.gnome.system.proxy.http",
+            "host",
+            "/system/proxy/http/host",
+        )?;
+        let http_port = read_gnome_key(
+            store,
+            "org.gnome.system.proxy.http",
+            "port",
+            "/system/proxy/http/port",
+        )?;
+        let https_host = read_gnome_key(
+            store,
+            "org.gnome.system.proxy.https",
+            "host",
+            "/system/proxy/https/host",
+        )?;
+        let https_port = read_gnome_key(
+            store,
+            "org.gnome.system.proxy.https",
+            "port",
+            "/system/proxy/https/port",
+        )?;
+        let socks_host = read_gnome_key(
+            store,
+            "org.gnome.system.proxy.socks",
+            "host",
+            "/system/proxy/socks/host",
+        )?;
+        let socks_port = read_gnome_key(
+            store,
+            "org.gnome.system.proxy.socks",
+            "port",
+            "/system/proxy/socks/port",
+        )?;
+        let ignore_hosts = read_gnome_key(
+            store,
+            GNOME_PROXY_SCHEMA,
+            "ignore-hosts",
+            "/system/proxy/ignore-hosts",
+        )?;
+        let autoconfig_url = read_gnome_key(
+            store,
+            GNOME_PROXY_SCHEMA,
+            "autoconfig-url",
+            "/system/proxy/autoconfig-url",
+        )?;
+
+        let web_ep = parse_gnome_endpoint(&http_host, &http_port);
+        let secure_ep = parse_gnome_endpoint(&https_host, &https_port);
+        let socks_ep = parse_gnome_endpoint(&socks_host, &socks_port);
+        let auto_url_str = strip_gvariant_quotes(&autoconfig_url.value);
+        let auto_url = (!auto_url_str.is_empty()).then_some(auto_url_str);
+        let bypass = parse_bypass(&ignore_hosts.value, ',');
+
+        let raw = GnomeProxySnapshot {
+            mode,
+            ignore_hosts,
+            autoconfig_url,
+            http_host,
+            http_port,
+            https_host,
+            https_port,
+            socks_host,
+            socks_port,
+        };
+
+        Ok(DesktopServiceSnapshot {
+            service: SystemProxyServiceState {
+                service: service.to_owned(),
+                web: ProxyProtocolState {
+                    enabled: manual_enabled && !web_ep.host.is_empty() && web_ep.port > 0,
+                    endpoint: web_ep,
+                },
+                secure_web: ProxyProtocolState {
+                    enabled: manual_enabled && !secure_ep.host.is_empty() && secure_ep.port > 0,
+                    endpoint: secure_ep,
+                },
+                socks: ProxyProtocolState {
+                    enabled: manual_enabled && !socks_ep.host.is_empty() && socks_ep.port > 0,
+                    endpoint: socks_ep,
+                },
+                auto_proxy: AutoProxyState {
+                    enabled: auto_enabled && auto_url.is_some(),
+                    url: auto_url,
+                },
+                bypass,
+            },
+            auto_detect: None,
+            linux_backend: Some(LinuxDesktopBackend::Gnome.as_str().to_owned()),
+            linux_snapshot: Some(LinuxProxySnapshot::Gnome(raw)),
+        })
+    }
+
+    pub fn write_gnome(
+        store: &mut impl GnomeStore,
+        snapshot: &DesktopServiceSnapshot,
+    ) -> Result<(), AppError> {
+        if let Some(LinuxProxySnapshot::Gnome(raw)) = &snapshot.linux_snapshot {
+            let restoring_none = strip_gvariant_quotes(&raw.mode.value) == "none";
+            if restoring_none {
+                restore_gnome_key(store, GNOME_PROXY_SCHEMA, "mode", &raw.mode)?;
+            }
+            restore_gnome_key(store, "org.gnome.system.proxy.http", "host", &raw.http_host)?;
+            restore_gnome_key(store, "org.gnome.system.proxy.http", "port", &raw.http_port)?;
+            restore_gnome_key(
+                store,
+                "org.gnome.system.proxy.https",
+                "host",
+                &raw.https_host,
+            )?;
+            restore_gnome_key(
+                store,
+                "org.gnome.system.proxy.https",
+                "port",
+                &raw.https_port,
+            )?;
+            restore_gnome_key(
+                store,
+                "org.gnome.system.proxy.socks",
+                "host",
+                &raw.socks_host,
+            )?;
+            restore_gnome_key(
+                store,
+                "org.gnome.system.proxy.socks",
+                "port",
+                &raw.socks_port,
+            )?;
+            restore_gnome_key(
+                store,
+                GNOME_PROXY_SCHEMA,
+                "ignore-hosts",
+                &raw.ignore_hosts,
+            )?;
+            restore_gnome_key(
+                store,
+                GNOME_PROXY_SCHEMA,
+                "autoconfig-url",
+                &raw.autoconfig_url,
+            )?;
+            if !restoring_none {
+                restore_gnome_key(store, GNOME_PROXY_SCHEMA, "mode", &raw.mode)?;
+            }
+            return Ok(());
+        }
+
+        let state = &snapshot.service;
+        let manual_on = state.web.enabled || state.secure_web.enabled || state.socks.enabled;
+        let auto_on = state.auto_proxy.enabled
+            && state
+                .auto_proxy
+                .url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+
+        for (schema, ep) in [
+            ("org.gnome.system.proxy.http", &state.web.endpoint),
+            ("org.gnome.system.proxy.https", &state.secure_web.endpoint),
+            ("org.gnome.system.proxy.socks", &state.socks.endpoint),
+        ] {
+            let host = format_gsettings_string(&ep.host);
+            let port = ep.port.to_string();
+            store.gsettings_set(schema, "host", &host)?;
+            store.gsettings_set(schema, "port", &port)?;
+        }
+
+        let bypass_val = format_gsettings_bypass(&state.bypass);
+        store.gsettings_set(GNOME_PROXY_SCHEMA, "ignore-hosts", &bypass_val)?;
+        let auto_val = format_gsettings_string(state.auto_proxy.url.as_deref().unwrap_or(""));
+        store.gsettings_set(GNOME_PROXY_SCHEMA, "autoconfig-url", &auto_val)?;
+
+        let mode = if auto_on {
+            "'auto'"
+        } else if manual_on {
+            "'manual'"
+        } else {
+            "'none'"
+        };
+        store.gsettings_set(GNOME_PROXY_SCHEMA, "mode", mode)?;
+        Ok(())
+    }
+
+    pub fn format_kde_proxy(scheme: &str, endpoint: &ProxyEndpoint) -> String {
+        if endpoint.host.is_empty() || endpoint.port == 0 {
+            return String::new();
+        }
+        let host = endpoint.host.trim_matches(['[', ']']);
+        if host.contains(':') {
+            format!("{scheme}://[{host}] {}", endpoint.port)
+        } else {
+            format!("{scheme}://{host} {}", endpoint.port)
+        }
+    }
+
+    pub fn read_kde(
+        store: &mut impl KdeStore,
+        service: &str,
+    ) -> Result<DesktopServiceSnapshot, AppError> {
+        store.ensure_tools()?;
+        let config = store.config_path()?;
+        let file_existed = config.is_file();
+        if !file_existed {
+            let empty = ProxyProtocolState {
+                enabled: false,
+                endpoint: empty_endpoint(),
+            };
+            return Ok(DesktopServiceSnapshot {
+                service: SystemProxyServiceState {
+                    service: service.to_owned(),
+                    web: empty.clone(),
+                    secure_web: empty.clone(),
+                    socks: empty,
+                    auto_proxy: AutoProxyState {
+                        enabled: false,
+                        url: None,
+                    },
+                    bypass: Vec::new(),
+                },
+                auto_detect: None,
+                linux_backend: Some(LinuxDesktopBackend::Kde.as_str().to_owned()),
+                linux_snapshot: Some(LinuxProxySnapshot::Kde(KdeProxySnapshot {
+                    file_existed: false,
+                    proxy_type: None,
+                    http_proxy: None,
+                    https_proxy: None,
+                    socks_proxy: None,
+                    no_proxy_for: None,
+                    proxy_config_script: None,
+                    reversed_exception: None,
+                })),
+            });
+        }
+
+        let proxy_type = store.read_key(&config, "ProxyType")?;
+        let (manual_enabled, auto_enabled) =
+            parse_kde_proxy_mode(proxy_type.as_deref().unwrap_or(""))?;
+        let http_proxy = store.read_key(&config, "httpProxy")?;
+        let https_proxy = store.read_key(&config, "httpsProxy")?;
+        let socks_proxy = store.read_key(&config, "socksProxy")?;
+        let no_proxy_for = store.read_key(&config, "NoProxyFor")?;
+        let proxy_config_script = store.read_key(&config, "Proxy Config Script")?;
+        let reversed_exception = store.read_key(&config, "ReversedException")?;
+
+        let web_ep = parse_kde_proxy_entry(http_proxy.as_deref().unwrap_or(""))?;
+        let secure_ep = parse_kde_proxy_entry(https_proxy.as_deref().unwrap_or(""))?;
+        let socks_ep = parse_kde_proxy_entry(socks_proxy.as_deref().unwrap_or(""))?;
+        let auto_url = proxy_config_script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bypass = parse_bypass(no_proxy_for.as_deref().unwrap_or(""), ',');
+
+        let raw = KdeProxySnapshot {
+            file_existed: true,
+            proxy_type,
+            http_proxy,
+            https_proxy,
+            socks_proxy,
+            no_proxy_for,
+            proxy_config_script,
+            reversed_exception,
+        };
+
+        Ok(DesktopServiceSnapshot {
+            service: SystemProxyServiceState {
+                service: service.to_owned(),
+                web: ProxyProtocolState {
+                    enabled: manual_enabled && !web_ep.host.is_empty() && web_ep.port > 0,
+                    endpoint: web_ep,
+                },
+                secure_web: ProxyProtocolState {
+                    enabled: manual_enabled && !secure_ep.host.is_empty() && secure_ep.port > 0,
+                    endpoint: secure_ep,
+                },
+                socks: ProxyProtocolState {
+                    enabled: manual_enabled && !socks_ep.host.is_empty() && socks_ep.port > 0,
+                    endpoint: socks_ep,
+                },
+                auto_proxy: AutoProxyState {
+                    enabled: auto_enabled && auto_url.is_some(),
+                    url: auto_url,
+                },
+                bypass,
+            },
+            auto_detect: None,
+            linux_backend: Some(LinuxDesktopBackend::Kde.as_str().to_owned()),
+            linux_snapshot: Some(LinuxProxySnapshot::Kde(raw)),
+        })
+    }
+
+    fn apply_kde_optional_key(
+        store: &mut impl KdeStore,
+        config: &Path,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), AppError> {
+        match value {
+            Some(raw) => store.write_key(config, key, raw),
+            None => store.delete_key(config, key),
+        }
+    }
+
+    pub fn write_kde(
+        store: &mut impl KdeStore,
+        snapshot: &DesktopServiceSnapshot,
+    ) -> Result<(), AppError> {
+        store.ensure_tools()?;
+        let config = store.config_path()?;
+        if let Some(LinuxProxySnapshot::Kde(raw)) = &snapshot.linux_snapshot {
+            if !raw.file_existed && !config.is_file() {
+                return Ok(());
+            }
+            if let Some(parent) = config.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let restoring_disabled = raw
+                .proxy_type
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty() || v.trim() == "0");
+            if restoring_disabled {
+                apply_kde_optional_key(store, &config, "ProxyType", raw.proxy_type.as_deref())?;
+            }
+            apply_kde_optional_key(store, &config, "httpProxy", raw.http_proxy.as_deref())?;
+            apply_kde_optional_key(store, &config, "httpsProxy", raw.https_proxy.as_deref())?;
+            apply_kde_optional_key(store, &config, "socksProxy", raw.socks_proxy.as_deref())?;
+            apply_kde_optional_key(store, &config, "NoProxyFor", raw.no_proxy_for.as_deref())?;
+            apply_kde_optional_key(
+                store,
+                &config,
+                "Proxy Config Script",
+                raw.proxy_config_script.as_deref(),
+            )?;
+            apply_kde_optional_key(
+                store,
+                &config,
+                "ReversedException",
+                raw.reversed_exception.as_deref(),
+            )?;
+            if !restoring_disabled {
+                apply_kde_optional_key(store, &config, "ProxyType", raw.proxy_type.as_deref())?;
+            }
+            if !raw.file_existed
+                && config.is_file()
+                && fs::read_to_string(&config)
+                    .ok()
+                    .is_some_and(|content| kde_config_has_no_entries(&content))
+            {
+                let _ = fs::remove_file(&config);
+            }
+            return Ok(());
+        }
+
+        if let Some(parent) = config.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let state = &snapshot.service;
+        let manual_on = state.web.enabled || state.secure_web.enabled || state.socks.enabled;
+        let auto_on = state.auto_proxy.enabled
+            && state
+                .auto_proxy
+                .url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+        let mode = if auto_on {
+            "2"
+        } else if manual_on {
+            "1"
+        } else {
+            "0"
+        };
+
+        if manual_on
+            && config.is_file()
+            && store
+                .read_key(&config, "ReversedException")?
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        {
+            store.write_key(&config, "ReversedException", "false")?;
+        }
+        store.write_key(
+            &config,
+            "httpProxy",
+            &format_kde_proxy("http", &state.web.endpoint),
+        )?;
+        store.write_key(
+            &config,
+            "httpsProxy",
+            &format_kde_proxy("http", &state.secure_web.endpoint),
+        )?;
+        store.write_key(
+            &config,
+            "socksProxy",
+            &format_kde_proxy("socks", &state.socks.endpoint),
+        )?;
+        store.write_key(&config, "NoProxyFor", &format_bypass(&state.bypass, ','))?;
+        store.write_key(
+            &config,
+            "Proxy Config Script",
+            state.auto_proxy.url.as_deref().unwrap_or(""),
+        )?;
+        store.write_key(&config, "ProxyType", mode)?;
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_native {
+    use super::linux_backend::{
+        GNOME_PROXY_SCHEMA, GnomeStore, KdeStore, read_gnome, read_kde, write_gnome, write_kde,
+    };
     use super::*;
     use std::env;
     use std::path::PathBuf;
     use std::process::Command;
 
-    const GNOME_PROXY_SCHEMA: &str = "org.gnome.system.proxy";
+    const KDE_ABSENT_SENTINEL: &str = "__VERGE_KDE_KEY_ABSENT__";
 
     fn sanitized_command(program: &str) -> Command {
         let mut command = Command::new(program);
@@ -1300,21 +2201,6 @@ mod linux_native {
             .map_err(|error| platform_error(format!("{label} returned non-UTF-8 output: {error}")))
     }
 
-    fn strip_gvariant_quotes(raw: &str) -> String {
-        let trimmed = raw.trim();
-        let inner = trimmed
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .unwrap_or(trimmed);
-        inner.replace(r"\'", "'").replace(r"\\", r"\")
-    }
-
-    fn use_kde() -> bool {
-        env::var("XDG_CURRENT_DESKTOP")
-            .map(|v| is_kde_desktop(&v))
-            .unwrap_or(false)
-    }
-
     fn kde_kioslaverc_path() -> Result<PathBuf, AppError> {
         if let Some(dir) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(dir).join("kioslaverc"));
@@ -1335,251 +2221,165 @@ mod linux_native {
         std::path::Path::new("/usr/bin").join(name).is_file()
     }
 
-    fn kde_tool(base: &str) -> String {
+    fn find_kde_tool(base: &str) -> Option<String> {
         let preferred = if env::var("KDE_SESSION_VERSION").as_deref() == Ok("5") {
             [format!("{base}5"), format!("{base}6")]
         } else {
             [format!("{base}6"), format!("{base}5")]
         };
-        for candidate in &preferred {
-            if command_exists(candidate) {
-                return candidate.clone();
+        preferred.into_iter().find(|cand| command_exists(cand))
+    }
+
+    pub fn probe_gnome_backend() -> Result<(), String> {
+        if !command_exists("gsettings") {
+            return Err("GNOME desktop detected, but `gsettings` is not installed".into());
+        }
+        let writable = run_checked(
+            sanitized_command("gsettings").args(["writable", GNOME_PROXY_SCHEMA, "mode"]),
+            "gsettings writable mode",
+        )
+        .map_err(|error| {
+            format!(
+                "GNOME proxy schema `{GNOME_PROXY_SCHEMA}` is unavailable: {}",
+                error.message
+            )
+        })?;
+        if writable.eq_ignore_ascii_case("false") {
+            return Err(format!(
+                "GNOME proxy schema `{GNOME_PROXY_SCHEMA}` is locked read-only"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn probe_kde_backend() -> Result<(), String> {
+        if find_kde_tool("kreadconfig").is_none() || find_kde_tool("kwriteconfig").is_none() {
+            return Err(
+                "KDE desktop detected, but `kreadconfig`/`kwriteconfig` tools are not installed"
+                    .into(),
+            );
+        }
+        kde_kioslaverc_path().map(|_| ()).map_err(|e| e.message)
+    }
+
+    struct SystemGnomeStore {
+        has_dconf: bool,
+    }
+
+    impl SystemGnomeStore {
+        fn new() -> Self {
+            Self {
+                has_dconf: command_exists("dconf"),
             }
         }
-        preferred[0].clone()
     }
 
-    fn read_gnome_protocol(protocol: &str) -> Result<ProxyEndpoint, AppError> {
-        let schema = format!("{GNOME_PROXY_SCHEMA}.{protocol}");
-        let host_raw = run_checked(
-            sanitized_command("gsettings").args(["get", &schema, "host"]),
-            "gsettings get host",
-        )?;
-        let port_raw = run_checked(
-            sanitized_command("gsettings").args(["get", &schema, "port"]),
-            "gsettings get port",
-        )?;
-        let host = strip_gvariant_quotes(&host_raw);
-        let port = port_raw.trim().parse::<u16>().unwrap_or(0);
-        if host.is_empty() || port == 0 {
-            return Ok(empty_endpoint());
-        }
-        Ok(ProxyEndpoint { host, port })
-    }
-
-    fn write_gnome_protocol(protocol: &str, endpoint: &ProxyEndpoint) -> Result<(), AppError> {
-        let schema = format!("{GNOME_PROXY_SCHEMA}.{protocol}");
-        let host = format_gsettings_string(&endpoint.host);
-        let port = endpoint.port.to_string();
-        run_checked(
-            sanitized_command("gsettings").args(["set", &schema, "host", &host]),
-            "gsettings set host",
-        )?;
-        run_checked(
-            sanitized_command("gsettings").args(["set", &schema, "port", &port]),
-            "gsettings set port",
-        )?;
-        Ok(())
-    }
-
-    pub fn read_linux_proxy(
-        service: &str,
-        backend_hint: Option<&str>,
-    ) -> Result<DesktopServiceSnapshot, AppError> {
-        let is_kde = match backend_hint {
-            Some("kde") => true,
-            Some("gnome") => false,
-            _ => use_kde(),
-        };
-        let (svc, backend_name) = if is_kde {
-            (read_kde_proxy(service)?, "kde")
-        } else {
-            (read_gnome_proxy(service)?, "gnome")
-        };
-        Ok(DesktopServiceSnapshot {
-            service: svc,
-            auto_detect: None,
-            linux_backend: Some(backend_name.to_owned()),
-        })
-    }
-
-    fn read_gnome_proxy(service: &str) -> Result<SystemProxyServiceState, AppError> {
-        let mode_raw = run_checked(
-            sanitized_command("gsettings").args(["get", GNOME_PROXY_SCHEMA, "mode"]),
-            "gsettings get mode",
-        )?;
-        let mode = strip_gvariant_quotes(&mode_raw);
-        let (manual_enabled, auto_enabled) = parse_gnome_proxy_mode(&mode)?;
-
-        let web_ep = read_gnome_protocol("http")?;
-        let secure_ep = read_gnome_protocol("https")?;
-        let socks_ep = read_gnome_protocol("socks")?;
-        let bypass_raw = run_checked(
-            sanitized_command("gsettings").args(["get", GNOME_PROXY_SCHEMA, "ignore-hosts"]),
-            "gsettings get ignore-hosts",
-        )?;
-        let auto_url_raw = run_checked(
-            sanitized_command("gsettings").args(["get", GNOME_PROXY_SCHEMA, "autoconfig-url"]),
-            "gsettings get autoconfig-url",
-        )?;
-        let auto_url_str = strip_gvariant_quotes(&auto_url_raw);
-        let auto_url = (!auto_url_str.is_empty()).then_some(auto_url_str);
-
-        Ok(SystemProxyServiceState {
-            service: service.to_owned(),
-            web: ProxyProtocolState {
-                enabled: manual_enabled && !web_ep.host.is_empty() && web_ep.port > 0,
-                endpoint: web_ep,
-            },
-            secure_web: ProxyProtocolState {
-                enabled: manual_enabled && !secure_ep.host.is_empty() && secure_ep.port > 0,
-                endpoint: secure_ep,
-            },
-            socks: ProxyProtocolState {
-                enabled: manual_enabled && !socks_ep.host.is_empty() && socks_ep.port > 0,
-                endpoint: socks_ep,
-            },
-            auto_proxy: AutoProxyState {
-                enabled: auto_enabled && auto_url.is_some(),
-                url: auto_url,
-            },
-            bypass: parse_bypass(&bypass_raw, ','),
-        })
-    }
-
-    fn write_gnome_proxy(state: &SystemProxyServiceState) -> Result<(), AppError> {
-        let manual_on = state.web.enabled || state.secure_web.enabled || state.socks.enabled;
-        let auto_on = state.auto_proxy.enabled
-            && state
-                .auto_proxy
-                .url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty());
-
-        write_gnome_protocol("http", &state.web.endpoint)?;
-        write_gnome_protocol("https", &state.secure_web.endpoint)?;
-        write_gnome_protocol("socks", &state.socks.endpoint)?;
-
-        let bypass_val = format_gsettings_bypass(&state.bypass);
-        run_checked(
-            sanitized_command("gsettings").args([
-                "set",
-                GNOME_PROXY_SCHEMA,
-                "ignore-hosts",
-                &bypass_val,
-            ]),
-            "gsettings set ignore-hosts",
-        )?;
-        let auto_val = format_gsettings_string(state.auto_proxy.url.as_deref().unwrap_or(""));
-        run_checked(
-            sanitized_command("gsettings").args([
-                "set",
-                GNOME_PROXY_SCHEMA,
-                "autoconfig-url",
-                &auto_val,
-            ]),
-            "gsettings set autoconfig-url",
-        )?;
-
-        let mode = if auto_on {
-            "'auto'"
-        } else if manual_on {
-            "'manual'"
-        } else {
-            "'none'"
-        };
-        run_checked(
-            sanitized_command("gsettings").args(["set", GNOME_PROXY_SCHEMA, "mode", mode]),
-            "gsettings set mode",
-        )?;
-        Ok(())
-    }
-
-    fn read_kde_proxy(service: &str) -> Result<SystemProxyServiceState, AppError> {
-        let config = kde_kioslaverc_path()?;
-        let config_str = config
-            .to_str()
-            .ok_or_else(|| platform_error("KDE kioslaverc path is not valid UTF-8"))?;
-        let reader = kde_tool("kreadconfig");
-        let read_key = |key: &str| -> Result<String, AppError> {
+    impl GnomeStore for SystemGnomeStore {
+        fn gsettings_get(&mut self, schema: &str, key: &str) -> Result<String, AppError> {
             run_checked(
-                sanitized_command(&reader).args([
+                sanitized_command("gsettings").args(["get", schema, key]),
+                &format!("gsettings get {schema} {key}"),
+            )
+        }
+
+        fn gsettings_set(
+            &mut self,
+            schema: &str,
+            key: &str,
+            value: &str,
+        ) -> Result<(), AppError> {
+            run_checked(
+                sanitized_command("gsettings").args(["set", schema, key, value]),
+                &format!("gsettings set {schema} {key}"),
+            )
+            .map(|_| ())
+        }
+
+        fn gsettings_reset(&mut self, schema: &str, key: &str) -> Result<(), AppError> {
+            run_checked(
+                sanitized_command("gsettings").args(["reset", schema, key]),
+                &format!("gsettings reset {schema} {key}"),
+            )
+            .map(|_| ())
+        }
+
+        fn dconf_is_set(&mut self, path: &str) -> Option<bool> {
+            if !self.has_dconf {
+                return None;
+            }
+            let output = sanitized_command("dconf").args(["read", path]).output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8(output.stdout).ok()?;
+            Some(!stdout.trim().is_empty())
+        }
+    }
+
+    struct SystemKdeStore {
+        reader: Option<String>,
+        writer: Option<String>,
+    }
+
+    impl SystemKdeStore {
+        fn new() -> Self {
+            Self {
+                reader: find_kde_tool("kreadconfig"),
+                writer: find_kde_tool("kwriteconfig"),
+            }
+        }
+    }
+
+    impl KdeStore for SystemKdeStore {
+        fn config_path(&self) -> Result<PathBuf, AppError> {
+            kde_kioslaverc_path()
+        }
+
+        fn ensure_tools(&self) -> Result<(), AppError> {
+            if self.reader.is_none() || self.writer.is_none() {
+                return Err(platform_error(
+                    "KDE desktop detected, but `kreadconfig`/`kwriteconfig` tools are not installed",
+                ));
+            }
+            Ok(())
+        }
+
+        fn read_key(&mut self, config: &Path, key: &str) -> Result<Option<String>, AppError> {
+            let reader = self.reader.as_deref().ok_or_else(|| {
+                platform_error("KDE `kreadconfig` tool is not installed")
+            })?;
+            let config_str = config
+                .to_str()
+                .ok_or_else(|| platform_error("KDE kioslaverc path is not valid UTF-8"))?;
+            let value = run_checked(
+                sanitized_command(reader).args([
                     "--file",
                     config_str,
                     "--group",
                     "Proxy Settings",
                     "--key",
                     key,
+                    "--default",
+                    KDE_ABSENT_SENTINEL,
                 ]),
                 &format!("{reader} {key}"),
-            )
-        };
-        let mode = read_key("ProxyType")?;
-        let (manual_enabled, auto_enabled) = parse_kde_proxy_mode(&mode)?;
-        let web_ep = parse_kde_proxy_entry(&read_key("httpProxy")?)?;
-        let secure_ep = parse_kde_proxy_entry(&read_key("httpsProxy")?)?;
-        let socks_ep = parse_kde_proxy_entry(&read_key("socksProxy")?)?;
-        let bypass_raw = read_key("NoProxyFor")?;
-        let auto_raw = read_key("Proxy Config Script")?;
-        let auto_url = (!auto_raw.trim().is_empty()).then(|| auto_raw.trim().to_owned());
+            )?;
+            if value == KDE_ABSENT_SENTINEL {
+                Ok(None)
+            } else {
+                Ok(Some(value))
+            }
+        }
 
-        Ok(SystemProxyServiceState {
-            service: service.to_owned(),
-            web: ProxyProtocolState {
-                enabled: manual_enabled && !web_ep.host.is_empty() && web_ep.port > 0,
-                endpoint: web_ep,
-            },
-            secure_web: ProxyProtocolState {
-                enabled: manual_enabled && !secure_ep.host.is_empty() && secure_ep.port > 0,
-                endpoint: secure_ep,
-            },
-            socks: ProxyProtocolState {
-                enabled: manual_enabled && !socks_ep.host.is_empty() && socks_ep.port > 0,
-                endpoint: socks_ep,
-            },
-            auto_proxy: AutoProxyState {
-                enabled: auto_enabled && auto_url.is_some(),
-                url: auto_url,
-            },
-            bypass: parse_bypass(&bypass_raw, ','),
-        })
-    }
-
-    fn format_kde_proxy(scheme: &str, endpoint: &ProxyEndpoint) -> String {
-        if endpoint.host.is_empty() || endpoint.port == 0 {
-            return String::new();
-        }
-        let host = endpoint.host.trim_matches(['[', ']']);
-        if host.contains(':') {
-            format!("{scheme}://[{host}] {}", endpoint.port)
-        } else {
-            format!("{scheme}://{host} {}", endpoint.port)
-        }
-    }
-
-    pub fn write_linux_proxy(
-        state: &SystemProxyServiceState,
-        backend_hint: Option<&str>,
-    ) -> Result<(), AppError> {
-        let is_kde = match backend_hint {
-            Some("kde") => true,
-            Some("gnome") => false,
-            _ => use_kde(),
-        };
-        if !is_kde {
-            return write_gnome_proxy(state);
-        }
-        let config = kde_kioslaverc_path()?;
-        if let Some(parent) = config.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let config_str = config
-            .to_str()
-            .ok_or_else(|| platform_error("KDE kioslaverc path is not valid UTF-8"))?;
-        let writer = kde_tool("kwriteconfig");
-        let write_key = |key: &str, value: &str| -> Result<(), AppError> {
+        fn write_key(&mut self, config: &Path, key: &str, value: &str) -> Result<(), AppError> {
+            let writer = self.writer.as_deref().ok_or_else(|| {
+                platform_error("KDE `kwriteconfig` tool is not installed")
+            })?;
+            let config_str = config
+                .to_str()
+                .ok_or_else(|| platform_error("KDE kioslaverc path is not valid UTF-8"))?;
             run_checked(
-                sanitized_command(&writer).args([
+                sanitized_command(writer).args([
                     "--file",
                     config_str,
                     "--group",
@@ -1591,39 +2391,73 @@ mod linux_native {
                 &format!("{writer} {key}"),
             )
             .map(|_| ())
-        };
+        }
 
-        let manual_on = state.web.enabled || state.secure_web.enabled || state.socks.enabled;
-        let auto_on = state.auto_proxy.enabled
-            && state
-                .auto_proxy
-                .url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty());
-        let mode = if auto_on {
-            "2"
-        } else if manual_on {
-            "1"
-        } else {
-            "0"
-        };
+        fn delete_key(&mut self, config: &Path, key: &str) -> Result<(), AppError> {
+            let writer = self.writer.as_deref().ok_or_else(|| {
+                platform_error("KDE `kwriteconfig` tool is not installed")
+            })?;
+            let config_str = config
+                .to_str()
+                .ok_or_else(|| platform_error("KDE kioslaverc path is not valid UTF-8"))?;
+            run_checked(
+                sanitized_command(writer).args([
+                    "--file",
+                    config_str,
+                    "--group",
+                    "Proxy Settings",
+                    "--key",
+                    key,
+                    "--delete",
+                ]),
+                &format!("{writer} --delete {key}"),
+            )
+            .map(|_| ())
+        }
+    }
 
-        write_key("httpProxy", &format_kde_proxy("http", &state.web.endpoint))?;
-        write_key(
-            "httpsProxy",
-            &format_kde_proxy("http", &state.secure_web.endpoint),
-        )?;
-        write_key(
-            "socksProxy",
-            &format_kde_proxy("socks", &state.socks.endpoint),
-        )?;
-        write_key("NoProxyFor", &format_bypass(&state.bypass, ','))?;
-        write_key(
-            "Proxy Config Script",
-            state.auto_proxy.url.as_deref().unwrap_or(""),
-        )?;
-        write_key("ProxyType", mode)?;
-        Ok(())
+    fn resolve_backend(backend_hint: Option<&str>) -> Result<LinuxDesktopBackend, AppError> {
+        match backend_hint {
+            Some(hint) => LinuxDesktopBackend::from_hint(hint),
+            None => detect_linux_desktop_from_env(&LinuxDesktopEnv::from_process())
+                .map_err(platform_error),
+        }
+    }
+
+    pub fn read_linux_proxy(
+        service: &str,
+        backend_hint: Option<&str>,
+    ) -> Result<DesktopServiceSnapshot, AppError> {
+        match resolve_backend(backend_hint)? {
+            LinuxDesktopBackend::Gnome => {
+                probe_gnome_backend().map_err(platform_error)?;
+                let mut store = SystemGnomeStore::new();
+                read_gnome(&mut store, service)
+            }
+            LinuxDesktopBackend::Kde => {
+                let mut store = SystemKdeStore::new();
+                read_kde(&mut store, service)
+            }
+        }
+    }
+
+    pub fn write_linux_proxy(snapshot: &DesktopServiceSnapshot) -> Result<(), AppError> {
+        let backend = match &snapshot.linux_snapshot {
+            Some(LinuxProxySnapshot::Gnome(_)) => LinuxDesktopBackend::Gnome,
+            Some(LinuxProxySnapshot::Kde(_)) => LinuxDesktopBackend::Kde,
+            None => resolve_backend(snapshot.linux_backend.as_deref())?,
+        };
+        match backend {
+            LinuxDesktopBackend::Gnome => {
+                probe_gnome_backend().map_err(platform_error)?;
+                let mut store = SystemGnomeStore::new();
+                write_gnome(&mut store, snapshot)
+            }
+            LinuxDesktopBackend::Kde => {
+                let mut store = SystemKdeStore::new();
+                write_kde(&mut store, snapshot)
+            }
+        }
     }
 }
 
@@ -1695,6 +2529,7 @@ mod tests {
                     },
                     auto_detect: Some(false),
                     linux_backend: linux_backend_hint.map(str::to_owned),
+                    linux_snapshot: None,
                 }
             }))
         }
@@ -1746,6 +2581,7 @@ mod tests {
             },
             auto_detect: Some(true),
             linux_backend: Some("gnome".into()),
+            linux_snapshot: None,
         };
         let mut proxy = DesktopSystemProxy::new(
             FakeBackend::with_snapshot(original.clone()),
@@ -1852,6 +2688,7 @@ mod tests {
             },
             windows_auto_detect: Some(true),
             linux_backend: None,
+            linux_snapshot: None,
             owner_id: None,
             applied_target: None,
         };
@@ -1992,6 +2829,7 @@ mod tests {
             },
             auto_detect: Some(true),
             linux_backend: None,
+            linux_snapshot: None,
         };
         let mut proxy = DesktopSystemProxy::new(
             FakeBackend::with_snapshot(original),
@@ -2063,6 +2901,7 @@ mod tests {
             },
             auto_detect: Some(true),
             linux_backend: None,
+            linux_snapshot: None,
         };
         let verge_target = SystemProxyTarget::Manual {
             endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
@@ -2123,6 +2962,7 @@ mod tests {
             },
             auto_detect: Some(false),
             linux_backend: None,
+            linux_snapshot: None,
         };
         proxy.backend.snapshot = Some(user_new.clone());
         let outcome = proxy
@@ -2163,5 +3003,744 @@ mod tests {
         let after_startup = daemon2.recover_stale_on_startup().unwrap();
         assert_eq!(after_startup.services[0], user_new.service);
         assert!(!recovery_path.exists());
+    }
+
+    #[test]
+    fn linux_desktop_detection_and_support_never_fallback_to_gnome_on_unknown_env() {
+        let gnome_ok = || Ok(());
+        let kde_ok = || Ok(());
+
+        // Supported GNOME / KDE variants
+        for (current, expected) in [
+            ("ubuntu:GNOME", LinuxDesktopBackend::Gnome),
+            ("GNOME", LinuxDesktopBackend::Gnome),
+            ("X-Cinnamon", LinuxDesktopBackend::Gnome),
+            ("Budgie:GNOME", LinuxDesktopBackend::Gnome),
+            ("Pantheon", LinuxDesktopBackend::Gnome),
+            ("Unity", LinuxDesktopBackend::Gnome),
+            ("KDE", LinuxDesktopBackend::Kde),
+            ("plasma:KDE", LinuxDesktopBackend::Kde),
+        ] {
+            let env = LinuxDesktopEnv {
+                xdg_current_desktop: Some(current.into()),
+                ..Default::default()
+            };
+            assert_eq!(detect_linux_desktop_from_env(&env).unwrap(), expected);
+            let support = evaluate_linux_proxy_support(&env, gnome_ok, kde_ok);
+            assert!(support.is_supported());
+            assert_eq!(support.backend, Some(expected.as_str()));
+            assert!(support.reason.is_none());
+        }
+
+        // Session path / fallback env vars when XDG_CURRENT_DESKTOP is absent
+        let plasma_session = LinuxDesktopEnv {
+            desktop_session: Some("/usr/share/wayland-sessions/plasmawayland".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_linux_desktop_from_env(&plasma_session).unwrap(),
+            LinuxDesktopBackend::Kde
+        );
+
+        let kde_legacy = LinuxDesktopEnv {
+            kde_full_session: Some("true".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_linux_desktop_from_env(&kde_legacy).unwrap(),
+            LinuxDesktopBackend::Kde
+        );
+
+        // Unknown / unsupported desktops must NEVER fall back to GNOME
+        for unknown in ["sway", "Hyprland", "XFCE", "i3", "LXQt", "COSMIC"] {
+            let env = LinuxDesktopEnv {
+                xdg_current_desktop: Some(unknown.into()),
+                // Even stale KDE/GNOME fallback vars must not override explicit XDG_CURRENT_DESKTOP.
+                kde_full_session: Some("true".into()),
+                gnome_desktop_session_id: Some("deprecated".into()),
+                ..Default::default()
+            };
+            let support = evaluate_linux_proxy_support(&env, gnome_ok, kde_ok);
+            assert!(!support.is_supported(), "{unknown} must be unsupported");
+            assert_eq!(support.backend, None);
+            assert!(support.reason.as_deref().unwrap().contains(unknown));
+        }
+
+        // Completely empty / headless env must be unsupported
+        let headless = LinuxDesktopEnv::default();
+        let support = evaluate_linux_proxy_support(&headless, gnome_ok, kde_ok);
+        assert!(!support.is_supported());
+        assert_eq!(support.backend, None);
+
+        // Supported desktop with missing CLI tools / schema must report unsupported with reason
+        let gnome_env = LinuxDesktopEnv {
+            xdg_current_desktop: Some("GNOME".into()),
+            ..Default::default()
+        };
+        let missing_gsettings = evaluate_linux_proxy_support(
+            &gnome_env,
+            || Err("gsettings missing".into()),
+            kde_ok,
+        );
+        assert!(!missing_gsettings.is_supported());
+        assert_eq!(
+            missing_gsettings.reason.as_deref(),
+            Some("gsettings missing")
+        );
+
+        let kde_env = LinuxDesktopEnv {
+            xdg_current_desktop: Some("KDE".into()),
+            ..Default::default()
+        };
+        let missing_kwrite = evaluate_linux_proxy_support(
+            &kde_env,
+            gnome_ok,
+            || Err("kwriteconfig missing".into()),
+        );
+        assert!(!missing_kwrite.is_supported());
+        assert_eq!(
+            missing_kwrite.reason.as_deref(),
+            Some("kwriteconfig missing")
+        );
+
+        assert_eq!(
+            LinuxDesktopBackend::from_hint("gnome").unwrap(),
+            LinuxDesktopBackend::Gnome
+        );
+        assert_eq!(
+            LinuxDesktopBackend::from_hint("kde").unwrap(),
+            LinuxDesktopBackend::Kde
+        );
+        assert!(LinuxDesktopBackend::from_hint("sway").is_err());
+        assert!(LinuxDesktopBackend::from_hint("").is_err());
+    }
+
+    struct FakeGnomeStore {
+        defaults: std::collections::BTreeMap<(String, String), String>,
+        overrides: std::collections::BTreeMap<(String, String), String>,
+        dconf_available: bool,
+        resets: Vec<(String, String)>,
+        sets: Vec<(String, String, String)>,
+    }
+
+    impl FakeGnomeStore {
+        fn fresh(dconf_available: bool) -> Self {
+            let mut defaults = std::collections::BTreeMap::new();
+            defaults.insert(
+                ("org.gnome.system.proxy".into(), "mode".into()),
+                "'none'".into(),
+            );
+            defaults.insert(
+                ("org.gnome.system.proxy".into(), "ignore-hosts".into()),
+                "['localhost', '127.0.0.0/8', '::1']".into(),
+            );
+            defaults.insert(
+                ("org.gnome.system.proxy".into(), "autoconfig-url".into()),
+                "''".into(),
+            );
+            defaults.insert(
+                ("org.gnome.system.proxy.http".into(), "host".into()),
+                "''".into(),
+            );
+            // Real GNOME schema default for HTTP proxy port is 8080, not 0.
+            defaults.insert(
+                ("org.gnome.system.proxy.http".into(), "port".into()),
+                "8080".into(),
+            );
+            defaults.insert(
+                ("org.gnome.system.proxy.https".into(), "host".into()),
+                "''".into(),
+            );
+            defaults.insert(
+                ("org.gnome.system.proxy.https".into(), "port".into()),
+                "0".into(),
+            );
+            defaults.insert(
+                ("org.gnome.system.proxy.socks".into(), "host".into()),
+                "''".into(),
+            );
+            defaults.insert(
+                ("org.gnome.system.proxy.socks".into(), "port".into()),
+                "0".into(),
+            );
+            Self {
+                defaults,
+                overrides: std::collections::BTreeMap::new(),
+                dconf_available,
+                resets: Vec::new(),
+                sets: Vec::new(),
+            }
+        }
+
+        fn dconf_path_to_key(path: &str) -> (String, String) {
+            let rest = path.strip_prefix("/system/proxy/").unwrap();
+            if let Some((proto, key)) = rest.split_once('/') {
+                (format!("org.gnome.system.proxy.{proto}"), key.to_owned())
+            } else {
+                ("org.gnome.system.proxy".into(), rest.to_owned())
+            }
+        }
+    }
+
+    impl linux_backend::GnomeStore for FakeGnomeStore {
+        fn gsettings_get(&mut self, schema: &str, key: &str) -> Result<String, AppError> {
+            let k = (schema.to_owned(), key.to_owned());
+            if let Some(val) = self.overrides.get(&k) {
+                return Ok(val.clone());
+            }
+            self.defaults
+                .get(&k)
+                .cloned()
+                .ok_or_else(|| platform_error(format!("unknown key {schema} {key}")))
+        }
+
+        fn gsettings_set(&mut self, schema: &str, key: &str, value: &str) -> Result<(), AppError> {
+            let stored = if key == "ignore-hosts" && value.trim() == "[]" {
+                "@as []".to_owned()
+            } else {
+                value.to_owned()
+            };
+            self.sets
+                .push((schema.to_owned(), key.to_owned(), stored.clone()));
+            self.overrides
+                .insert((schema.to_owned(), key.to_owned()), stored);
+            Ok(())
+        }
+
+        fn gsettings_reset(&mut self, schema: &str, key: &str) -> Result<(), AppError> {
+            self.resets.push((schema.to_owned(), key.to_owned()));
+            self.overrides.remove(&(schema.to_owned(), key.to_owned()));
+            Ok(())
+        }
+
+        fn dconf_is_set(&mut self, path: &str) -> Option<bool> {
+            if !self.dconf_available {
+                return None;
+            }
+            let k = Self::dconf_path_to_key(path);
+            Some(self.overrides.contains_key(&k))
+        }
+    }
+
+    struct GnomeTestBackend(FakeGnomeStore);
+
+    impl DesktopProxyBackend for GnomeTestBackend {
+        fn read_service(
+            &mut self,
+            service: &str,
+            _linux_backend_hint: Option<&str>,
+        ) -> Result<DesktopServiceSnapshot, AppError> {
+            linux_backend::read_gnome(&mut self.0, service)
+        }
+
+        fn write_service(&mut self, snapshot: &DesktopServiceSnapshot) -> Result<(), AppError> {
+            linux_backend::write_gnome(&mut self.0, snapshot)
+        }
+    }
+
+    #[test]
+    fn gnome_restores_empty_host_default_port_8080_and_distinguishes_explicit_overrides() {
+        let dir = TempDir::new("gnome-default-vs-explicit");
+        let target = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec!["localhost".into(), "127.0.0.1".into()],
+        };
+
+        // 1. Fresh GNOME (no dconf overrides, http.host='' and http.port=8080 default):
+        // after enable -> disable, every key must be reset (no stray dconf overrides)
+        // and http.port must stay 8080, never clobbered to 0.
+        let mut proxy = DesktopSystemProxy::new(
+            GnomeTestBackend(FakeGnomeStore::fresh(true)),
+            dir.0.join("fresh.json"),
+        );
+        let services = proxy.list_network_services().unwrap();
+        let before = proxy.state(&services).unwrap();
+        assert!(!before.services[0].web.enabled);
+        assert_eq!(before.services[0].web.endpoint.host, "");
+        assert_eq!(before.services[0].web.endpoint.port, 8080);
+
+        proxy.configure(&services, &target).unwrap();
+        assert!(!proxy.backend.0.overrides.is_empty());
+        proxy.disable(&services).unwrap();
+        assert!(
+            proxy.backend.0.overrides.is_empty(),
+            "all originally unset GNOME keys must be reset back to schema defaults"
+        );
+        assert!(proxy.backend.0.resets.contains(&(
+            "org.gnome.system.proxy.http".into(),
+            "port".into()
+        )));
+        let after = proxy.state(&services).unwrap();
+        assert_eq!(after.services[0].web.endpoint.port, 8080);
+
+        // 2. Mixed explicit overrides: user explicitly set http.host='', http.port=8080,
+        // ignore-hosts=@as [], mode='none', while leaving https/socks unset.
+        let mut mixed_store = FakeGnomeStore::fresh(true);
+        mixed_store.overrides.insert(
+            ("org.gnome.system.proxy.http".into(), "host".into()),
+            "''".into(),
+        );
+        mixed_store.overrides.insert(
+            ("org.gnome.system.proxy.http".into(), "port".into()),
+            "8080".into(),
+        );
+        mixed_store.overrides.insert(
+            ("org.gnome.system.proxy".into(), "ignore-hosts".into()),
+            "@as []".into(),
+        );
+        mixed_store.overrides.insert(
+            ("org.gnome.system.proxy".into(), "mode".into()),
+            "'none'".into(),
+        );
+        let mut mixed_proxy = DesktopSystemProxy::new(
+            GnomeTestBackend(mixed_store),
+            dir.0.join("mixed.json"),
+        );
+        mixed_proxy.configure(&services, &target).unwrap();
+        mixed_proxy.backend.0.resets.clear();
+        mixed_proxy.backend.0.sets.clear();
+        mixed_proxy.disable(&services).unwrap();
+
+        // Explicit keys stayed explicitly overridden with exact values.
+        assert_eq!(
+            mixed_proxy
+                .backend
+                .0
+                .overrides
+                .get(&("org.gnome.system.proxy.http".into(), "port".into()))
+                .map(String::as_str),
+            Some("8080")
+        );
+        assert_eq!(
+            mixed_proxy
+                .backend
+                .0
+                .overrides
+                .get(&("org.gnome.system.proxy".into(), "ignore-hosts".into()))
+                .map(String::as_str),
+            Some("@as []")
+        );
+        assert_eq!(
+            mixed_proxy
+                .backend
+                .0
+                .overrides
+                .get(&("org.gnome.system.proxy".into(), "mode".into()))
+                .map(String::as_str),
+            Some("'none'")
+        );
+        // Originally unset keys were reset, not left overridden.
+        assert!(
+            !mixed_proxy
+                .backend
+                .0
+                .overrides
+                .contains_key(&("org.gnome.system.proxy.https".into(), "port".into()))
+        );
+        assert!(
+            !mixed_proxy
+                .backend
+                .0
+                .overrides
+                .contains_key(&("org.gnome.system.proxy.socks".into(), "port".into()))
+        );
+
+        // 3. Fallback when dconf CLI is unavailable: http.port=8080 is still preserved!
+        let mut no_dconf_proxy = DesktopSystemProxy::new(
+            GnomeTestBackend(FakeGnomeStore::fresh(false)),
+            dir.0.join("no-dconf.json"),
+        );
+        no_dconf_proxy.configure(&services, &target).unwrap();
+        no_dconf_proxy.disable(&services).unwrap();
+        let after_no_dconf = no_dconf_proxy.state(&services).unwrap();
+        assert_eq!(after_no_dconf.services[0].web.endpoint.host, "");
+        assert_eq!(after_no_dconf.services[0].web.endpoint.port, 8080);
+        assert!(!after_no_dconf.services[0].web.enabled);
+    }
+
+    /// File-backed KDE kioslaverc simulator mirroring kreadconfig/kwriteconfig
+    /// including absent keys, explicit empty values, `--delete`, and unrelated sections.
+    struct FakeKdeStore {
+        path: PathBuf,
+    }
+
+    impl FakeKdeStore {
+        fn parse_sections(content: &str) -> Vec<(String, Vec<(String, String)>)> {
+            let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    sections.push((trimmed.to_owned(), Vec::new()));
+                } else if let Some((k, v)) = line.split_once('=') {
+                    if sections.is_empty() {
+                        sections.push((String::new(), Vec::new()));
+                    }
+                    sections
+                        .last_mut()
+                        .unwrap()
+                        .1
+                        .push((k.trim().to_owned(), v.to_owned()));
+                }
+            }
+            sections
+        }
+
+        fn write_sections(path: &Path, sections: &[(String, Vec<(String, String)>)]) {
+            let mut out = String::new();
+            for (header, entries) in sections {
+                if entries.is_empty() {
+                    continue;
+                }
+                if !header.is_empty() {
+                    out.push_str(header);
+                    out.push('\n');
+                }
+                for (k, v) in entries {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(v);
+                    out.push('\n');
+                }
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, out).unwrap();
+        }
+    }
+
+    impl linux_backend::KdeStore for FakeKdeStore {
+        fn config_path(&self) -> Result<PathBuf, AppError> {
+            Ok(self.path.clone())
+        }
+
+        fn ensure_tools(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn read_key(&mut self, config: &Path, key: &str) -> Result<Option<String>, AppError> {
+            if !config.is_file() {
+                return Ok(None);
+            }
+            let content = fs::read_to_string(config).unwrap();
+            for (header, entries) in Self::parse_sections(&content) {
+                if header == "[Proxy Settings]" {
+                    for (k, v) in entries {
+                        if k == key {
+                            return Ok(Some(v));
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+
+        fn write_key(&mut self, config: &Path, key: &str, value: &str) -> Result<(), AppError> {
+            let content = fs::read_to_string(config).unwrap_or_default();
+            let mut sections = Self::parse_sections(&content);
+            if let Some((_, entries)) = sections.iter_mut().find(|(h, _)| h == "[Proxy Settings]") {
+                if let Some(pair) = entries.iter_mut().find(|(k, _)| k == key) {
+                    pair.1 = value.to_owned();
+                } else {
+                    entries.push((key.to_owned(), value.to_owned()));
+                }
+            } else {
+                sections.push((
+                    "[Proxy Settings]".into(),
+                    vec![(key.to_owned(), value.to_owned())],
+                ));
+            }
+            Self::write_sections(config, &sections);
+            Ok(())
+        }
+
+        fn delete_key(&mut self, config: &Path, key: &str) -> Result<(), AppError> {
+            if !config.is_file() {
+                return Ok(());
+            }
+            let content = fs::read_to_string(config).unwrap_or_default();
+            let mut sections = Self::parse_sections(&content);
+            if let Some((_, entries)) = sections.iter_mut().find(|(h, _)| h == "[Proxy Settings]") {
+                entries.retain(|(k, _)| k != key);
+            }
+            Self::write_sections(config, &sections);
+            Ok(())
+        }
+    }
+
+    struct KdeTestBackend(FakeKdeStore);
+
+    impl DesktopProxyBackend for KdeTestBackend {
+        fn read_service(
+            &mut self,
+            service: &str,
+            _linux_backend_hint: Option<&str>,
+        ) -> Result<DesktopServiceSnapshot, AppError> {
+            linux_backend::read_kde(&mut self.0, service)
+        }
+
+        fn write_service(&mut self, snapshot: &DesktopServiceSnapshot) -> Result<(), AppError> {
+            linux_backend::write_kde(&mut self.0, snapshot)
+        }
+    }
+
+    #[test]
+    fn kde_preserves_missing_defaults_and_original_custom_kioslaverc() {
+        let dir = TempDir::new("kde-lossless");
+        let target = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec!["localhost".into(), "127.0.0.1".into()],
+        };
+
+        // 1. Fresh KDE without kioslaverc: created during enable, removed cleanly on disable.
+        let fresh_rc = dir.0.join("fresh-kioslaverc");
+        let mut fresh_proxy = DesktopSystemProxy::new(
+            KdeTestBackend(FakeKdeStore {
+                path: fresh_rc.clone(),
+            }),
+            dir.0.join("fresh-recovery.json"),
+        );
+        let services = fresh_proxy.list_network_services().unwrap();
+        assert!(!fresh_rc.exists());
+        fresh_proxy.configure(&services, &target).unwrap();
+        assert!(fresh_rc.is_file());
+        fresh_proxy.disable(&services).unwrap();
+        assert!(
+            !fresh_rc.exists(),
+            "empty kioslaverc created by Verge must be removed on restore"
+        );
+
+        // 2. Fresh KDE where another KDE app adds [General] while Verge is active:
+        // Verge deletes its proxy keys and keeps [General] intact without deleting the file.
+        let shared_rc = dir.0.join("shared-kioslaverc");
+        let mut shared_proxy = DesktopSystemProxy::new(
+            KdeTestBackend(FakeKdeStore {
+                path: shared_rc.clone(),
+            }),
+            dir.0.join("shared-recovery.json"),
+        );
+        shared_proxy.configure(&services, &target).unwrap();
+        let mut content = fs::read_to_string(&shared_rc).unwrap();
+        content.push_str("[General]\nKeepSetting=true\n");
+        fs::write(&shared_rc, content).unwrap();
+        shared_proxy.disable(&services).unwrap();
+        assert!(shared_rc.is_file());
+        let after_shared = fs::read_to_string(&shared_rc).unwrap();
+        assert!(after_shared.contains("[General]"));
+        assert!(after_shared.contains("KeepSetting=true"));
+        assert!(!after_shared.contains("httpProxy="));
+        assert!(!after_shared.contains("ProxyType="));
+
+        // 3. Existing kioslaverc with custom https:// scheme, colon syntax, ReversedException,
+        // explicit empty key, unrelated section, and missing socksProxy.
+        let custom_rc = dir.0.join("custom-kioslaverc");
+        fs::write(
+            &custom_rc,
+            "[General]\nPersistence=1\n\n[Proxy Settings]\nProxyType=1\nhttpProxy=http://corp.local:8080\nhttpsProxy=https://corp.local 8443\nNoProxyFor=corp.local\nProxy Config Script=\nReversedException=true\nftpProxy=ftp://corp.local 2121\n",
+        )
+        .unwrap();
+        let mut custom_proxy = DesktopSystemProxy::new(
+            KdeTestBackend(FakeKdeStore {
+                path: custom_rc.clone(),
+            }),
+            dir.0.join("custom-recovery.json"),
+        );
+        custom_proxy.configure(&services, &target).unwrap();
+        let active_content = fs::read_to_string(&custom_rc).unwrap();
+        assert!(
+            active_content.contains("ReversedException=false"),
+            "Verge must disable ReversedException while owning manual proxy"
+        );
+        custom_proxy.disable(&services).unwrap();
+
+        let restored = fs::read_to_string(&custom_rc).unwrap();
+        assert!(restored.contains("Persistence=1"));
+        assert!(restored.contains("ftpProxy=ftp://corp.local 2121"));
+        assert!(restored.contains("httpProxy=http://corp.local:8080"));
+        assert!(restored.contains("httpsProxy=https://corp.local 8443"));
+        assert!(restored.contains("Proxy Config Script="));
+        assert!(restored.contains("ReversedException=true"));
+        assert!(
+            !restored.contains("socksProxy="),
+            "originally absent socksProxy must stay deleted after restore"
+        );
+    }
+
+    #[test]
+    fn recovery_lock_serializes_concurrent_recovery_and_unknown_desktop_refuses_writes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::time::{Duration, Instant};
+
+        // 1. Unknown desktop refuses configure without writing recovery.json.
+        struct UnsupportedBackend {
+            writes: usize,
+        }
+        impl DesktopProxyBackend for UnsupportedBackend {
+            fn read_service(
+                &mut self,
+                _service: &str,
+                _linux_backend_hint: Option<&str>,
+            ) -> Result<DesktopServiceSnapshot, AppError> {
+                Err(platform_error(
+                    "Linux system proxy is only supported on GNOME and KDE desktops",
+                ))
+            }
+            fn write_service(&mut self, _snapshot: &DesktopServiceSnapshot) -> Result<(), AppError> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        let dir = TempDir::new("lock-and-unsupported");
+        let unsupported_recovery = dir.0.join("unsupported.json");
+        let mut unsupported =
+            DesktopSystemProxy::new(UnsupportedBackend { writes: 0 }, &unsupported_recovery);
+        let services = unsupported.list_network_services().unwrap();
+        let target = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec!["localhost".into()],
+        };
+        assert!(unsupported.configure(&services, &target).is_err());
+        assert_eq!(unsupported.backend.writes, 0);
+        assert!(!unsupported_recovery.exists());
+
+        // 2. Single-writer lock serializes daemon and watcher recovery across threads.
+        let recovery_path = dir.0.join("runtime").join("system-proxy-recovery.json");
+        let original = DesktopServiceSnapshot {
+            service: SystemProxyServiceState {
+                service: DEFAULT_DESKTOP_SERVICE.into(),
+                web: ProxyProtocolState {
+                    enabled: false,
+                    endpoint: ProxyEndpoint {
+                        host: String::new(),
+                        port: 8080,
+                    },
+                },
+                secure_web: ProxyProtocolState {
+                    enabled: false,
+                    endpoint: empty_endpoint(),
+                },
+                socks: ProxyProtocolState {
+                    enabled: false,
+                    endpoint: empty_endpoint(),
+                },
+                auto_proxy: AutoProxyState {
+                    enabled: false,
+                    url: None,
+                },
+                bypass: vec!["localhost".into()],
+            },
+            auto_detect: None,
+            linux_backend: Some("gnome".into()),
+            linux_snapshot: None,
+        };
+        let mut proxy = DesktopSystemProxy::new(
+            FakeBackend::with_snapshot(original.clone()),
+            &recovery_path,
+        )
+        .with_owner_id("daemon-lock-1");
+        proxy.configure(&services, &target).unwrap();
+
+        let hold = RecoveryFileLock::acquire(&recovery_path).unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let entered_bg = Arc::clone(&entered);
+        let finished_bg = Arc::clone(&finished);
+        let path_bg = recovery_path.clone();
+        let target_bg = target.clone();
+        let active_snap = proxy.backend.snapshot.clone().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut watcher_proxy = DesktopSystemProxy::new(
+                FakeBackend::with_snapshot(active_snap),
+                &path_bg,
+            )
+            .with_owner_id("daemon-lock-1");
+            entered_bg.store(true, AtomicOrdering::Release);
+            let outcome = watcher_proxy
+                .recover_pending_if_owned(Some("daemon-lock-1"), Some(&target_bg))
+                .unwrap();
+            finished_bg.store(true, AtomicOrdering::Release);
+            outcome
+        });
+        while !entered.load(AtomicOrdering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !finished.load(AtomicOrdering::Acquire),
+            "second writer must block while recovery lock is held"
+        );
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !finished.load(AtomicOrdering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            handle.join().unwrap(),
+            OwnedRecoveryOutcome::Restored(_)
+        ));
+        assert!(!recovery_path.exists());
+
+        // 3. Legacy Linux recovery JSON without `linux_snapshot` remains backward-compatible.
+        let legacy_path = dir.0.join("runtime").join("legacy-recovery.json");
+        let legacy_json = r#"{
+  "services": [
+    {
+      "service": "Default",
+      "web": { "enabled": false, "endpoint": { "host": "", "port": 8080 } },
+      "secure_web": { "enabled": false, "endpoint": { "host": "", "port": 0 } },
+      "socks": { "enabled": false, "endpoint": { "host": "", "port": 0 } },
+      "auto_proxy": { "enabled": false, "url": null },
+      "bypass": ["localhost"]
+    }
+  ],
+  "recovery_pending": true,
+  "linux_backend": "gnome",
+  "owner_id": "legacy-daemon",
+  "applied_target": {
+    "Manual": {
+      "endpoint": { "host": "127.0.0.1", "port": 7897 },
+      "bypass": ["localhost"]
+    }
+  }
+}"#;
+        fs::write(&legacy_path, legacy_json).unwrap();
+        let active_gnome = DesktopServiceSnapshot {
+            service: SystemProxyServiceState {
+                service: DEFAULT_DESKTOP_SERVICE.into(),
+                web: ProxyProtocolState {
+                    enabled: true,
+                    endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+                },
+                secure_web: ProxyProtocolState {
+                    enabled: true,
+                    endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+                },
+                socks: ProxyProtocolState {
+                    enabled: true,
+                    endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+                },
+                auto_proxy: AutoProxyState {
+                    enabled: false,
+                    url: None,
+                },
+                bypass: vec!["localhost".into()],
+            },
+            auto_detect: None,
+            linux_backend: Some("gnome".into()),
+            linux_snapshot: None,
+        };
+        let mut legacy_proxy = DesktopSystemProxy::new(
+            FakeBackend::with_snapshot(active_gnome),
+            &legacy_path,
+        );
+        let restored = legacy_proxy.recover_stale_on_startup().unwrap();
+        assert!(!legacy_path.exists());
+        assert!(!restored.services[0].web.enabled);
+        assert_eq!(restored.services[0].web.endpoint.port, 8080);
     }
 }

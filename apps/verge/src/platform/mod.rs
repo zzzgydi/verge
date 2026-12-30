@@ -5,9 +5,11 @@ mod desktop_proxy;
 mod network_context;
 mod pac;
 mod proxy_watch;
-#[cfg(target_os = "windows")]
-pub(crate) use proxy_watch::WindowsProxyWatchController;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) use proxy_watch::ProxyWatchController;
 pub(crate) use proxy_watch::proxy_watch_main;
+#[cfg(target_os = "linux")]
+pub(crate) use proxy_watch::spawn_linux_termination_watcher;
 #[cfg(target_os = "macos")]
 mod proxy_snapshot;
 pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
@@ -997,6 +999,55 @@ pub trait CommandRunner {
     #[cfg(not(target_os = "macos"))]
     fn uses_local_keychain_fallback(&self) -> bool {
         false
+    }
+}
+
+/// Availability of native OS system-proxy management in the current environment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemProxySupport {
+    pub supported: bool,
+    /// Native backend identifier when available (`"macos"`, `"wininet"`, `"gnome"`, `"kde"`).
+    pub backend: Option<&'static str>,
+    /// Human-readable reason when `supported` is `false`.
+    pub reason: Option<String>,
+}
+
+impl SystemProxySupport {
+    pub fn is_supported(&self) -> bool {
+        self.supported
+    }
+}
+
+/// Probe whether native OS system-proxy management is supported in the current
+/// desktop/session environment (e.g. GNOME/KDE with required CLI tools on Linux).
+pub fn system_proxy_support() -> SystemProxySupport {
+    #[cfg(target_os = "macos")]
+    {
+        SystemProxySupport {
+            supported: true,
+            backend: Some("macos"),
+            reason: None,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        SystemProxySupport {
+            supported: true,
+            backend: Some("wininet"),
+            reason: None,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desktop_proxy::linux_system_proxy_support()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        SystemProxySupport {
+            supported: false,
+            backend: None,
+            reason: Some("system proxy management is not supported on this platform".into()),
+        }
     }
 }
 
