@@ -657,19 +657,29 @@ dns:
     - system
     - 180.76.76.76
     - "2400:3200::1"
+    - udp://192.0.2.53
+    - tls://192.0.2.53:853
+    - quic://192.0.2.53:853
     - https://doh.pub/dns-query
+    - h3://192.0.2.53/dns-query
     - dhcp://eth999
   nameserver:
     - https://dns.probe-contract.example/dns-query#skip-cert-verify=true&h3=true
     - https://proxied.probe-contract.example/dns-query#PROXY
+    - https://encoded-rules.probe-contract.example/dns-query#skip-cert-verify=true%26RULES
+    - h3://192.0.2.53/dns-query
   nameserver-policy:
     "+.nodes.probe-contract.example":
       - https://doh1.probe-contract.example:2096/dns-query/00000000-1111-2222-3333-444444444444#skip-cert-verify=true
       - https://doh2.probe-contract.example:2096/dns-query/00000000-1111-2222-3333-444444444444#skip-cert-verify=true
-    "geosite:cn":
+    ".nodes.probe-contract.example":
+      - 192.0.2.54
+    "geosite:cn,private":
       - 223.5.5.5
-    "rule-set:direct":
+    "rule-set:direct,extra":
       - 223.5.5.5
+    "node.+.probe-contract.example":
+      - 192.0.2.53
   fallback-filter:
     geoip: true
 proxies:
@@ -681,14 +691,37 @@ proxies:
 "#;
 
     let dns = verge::mihomo::probe::extract_probe_dns_config(sub_yaml);
-    assert!(
-        dns.proxy_server_nameserver_policy
-            .contains_key("+.nodes.probe-contract.example")
+    let policy_keys: Vec<&str> = dns
+        .proxy_server_nameserver_policy
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        policy_keys,
+        vec![
+            "+.nodes.probe-contract.example",
+            ".nodes.probe-contract.example",
+        ]
     );
     assert!(
-        !dns.proxy_server_nameserver_policy
-            .keys()
-            .any(|k| k.contains("geosite:") || k.contains("rule-set:"))
+        dns.default_nameserver
+            .iter()
+            .any(|s| s == "udp://192.0.2.53")
+    );
+    assert!(
+        dns.default_nameserver
+            .iter()
+            .any(|s| s == "tls://192.0.2.53:853")
+    );
+    assert!(
+        dns.default_nameserver
+            .iter()
+            .any(|s| s == "quic://192.0.2.53:853")
+    );
+    assert!(
+        !dns.proxy_server_nameserver
+            .iter()
+            .any(|s| s.starts_with("h3://") || s.contains("%26RULES"))
     );
     assert!(dns.hosts.contains_key("edge.probe-contract.example"));
 

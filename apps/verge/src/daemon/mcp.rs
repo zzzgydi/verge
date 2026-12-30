@@ -10347,32 +10347,41 @@ impl<'a> ProbeDnsResolver<'a> {
         dialers: &[String],
         explicit_profile_id: Option<&ProfileId>,
     ) -> Option<crate::mihomo::probe::ProbeDnsConfig> {
-        let mut involved_profiles: Vec<ProfileId> = Vec::new();
-        let mut push_profile = |pid: ProfileId| {
-            if !involved_profiles.iter().any(|existing| existing == &pid) {
-                involved_profiles.push(pid);
-            }
-        };
-        if let Some(pid) = target_profile_hint {
-            push_profile(pid.clone());
-        } else if let Some(pid) = self.profile_for_pool_id(target_node_id) {
-            push_profile(pid);
-        }
+        // 1. Always determine the target node's own inherited DNS first:
+        //    - subscription target -> its source profile (+ global dns_override)
+        //    - manual target -> explicit `profile_id` -> active profile -> global dns_override -> baseline
+        let mut merged_profiles: Vec<ProfileId> = Vec::new();
+        let mut merged: Option<crate::mihomo::probe::ProbeDnsConfig> =
+            if let Some(pid) = target_profile_hint {
+                merged_profiles.push(pid.clone());
+                self.dns_for_profile(pid)
+            } else if let Some(pid) = self.profile_for_pool_id(target_node_id) {
+                merged_profiles.push(pid.clone());
+                self.dns_for_profile(&pid)
+            } else {
+                if let Some(pid) = explicit_profile_id.or_else(|| self.profiles.selected()) {
+                    merged_profiles.push(pid.clone());
+                }
+                self.resolve_manual_dns(explicit_profile_id)
+            };
+
+        // 2. Supplement (never drop target DNS) with any subscription dialers'
+        //    profile DNS so relay hops can also resolve their server domains.
         for dialer in dialers {
-            if let Some(pid) = self.profile_for_pool_id(dialer) {
-                push_profile(pid);
-            }
-        }
-        if involved_profiles.is_empty() {
-            return self.resolve_manual_dns(explicit_profile_id);
-        }
-        let mut merged: Option<crate::mihomo::probe::ProbeDnsConfig> = None;
-        for pid in involved_profiles {
-            if let Some(dns) = self.dns_for_profile(&pid) {
-                merged = Some(match merged {
-                    None => dns,
-                    Some(existing) => existing.merge_with(&dns),
-                });
+            if let Some(dialer_pid) = self.profile_for_pool_id(dialer) {
+                if merged_profiles
+                    .iter()
+                    .any(|existing| existing == &dialer_pid)
+                {
+                    continue;
+                }
+                merged_profiles.push(dialer_pid.clone());
+                if let Some(dialer_dns) = self.dns_for_profile(&dialer_pid) {
+                    merged = Some(match merged {
+                        None => dialer_dns,
+                        Some(existing) => existing.merge_with(&dialer_dns),
+                    });
+                }
             }
         }
         merged
@@ -11205,6 +11214,11 @@ mod node_list_tests {
 
     #[test]
     fn probe_batch_delay_and_routes_inherit_profile_and_override_dns_configs() {
+        let has_policy = |dns: &crate::mihomo::probe::ProbeDnsConfig, domain: &str| {
+            dns.proxy_server_nameserver_policy
+                .iter()
+                .any(|(key, _)| key == domain)
+        };
         let (mut backend, dir) = super::super::tests::test_backend("probe-dns-wiring");
 
         let sub_a_id = ProfileId::parse("sub_a").unwrap();
@@ -11217,7 +11231,7 @@ dns:
   nameserver-policy:
     "+.sub-a.example.com":
       - https://doh-a.example.net:2096/dns-query/11111111-1111-1111-1111-111111111111#skip-cert-verify=true
-    "geosite:cn": 223.5.5.5
+    "geosite:cn,private": 223.5.5.5
 proxies:
   - name: Node-A
     type: socks5
@@ -11244,6 +11258,8 @@ proxies:
         let sub_b_id = ProfileId::parse("sub_b").unwrap();
         let sub_b_yaml = r#"
 mode: rule
+hosts:
+  "host-b.example.com": 198.51.100.20
 dns:
   enable: true
   nameserver-policy:
@@ -11327,18 +11343,11 @@ proxies:
         .unwrap();
         assert_eq!(batch.targets.len(), 3);
         let dns_a = batch.targets[0].spec.dns.as_ref().expect("sub_a DNS");
-        assert!(
-            dns_a
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-a.example.com")
-        );
+        assert!(has_policy(dns_a, "+.sub-a.example.com"));
+        assert!(!has_policy(dns_a, "private"));
         assert!(dns_a.hosts.contains_key("host-a.example.com"));
         let dns_b = batch.targets[1].spec.dns.as_ref().expect("sub_b DNS");
-        assert!(
-            dns_b
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-b.example.com")
-        );
+        assert!(has_policy(dns_b, "+.sub-b.example.com"));
         assert_ne!(dns_a.fingerprint(), dns_b.fingerprint());
         assert!(batch.targets[2].spec.dns.is_none());
 
@@ -11354,14 +11363,54 @@ proxies:
             },
         )
         .unwrap();
-        assert!(
+        assert!(has_policy(
             manual_explicit.targets[0]
                 .spec
                 .dns
                 .as_ref()
-                .expect("explicit profile DNS")
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-a.example.com")
+                .expect("explicit profile DNS"),
+            "+.sub-a.example.com",
+        ));
+
+        // 2b. Manual node with explicit `profile_id = sub_a` AND a subscription dialer
+        //     from `sub_b` MUST preserve `sub_a` DNS/hosts while supplementing `sub_b` DNS/hosts.
+        let manual_explicit_with_sub_dialer = super::prepare_node_probe_batch(
+            &backend.profiles,
+            &crate::mcp::backend::McpNodeProbeIpInput {
+                node_ids: Some(vec![manual.node_id.clone()]),
+                node_refs: None,
+                dialers: Some(vec![sub_b_node.node_id.clone()]),
+                profile_id: Some(sub_a_id.as_str().to_owned()),
+                timeout_secs: Some(15),
+            },
+        )
+        .unwrap();
+        let combined_explicit_dns = manual_explicit_with_sub_dialer.targets[0]
+            .spec
+            .dns
+            .as_ref()
+            .expect("manual + explicit profile + sub dialer DNS");
+        assert!(
+            combined_explicit_dns
+                .hosts
+                .contains_key("host-a.example.com")
+        );
+        assert!(
+            combined_explicit_dns
+                .hosts
+                .contains_key("host-b.example.com")
+        );
+        assert!(has_policy(combined_explicit_dns, "+.sub-a.example.com"));
+        assert!(has_policy(combined_explicit_dns, "+.sub-b.example.com"));
+        // Target's explicit profile `sub_a` policy comes AFTER dialer `sub_b` so `sub_a` wins.
+        let explicit_order: Vec<&str> = combined_explicit_dns
+            .proxy_server_nameserver_policy
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            explicit_order,
+            vec!["+.sub-b.example.com", "+.sub-a.example.com"]
         );
 
         // 3. Node delay batch inherits subscription profile DNS as well.
@@ -11374,15 +11423,14 @@ proxies:
         )
         .unwrap();
         assert_eq!(delay_batch.ephemeral_targets.len(), 2);
-        assert!(
+        assert!(has_policy(
             delay_batch.ephemeral_targets[0]
                 .spec
                 .dns
                 .as_ref()
-                .expect("delay sub_a DNS")
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-a.example.com")
-        );
+                .expect("delay sub_a DNS"),
+            "+.sub-a.example.com",
+        ));
 
         // 4. Route DNS resolver inherits subscription relay's DNS when manual landing dials
         //    through a subscription relay, and merges when chaining across two profiles.
@@ -11395,11 +11443,7 @@ proxies:
                 None,
             )
             .expect("manual->sub_a route must inherit sub_a DNS");
-        assert!(
-            relay_route_dns
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-a.example.com")
-        );
+        assert!(has_policy(&relay_route_dns, "+.sub-a.example.com"));
         let cross_route_dns = resolver
             .resolve_route_dns(
                 None,
@@ -11408,19 +11452,32 @@ proxies:
                 None,
             )
             .expect("sub_a->sub_b route must merge both profiles' DNS");
-        assert!(
-            cross_route_dns
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-a.example.com")
-        );
-        assert!(
-            cross_route_dns
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-b.example.com")
-        );
+        assert!(has_policy(&cross_route_dns, "+.sub-a.example.com"));
+        assert!(has_policy(&cross_route_dns, "+.sub-b.example.com"));
 
-        // 5. Selecting an active profile lets manual nodes inherit it; enabling global
-        //    `dns_override` overlays `settings_network.dns_yaml` while preserving profile hosts.
+        // 5. Selecting active profile `sub_a`: manual target inherits `sub_a` BOTH directly
+        //    AND when dialing through a `sub_b` relay (matching `CompareNodeRoutes` rows!).
+        backend.profiles.select(&sub_a_id).unwrap();
+        let mut active_resolver = super::ProbeDnsResolver::new(&backend.profiles);
+        let direct_row_dns = active_resolver
+            .resolve_route_dns(None, &manual.node_id, &[], None)
+            .expect("direct manual row inherits active sub_a DNS");
+        assert!(direct_row_dns.hosts.contains_key("host-a.example.com"));
+        assert!(has_policy(&direct_row_dns, "+.sub-a.example.com"));
+        let relay_row_dns = active_resolver
+            .resolve_route_dns(
+                None,
+                &manual.node_id,
+                std::slice::from_ref(&sub_b_node.node_id),
+                None,
+            )
+            .expect("relayed manual row must preserve active sub_a DNS and supplement sub_b DNS");
+        assert!(relay_row_dns.hosts.contains_key("host-a.example.com"));
+        assert!(relay_row_dns.hosts.contains_key("host-b.example.com"));
+        assert!(has_policy(&relay_row_dns, "+.sub-a.example.com"));
+        assert!(has_policy(&relay_row_dns, "+.sub-b.example.com"));
+
+        // Selecting active profile `sub_b` switches manual default inheritance to `sub_b`.
         backend.profiles.select(&sub_b_id).unwrap();
         let manual_active = super::prepare_node_probe_batch(
             &backend.profiles,
@@ -11433,16 +11490,17 @@ proxies:
             },
         )
         .unwrap();
-        assert!(
+        assert!(has_policy(
             manual_active.targets[0]
                 .spec
                 .dns
                 .as_ref()
-                .expect("active profile DNS")
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-b.example.com")
-        );
+                .expect("active profile DNS"),
+            "+.sub-b.example.com",
+        ));
 
+        // 6. Enabling global `dns_override` overlays `settings_network.dns_yaml` while
+        //    preserving profile static `hosts`.
         let mut net = backend.profiles.network_settings().unwrap();
         net.dns_override = true;
         net.dns_yaml = r#"
@@ -11470,16 +11528,8 @@ nameserver-policy:
             .dns
             .as_ref()
             .expect("overridden DNS");
-        assert!(
-            overlaid_dns
-                .proxy_server_nameserver_policy
-                .contains_key("+.override.example.com")
-        );
-        assert!(
-            !overlaid_dns
-                .proxy_server_nameserver_policy
-                .contains_key("+.sub-a.example.com")
-        );
+        assert!(has_policy(overlaid_dns, "+.override.example.com"));
+        assert!(!has_policy(overlaid_dns, "+.sub-a.example.com"));
         assert!(overlaid_dns.hosts.contains_key("host-a.example.com"));
 
         backend.shutdown();

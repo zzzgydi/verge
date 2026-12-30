@@ -97,9 +97,12 @@ pub struct ProbeDnsConfig {
     /// and direct entries in `dns.nameserver`) merged with
     /// [`BASELINE_PROXY_SERVER_NAMESERVERS`].
     pub proxy_server_nameserver: Vec<String>,
-    /// Domain-pattern policies emitted under `dns.proxy-server-nameserver-policy`
-    /// (with `geosite:*`, `rule-set:*`, and proxy-group-routed upstreams stripped).
-    pub proxy_server_nameserver_policy: BTreeMap<String, Vec<String>>,
+    /// Ordered domain-pattern policies emitted under `dns.proxy-server-nameserver-policy`
+    /// in YAML insertion order (with `geosite:*`, `rule-set:*`, and proxy-group-routed
+    /// upstreams stripped). Preserving insertion order is required because Mihomo's
+    /// domain trie uses last-writer-wins on overlapping wildcards (e.g. `+.edge.example`
+    /// vs `.edge.example`).
+    pub proxy_server_nameserver_policy: Vec<(String, Vec<String>)>,
     /// Safe static `hosts:` entries emitted at top-level `hosts:` with
     /// `dns.use-hosts: true`.
     pub hosts: BTreeMap<String, Vec<String>>,
@@ -136,7 +139,8 @@ impl ProbeDnsConfig {
     }
 
     /// Merges `other` into `self` with `self` taking precedence on conflicting
-    /// policy keys, `hosts` keys, and `prefer_h3`.
+    /// policy keys (and overlapping wildcards under Mihomo's last-writer-wins trie),
+    /// `hosts` keys, and `prefer_h3`.
     pub fn merge_with(&self, other: &Self) -> Self {
         let mut merged = self.clone();
         for item in &other.default_nameserver {
@@ -145,11 +149,27 @@ impl ProbeDnsConfig {
         for item in &other.proxy_server_nameserver {
             push_unique_dns_entry(&mut merged.proxy_server_nameserver, item.clone());
         }
-        for (domain, servers) in &other.proxy_server_nameserver_policy {
-            merged
-                .proxy_server_nameserver_policy
-                .entry(domain.clone())
-                .or_insert_with(|| servers.clone());
+        // Place `other`'s non-colliding policy entries before `self`'s entries so
+        // `self` always wins in Mihomo's last-writer-wins domain trie (including
+        // overlapping wildcards like `+.edge.example` vs `.edge.example`).
+        if !other.proxy_server_nameserver_policy.is_empty() {
+            let mut combined_policy: Vec<(String, Vec<String>)> = Vec::with_capacity(
+                other.proxy_server_nameserver_policy.len()
+                    + self.proxy_server_nameserver_policy.len(),
+            );
+            for (domain, servers) in &other.proxy_server_nameserver_policy {
+                if !self
+                    .proxy_server_nameserver_policy
+                    .iter()
+                    .any(|(existing, _)| existing == domain)
+                {
+                    upsert_policy_entry(&mut combined_policy, domain.clone(), servers.clone());
+                }
+            }
+            for (domain, servers) in &self.proxy_server_nameserver_policy {
+                upsert_policy_entry(&mut combined_policy, domain.clone(), servers.clone());
+            }
+            merged.proxy_server_nameserver_policy = combined_policy;
         }
         for (host, values) in &other.hosts {
             merged
@@ -1645,6 +1665,71 @@ fn push_unique_dns_entry(list: &mut Vec<String>, candidate: String) {
     }
 }
 
+fn has_valid_percent_escapes(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len()
+                || !bytes[idx + 1].is_ascii_hexdigit()
+                || !bytes[idx + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            idx += 3;
+        } else {
+            idx += 1;
+        }
+    }
+    true
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decodes `input` matching Go's `net/url.Parse` fragment
+/// unescaping semantics: rejects malformed `%` escapes, invalid UTF-8, and
+/// control characters.
+fn percent_decode_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[idx + 1])?;
+            let lo = hex_nibble(bytes[idx + 2])?;
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn url_host_is_ip(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => true,
+        // WHATWG `url::Url` parses IPv4 literals under non-special schemes
+        // (`udp://`, `tcp://`, `tls://`, `quic://`) as `Host::Domain`.
+        url::Host::Domain(domain) => domain.parse::<IpAddr>().is_ok(),
+    }
+}
+
 fn sanitize_dns_upstream(raw: &str, require_ip_or_system: bool) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1668,7 +1753,18 @@ fn sanitize_dns_upstream(raw: &str, require_ip_or_system: bool) -> Option<String
         if frag.is_empty() {
             return None;
         }
-        for segment in frag.split('&') {
+        // Match Go `url.Parse`: percent-decode `u.Fragment` strictly BEFORE
+        // splitting on `&` so encoded separators like `%26RULES` or `%26PROXY`
+        // cannot bypass direct-only fragment filtering, and invalid `%` escapes
+        // are rejected before reaching Mihomo.
+        let decoded_frag = percent_decode_strict(frag)?;
+        if decoded_frag.is_empty()
+            || decoded_frag.contains(';')
+            || decoded_frag.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        for segment in decoded_frag.split('&') {
             let seg = segment.trim();
             if seg.is_empty() {
                 return None;
@@ -1696,15 +1792,21 @@ fn sanitize_dns_upstream(raw: &str, require_ip_or_system: bool) -> Option<String
 
     if let Some((scheme, _)) = base.split_once("://") {
         let lower_scheme = scheme.to_ascii_lowercase();
+        // Match Mihomo v1.19.36 `config/config.go` supported DNS schemes.
+        // (`h3://` is unsupported — HTTP/3 DoH uses `https://...#h3=true`.)
         if !matches!(
             lower_scheme.as_str(),
-            "udp" | "tcp" | "tls" | "https" | "h3" | "quic"
+            "udp" | "tcp" | "tls" | "https" | "quic"
         ) {
+            return None;
+        }
+        // Go `url.Parse` rejects malformed `%` escapes anywhere in the URL.
+        if !has_valid_percent_escapes(base) {
             return None;
         }
         let parsed = url::Url::parse(base).ok()?;
         let host = parsed.host()?;
-        if require_ip_or_system && !matches!(host, url::Host::Ipv4(_) | url::Host::Ipv6(_)) {
+        if require_ip_or_system && !url_host_is_ip(host) {
             return None;
         }
         return Some(trimmed.to_owned());
@@ -1717,6 +1819,9 @@ fn sanitize_dns_upstream(raw: &str, require_ip_or_system: bool) -> Option<String
         return None;
     }
 
+    if !has_valid_percent_escapes(base) {
+        return None;
+    }
     let parsed = url::Url::parse(&format!("udp://{base}")).ok()?;
     parsed.host()?;
     Some(trimmed.to_owned())
@@ -1735,15 +1840,28 @@ fn is_valid_mihomo_domain_pattern(pattern: &str) -> bool {
         (false, pattern)
     };
 
-    let body = body.strip_prefix('.').unwrap_or(body);
+    let (has_leading_dot, body) = match body.strip_prefix('.') {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
     if body.is_empty() {
         return false;
     }
-    for label in body.split('.') {
+    let labels: Vec<&str> = body.split('.').collect();
+    for (idx, &label) in labels.iter().enumerate() {
         if label.is_empty() {
             return false;
         }
-        if label == "*" || label == "+" {
+        if label == "+" {
+            // Mihomo `component/trie/domain.go` only allows `+` as the first
+            // label (never after a leading `.`) and requires at least one
+            // following label (e.g. `+.example.com`).
+            if is_prefixed || has_leading_dot || idx != 0 || labels.len() < 2 {
+                return false;
+            }
+            continue;
+        }
+        if label == "*" {
             if is_prefixed {
                 return false;
             }
@@ -1757,13 +1875,27 @@ fn is_valid_mihomo_domain_pattern(pattern: &str) -> bool {
 }
 
 fn sanitize_policy_domain_keys(raw_key: &str) -> Vec<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Vec::new();
+    }
+    // Mihomo classifies `geosite:` / `rule-set:` (and other non-domain group
+    // prefixes) on the WHOLE key BEFORE splitting commas (`geosite:cn,private`
+    // names two GeoSites, NOT a bare `private` domain).
+    let first_segment = trimmed.split(',').next().unwrap_or(trimmed).trim();
+    if let Some((prefix, _)) = first_segment.split_once(':')
+        && !(prefix.eq_ignore_ascii_case("domain") || prefix.eq_ignore_ascii_case("full"))
+    {
+        return Vec::new();
+    }
+
     let mut keys = Vec::new();
-    for part in raw_key.split(',') {
+    for part in trimmed.split(',') {
         let candidate = part.trim();
-        if candidate.is_empty()
-            || candidate.chars().any(char::is_control)
-            || candidate.chars().any(char::is_whitespace)
-        {
+        if candidate.is_empty() {
             continue;
         }
         if !is_valid_mihomo_domain_pattern(candidate) {
@@ -1774,11 +1906,21 @@ fn sanitize_policy_domain_keys(raw_key: &str) -> Vec<String> {
     keys
 }
 
-fn collect_policy_entries(
-    raw_policy: &serde_yaml::Value,
-    target: &mut BTreeMap<String, Vec<String>>,
-    overwrite_existing: bool,
+/// Inserts `(domain, servers)` at the end of `target`, moving any existing
+/// identical `domain` key to the end to preserve Mihomo's last-writer-wins
+/// insertion order.
+fn upsert_policy_entry(
+    target: &mut Vec<(String, Vec<String>)>,
+    domain: String,
+    servers: Vec<String>,
 ) {
+    if let Some(pos) = target.iter().position(|(existing, _)| existing == &domain) {
+        target.remove(pos);
+    }
+    target.push((domain, servers));
+}
+
+fn collect_policy_entries(raw_policy: &serde_yaml::Value, target: &mut Vec<(String, Vec<String>)>) {
     let Some(map) = raw_policy.as_mapping() else {
         return;
     };
@@ -1800,9 +1942,7 @@ fn collect_policy_entries(
             continue;
         }
         for domain in domain_keys {
-            if overwrite_existing || !target.contains_key(&domain) {
-                target.insert(domain, servers.clone());
-            }
+            upsert_policy_entry(target, domain, servers.clone());
         }
     }
 }
@@ -1907,18 +2047,15 @@ fn extract_probe_dns_from_dns_mapping(dns_map: &serde_yaml::Mapping) -> ProbeDns
         }
     }
 
-    // Prefer `proxy-server-nameserver-policy`, then fold domain-pattern entries
-    // from `nameserver-policy` (skipping `geosite:*`, `rule-set:*`, and
-    // proxy-group-routed upstreams so offline startup never fails).
-    if let Some(raw_policy) = dns_map.get(yaml_key("proxy-server-nameserver-policy")) {
-        collect_policy_entries(raw_policy, &mut config.proxy_server_nameserver_policy, true);
-    }
+    // Fold `nameserver-policy` first and `proxy-server-nameserver-policy` second
+    // so that exact YAML insertion order is preserved within each section AND
+    // `proxy-server-nameserver-policy` always takes precedence under Mihomo's
+    // last-writer-wins domain trie.
     if let Some(raw_policy) = dns_map.get(yaml_key("nameserver-policy")) {
-        collect_policy_entries(
-            raw_policy,
-            &mut config.proxy_server_nameserver_policy,
-            false,
-        );
+        collect_policy_entries(raw_policy, &mut config.proxy_server_nameserver_policy);
+    }
+    if let Some(raw_policy) = dns_map.get(yaml_key("proxy-server-nameserver-policy")) {
+        collect_policy_entries(raw_policy, &mut config.proxy_server_nameserver_policy);
     }
 
     if let Some(prefer_h3) = dns_map
@@ -1973,10 +2110,11 @@ fn effective_probe_dns(dns: Option<&ProbeDnsConfig>) -> ProbeDnsConfig {
                 continue;
             }
             for domain in domain_keys {
-                effective
-                    .proxy_server_nameserver_policy
-                    .entry(domain)
-                    .or_insert_with(|| servers.clone());
+                upsert_policy_entry(
+                    &mut effective.proxy_server_nameserver_policy,
+                    domain,
+                    servers.clone(),
+                );
             }
         }
         for (raw_host, raw_values) in &cfg.hosts {
@@ -2014,72 +2152,297 @@ fn effective_probe_dns(dns: Option<&ProbeDnsConfig>) -> ProbeDnsConfig {
     effective
 }
 
+fn is_dns_secret_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "https" | "http" | "tls" | "h3" | "quic" | "doh" | "dot" | "doq" | "udp" | "tcp"
+    )
+}
+
+fn is_sensitive_dns_fragment_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("pass")
+        || lower.contains("auth")
+}
+
+fn collect_path_token_secrets(path: &str, secrets: &mut Vec<String>) {
+    if matches!(path, "" | "/" | "/dns-query" | "/dns-query/") {
+        return;
+    }
+    secrets.push(path.to_owned());
+    for segment in path.split('/') {
+        let seg = segment.trim();
+        if seg.len() < 4 || seg == "." || seg == ".." {
+            continue;
+        }
+        if matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "dns-query" | "dns" | "query" | "resolve" | "doh"
+        ) {
+            continue;
+        }
+        secrets.push(seg.to_owned());
+        if let Some(decoded) = percent_decode_strict(seg)
+            && decoded != seg
+            && decoded.len() >= 4
+        {
+            secrets.push(decoded);
+        }
+    }
+}
+
+fn collect_fragment_token_secrets(fragment: &str, secrets: &mut Vec<String>) {
+    for part in fragment.split('&') {
+        if let Some((key, val)) = part.split_once('=')
+            && is_sensitive_dns_fragment_key(key)
+            && !val.is_empty()
+        {
+            secrets.push(part.to_owned());
+            secrets.push(val.to_owned());
+        }
+    }
+}
+
+/// Collects secrets from BOTH the raw DoH/DNS URL string (before WHATWG URL
+/// normalization can collapse `/<UUID>/../` segments or fail on invalid `%`
+/// escapes) and the parsed `url::Url` representation.
 fn collect_dns_url_secrets(raw: &str, secrets: &mut Vec<String>) {
     let trimmed = raw.trim();
-    let Some((scheme, _)) = trimmed.split_once("://") else {
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
         return;
     };
-    if !matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "https" | "http" | "tls" | "h3" | "quic" | "doh" | "dot" | "doq"
-    ) {
+    if !is_dns_secret_scheme(scheme) {
         return;
     }
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return;
+
+    // 1. Raw URL extraction (handles `/<UUID>/../dns-query`, IPv6 `[::1]`,
+    //    and URLs with malformed `%` escapes that Mihomo may echo verbatim).
+    let (before_frag, raw_frag) = match after_scheme.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (after_scheme, None),
     };
-    if !parsed.username().is_empty() {
-        secrets.push(parsed.username().to_owned());
-    }
-    if let Some(password) = parsed.password()
-        && !password.is_empty()
+    let (before_query, raw_query) = match before_frag.split_once('?') {
+        Some((before, query)) => (before, Some(query)),
+        None => (before_frag, None),
+    };
+    let (raw_authority, raw_path) = match before_query.find('/') {
+        Some(slash_idx) => (&before_query[..slash_idx], &before_query[slash_idx..]),
+        None => (before_query, ""),
+    };
+    if let Some((userinfo, _)) = raw_authority.rsplit_once('@')
+        && !userinfo.is_empty()
     {
-        secrets.push(password.to_owned());
+        secrets.push(userinfo.to_owned());
+        if let Some((user, pass)) = userinfo.split_once(':') {
+            if !user.is_empty() {
+                secrets.push(user.to_owned());
+            }
+            if !pass.is_empty() {
+                secrets.push(pass.to_owned());
+            }
+        }
     }
-    if let Some(query) = parsed.query()
+    if let Some(query) = raw_query
         && !query.is_empty()
     {
         secrets.push(query.to_owned());
-        for (_, val) in parsed.query_pairs() {
-            if val.len() >= 4 {
-                secrets.push(val.into_owned());
-            }
-        }
-    }
-    let path = parsed.path();
-    if !matches!(path, "" | "/" | "/dns-query" | "/dns-query/") {
-        secrets.push(path.to_owned());
-        for segment in path.split('/') {
-            let seg = segment.trim();
-            if seg.len() < 4 {
-                continue;
-            }
-            if matches!(
-                seg.to_ascii_lowercase().as_str(),
-                "dns-query" | "dns" | "query" | "resolve" | "doh"
-            ) {
-                continue;
-            }
-            secrets.push(seg.to_owned());
-        }
-    }
-    if let Some(fragment) = parsed.fragment() {
-        for part in fragment.split('&') {
-            if let Some((key, val)) = part.split_once('=') {
-                let lower = key.to_ascii_lowercase();
-                if (lower.contains("token")
-                    || lower.contains("secret")
-                    || lower.contains("key")
-                    || lower.contains("pass")
-                    || lower.contains("auth"))
-                    && !val.is_empty()
+        for part in query.split('&') {
+            if let Some((_, val)) = part.split_once('=')
+                && val.len() >= 4
+            {
+                secrets.push(val.to_owned());
+                if let Some(decoded) = percent_decode_strict(val)
+                    && decoded != val
+                    && decoded.len() >= 4
                 {
-                    secrets.push(part.to_owned());
-                    secrets.push(val.to_owned());
+                    secrets.push(decoded);
                 }
             }
         }
     }
+    collect_path_token_secrets(raw_path, secrets);
+    if let Some(frag) = raw_frag {
+        collect_fragment_token_secrets(frag, secrets);
+        if let Some(decoded) = percent_decode_strict(frag)
+            && decoded != frag
+        {
+            collect_fragment_token_secrets(&decoded, secrets);
+        }
+    }
+
+    // 2. Normalized `url::Url` extraction as defense in depth.
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() {
+            secrets.push(parsed.username().to_owned());
+        }
+        if let Some(password) = parsed.password()
+            && !password.is_empty()
+        {
+            secrets.push(password.to_owned());
+        }
+        if let Some(query) = parsed.query()
+            && !query.is_empty()
+        {
+            secrets.push(query.to_owned());
+            for (_, val) in parsed.query_pairs() {
+                if val.len() >= 4 {
+                    secrets.push(val.into_owned());
+                }
+            }
+        }
+        collect_path_token_secrets(parsed.path(), secrets);
+        if let Some(fragment) = parsed.fragment() {
+            collect_fragment_token_secrets(fragment, secrets);
+        }
+    }
+}
+
+fn redact_single_probe_dns_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, after_scheme) = trimmed.split_once("://")?;
+    if !is_dns_secret_scheme(scheme) {
+        return None;
+    }
+    let (before_frag, raw_frag) = match after_scheme.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (after_scheme, None),
+    };
+    let (before_query, raw_query) = match before_frag.split_once('?') {
+        Some((before, query)) => (before, Some(query)),
+        None => (before_frag, None),
+    };
+    let (raw_authority, raw_path) = match before_query.find('/') {
+        Some(slash_idx) => (&before_query[..slash_idx], &before_query[slash_idx..]),
+        None => (before_query, ""),
+    };
+    let has_userinfo = raw_authority.contains('@');
+    let host_port = raw_authority
+        .rsplit_once('@')
+        .map_or(raw_authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return Some("[REDACTED_URL]".to_owned());
+    }
+    let has_query = raw_query.is_some();
+    // Check raw path BEFORE normalization so `/dns-query/<UUID>/../dns-query`
+    // is treated as non-standard and scrubbed completely.
+    let standard_path = matches!(raw_path, "" | "/" | "/dns-query" | "/dns-query/");
+    let bad_escape = !has_valid_percent_escapes(trimmed);
+    let sensitive_fragment = raw_frag.is_some_and(|frag| {
+        if !has_valid_percent_escapes(frag) {
+            return true;
+        }
+        let check = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("key")
+                || lower.contains("pass")
+                || lower.contains("auth")
+        };
+        check(frag) || percent_decode_strict(frag).is_some_and(|decoded| check(&decoded))
+    });
+
+    if !has_userinfo && !has_query && standard_path && !sensitive_fragment && !bad_escape {
+        return Some(trimmed.to_owned());
+    }
+
+    let mut out = format!("{scheme}://{host_port}");
+    if !standard_path {
+        out.push_str("/[REDACTED]");
+    } else if raw_path == "/dns-query" || raw_path == "/dns-query/" {
+        out.push_str("/dns-query");
+    } else if raw_path == "/" {
+        out.push('/');
+    }
+    if has_query || (has_userinfo && standard_path) {
+        out.push_str("?[REDACTED]");
+    }
+    if let Some(frag) = raw_frag
+        && !frag.is_empty()
+        && !sensitive_fragment
+        && !bad_escape
+    {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Some(out)
+}
+
+/// Redacts DNS/DoH URLs inside arbitrary probe stdout/stderr text while
+/// preserving IPv6 bracketed authorities (`https://[::1]:2096/...`) intact and
+/// scrubbing raw non-standard paths (including `/../` segments) and invalid `%`
+/// escapes.
+fn redact_probe_dns_urls_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    while cursor < raw.len() {
+        let rest = &raw[cursor..];
+        let Some(rel_sep) = rest.find("://") else {
+            out.push_str(rest);
+            break;
+        };
+        let sep_idx = cursor + rel_sep;
+        // Walk backwards over valid URI scheme characters.
+        let mut scheme_start = sep_idx;
+        while scheme_start > cursor {
+            let prev_byte = raw.as_bytes()[scheme_start - 1];
+            if prev_byte.is_ascii_alphanumeric() || matches!(prev_byte, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let scheme = &raw[scheme_start..sep_idx];
+        let after_sep = sep_idx + 3;
+        if scheme.is_empty() || !is_dns_secret_scheme(scheme) {
+            out.push_str(&raw[cursor..after_sep]);
+            cursor = after_sep;
+            continue;
+        }
+
+        // Scan forward through the full URL token, keeping IPv6 `[...]` in the
+        // authority intact while stopping at outer delimiters (including outer `]`).
+        let mut end = after_sep;
+        let mut in_authority = true;
+        let mut in_ipv6_brackets = false;
+        for (offset, ch) in raw[after_sep..].char_indices() {
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | ',' | '{' | '}' | '(' | ')' | '<' | '>' | '\\'
+                )
+            {
+                break;
+            }
+            if in_authority {
+                if ch == '[' && !in_ipv6_brackets {
+                    in_ipv6_brackets = true;
+                } else if ch == ']' && in_ipv6_brackets {
+                    in_ipv6_brackets = false;
+                } else if ch == ']' && !in_ipv6_brackets {
+                    break;
+                } else if !in_ipv6_brackets && matches!(ch, '/' | '?' | '#') {
+                    in_authority = false;
+                }
+            } else if ch == ']' || ch == '[' {
+                break;
+            }
+            end = after_sep + offset + ch.len_utf8();
+        }
+
+        out.push_str(&raw[cursor..scheme_start]);
+        let token = &raw[scheme_start..end];
+        if let Some(redacted) = redact_single_probe_dns_url(token) {
+            out.push_str(&redacted);
+        } else {
+            out.push_str(token);
+        }
+        cursor = end;
+    }
+    out
 }
 
 fn collect_proxy_secrets(targets: &[ProbeTargetSpec]) -> Vec<String> {
@@ -2110,7 +2473,7 @@ fn collect_proxy_secrets(targets: &[ProbeTargetSpec]) -> Vec<String> {
             for server in &dns.proxy_server_nameserver {
                 collect_dns_url_secrets(server, &mut secrets);
             }
-            for servers in dns.proxy_server_nameserver_policy.values() {
+            for (_, servers) in &dns.proxy_server_nameserver_policy {
                 for server in servers {
                     collect_dns_url_secrets(server, &mut secrets);
                 }
@@ -2144,10 +2507,11 @@ fn redact_probe_output(
     for secret in proxy_secrets {
         sensitive.push(secret.as_str());
     }
-    // Redact tokenized DNS URLs and all proxy/DoH secrets across the full
-    // available text BEFORE enforcing the final diagnostic length cap so a
-    // secret straddling the truncation boundary can never leak a plaintext prefix.
-    let dns_redacted = crate::config::redact_dns_urls_in_text(&combined);
+    // Redact tokenized DNS URLs (including IPv6 `[...]` hosts and unnormalized
+    // `/../` paths) and all proxy/DoH secrets across the full available text
+    // BEFORE enforcing the final diagnostic length cap so a secret straddling
+    // the truncation boundary can never leak a plaintext prefix.
+    let dns_redacted = redact_probe_dns_urls_in_text(&combined);
     let redacted =
         crate::application::redact_sensitive_text(&dns_redacted, session_pass, &sensitive)
             .into_owned();
@@ -3010,6 +3374,13 @@ mod tests {
         assert_eq!(results, expected);
     }
 
+    fn find_policy<'a>(policy: &'a [(String, Vec<String>)], domain: &str) -> Option<&'a [String]> {
+        policy
+            .iter()
+            .find(|(key, _)| key == domain)
+            .map(|(_, servers)| servers.as_slice())
+    }
+
     #[test]
     fn extract_probe_dns_config_inherits_policy_hosts_and_strips_unsafe_fields() {
         let profile_yaml = r#"
@@ -3021,6 +3392,7 @@ hosts:
     - 198.51.100.12
   "geosite:cn": 198.51.100.99
   "rule-set:direct": 198.51.100.98
+  "node.+.example": 198.51.100.97
 dns:
   enable: true
   listen: 127.0.0.1:5335
@@ -3033,12 +3405,20 @@ dns:
     - system
     - 180.76.76.76
     - "2400:3200::1"
+    - udp://192.0.2.53
+    - tcp://192.0.2.53:53
+    - tls://192.0.2.53:853
+    - quic://192.0.2.53:853
     - https://doh.pub/dns-query
+    - h3://192.0.2.53/dns-query
     - dhcp://eth99
     - 8.8.8.8#PROXY
   proxy-server-nameserver:
     - https://bootstrap.example.net/dns-query#DIRECT&h3=true
     - https://blocked.example.net/dns-query#PROXY
+    - https://bypass.example.net/dns-query#skip-cert-verify=true%26RULES
+    - https://bad-escape.example.net/dns-query#skip-cert-verify=true%zz
+    - h3://192.0.2.53/dns-query
   nameserver:
     - https://direct.example.net/dns-query#skip-cert-verify=true&h3=true
     - https://proxied.example.net/dns-query#PROXY
@@ -3053,14 +3433,22 @@ dns:
     "+.sub.example.com":
       - https://doh1.example.net:2096/dns-query/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#skip-cert-verify=true
       - https://doh-proxy-only.example.net/dns-query#PROXY
-    "geosite:cn,+.mixed.example.com":
-      - https://doh-mixed.example.net/dns-query#DIRECT
-    "geosite:geolocation-!cn":
-      - https://1.1.1.1/dns-query
-    "rule-set:direct":
+    "+.multi-a.example.com,+.multi-b.example.com":
+      - https://doh-multi.example.net/dns-query#DIRECT
+    "geosite:cn,private":
       - 223.5.5.5
+    "rule-set:direct,extra":
+      - 223.5.5.5
+    "node.+.example":
+      - 192.0.2.53
+    "+":
+      - 192.0.2.53
+    ".+.example":
+      - 192.0.2.53
     "+.only-proxy.example.com":
       - https://8.8.8.8/dns-query#PROXY
+    "+.encoded-rules.example.com":
+      - https://192.0.2.53/dns-query#skip-cert-verify=true%26RULES
   fallback:
     - https://1.1.1.1/dns-query
   fallback-filter:
@@ -3076,7 +3464,15 @@ proxies:
         let extracted = extract_probe_dns_config(profile_yaml);
         assert_eq!(
             extracted.default_nameserver,
-            vec!["system", "180.76.76.76", "2400:3200::1"]
+            vec![
+                "system",
+                "180.76.76.76",
+                "2400:3200::1",
+                "udp://192.0.2.53",
+                "tcp://192.0.2.53:53",
+                "tls://192.0.2.53:853",
+                "quic://192.0.2.53:853",
+            ]
         );
         assert_eq!(
             extracted.proxy_server_nameserver,
@@ -3087,42 +3483,61 @@ proxies:
         );
         assert_eq!(extracted.prefer_h3, Some(true));
         assert_eq!(
-            extracted
-                .proxy_server_nameserver_policy
-                .get("+.override.example.com"),
-            Some(&vec![
-                "https://doh-primary.example.net:2096/dns-query/11111111-2222-3333-4444-555555555555#skip-cert-verify=true"
-                    .to_owned()
-            ])
+            find_policy(
+                &extracted.proxy_server_nameserver_policy,
+                "+.override.example.com"
+            ),
+            Some(
+                &[
+                    "https://doh-primary.example.net:2096/dns-query/11111111-2222-3333-4444-555555555555#skip-cert-verify=true"
+                        .to_owned()
+                ][..]
+            )
         );
         assert_eq!(
-            extracted
-                .proxy_server_nameserver_policy
-                .get("+.sub.example.com"),
-            Some(&vec![
-                "https://doh1.example.net:2096/dns-query/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#skip-cert-verify=true"
-                    .to_owned()
-            ])
+            find_policy(
+                &extracted.proxy_server_nameserver_policy,
+                "+.sub.example.com"
+            ),
+            Some(
+                &[
+                    "https://doh1.example.net:2096/dns-query/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#skip-cert-verify=true"
+                        .to_owned()
+                ][..]
+            )
         );
         assert_eq!(
-            extracted
-                .proxy_server_nameserver_policy
-                .get("+.mixed.example.com"),
-            Some(&vec![
-                "https://doh-mixed.example.net/dns-query#DIRECT".to_owned()
-            ])
+            find_policy(
+                &extracted.proxy_server_nameserver_policy,
+                "+.multi-a.example.com"
+            ),
+            Some(&["https://doh-multi.example.net/dns-query#DIRECT".to_owned()][..])
         );
-        assert!(
-            !extracted
-                .proxy_server_nameserver_policy
-                .keys()
-                .any(|k| k.contains("geosite:") || k.contains("rule-set:"))
+        assert_eq!(
+            find_policy(
+                &extracted.proxy_server_nameserver_policy,
+                "+.multi-b.example.com"
+            ),
+            Some(&["https://doh-multi.example.net/dns-query#DIRECT".to_owned()][..])
         );
-        assert!(
-            !extracted
-                .proxy_server_nameserver_policy
-                .contains_key("+.only-proxy.example.com")
-        );
+        // Whole-key `geosite:cn,private` and `rule-set:direct,extra` MUST be
+        // dropped completely (never turning `private` or `extra` into bare domains).
+        for forbidden in [
+            "geosite:cn",
+            "private",
+            "rule-set:direct",
+            "extra",
+            "node.+.example",
+            "+",
+            ".+.example",
+            "+.only-proxy.example.com",
+            "+.encoded-rules.example.com",
+        ] {
+            assert!(
+                find_policy(&extracted.proxy_server_nameserver_policy, forbidden).is_none(),
+                "forbidden policy key '{forbidden}' should have been stripped"
+            );
+        }
         assert_eq!(
             extracted.hosts.get("edge.example.com"),
             Some(&vec!["198.51.100.10".to_owned()])
@@ -3136,6 +3551,7 @@ proxies:
         );
         assert!(!extracted.hosts.contains_key("geosite:cn"));
         assert!(!extracted.hosts.contains_key("rule-set:direct"));
+        assert!(!extracted.hosts.contains_key("node.+.example"));
 
         let target = ProbeTargetSpec {
             id: "sub:airport:nd_1".to_owned(),
@@ -3186,6 +3602,10 @@ proxies:
                 "system",
                 "180.76.76.76",
                 "2400:3200::1",
+                "udp://192.0.2.53",
+                "tcp://192.0.2.53:53",
+                "tls://192.0.2.53:853",
+                "quic://192.0.2.53:853",
                 "223.5.5.5",
                 "119.29.29.29",
             ]
@@ -3218,6 +3638,21 @@ proxies:
             Some(
                 "https://doh1.example.net:2096/dns-query/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#skip-cert-verify=true"
             )
+        );
+        // `proxy-server-nameserver-policy` entry comes AFTER `nameserver-policy`
+        // entries so it wins in Mihomo's last-writer-wins domain trie.
+        let policy_keys: Vec<&str> = policy
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            policy_keys,
+            vec![
+                "+.sub.example.com",
+                "+.multi-a.example.com",
+                "+.multi-b.example.com",
+                "+.override.example.com",
+            ]
         );
         assert_eq!(
             doc["hosts"]["edge.example.com"].as_str(),
@@ -3257,14 +3692,18 @@ nameserver-policy:
 "#;
         let overlaid = base.with_dns_override(override_dns_yaml);
         assert!(
-            !overlaid
-                .proxy_server_nameserver_policy
-                .contains_key("+.old.example.com")
+            find_policy(
+                &overlaid.proxy_server_nameserver_policy,
+                "+.old.example.com"
+            )
+            .is_none()
         );
         assert!(
-            overlaid
-                .proxy_server_nameserver_policy
-                .contains_key("+.new.example.com")
+            find_policy(
+                &overlaid.proxy_server_nameserver_policy,
+                "+.new.example.com"
+            )
+            .is_some()
         );
         assert_eq!(
             overlaid.proxy_server_nameserver,
@@ -3278,9 +3717,11 @@ nameserver-policy:
 
         let standalone = extract_probe_dns_override(override_dns_yaml);
         assert!(
-            standalone
-                .proxy_server_nameserver_policy
-                .contains_key("+.new.example.com")
+            find_policy(
+                &standalone.proxy_server_nameserver_policy,
+                "+.new.example.com"
+            )
+            .is_some()
         );
         assert!(standalone.hosts.is_empty());
 
@@ -3351,6 +3792,182 @@ nameserver-policy:
         assert!(!redacted_boundary.contains("9f8e7d6c"));
         assert!(!redacted_boundary.contains(private_uuid));
         assert!(redacted_boundary.len() <= MAX_STDERR_BYTES);
+    }
+
+    #[test]
+    fn ipv6_doh_url_with_dotdot_and_bad_escape_is_fully_redacted_in_startup_errors() {
+        let ipv6_uuid = "12345678-9abc-def0-1234-56789abcdef0";
+        let tricky_ipv6_url = format!(
+            "https://[::1]:2096/dns-query/{ipv6_uuid}/../dns-query#skip-cert-verify=true%zz"
+        );
+        let clean_ipv6_url =
+            format!("https://[2001:db8::1]:2096/dns-query/{ipv6_uuid}#skip-cert-verify=true");
+        // Even if a caller supplies an un-sanitized raw IPv6 DoH URL directly in
+        // `ProbeDnsConfig`, secret collection MUST capture the raw path UUID
+        // before WHATWG normalization collapses `/<UUID>/../`.
+        let raw_dns = ProbeDnsConfig {
+            proxy_server_nameserver_policy: vec![
+                (
+                    "+.ipv6-tricky.example".to_owned(),
+                    vec![tricky_ipv6_url.clone()],
+                ),
+                (
+                    "+.ipv6-clean.example".to_owned(),
+                    vec![clean_ipv6_url.clone()],
+                ),
+            ],
+            ..ProbeDnsConfig::default()
+        };
+        let target = ProbeTargetSpec {
+            id: "sub:ipv6:nd_1".to_owned(),
+            target_proxy_name: "Node-IPv6".to_owned(),
+            proxies: vec![socks5_proxy("Node-IPv6", "203.0.113.1", 1080, "pw", None)],
+            dns: Some(raw_dns),
+        };
+        let secrets = collect_proxy_secrets(&[target.clone()]);
+        assert!(secrets.iter().any(|s| s == ipv6_uuid));
+
+        let mihomo_error = format!(
+            "time=\"2026-12-30T20:00:00+08:00\" level=fatal msg=\"parse \\\"{tricky_ipv6_url}\\\": invalid URL escape \\\"%zz\\\"\"\n[{clean_ipv6_url}] bare={ipv6_uuid}\n"
+        );
+        let redacted = redact_probe_output(
+            &CapturedPipeOutput {
+                bytes: mihomo_error.into_bytes(),
+                truncated: false,
+            },
+            &CapturedPipeOutput::default(),
+            "vp-user",
+            "vp-pass",
+            &secrets,
+        );
+        assert!(
+            !redacted.contains(ipv6_uuid),
+            "IPv6 DoH UUID leaked in redacted output: {redacted}"
+        );
+        assert!(redacted.contains("https://[::1]:2096/[REDACTED]"));
+        assert!(redacted.contains("[https://[2001:db8::1]:2096/[REDACTED]#skip-cert-verify=true]"));
+
+        // Also verify premature-exit spawn path with a real fake binary echoing the IPv6 URL.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = TestDir::new("ipv6-doh-startup-error");
+            let compiled = root.0.join("compiled");
+            let script = root.0.join("fake-mihomo-ipv6.sh");
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf 'level=fatal msg=\"parse \\\"%s\\\": failed %s\"\\n' '{}' '{}'\nexit 1\n",
+                    clean_ipv6_url, ipv6_uuid
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let err = EphemeralProbeCore::spawn_with_timeout(
+                &script,
+                &compiled,
+                &[target],
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::CoreUnavailable);
+            assert!(
+                !err.message.contains(ipv6_uuid),
+                "IPv6 DoH UUID leaked in spawn error: {}",
+                err.message
+            );
+            assert!(
+                err.message
+                    .contains("https://[2001:db8::1]:2096/[REDACTED]")
+            );
+        }
+    }
+
+    #[test]
+    fn policy_insertion_order_is_preserved_in_yaml_and_fingerprint() {
+        // In Mihomo's domain trie, `+.edge.example` writes both `edge.example`
+        // and `.edge.example` with last-writer-wins semantics, so swapping the
+        // two entries changes which resolver serves `node.edge.example`.
+        let yaml_order_a = r#"
+dns:
+  enable: true
+  nameserver-policy:
+    "+.edge.example": 192.0.2.53
+    ".edge.example": 192.0.2.54
+"#;
+        let yaml_order_b = r#"
+dns:
+  enable: true
+  nameserver-policy:
+    ".edge.example": 192.0.2.54
+    "+.edge.example": 192.0.2.53
+"#;
+        let dns_a = extract_probe_dns_config(yaml_order_a);
+        let dns_b = extract_probe_dns_config(yaml_order_b);
+
+        assert_ne!(
+            dns_a.fingerprint(),
+            dns_b.fingerprint(),
+            "swapping overlapping wildcard policies MUST yield distinct DNS fingerprints"
+        );
+
+        let make_target = |id: &str, dns: ProbeDnsConfig| ProbeTargetSpec {
+            id: id.to_owned(),
+            target_proxy_name: id.to_owned(),
+            proxies: vec![socks5_proxy(id, "203.0.113.1", 1080, "pw", None)],
+            dns: Some(dns),
+        };
+        let target_a = make_target("OrderA", dns_a);
+        let target_b = make_target("OrderB", dns_b);
+
+        let plan_a = build_ephemeral_probe_yaml(std::slice::from_ref(&target_a)).unwrap();
+        let plan_b = build_ephemeral_probe_yaml(std::slice::from_ref(&target_b)).unwrap();
+        let doc_a: serde_yaml::Value = serde_yaml::from_str(&plan_a.yaml).unwrap();
+        let doc_b: serde_yaml::Value = serde_yaml::from_str(&plan_b.yaml).unwrap();
+
+        let keys_a: Vec<&str> = doc_a["dns"]["proxy-server-nameserver-policy"]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        let keys_b: Vec<&str> = doc_b["dns"]["proxy-server-nameserver-policy"]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(keys_a, vec!["+.edge.example", ".edge.example"]);
+        assert_eq!(keys_b, vec![".edge.example", "+.edge.example"]);
+
+        // Batch runner MUST isolate the two orders into separate ephemeral cores.
+        let mut spawned: Vec<Vec<String>> = Vec::new();
+        let results = run_probe_batch_with_spawner(
+            &[target_a, target_b],
+            MAX_TARGETS_PER_EPHEMERAL_CORE,
+            MAX_CONCURRENT_PROBE_REQUESTS,
+            |chunk| {
+                spawned.push(chunk.iter().map(|s| s.id.clone()).collect());
+                let endpoints = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| ProbeEndpoint {
+                        target_id: s.id.clone(),
+                        proxy_url: format!("http://u:p@127.0.0.1:{}", 32000 + i),
+                        listen_port: 32000 + i as u16,
+                    })
+                    .collect();
+                Ok(((), endpoints))
+            },
+            |ep| ep.target_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            spawned,
+            vec![vec!["OrderA".to_owned()], vec!["OrderB".to_owned()]]
+        );
+        assert_eq!(results, vec!["OrderA", "OrderB"]);
     }
 
     #[test]
