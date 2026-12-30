@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 #[cfg(not(all(target_os = "linux", not(test))))]
 use std::sync::Arc;
+#[cfg(not(test))]
 use std::time::Instant;
 
 use gpui_kit::component::button::Button;
@@ -106,6 +107,7 @@ struct SlotState {
 /// Registers an `on_release` cleanup hook that drops every cached `RenderImage` from GPU
 /// sprite atlases when the view is torn down.
 pub struct KubaiIcons {
+    #[cfg(not(test))]
     epoch: Instant,
     slots: HashMap<KubaiIconSlot, SlotState>,
     cache: KubaiRasterCache,
@@ -125,6 +127,7 @@ impl KubaiIcons {
         })
         .detach();
         Self {
+            #[cfg(not(test))]
             epoch: Instant::now(),
             slots: HashMap::with_capacity(32),
             cache: KubaiRasterCache::new(DEFAULT_CACHE_CAPACITY),
@@ -139,14 +142,14 @@ impl KubaiIcons {
     }
 
     fn now_ms(&self) -> f64 {
-        let base = self.epoch.elapsed().as_secs_f64() * 1000.0;
+        // Rendering a test frame must not advance the animation clock.
         #[cfg(test)]
         {
-            base + self.test_time_offset_ms
+            self.test_time_offset_ms
         }
         #[cfg(not(test))]
         {
-            base
+            self.epoch.elapsed().as_secs_f64() * 1000.0
         }
     }
 
