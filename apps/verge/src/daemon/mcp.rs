@@ -15,6 +15,7 @@ use crate::{
         DEFAULT_DELAY_TIMEOUT_MS, DEFAULT_DELAY_URL, MAX_CONNECTIONS_LIMIT, MAX_DELAY_TIMEOUT_MS,
         MAX_RULES_LIMIT, MIN_DELAY_TIMEOUT_MS,
     },
+    config::pipeline::PipelineConfig,
     domain::{
         AppCommand, AppCommandOutput, AppError, CommandActor, CommandApproval, CommandContext,
         CommandRisk, ErrorCode, GeoDataKind, GlobalHotkeySpec, HelperStatus, NetworkSceneAction,
@@ -495,634 +496,271 @@ impl DaemonMcpBackend {
     }
 }
 
+// Reply-only tasks are tuple variants. All other forwarded parameters map
+// directly to named task fields, with the reply channel supplied by dispatch.
+macro_rules! define_daemon_mcp_methods {
+    ($($method:ident() -> $output:ty => $task:ident;)+) => {
+        $(
+            fn $method(&self) -> BoxFutureResult<$output> {
+                self.dispatch(DaemonMcpTask::$task)
+            }
+        )+
+    };
+    ($($method:ident($($arg:ident: $ty:ty),+ $(,)?) -> $output:ty => $task:ident;)+) => {
+        $(
+            fn $method(&self, $($arg: $ty),+) -> BoxFutureResult<$output> {
+                self.dispatch(|reply| DaemonMcpTask::$task { $($arg,)+ reply })
+            }
+        )+
+    };
+}
+
 impl McpBackend for DaemonMcpBackend {
-    fn status(&self) -> BoxFutureResult<McpStatusOutput> {
-        self.dispatch(DaemonMcpTask::Status)
+    define_daemon_mcp_methods! {
+        status() -> McpStatusOutput => Status;
+        proxies() -> McpProxiesOutput => Proxies;
+        rules_summary() -> McpRulesSummaryOutput => RulesSummary;
+        doctor() -> McpDoctorOutput => Doctor;
+        tailscale_status() -> McpTailscaleStatusOutput => TailscaleStatus;
+        profiles() -> McpProfilesOutput => Profiles;
+        run_diagnostics() -> McpDiagnosticsReportOutput => RunDiagnostics;
+        get_global_layers() -> McpGlobalLayersOutput => GetGlobalLayers;
+        get_system_proxy() -> McpSystemProxyOutput => GetSystemProxy;
+        get_automation() -> McpAutomationOutput => GetAutomation;
+        get_app_settings() -> McpAppSettingsOutput => GetAppSettings;
+        check_app_update() -> McpAppUpdateStatusOutput => CheckAppUpdate;
+        tap_status() -> McpTapStatusOutput => TapStatus;
+        tap_get_config() -> McpTapConfigOutput => TapGetConfig;
+        tap_get_rules() -> McpTapRulesetOutput => TapGetRules;
     }
 
-    fn proxies(&self) -> BoxFutureResult<McpProxiesOutput> {
-        self.dispatch(DaemonMcpTask::Proxies)
-    }
-
-    fn connections(
-        &self,
-        host: Option<String>,
-        chain: Option<String>,
-        limit: usize,
-        include_closed: bool,
-    ) -> BoxFutureResult<McpConnectionsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::Connections {
-            host,
-            chain,
-            limit,
-            include_closed,
-            reply,
-        })
-    }
-
-    fn rules(&self, query: Option<String>, limit: usize) -> BoxFutureResult<McpRulesOutput> {
-        self.dispatch(|reply| DaemonMcpTask::Rules {
-            query,
-            limit,
-            reply,
-        })
-    }
-
-    fn rules_summary(&self) -> BoxFutureResult<McpRulesSummaryOutput> {
-        self.dispatch(DaemonMcpTask::RulesSummary)
-    }
-
-    fn logs(
-        &self,
-        source: Option<crate::domain::LogSource>,
-        level: Option<String>,
-        limit: usize,
-    ) -> BoxFutureResult<McpLogsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::Logs {
-            source,
-            level,
-            limit,
-            reply,
-        })
-    }
-
-    fn doctor(&self) -> BoxFutureResult<McpDoctorOutput> {
-        self.dispatch(DaemonMcpTask::Doctor)
-    }
-
-    fn tailscale_status(&self) -> BoxFutureResult<McpTailscaleStatusOutput> {
-        self.dispatch(DaemonMcpTask::TailscaleStatus)
-    }
-
-    fn profiles(&self) -> BoxFutureResult<McpProfilesOutput> {
-        self.dispatch(DaemonMcpTask::Profiles)
-    }
-
-    fn delay_test(
-        &self,
-        proxy: String,
-        url: Option<String>,
-        timeout_ms: Option<u32>,
-    ) -> BoxFutureResult<McpDelayTestOutput> {
-        self.dispatch(|reply| DaemonMcpTask::DelayTest {
-            proxy,
-            url,
-            timeout_ms,
-            reply,
-        })
-    }
-
-    fn test_group_delay(
-        &self,
-        group: String,
-        url: Option<String>,
-        timeout_ms: Option<u32>,
-    ) -> BoxFutureResult<McpGroupDelayOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TestGroupDelay {
-            group,
-            url,
-            timeout_ms,
-            reply,
-        })
-    }
-
-    fn explain_rule(&self, target: String) -> BoxFutureResult<McpExplainRuleOutput> {
-        self.dispatch(|reply| DaemonMcpTask::ExplainRule { target, reply })
-    }
-
-    fn merge_preview(&self, yaml: String) -> BoxFutureResult<McpMergePreviewOutput> {
-        self.dispatch(|reply| DaemonMcpTask::MergePreview { yaml, reply })
-    }
-
-    fn run_diagnostics(&self) -> BoxFutureResult<McpDiagnosticsReportOutput> {
-        self.dispatch(DaemonMcpTask::RunDiagnostics)
-    }
-
-    fn set_mode(&self, auth: AuthContext, mode: RunMode) -> BoxFutureResult<McpSetModeOutput> {
-        self.dispatch(|reply| DaemonMcpTask::SetMode { auth, mode, reply })
-    }
-
-    fn select_proxy(
-        &self,
-        auth: AuthContext,
-        group: String,
-        proxy: String,
-    ) -> BoxFutureResult<McpSelectProxyOutput> {
-        self.dispatch(|reply| DaemonMcpTask::SelectProxy {
-            auth,
-            group,
-            proxy,
-            reply,
-        })
-    }
-
-    fn select_fastest_proxy(
-        &self,
-        auth: AuthContext,
-        group: String,
-        retest: bool,
-    ) -> BoxFutureResult<McpSelectFastestProxyOutput> {
-        self.dispatch(|reply| DaemonMcpTask::SelectFastestProxy {
-            auth,
-            group,
-            retest,
-            reply,
-        })
-    }
-
-    fn close_connections(
-        &self,
-        auth: AuthContext,
-        id: Option<String>,
-        host: Option<String>,
-    ) -> BoxFutureResult<McpCloseConnectionsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::CloseConnections {
-            auth,
-            id,
-            host,
-            reply,
-        })
-    }
-
-    fn switch_profile(
-        &self,
-        auth: AuthContext,
-        profile_id: Option<String>,
-        name: Option<String>,
-    ) -> BoxFutureResult<McpSwitchProfileOutput> {
-        self.dispatch(|reply| DaemonMcpTask::SwitchProfile {
-            auth,
-            profile_id,
-            name,
-            reply,
-        })
-    }
-
-    fn update_profile(
-        &self,
-        auth: AuthContext,
-        profile_id: Option<String>,
-    ) -> BoxFutureResult<McpUpdateProfileOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateProfile {
-            auth,
-            profile_id,
-            reply,
-        })
-    }
-
-    fn add_rule(
-        &self,
-        auth: AuthContext,
-        rule: String,
-        dry_run: bool,
-    ) -> BoxFutureResult<McpAddRuleOutput> {
-        self.dispatch(|reply| DaemonMcpTask::AddRule {
-            auth,
-            rule,
-            dry_run,
-            reply,
-        })
-    }
-
-    fn merge_apply(&self, auth: AuthContext, yaml: String) -> BoxFutureResult<McpMergeApplyOutput> {
-        self.dispatch(|reply| DaemonMcpTask::MergeApply { auth, yaml, reply })
-    }
-
-    fn pipeline_get(
-        &self,
-        scope: String,
-        profile_id: Option<String>,
-    ) -> BoxFutureResult<McpPipelineGetOutput> {
-        self.dispatch(|reply| DaemonMcpTask::PipelineGet {
-            scope,
-            profile_id,
-            reply,
-        })
-    }
-
-    fn pipeline_upsert_step(
-        &self,
-        auth: AuthContext,
-        scope: String,
-        profile_id: Option<String>,
-        step: serde_json::Value,
-        position: Option<usize>,
-        expected_revision: Option<String>,
-    ) -> BoxFutureResult<McpPipelineMutationOutput> {
-        self.dispatch(|reply| DaemonMcpTask::PipelineUpsertStep {
-            auth,
-            scope,
-            profile_id,
-            step,
-            position,
-            expected_revision,
-            reply,
-        })
-    }
-
-    fn pipeline_remove_step(
-        &self,
-        auth: AuthContext,
-        scope: String,
-        profile_id: Option<String>,
-        step_id: String,
-        expected_revision: Option<String>,
-    ) -> BoxFutureResult<McpPipelineMutationOutput> {
-        self.dispatch(|reply| DaemonMcpTask::PipelineRemoveStep {
-            auth,
-            scope,
-            profile_id,
-            step_id,
-            expected_revision,
-            reply,
-        })
-    }
-
-    fn pipeline_reorder(
-        &self,
-        auth: AuthContext,
-        scope: String,
-        profile_id: Option<String>,
-        step_ids: Vec<String>,
-        expected_revision: Option<String>,
-    ) -> BoxFutureResult<McpPipelineMutationOutput> {
-        self.dispatch(|reply| DaemonMcpTask::PipelineReorder {
-            auth,
-            scope,
-            profile_id,
-            step_ids,
-            expected_revision,
-            reply,
-        })
-    }
-
-    fn pipeline_preview(
-        &self,
-        scope: String,
-        profile_id: Option<String>,
-        pipeline_yaml: Option<String>,
-        steps: Option<Vec<serde_json::Value>>,
-    ) -> BoxFutureResult<McpPipelinePreviewOutput> {
-        self.dispatch(|reply| DaemonMcpTask::PipelinePreview {
-            scope,
-            profile_id,
-            pipeline_yaml,
-            steps,
-            reply,
-        })
-    }
-
-    fn nodes_list(
-        &self,
-        source: String,
-        profile_id: Option<String>,
-        include_hidden: bool,
-    ) -> BoxFutureResult<McpNodesListOutput> {
-        self.dispatch(|reply| DaemonMcpTask::NodesList {
-            source,
-            profile_id,
-            include_hidden,
-            reply,
-        })
-    }
-
-    fn node_upsert(
-        &self,
-        auth: AuthContext,
-        input: McpNodeUpsertInput,
-    ) -> BoxFutureResult<McpNodeUpsertOutput> {
-        self.dispatch(|reply| DaemonMcpTask::NodeUpsert { auth, input, reply })
-    }
-
-    fn node_set_hidden(
-        &self,
-        auth: AuthContext,
-        node_id: Option<String>,
-        node_ref: Option<String>,
-        hidden: bool,
-        expected_revision: Option<u64>,
-    ) -> BoxFutureResult<McpNodeSetHiddenOutput> {
-        self.dispatch(|reply| DaemonMcpTask::NodeSetHidden {
-            auth,
-            node_id,
-            node_ref,
-            hidden,
-            expected_revision,
-            reply,
-        })
-    }
-
-    fn node_delete(
-        &self,
-        auth: AuthContext,
-        node_id: String,
-        expected_revision: Option<u64>,
-        confirmed: bool,
-    ) -> BoxFutureResult<McpNodeDeleteOutput> {
-        self.dispatch(|reply| DaemonMcpTask::NodeDelete {
-            auth,
-            node_id,
-            expected_revision,
-            confirmed,
-            reply,
-        })
-    }
-
-    fn node_probe_ip(
-        &self,
-        auth: AuthContext,
-        input: McpNodeProbeIpInput,
-    ) -> BoxFutureResult<McpNodeProbeIpOutput> {
-        self.dispatch(|reply| DaemonMcpTask::NodeProbeIp { auth, input, reply })
-    }
-
-    fn compose_profile(
-        &self,
-        auth: AuthContext,
-        profile_id: Option<String>,
-        name: String,
-        recipe: crate::domain::ComposedRecipe,
-        dry_run: bool,
-    ) -> BoxFutureResult<McpComposeProfileOutput> {
-        self.dispatch(|reply| DaemonMcpTask::ComposeProfile {
-            auth,
-            profile_id,
-            name,
-            recipe,
-            dry_run,
-            reply,
-        })
-    }
-
-    fn get_profile_detail(
-        &self,
-        profile_id: Option<String>,
-        name: Option<String>,
-        section: Option<String>,
-        max_chars: Option<usize>,
-    ) -> BoxFutureResult<McpProfileDetailOutput> {
-        self.dispatch(|reply| DaemonMcpTask::GetProfileDetail {
-            profile_id,
-            name,
-            section,
-            max_chars,
-            reply,
-        })
-    }
-
-    fn get_global_layers(&self) -> BoxFutureResult<McpGlobalLayersOutput> {
-        self.dispatch(DaemonMcpTask::GetGlobalLayers)
-    }
-
-    fn preview_profile_merged(
-        &self,
-        profile_id: Option<String>,
-        name: Option<String>,
-        section: Option<String>,
-        max_chars: Option<usize>,
-    ) -> BoxFutureResult<McpMergedProfilePreviewOutput> {
-        self.dispatch(|reply| DaemonMcpTask::PreviewProfileMerged {
-            profile_id,
-            name,
-            section,
-            max_chars,
-            reply,
-        })
-    }
-
-    fn preview_script(
-        &self,
-        scope: String,
-        profile_id: Option<String>,
-        script: String,
-        enabled: bool,
-    ) -> BoxFutureResult<McpPreviewScriptOutput> {
-        self.dispatch(|reply| DaemonMcpTask::PreviewScript {
-            scope,
-            profile_id,
-            script,
-            enabled,
-            reply,
-        })
-    }
-
-    fn create_local_profile(
-        &self,
-        auth: AuthContext,
-        name: String,
-        yaml: String,
-        activate: bool,
-    ) -> BoxFutureResult<McpCreateLocalProfileOutput> {
-        self.dispatch(|reply| DaemonMcpTask::CreateLocalProfile {
-            auth,
-            name,
-            yaml,
-            activate,
-            reply,
-        })
-    }
-
-    fn update_profile_yaml(
-        &self,
-        auth: AuthContext,
-        profile_id: String,
-        yaml: String,
-        allow_remote_overwrite: bool,
-    ) -> BoxFutureResult<McpUpdateProfileYamlOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateProfileYaml {
-            auth,
-            profile_id,
-            yaml,
-            allow_remote_overwrite,
-            reply,
-        })
-    }
-
-    fn set_profile_script(
-        &self,
-        auth: AuthContext,
-        profile_id: String,
-        script: String,
-        enabled: bool,
-    ) -> BoxFutureResult<McpSetScriptOutput> {
-        self.dispatch(|reply| DaemonMcpTask::SetProfileScript {
-            auth,
-            profile_id,
-            script,
-            enabled,
-            reply,
-        })
-    }
-
-    fn set_global_script(
-        &self,
-        auth: AuthContext,
-        script: String,
-        enabled: bool,
-    ) -> BoxFutureResult<McpSetScriptOutput> {
-        self.dispatch(|reply| DaemonMcpTask::SetGlobalScript {
-            auth,
-            script,
-            enabled,
-            reply,
-        })
-    }
-
-    fn update_profile_meta(
-        &self,
-        auth: AuthContext,
-        profile_id: String,
-        name: Option<String>,
-        auto_update_enabled: Option<bool>,
-        update_interval_minutes: Option<u64>,
-    ) -> BoxFutureResult<McpUpdateProfileMetaOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateProfileMeta {
-            auth,
-            profile_id,
-            name,
-            auto_update_enabled,
-            update_interval_minutes,
-            reply,
-        })
-    }
-
-    fn delete_profile(
-        &self,
-        auth: AuthContext,
-        profile_id: String,
-        confirmed: bool,
-    ) -> BoxFutureResult<McpDeleteProfileOutput> {
-        self.dispatch(|reply| DaemonMcpTask::DeleteProfile {
-            auth,
-            profile_id,
-            confirmed,
-            reply,
-        })
-    }
-
-    fn update_network_settings(
-        &self,
-        auth: AuthContext,
-        input: McpUpdateNetworkSettingsInput,
-    ) -> BoxFutureResult<McpUpdateNetworkSettingsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateNetworkSettings { auth, input, reply })
-    }
-
-    fn revert_last_change(
-        &self,
-        auth: AuthContext,
-        snapshot_id: Option<String>,
-    ) -> BoxFutureResult<McpRevertChangeOutput> {
-        self.dispatch(|reply| DaemonMcpTask::RevertLastChange {
-            auth,
-            snapshot_id,
-            reply,
-        })
-    }
-
-    fn get_system_proxy(&self) -> BoxFutureResult<McpSystemProxyOutput> {
-        self.dispatch(DaemonMcpTask::GetSystemProxy)
-    }
-
-    fn update_system_proxy(
-        &self,
-        auth: AuthContext,
-        input: McpUpdateSystemProxyInput,
-    ) -> BoxFutureResult<McpUpdateSystemProxyOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateSystemProxy { auth, input, reply })
-    }
-
-    fn get_automation(&self) -> BoxFutureResult<McpAutomationOutput> {
-        self.dispatch(DaemonMcpTask::GetAutomation)
-    }
-
-    fn update_automation(
-        &self,
-        auth: AuthContext,
-        input: McpUpdateAutomationInput,
-    ) -> BoxFutureResult<McpUpdateAutomationOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateAutomation { auth, input, reply })
-    }
-
-    fn revert_failover(
-        &self,
-        auth: AuthContext,
-        event_id: String,
-    ) -> BoxFutureResult<McpRevertFailoverOutput> {
-        self.dispatch(|reply| DaemonMcpTask::RevertFailover {
-            auth,
-            event_id,
-            reply,
-        })
-    }
-
-    fn update_tailscale_settings(
-        &self,
-        auth: AuthContext,
-        input: McpUpdateTailscaleSettingsInput,
-    ) -> BoxFutureResult<McpUpdateTailscaleSettingsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateTailscaleSettings { auth, input, reply })
-    }
-
-    fn get_app_settings(&self) -> BoxFutureResult<McpAppSettingsOutput> {
-        self.dispatch(DaemonMcpTask::GetAppSettings)
-    }
-
-    fn update_app_settings(
-        &self,
-        auth: AuthContext,
-        input: McpUpdateAppSettingsInput,
-    ) -> BoxFutureResult<McpUpdateAppSettingsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateAppSettings { auth, input, reply })
-    }
-
-    fn check_app_update(&self) -> BoxFutureResult<McpAppUpdateStatusOutput> {
-        self.dispatch(DaemonMcpTask::CheckAppUpdate)
-    }
-
-    fn update_geodata(
-        &self,
-        auth: AuthContext,
-        kind: String,
-        confirmed: bool,
-    ) -> BoxFutureResult<McpUpdateGeoDataOutput> {
-        self.dispatch(|reply| DaemonMcpTask::UpdateGeoData {
-            auth,
-            kind,
-            confirmed,
-            reply,
-        })
-    }
-
-    fn tap_read_instance(
-        &self,
-        auth: AuthContext,
-        expected: Option<String>,
-    ) -> BoxFutureResult<String> {
-        self.dispatch(|reply| DaemonMcpTask::TapReadInstance {
-            auth,
-            expected,
-            reply,
-        })
-    }
-    fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
-        self.dispatch(DaemonMcpTask::TapStatus)
-    }
-
-    fn tap_list_flows(
-        &self,
-        limit: usize,
-        cursor: Option<i64>,
-        host: Option<String>,
-        kind: Option<String>,
-    ) -> BoxFutureResult<McpTapFlowsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapListFlows {
-            limit,
-            cursor,
-            host,
-            kind,
-            reply,
-        })
+    define_daemon_mcp_methods! {
+        connections(
+            host: Option<String>,
+            chain: Option<String>,
+            limit: usize,
+            include_closed: bool,
+        ) -> McpConnectionsOutput => Connections;
+        rules(query: Option<String>, limit: usize) -> McpRulesOutput => Rules;
+        logs(
+            source: Option<crate::domain::LogSource>,
+            level: Option<String>,
+            limit: usize,
+        ) -> McpLogsOutput => Logs;
+        delay_test(
+            proxy: String,
+            url: Option<String>,
+            timeout_ms: Option<u32>,
+        ) -> McpDelayTestOutput => DelayTest;
+        test_group_delay(
+            group: String,
+            url: Option<String>,
+            timeout_ms: Option<u32>,
+        ) -> McpGroupDelayOutput => TestGroupDelay;
+        explain_rule(target: String) -> McpExplainRuleOutput => ExplainRule;
+        merge_preview(yaml: String) -> McpMergePreviewOutput => MergePreview;
+        set_mode(auth: AuthContext, mode: RunMode) -> McpSetModeOutput => SetMode;
+        select_proxy(
+            auth: AuthContext,
+            group: String,
+            proxy: String,
+        ) -> McpSelectProxyOutput => SelectProxy;
+        select_fastest_proxy(
+            auth: AuthContext,
+            group: String,
+            retest: bool,
+        ) -> McpSelectFastestProxyOutput => SelectFastestProxy;
+        close_connections(
+            auth: AuthContext,
+            id: Option<String>,
+            host: Option<String>,
+        ) -> McpCloseConnectionsOutput => CloseConnections;
+        switch_profile(
+            auth: AuthContext,
+            profile_id: Option<String>,
+            name: Option<String>,
+        ) -> McpSwitchProfileOutput => SwitchProfile;
+        update_profile(
+            auth: AuthContext,
+            profile_id: Option<String>,
+        ) -> McpUpdateProfileOutput => UpdateProfile;
+        add_rule(auth: AuthContext, rule: String, dry_run: bool) -> McpAddRuleOutput => AddRule;
+        merge_apply(auth: AuthContext, yaml: String) -> McpMergeApplyOutput => MergeApply;
+        pipeline_get(
+            scope: String,
+            profile_id: Option<String>,
+        ) -> McpPipelineGetOutput => PipelineGet;
+        pipeline_upsert_step(
+            auth: AuthContext,
+            scope: String,
+            profile_id: Option<String>,
+            step: serde_json::Value,
+            position: Option<usize>,
+            expected_revision: Option<String>,
+        ) -> McpPipelineMutationOutput => PipelineUpsertStep;
+        pipeline_remove_step(
+            auth: AuthContext,
+            scope: String,
+            profile_id: Option<String>,
+            step_id: String,
+            expected_revision: Option<String>,
+        ) -> McpPipelineMutationOutput => PipelineRemoveStep;
+        pipeline_reorder(
+            auth: AuthContext,
+            scope: String,
+            profile_id: Option<String>,
+            step_ids: Vec<String>,
+            expected_revision: Option<String>,
+        ) -> McpPipelineMutationOutput => PipelineReorder;
+        pipeline_preview(
+            scope: String,
+            profile_id: Option<String>,
+            pipeline_yaml: Option<String>,
+            steps: Option<Vec<serde_json::Value>>,
+        ) -> McpPipelinePreviewOutput => PipelinePreview;
+        nodes_list(
+            source: String,
+            profile_id: Option<String>,
+            include_hidden: bool,
+        ) -> McpNodesListOutput => NodesList;
+        node_upsert(
+            auth: AuthContext,
+            input: McpNodeUpsertInput,
+        ) -> McpNodeUpsertOutput => NodeUpsert;
+        node_set_hidden(
+            auth: AuthContext,
+            node_id: Option<String>,
+            node_ref: Option<String>,
+            hidden: bool,
+            expected_revision: Option<u64>,
+        ) -> McpNodeSetHiddenOutput => NodeSetHidden;
+        node_delete(
+            auth: AuthContext,
+            node_id: String,
+            expected_revision: Option<u64>,
+            confirmed: bool,
+        ) -> McpNodeDeleteOutput => NodeDelete;
+        node_probe_ip(
+            auth: AuthContext,
+            input: McpNodeProbeIpInput,
+        ) -> McpNodeProbeIpOutput => NodeProbeIp;
+        compose_profile(
+            auth: AuthContext,
+            profile_id: Option<String>,
+            name: String,
+            recipe: crate::domain::ComposedRecipe,
+            dry_run: bool,
+        ) -> McpComposeProfileOutput => ComposeProfile;
+        get_profile_detail(
+            profile_id: Option<String>,
+            name: Option<String>,
+            section: Option<String>,
+            max_chars: Option<usize>,
+        ) -> McpProfileDetailOutput => GetProfileDetail;
+        preview_profile_merged(
+            profile_id: Option<String>,
+            name: Option<String>,
+            section: Option<String>,
+            max_chars: Option<usize>,
+        ) -> McpMergedProfilePreviewOutput => PreviewProfileMerged;
+        preview_script(
+            scope: String,
+            profile_id: Option<String>,
+            script: String,
+            enabled: bool,
+        ) -> McpPreviewScriptOutput => PreviewScript;
+        create_local_profile(
+            auth: AuthContext,
+            name: String,
+            yaml: String,
+            activate: bool,
+        ) -> McpCreateLocalProfileOutput => CreateLocalProfile;
+        update_profile_yaml(
+            auth: AuthContext,
+            profile_id: String,
+            yaml: String,
+            allow_remote_overwrite: bool,
+        ) -> McpUpdateProfileYamlOutput => UpdateProfileYaml;
+        set_profile_script(
+            auth: AuthContext,
+            profile_id: String,
+            script: String,
+            enabled: bool,
+        ) -> McpSetScriptOutput => SetProfileScript;
+        set_global_script(
+            auth: AuthContext,
+            script: String,
+            enabled: bool,
+        ) -> McpSetScriptOutput => SetGlobalScript;
+        update_profile_meta(
+            auth: AuthContext,
+            profile_id: String,
+            name: Option<String>,
+            auto_update_enabled: Option<bool>,
+            update_interval_minutes: Option<u64>,
+        ) -> McpUpdateProfileMetaOutput => UpdateProfileMeta;
+        delete_profile(
+            auth: AuthContext,
+            profile_id: String,
+            confirmed: bool,
+        ) -> McpDeleteProfileOutput => DeleteProfile;
+        update_network_settings(
+            auth: AuthContext,
+            input: McpUpdateNetworkSettingsInput,
+        ) -> McpUpdateNetworkSettingsOutput => UpdateNetworkSettings;
+        revert_last_change(
+            auth: AuthContext,
+            snapshot_id: Option<String>,
+        ) -> McpRevertChangeOutput => RevertLastChange;
+        update_system_proxy(
+            auth: AuthContext,
+            input: McpUpdateSystemProxyInput,
+        ) -> McpUpdateSystemProxyOutput => UpdateSystemProxy;
+        update_automation(
+            auth: AuthContext,
+            input: McpUpdateAutomationInput,
+        ) -> McpUpdateAutomationOutput => UpdateAutomation;
+        revert_failover(
+            auth: AuthContext,
+            event_id: String,
+        ) -> McpRevertFailoverOutput => RevertFailover;
+        update_tailscale_settings(
+            auth: AuthContext,
+            input: McpUpdateTailscaleSettingsInput,
+        ) -> McpUpdateTailscaleSettingsOutput => UpdateTailscaleSettings;
+        update_app_settings(
+            auth: AuthContext,
+            input: McpUpdateAppSettingsInput,
+        ) -> McpUpdateAppSettingsOutput => UpdateAppSettings;
+        update_geodata(
+            auth: AuthContext,
+            kind: String,
+            confirmed: bool,
+        ) -> McpUpdateGeoDataOutput => UpdateGeoData;
+        tap_read_instance(auth: AuthContext, expected: Option<String>) -> String => TapReadInstance;
+        tap_list_flows(
+            limit: usize,
+            cursor: Option<i64>,
+            host: Option<String>,
+            kind: Option<String>,
+        ) -> McpTapFlowsOutput => TapListFlows;
+        tap_get_flow(id: i64) -> McpTapFlowSummary => TapGetFlow;
+        tap_update_scope(
+            auth: AuthContext,
+            input: McpTapUpdateScopeInput,
+        ) -> McpTapUpdateScopeOutput => TapUpdateScope;
+        tap_control(auth: AuthContext, args: TapControlArgs) -> McpTapControlOutput => TapControl;
+        tap_inspect_flow(
+            args: crate::mcp::backend::TapInspectFlowArgs,
+        ) -> McpTapInspectFlowOutput => TapInspectFlow;
+        tap_update_rules(
+            auth: AuthContext,
+            input: McpTapUpdateRulesInput,
+        ) -> McpTapUpdateRulesOutput => TapUpdateRules;
+        tap_compose(
+            auth: AuthContext,
+            input: McpTapComposeInput,
+        ) -> McpTapComposeOutput => TapCompose;
     }
 
     fn tap_wait_events(
@@ -1135,9 +773,6 @@ impl McpBackend for DaemonMcpBackend {
             wait_tap_events(&addr, &token, &args).await
         })
     }
-    fn tap_get_flow(&self, id: i64) -> BoxFutureResult<McpTapFlowSummary> {
-        self.dispatch(|reply| DaemonMcpTask::TapGetFlow { id, reply })
-    }
 
     fn tap_search_flows(
         &self,
@@ -1146,53 +781,6 @@ impl McpBackend for DaemonMcpBackend {
         cursor: Option<i64>,
     ) -> BoxFutureResult<McpTapFlowsOutput> {
         self.tap_list_flows(limit, cursor, Some(host), None)
-    }
-
-    fn tap_get_config(&self) -> BoxFutureResult<McpTapConfigOutput> {
-        self.dispatch(DaemonMcpTask::TapGetConfig)
-    }
-
-    fn tap_update_scope(
-        &self,
-        auth: AuthContext,
-        input: McpTapUpdateScopeInput,
-    ) -> BoxFutureResult<McpTapUpdateScopeOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapUpdateScope { auth, input, reply })
-    }
-
-    fn tap_control(
-        &self,
-        auth: AuthContext,
-        args: TapControlArgs,
-    ) -> BoxFutureResult<McpTapControlOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapControl { auth, args, reply })
-    }
-
-    fn tap_inspect_flow(
-        &self,
-        args: crate::mcp::backend::TapInspectFlowArgs,
-    ) -> BoxFutureResult<McpTapInspectFlowOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapInspectFlow { args, reply })
-    }
-
-    fn tap_get_rules(&self) -> BoxFutureResult<McpTapRulesetOutput> {
-        self.dispatch(DaemonMcpTask::TapGetRules)
-    }
-
-    fn tap_update_rules(
-        &self,
-        auth: AuthContext,
-        input: McpTapUpdateRulesInput,
-    ) -> BoxFutureResult<McpTapUpdateRulesOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapUpdateRules { auth, input, reply })
-    }
-
-    fn tap_compose(
-        &self,
-        auth: AuthContext,
-        input: McpTapComposeInput,
-    ) -> BoxFutureResult<McpTapComposeOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapCompose { auth, input, reply })
     }
 }
 
@@ -9081,15 +8669,13 @@ fn commit_agent_pipeline_mutation(
     }
 }
 
-fn handle_pipeline_upsert_step(
-    backend: &mut Backend,
+fn prepare_pipeline_mutation(
+    backend: &Backend,
     auth: &AuthContext,
     scope: &str,
     profile_id: Option<&str>,
-    raw_step: serde_json::Value,
-    position: Option<usize>,
     expected_revision: Option<&str>,
-) -> Result<McpPipelineMutationOutput, AppError> {
+) -> Result<(String, Option<Profile>, PipelineConfig), AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
     let (scope, profile) = resolve_pipeline_scope(backend, scope, profile_id)?;
     let (current_draft, current_revision) = match &profile {
@@ -9103,6 +8689,20 @@ fn handle_pipeline_upsert_step(
         ),
     };
     check_pipeline_expected_revision(expected_revision, &current_revision)?;
+    Ok((scope, profile, current_draft))
+}
+
+fn handle_pipeline_upsert_step(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    scope: &str,
+    profile_id: Option<&str>,
+    raw_step: serde_json::Value,
+    position: Option<usize>,
+    expected_revision: Option<&str>,
+) -> Result<McpPipelineMutationOutput, AppError> {
+    let (scope, profile, current_draft) =
+        prepare_pipeline_mutation(backend, auth, scope, profile_id, expected_revision)?;
     let step = parse_mcp_pipeline_step(raw_step)?;
     let step_id = step.id.clone();
     let mut next_cfg = current_draft.clone();
@@ -9136,19 +8736,8 @@ fn handle_pipeline_remove_step(
     step_id: &str,
     expected_revision: Option<&str>,
 ) -> Result<McpPipelineMutationOutput, AppError> {
-    backend.mcp.shared_state().revalidate_write(auth)?;
-    let (scope, profile) = resolve_pipeline_scope(backend, scope, profile_id)?;
-    let (current_draft, current_revision) = match &profile {
-        None => (
-            backend.profiles.global_pipeline_draft().clone(),
-            backend.profiles.global_pipeline_revision(),
-        ),
-        Some(p) => (
-            backend.profiles.profile_merge_draft(&p.id),
-            backend.profiles.profile_pipeline_revision(&p.id)?,
-        ),
-    };
-    check_pipeline_expected_revision(expected_revision, &current_revision)?;
+    let (scope, profile, current_draft) =
+        prepare_pipeline_mutation(backend, auth, scope, profile_id, expected_revision)?;
     let mut next_cfg = current_draft.clone();
     let removed = crate::config::pipeline::remove_pipeline_step(&mut next_cfg, step_id)?;
     if !removed {
@@ -9182,19 +8771,8 @@ fn handle_pipeline_reorder(
     step_ids: &[String],
     expected_revision: Option<&str>,
 ) -> Result<McpPipelineMutationOutput, AppError> {
-    backend.mcp.shared_state().revalidate_write(auth)?;
-    let (scope, profile) = resolve_pipeline_scope(backend, scope, profile_id)?;
-    let (current_draft, current_revision) = match &profile {
-        None => (
-            backend.profiles.global_pipeline_draft().clone(),
-            backend.profiles.global_pipeline_revision(),
-        ),
-        Some(p) => (
-            backend.profiles.profile_merge_draft(&p.id),
-            backend.profiles.profile_pipeline_revision(&p.id)?,
-        ),
-    };
-    check_pipeline_expected_revision(expected_revision, &current_revision)?;
+    let (scope, profile, current_draft) =
+        prepare_pipeline_mutation(backend, auth, scope, profile_id, expected_revision)?;
     let mut next_cfg = current_draft.clone();
     crate::config::pipeline::reorder_pipeline_steps(&mut next_cfg, step_ids)?;
     crate::config::pipeline::validate_agent_pipeline_update(&current_draft, &next_cfg)?;

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rmcp::{
@@ -30,25 +29,24 @@ use super::{
         McpAddRuleOutput, McpAppSettingsOutput, McpAppUpdateStatusOutput, McpAutomationOutput,
         McpBackend, McpCloseConnectionsOutput, McpComposeProfileOutput, McpConnectionsOutput,
         McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
-        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpFailoverPolicyPatch,
-        McpGlobalLayersOutput, McpGroupDelayOutput, McpLogsOutput, McpMergeApplyOutput,
-        McpMergePreviewOutput, McpMergedProfilePreviewOutput, McpNetworkScene, McpNodeDeleteOutput,
-        McpNodeProbeIpInput, McpNodeProbeIpOutput, McpNodeSetHiddenOutput, McpNodeUpsertInput,
-        McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
+        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpGlobalLayersOutput,
+        McpGroupDelayOutput, McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput,
+        McpMergedProfilePreviewOutput, McpNodeDeleteOutput, McpNodeProbeIpInput,
+        McpNodeProbeIpOutput, McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput,
+        McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
         McpPipelinePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
         McpProfilesOutput, McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput,
         McpRulesOutput, McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput,
         McpSetScriptOutput, McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput,
-        McpTailRemoteTarget, McpTailscaleStatusOutput, McpTapBreakpointRule, McpTapComposeInput,
-        McpTapComposeOutput, McpTapConfigOutput, McpTapControlOutput, McpTapFlowSummary,
-        McpTapFlowsOutput, McpTapInspectFlowOutput, McpTapRuleGroup, McpTapRulesetOutput,
-        McpTapStatusOutput, McpTapUpdateRulesInput, McpTapUpdateRulesOutput,
+        McpTailscaleStatusOutput, McpTapComposeInput, McpTapComposeOutput, McpTapConfigOutput,
+        McpTapControlOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapInspectFlowOutput,
+        McpTapRulesetOutput, McpTapStatusOutput, McpTapUpdateRulesInput, McpTapUpdateRulesOutput,
         McpTapUpdateScopeInput, McpTapUpdateScopeOutput, McpUpdateAppSettingsInput,
         McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
         McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
         McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
         McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
-        McpUpdateTailscaleSettingsOutput,
+        McpUpdateTailscaleSettingsOutput, TapControlArgs,
     },
     state::{AuthContext, McpSharedState},
 };
@@ -350,25 +348,6 @@ struct NodesListArgs {
     include_hidden: Option<bool>,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct NodeUpsertArgs {
-    /// Omit to create new manual node(s) (8 lowercase hex digits); provide an existing `node_id` to update a single node in place (preserving `node_id` across password/session rotations). Rejected when `yaml` defines multiple proxy entries.
-    node_id: Option<String>,
-    /// Optional human-readable display name for single-node upsert. Pass empty string "" to clear and use runtime `PROTO · server:port`. Rejected when `yaml` defines multiple proxy entries (set per-node `name` in YAML or omit `display_name`).
-    display_name: Option<String>,
-    /// Optional node tags (deduplicated, trimmed). Applied to every imported node on batch YAML creation; omit when updating a single node to keep existing tags.
-    tags: Option<Vec<String>>,
-    /// Single proxy share URI (`socks5://`, `vless://`, `ss://`). Mutually exclusive with `yaml` and `proxy`.
-    uri: Option<String>,
-    /// Native Mihomo proxy YAML: accepts a single proxy mapping, a bare YAML sequence (`- type: ...`), or a `{ proxies: [...] }` list. Multi-entry YAML validates upfront and imports atomically (single disk write, single revision bump, single Undo snapshot; duplicate content creates distinct nodes). Mutually exclusive with `uri` and `proxy`.
-    yaml: Option<String>,
-    /// Structured Mihomo single proxy mapping object (`type`, `server`, `port`, credentials, etc.). Mutually exclusive with `uri` and `yaml`. Keep `[REDACTED]` on unchanged credentials for same destination to auto-preserve secrets.
-    proxy: Option<Value>,
-    /// Optional optimistic-concurrency revision returned by `verge_nodes_list`; write is rejected with Conflict on mismatch.
-    expected_revision: Option<u64>,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeSetHiddenArgs {
@@ -391,21 +370,6 @@ struct NodeDeleteArgs {
     expected_revision: Option<u64>,
     /// Set true only after the user explicitly confirms deleting the unreferenced manual node; when omitted or false, returns a confirmation preview without deleting.
     confirmed: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct NodeProbeIpArgs {
-    /// Manual or subscription node IDs (8-char hex pool IDs) to probe via an isolated ephemeral `verge-mihomo` process (combined batch limit: 24 targets per call).
-    node_ids: Option<Vec<String>>,
-    /// Node references (`manual:<id>` or `sub:<profile_id>:<id>`) to probe (combined batch limit: 24 targets per call). Read-only `provider:...` refs are rejected.
-    node_refs: Option<Vec<String>>,
-    /// Optional ordered dialer pool node IDs `[entry, ..., immediate_dialer]` overriding the target's native/composed `dialer-proxy` chain (`[]` probes direct without dialers). Omit to respect the target's existing composed or native chain.
-    dialers: Option<Vec<String>>,
-    /// Optional profile ID for compiled manual-node `dialer-proxy` chains when `dialers` is omitted. Subscription nodes always use the original `source.yaml` proxies.
-    profile_id: Option<String>,
-    /// Optional per-node probe timeout in seconds (clamped to 5..=30, default 15).
-    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -513,82 +477,9 @@ struct DeleteProfileArgs {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct UpdateNetworkSettingsArgs {
-    /// Mixed HTTP/SOCKS listen port (1..=65535). High-impact: may interrupt active connections.
-    mixed_port: Option<u16>,
-    /// Allow LAN devices to connect to the local proxy port.
-    allow_lan: Option<bool>,
-    /// Enable IPv6 handling in Mihomo.
-    ipv6: Option<bool>,
-    /// Enable unified delay calculation.
-    unified_delay: Option<bool>,
-    /// Mihomo log level: silent, error, warning, info, or debug.
-    log_level: Option<String>,
-    /// Toggle OS system proxy. High-impact: may briefly interrupt active connections or this MCP session.
-    system_proxy_enabled: Option<bool>,
-    /// Toggle TUN virtual interface. High-impact: may briefly interrupt active connections or this MCP session.
-    tun_enabled: Option<bool>,
-    /// Toggle Verge DNS override layer. High-impact: changes system DNS resolution.
-    dns_override_enabled: Option<bool>,
-    /// Optional inner YAML mapping for Mihomo `dns` section (without outer `dns:` key).
-    dns_yaml: Option<String>,
-    /// Set true only after presenting the impact preview and getting explicit user confirmation for high-impact connectivity changes. Low-risk changes (log_level, unified_delay) apply directly.
-    confirmed: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 struct RevertLastChangeArgs {
     /// Optional snapshot ID to revert; defaults to the most recent AI change in the bounded 5-snapshot ring buffer.
     snapshot_id: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct UpdateSystemProxyArgs {
-    /// Toggle OS system proxy on or off. High-impact: requires confirmed=true after user confirmation.
-    enabled: Option<bool>,
-    /// Proxy host IP or hostname (default 127.0.0.1). High-impact: requires confirmed=true when changed.
-    host: Option<String>,
-    /// Replace the entire custom bypass list (mutually exclusive with add_bypass / remove_bypass). Clearing a non-empty list requires confirmed=true.
-    bypass: Option<Vec<String>>,
-    /// Incrementally append custom bypass entries without clearing existing ones (mutually exclusive with bypass). Low-risk: applies directly.
-    add_bypass: Option<Vec<String>>,
-    /// Incrementally remove specific custom bypass entries (mutually exclusive with bypass). Low-risk: applies directly.
-    remove_bypass: Option<Vec<String>>,
-    /// Prepend Verge's default local/LAN bypass list. Setting to false is high-impact and requires confirmed=true.
-    use_default_bypass: Option<bool>,
-    /// Validate bypass entries against standard host/CIDR/wildcard syntax.
-    validate_bypass: Option<bool>,
-    /// Toggle PAC auto-proxy mode instead of manual HTTP/HTTPS/SOCKS proxy. High-impact: requires confirmed=true when changed.
-    pac_mode: Option<bool>,
-    /// Custom PAC JavaScript template (supports %proxy_host% and %mixed-port%). High-impact: requires confirmed=true when changed.
-    pac_script: Option<String>,
-    /// Enable background system proxy guard to restore unexpected external changes. Low-risk: applies directly.
-    guard_enabled: Option<bool>,
-    /// System proxy guard polling interval in seconds (1..=86400). Low-risk: applies directly.
-    guard_interval_secs: Option<u64>,
-    /// Set true only after showing the returned impact preview to the user for high-impact changes (enabled, host, pac_mode, pac_script, use_default_bypass=false, or clearing bypass).
-    confirmed: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct UpdateAutomationArgs {
-    /// Toggle Network Doctor background observation.
-    observe_enabled: Option<bool>,
-    /// Toggle active connectivity probes in Network Doctor / smart failover.
-    active_probes_enabled: Option<bool>,
-    /// Partial update for smart failover policy (`enabled`, `target_groups`, `failure_threshold`, `cooldown_secs`).
-    failover_policy: Option<McpFailoverPolicyPatch>,
-    /// Replace the entire network scenes list (max 32 rules; mutually exclusive with upsert_scene / delete_scene_id).
-    network_scenes: Option<Vec<McpNetworkScene>>,
-    /// Add or update a single network scene by `id` without touching other scenes (mutually exclusive with network_scenes).
-    upsert_scene: Option<McpNetworkScene>,
-    /// Delete a single network scene by `id` without touching other scenes (mutually exclusive with network_scenes).
-    delete_scene_id: Option<String>,
-    /// Set true only after presenting the impact warning to the user when adding or modifying a network scene whose action sets `system_proxy`.
-    confirmed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -596,44 +487,6 @@ struct UpdateAutomationArgs {
 struct RevertFailoverArgs {
     /// Failover event ID from `verge_get_automation` or `verge_doctor` to revert back to its original node.
     event_id: String,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct UpdateTailscaleSettingsArgs {
-    /// Enable or disable Verge's managed Tailscale outbound. High-impact: requires confirmed=true (first-time sign-in requires browser authentication in Verge Settings).
-    enabled: Option<bool>,
-    /// Tailscale device hostname label (1..=63 ASCII letters/digits/hyphens).
-    hostname: Option<String>,
-    /// Route Tailscale CGNAT IPs (100.64.0.0/10) through Tailscale.
-    route_ips: Option<bool>,
-    /// Enable MagicDNS resolution for Tailnet hosts.
-    magic_dns: Option<bool>,
-    /// CIDR subnets accepted and routed through Tailscale (e.g. `["10.10.0.0/16"]`).
-    subnets: Option<Vec<String>>,
-    /// Tailnet IPv4 exit node (e.g. `"100.64.1.1"`), or empty string `""` to clear. High-impact: requires confirmed=true when changed.
-    exit_node: Option<String>,
-    /// Set true to clear the configured exit node (mutually exclusive with a non-empty exit_node). High-impact when clearing an active exit node.
-    clear_exit_node: Option<bool>,
-    /// Set true only after presenting the impact warning to the user for toggling `enabled` or changing `exit_node`.
-    confirmed: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct UpdateAppSettingsArgs {
-    /// UI theme preference: `"system"`, `"light"`, or `"dark"`.
-    theme: Option<String>,
-    /// UI language locale (e.g. `"en"`, `"zh-CN"`).
-    language: Option<String>,
-    /// GUI log viewer ring limit (100..=5000).
-    log_limit: Option<u16>,
-    /// Global show/hide window hotkey (e.g. `"CmdOrCtrl+Shift+V"`), or empty string `""` to disable.
-    global_hotkey: Option<String>,
-    /// Set true to clear/disable the global hotkey (mutually exclusive with a non-empty global_hotkey).
-    clear_global_hotkey: Option<bool>,
-    /// Saved TailRemote HTTPS `.ts.net` desktop bookmarks (up to 64 entries).
-    tailremote_targets: Option<Vec<McpTailRemoteTarget>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -685,35 +538,6 @@ struct TapSearchFlowsArgs {
     cursor: Option<i64>,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct TapUpdateScopeArgs {
-    /// Domains or wildcard suffixes (e.g. `api.example.com`, `*.example.net`) to add incrementally.
-    add_domains: Option<Vec<String>>,
-    /// Domains to remove incrementally from the capture scope.
-    remove_domains: Option<Vec<String>>,
-    /// Process names (e.g. `curl`, `Google Chrome`) to add incrementally.
-    add_processes: Option<Vec<String>>,
-    /// Process names to remove incrementally from the capture scope.
-    remove_processes: Option<Vec<String>>,
-    /// Bypass hosts (skip TLS decryption) to add incrementally.
-    add_bypass_hosts: Option<Vec<String>>,
-    /// Bypass hosts to remove incrementally.
-    remove_bypass_hosts: Option<Vec<String>>,
-    /// Capture scope mode: `"targeted"` or `"all_http"`. Switching to `"all_http"` requires `confirmed: true`.
-    scope_mode: Option<String>,
-    /// Upstream mode after decryption: `"mihomo_loopback"` (default) or `"direct"`.
-    upstream_mode: Option<String>,
-    /// Whether to reject UDP/443 QUIC for captured targets so clients fall back to HTTPS/TCP.
-    block_quic: Option<bool>,
-    /// Local SQLite capture cache size in MB (16..=10240).
-    storage_mb: Option<u32>,
-    /// Must be `true` when switching `scope_mode` from `"targeted"` to `"all_http"`.
-    confirmed: Option<bool>,
-}
-
-use super::backend::TapControlArgs;
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TapGetRulesArgs {
@@ -725,31 +549,6 @@ struct TapGetRulesArgs {
     include_value_names: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct TapUpdateRulesArgs {
-    /// Full list of Whistle rule groups `{ id, name, enabled, source }` to apply.
-    groups: Vec<McpTapRuleGroup>,
-    /// Optional named Whistle values map (`{ key: value }`).
-    values: Option<BTreeMap<String, String>>,
-    /// Optional list of breakpoint rules `{ id, pattern, stage: "request" | "response", enabled }`.
-    breakpoints: Option<Vec<McpTapBreakpointRule>>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct TapComposeArgs {
-    /// Target `http://` or `https://` URL to send through the MitM capture proxy.
-    url: String,
-    /// Optional HTTP method (default `"GET"`).
-    method: Option<String>,
-    /// Optional HTTP request headers (`{ name: [values...] }`).
-    headers: Option<BTreeMap<String, Vec<String>>>,
-    /// Optional request body string.
-    body: Option<String>,
-    /// Must be `true` to confirm sending the request through the capture chain.
-    confirmed: Option<bool>,
-}
 fn read_annotations(title: &str, open_world: bool) -> ToolAnnotations {
     ToolAnnotations::with_title(title)
         .read_only(true)
@@ -965,7 +764,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "verge_node_upsert",
             "Create manual node(s) or update a single manual node in `profiles/nodes.json` via `uri` (`socks5://`, `vless://`, `ss://`), native Mihomo `yaml` (single mapping, bare list, or `proxies:` list), or structured `proxy` mapping. Multi-entry YAML validates upfront and imports atomically (single disk write, single revision bump, single UndoRing v2 snapshot; duplicate content keeps distinct nodes; `node_id` and non-empty `display_name` are rejected for multi-entry YAML). Updating an existing `node_id` (single node only) preserves its stable ID across password/session rotations, supports destination-bound `[REDACTED]` credential restoration, takes effect at the next normal compilation or explicit application, and records an UndoRing v2 snapshot.",
-            schema_for_type::<NodeUpsertArgs>(),
+            schema_for_type::<McpNodeUpsertInput>(),
         )
         .with_output_schema::<McpNodeUpsertOutput>()
         .annotate(write_annotations("Upsert Manual Node", false, true, false)),
@@ -986,7 +785,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "verge_node_probe_ip",
             "On-demand isolated exit IPv4/IPv6, ASN, and IP-type probe for `manual` and `subscription` nodes (up to 24 targets per call, <= 8 targets per ephemeral `verge-mihomo` process, <= 3 concurrent nodes, at most three HTTP requests per node, zero TUN/OS-proxy/controller side effects). Supports optional ordered `dialers` pool node IDs to explicitly override the target's dialer chain (`[]` for direct); omit `dialers` to respect existing composed or native chains. Rejects read-only `provider:...` refs. Persists node metrics permanently (updated by strictly newer probes, max 1,000 entries) in `profiles/node-metrics.json` keyed by `(node_id, dialers)` with a rename-invariant `revision`.",
-            schema_for_type::<NodeProbeIpArgs>(),
+            schema_for_type::<McpNodeProbeIpInput>(),
         )
         .with_output_schema::<McpNodeProbeIpOutput>()
         .annotate(write_annotations("Probe Node Exit IP", false, true, true)),
@@ -1070,7 +869,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "verge_update_network_settings",
             "Update Verge network settings (mixed_port, allow_lan, ipv6, unified_delay, log_level, system_proxy_enabled, tun_enabled, dns_override_enabled, dns_yaml; never exposes helper install/uninstall or app quit). High-impact connectivity changes require `confirmed: true` after showing the returned impact preview to the user; low-risk changes apply directly.",
-            schema_for_type::<UpdateNetworkSettingsArgs>(),
+            schema_for_type::<McpUpdateNetworkSettingsInput>(),
         )
         .with_output_schema::<McpUpdateNetworkSettingsOutput>()
         .annotate(write_annotations("Update Network Settings", true, true, false)),
@@ -1091,7 +890,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "verge_update_system_proxy",
             "Update Verge system proxy settings or toggle OS system proxy. Prefer `add_bypass`/`remove_bypass` for incremental bypass edits (applies directly without clearing existing entries). High-impact changes (`enabled`, `host`, `pac_mode`, `pac_script`, `use_default_bypass: false`, introducing wildcard-all bypass entries such as `*` or `*.*`, or clearing all bypasses via `bypass: []` or `remove_bypass`) require `confirmed: true` after showing the returned impact preview. Records a bounded undo snapshot.",
-            schema_for_type::<UpdateSystemProxyArgs>(),
+            schema_for_type::<McpUpdateSystemProxyInput>(),
         )
         .with_output_schema::<McpUpdateSystemProxyOutput>()
         .annotate(write_annotations("Update System Proxy", true, true, false)),
@@ -1105,7 +904,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "verge_update_automation",
             "Update Network Doctor switches (`observe_enabled`, `active_probes_enabled`), smart `failover_policy`, and `network_scenes` (full replace or safe incremental `upsert_scene` / `delete_scene_id`, max 32 scenes). Adding or modifying a network scene whose action sets `system_proxy` requires `confirmed: true` after showing the returned impact preview. Validates via domain rules, saves atomically, and records a bounded undo snapshot.",
-            schema_for_type::<UpdateAutomationArgs>(),
+            schema_for_type::<McpUpdateAutomationInput>(),
         )
         .with_output_schema::<McpUpdateAutomationOutput>()
         .annotate(write_annotations("Update Automation Settings", false, true, false)),
@@ -1119,7 +918,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "verge_update_tailscale_settings",
             "Update Verge's Tailscale settings (`enabled`, `hostname`, `route_ips`, `magic_dns`, `subnets`, `exit_node` / `clear_exit_node`). Toggling `enabled` or changing `exit_node` requires `confirmed: true` after showing the returned impact preview (first-time sign-in still requires browser auth in Verge Settings). Records a bounded undo snapshot.",
-            schema_for_type::<UpdateTailscaleSettingsArgs>(),
+            schema_for_type::<McpUpdateTailscaleSettingsInput>(),
         )
         .with_output_schema::<McpUpdateTailscaleSettingsOutput>()
         .annotate(write_annotations("Update Tailscale Settings", true, true, false)),
@@ -1133,7 +932,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "verge_update_app_settings",
             "Update safe Verge UI/app preferences (`theme`, `language`, `log_limit`, `global_hotkey`/`clear_global_hotkey`, `tailremote_targets`). Strictly forbids modifying `launch_at_login`, `mcp`, `external_controller`, or resetting settings scopes. Records a bounded undo snapshot.",
-            schema_for_type::<UpdateAppSettingsArgs>(),
+            schema_for_type::<McpUpdateAppSettingsInput>(),
         )
         .with_output_schema::<McpUpdateAppSettingsOutput>()
         .annotate(write_annotations("Update App Settings", false, true, false)),
@@ -1196,7 +995,7 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "tap_update_scope",
             "Incrementally update MitM capture scope and upstream settings (`add_domains`/`remove_domains`, `add_processes`/`remove_processes`, `add_bypass_hosts`/`remove_bypass_hosts`, `scope_mode`, `upstream_mode`, `block_quic`, `storage_mb`). Hot-reloads Mihomo when capture is running, reports overridden live Mihomo rules, and records an undo snapshot for `verge_revert_last_change`. Switching `scope_mode` to `\"all_http\"` requires `confirmed: true`.",
-            schema_for_type::<TapUpdateScopeArgs>(),
+            schema_for_type::<McpTapUpdateScopeInput>(),
         )
         .with_output_schema::<McpTapUpdateScopeOutput>()
         .annotate(write_annotations("MitM Update Scope", false, true, false)),
@@ -1224,14 +1023,14 @@ fn build_tools() -> Vec<Tool> {
         Tool::new(
             "tap_update_rules",
             "Replace Whistle rule groups, values, and breakpoint rules (hot-reloaded when `verge-tapd` is running, or persisted to disk for the next capture start when stopped). Records an undo snapshot so `verge_revert_last_change` can restore the previous ruleset.",
-            schema_for_type::<TapUpdateRulesArgs>(),
+            schema_for_type::<McpTapUpdateRulesInput>(),
         )
         .with_output_schema::<McpTapUpdateRulesOutput>()
         .annotate(write_annotations("MitM Update Rules", false, true, false)),
         Tool::new(
             "tap_compose",
             "Send a custom HTTP/HTTPS request through the running MitM capture proxy and return the captured `flow_id`. Requires `confirmed: true`.",
-            schema_for_type::<TapComposeArgs>(),
+            schema_for_type::<McpTapComposeInput>(),
         )
         .with_output_schema::<McpTapComposeOutput>()
         .annotate(write_annotations("MitM Compose Request", true, false, true)),
@@ -1746,6 +1545,13 @@ impl VergeMcpHandler {
         args: Map<String, Value>,
         auth: &AuthContext,
     ) -> Result<(Value, String), AppError> {
+        // Serialize the full output before moving its summary into the audit record.
+        macro_rules! with_summary {
+            ($out:ident) => {
+                Ok((to_json_value(&$out)?, $out.summary))
+            };
+        }
+
         match name {
             "verge_status" => {
                 let _: EmptyArgs = parse_args(args)?;
@@ -1879,14 +1685,8 @@ impl VergeMcpHandler {
             }
             "verge_close_connections" => {
                 let parsed: CloseConnectionsArgs = parse_args(args)?;
-                let id = parsed
-                    .id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let host = parsed
-                    .host
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let id = trim_non_empty(parsed.id);
+                let host = trim_non_empty(parsed.host);
                 if id.is_none() && host.is_none() {
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
@@ -1902,14 +1702,8 @@ impl VergeMcpHandler {
             }
             "verge_switch_profile" => {
                 let parsed: SwitchProfileArgs = parse_args(args)?;
-                let profile_id = parsed
-                    .profile_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let name_arg = parsed
-                    .name
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let profile_id = trim_non_empty(parsed.profile_id);
+                let name_arg = trim_non_empty(parsed.name);
                 if profile_id.is_none() && name_arg.is_none() {
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
@@ -1925,10 +1719,7 @@ impl VergeMcpHandler {
             }
             "verge_update_profile" => {
                 let parsed: UpdateProfileArgs = parse_args(args)?;
-                let profile_id = parsed
-                    .profile_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let profile_id = trim_non_empty(parsed.profile_id);
                 let out = self
                     .backend
                     .update_profile(auth.clone(), profile_id)
@@ -1953,8 +1744,7 @@ impl VergeMcpHandler {
             "verge_merge_apply" => {
                 let parsed: MergeYamlArgs = parse_args(args)?;
                 let out = self.backend.merge_apply(auth.clone(), parsed.yaml).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_pipeline_get" => {
                 let parsed: PipelineGetArgs = parse_args(args)?;
@@ -1971,10 +1761,7 @@ impl VergeMcpHandler {
                 let parsed: PipelineUpsertStepArgs = parse_args(args)?;
                 let (scope, profile_id) =
                     normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
-                let expected_revision = parsed
-                    .expected_revision
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let expected_revision = trim_non_empty(parsed.expected_revision);
                 let out = self
                     .backend
                     .pipeline_upsert_step(
@@ -1986,8 +1773,7 @@ impl VergeMcpHandler {
                         expected_revision,
                     )
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_pipeline_remove_step" => {
                 let parsed: PipelineRemoveStepArgs = parse_args(args)?;
@@ -2000,10 +1786,7 @@ impl VergeMcpHandler {
                         "step_id must not be empty",
                     ));
                 }
-                let expected_revision = parsed
-                    .expected_revision
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let expected_revision = trim_non_empty(parsed.expected_revision);
                 let out = self
                     .backend
                     .pipeline_remove_step(
@@ -2014,17 +1797,13 @@ impl VergeMcpHandler {
                         expected_revision,
                     )
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_pipeline_reorder" => {
                 let parsed: PipelineReorderArgs = parse_args(args)?;
                 let (scope, profile_id) =
                     normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
-                let expected_revision = parsed
-                    .expected_revision
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let expected_revision = trim_non_empty(parsed.expected_revision);
                 let out = self
                     .backend
                     .pipeline_reorder(
@@ -2035,8 +1814,7 @@ impl VergeMcpHandler {
                         expected_revision,
                     )
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_pipeline_preview" => {
                 let parsed: PipelinePreviewArgs = parse_args(args)?;
@@ -2085,10 +1863,7 @@ impl VergeMcpHandler {
                         "source must be 'all', 'manual', 'subscription', or 'provider'",
                     ));
                 }
-                let profile_id = parsed
-                    .profile_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let profile_id = trim_non_empty(parsed.profile_id);
                 let include_hidden = parsed.include_hidden.unwrap_or(false);
                 let out = self
                     .backend
@@ -2101,36 +1876,17 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, summary))
             }
             "verge_node_upsert" => {
-                let parsed: NodeUpsertArgs = parse_args(args)?;
-                let input = McpNodeUpsertInput {
-                    node_id: parsed
-                        .node_id
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty()),
-                    display_name: parsed.display_name,
-                    tags: parsed.tags,
-                    uri: parsed
-                        .uri
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty()),
-                    yaml: parsed.yaml.filter(|s| !s.trim().is_empty()),
-                    proxy: parsed.proxy,
-                    expected_revision: parsed.expected_revision,
-                };
+                let mut input: McpNodeUpsertInput = parse_args(args)?;
+                input.node_id = trim_non_empty(input.node_id);
+                input.uri = trim_non_empty(input.uri);
+                input.yaml = input.yaml.filter(|s| !s.trim().is_empty());
                 let out = self.backend.node_upsert(auth.clone(), input).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_node_set_hidden" => {
                 let parsed: NodeSetHiddenArgs = parse_args(args)?;
-                let node_id = parsed
-                    .node_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let node_ref = parsed
-                    .node_ref
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let node_id = trim_non_empty(parsed.node_id);
+                let node_ref = trim_non_empty(parsed.node_ref);
                 if node_id.is_some() == node_ref.is_some() {
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
@@ -2147,8 +1903,7 @@ impl VergeMcpHandler {
                         parsed.expected_revision,
                     )
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_node_delete" => {
                 let parsed: NodeDeleteArgs = parse_args(args)?;
@@ -2164,31 +1919,17 @@ impl VergeMcpHandler {
                     .backend
                     .node_delete(auth.clone(), node_id, parsed.expected_revision, confirmed)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_node_probe_ip" => {
-                let parsed: NodeProbeIpArgs = parse_args(args)?;
-                let input = McpNodeProbeIpInput {
-                    node_ids: parsed.node_ids,
-                    node_refs: parsed.node_refs,
-                    dialers: parsed.dialers,
-                    profile_id: parsed
-                        .profile_id
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty()),
-                    timeout_secs: parsed.timeout_secs,
-                };
+                let mut input: McpNodeProbeIpInput = parse_args(args)?;
+                input.profile_id = trim_non_empty(input.profile_id);
                 let out = self.backend.node_probe_ip(auth.clone(), input).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_compose_profile" => {
                 let parsed: ComposeProfileArgs = parse_args(args)?;
-                let profile_id = parsed
-                    .profile_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let profile_id = trim_non_empty(parsed.profile_id);
                 let out = self
                     .backend
                     .compose_profile(
@@ -2199,23 +1940,13 @@ impl VergeMcpHandler {
                         parsed.dry_run.unwrap_or(false),
                     )
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_get_profile_detail" => {
                 let parsed: ProfileDetailArgs = parse_args(args)?;
-                let profile_id = parsed
-                    .profile_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let name_arg = parsed
-                    .name
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let section = parsed
-                    .section
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let profile_id = trim_non_empty(parsed.profile_id);
+                let name_arg = trim_non_empty(parsed.name);
+                let section = trim_non_empty(parsed.section);
                 let out = self
                     .backend
                     .get_profile_detail(profile_id, name_arg, section, parsed.max_chars)
@@ -2234,18 +1965,9 @@ impl VergeMcpHandler {
             }
             "verge_preview_profile_merged" => {
                 let parsed: ProfileDetailArgs = parse_args(args)?;
-                let profile_id = parsed
-                    .profile_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let name_arg = parsed
-                    .name
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let section = parsed
-                    .section
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let profile_id = trim_non_empty(parsed.profile_id);
+                let name_arg = trim_non_empty(parsed.name);
+                let section = trim_non_empty(parsed.section);
                 let out = self
                     .backend
                     .preview_profile_merged(profile_id, name_arg, section, parsed.max_chars)
@@ -2265,10 +1987,7 @@ impl VergeMcpHandler {
                         "scope must be 'profile' or 'global'",
                     ));
                 }
-                let profile_id = parsed
-                    .profile_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let profile_id = trim_non_empty(parsed.profile_id);
                 if scope == "profile" && profile_id.is_none() {
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
@@ -2303,8 +2022,7 @@ impl VergeMcpHandler {
                     .backend
                     .update_profile_yaml(auth.clone(), parsed.profile_id, parsed.yaml, allow_remote)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_set_profile_script" => {
                 let parsed: SetProfileScriptArgs = parse_args(args)?;
@@ -2317,8 +2035,7 @@ impl VergeMcpHandler {
                         parsed.enabled,
                     )
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_set_global_script" => {
                 let parsed: SetGlobalScriptArgs = parse_args(args)?;
@@ -2326,8 +2043,7 @@ impl VergeMcpHandler {
                     .backend
                     .set_global_script(auth.clone(), parsed.script, parsed.enabled)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_update_profile_meta" => {
                 let parsed: UpdateProfileMetaArgs = parse_args(args)?;
@@ -2341,8 +2057,7 @@ impl VergeMcpHandler {
                         parsed.update_interval_minutes,
                     )
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_delete_profile" => {
                 let parsed: DeleteProfileArgs = parse_args(args)?;
@@ -2351,42 +2066,24 @@ impl VergeMcpHandler {
                     .backend
                     .delete_profile(auth.clone(), parsed.profile_id, confirmed)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_update_network_settings" => {
-                let parsed: UpdateNetworkSettingsArgs = parse_args(args)?;
-                let input = McpUpdateNetworkSettingsInput {
-                    mixed_port: parsed.mixed_port,
-                    allow_lan: parsed.allow_lan,
-                    ipv6: parsed.ipv6,
-                    unified_delay: parsed.unified_delay,
-                    log_level: parsed.log_level,
-                    system_proxy_enabled: parsed.system_proxy_enabled,
-                    tun_enabled: parsed.tun_enabled,
-                    dns_override_enabled: parsed.dns_override_enabled,
-                    dns_yaml: parsed.dns_yaml,
-                    confirmed: parsed.confirmed,
-                };
+                let input: McpUpdateNetworkSettingsInput = parse_args(args)?;
                 let out = self
                     .backend
                     .update_network_settings(auth.clone(), input)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_revert_last_change" => {
                 let parsed: RevertLastChangeArgs = parse_args(args)?;
-                let snapshot_id = parsed
-                    .snapshot_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let snapshot_id = trim_non_empty(parsed.snapshot_id);
                 let out = self
                     .backend
                     .revert_last_change(auth.clone(), snapshot_id)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_get_system_proxy" => {
                 let _: EmptyArgs = parse_args(args)?;
@@ -2399,27 +2096,12 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, summary))
             }
             "verge_update_system_proxy" => {
-                let parsed: UpdateSystemProxyArgs = parse_args(args)?;
-                let input = McpUpdateSystemProxyInput {
-                    enabled: parsed.enabled,
-                    host: parsed.host,
-                    bypass: parsed.bypass,
-                    add_bypass: parsed.add_bypass,
-                    remove_bypass: parsed.remove_bypass,
-                    use_default_bypass: parsed.use_default_bypass,
-                    validate_bypass: parsed.validate_bypass,
-                    pac_mode: parsed.pac_mode,
-                    pac_script: parsed.pac_script,
-                    guard_enabled: parsed.guard_enabled,
-                    guard_interval_secs: parsed.guard_interval_secs,
-                    confirmed: parsed.confirmed,
-                };
+                let input: McpUpdateSystemProxyInput = parse_args(args)?;
                 let out = self
                     .backend
                     .update_system_proxy(auth.clone(), input)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_get_automation" => {
                 let _: EmptyArgs = parse_args(args)?;
@@ -2432,19 +2114,9 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, summary))
             }
             "verge_update_automation" => {
-                let parsed: UpdateAutomationArgs = parse_args(args)?;
-                let input = McpUpdateAutomationInput {
-                    observe_enabled: parsed.observe_enabled,
-                    active_probes_enabled: parsed.active_probes_enabled,
-                    failover_policy: parsed.failover_policy,
-                    network_scenes: parsed.network_scenes,
-                    upsert_scene: parsed.upsert_scene,
-                    delete_scene_id: parsed.delete_scene_id,
-                    confirmed: parsed.confirmed,
-                };
+                let input: McpUpdateAutomationInput = parse_args(args)?;
                 let out = self.backend.update_automation(auth.clone(), input).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_revert_failover" => {
                 let parsed: RevertFailoverArgs = parse_args(args)?;
@@ -2456,27 +2128,15 @@ impl VergeMcpHandler {
                     ));
                 }
                 let out = self.backend.revert_failover(auth.clone(), event_id).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_update_tailscale_settings" => {
-                let parsed: UpdateTailscaleSettingsArgs = parse_args(args)?;
-                let input = McpUpdateTailscaleSettingsInput {
-                    enabled: parsed.enabled,
-                    hostname: parsed.hostname,
-                    route_ips: parsed.route_ips,
-                    magic_dns: parsed.magic_dns,
-                    subnets: parsed.subnets,
-                    exit_node: parsed.exit_node,
-                    clear_exit_node: parsed.clear_exit_node,
-                    confirmed: parsed.confirmed,
-                };
+                let input: McpUpdateTailscaleSettingsInput = parse_args(args)?;
                 let out = self
                     .backend
                     .update_tailscale_settings(auth.clone(), input)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_get_app_settings" => {
                 let _: EmptyArgs = parse_args(args)?;
@@ -2484,21 +2144,12 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, "Loaded application settings".into()))
             }
             "verge_update_app_settings" => {
-                let parsed: UpdateAppSettingsArgs = parse_args(args)?;
-                let input = McpUpdateAppSettingsInput {
-                    theme: parsed.theme,
-                    language: parsed.language,
-                    log_limit: parsed.log_limit,
-                    global_hotkey: parsed.global_hotkey,
-                    clear_global_hotkey: parsed.clear_global_hotkey,
-                    tailremote_targets: parsed.tailremote_targets,
-                };
+                let input: McpUpdateAppSettingsInput = parse_args(args)?;
                 let out = self
                     .backend
                     .update_app_settings(auth.clone(), input)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "verge_check_app_update" => {
                 let _: EmptyArgs = parse_args(args)?;
@@ -2516,8 +2167,7 @@ impl VergeMcpHandler {
                     .backend
                     .update_geodata(auth.clone(), parsed.kind, confirmed)
                     .await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "tap_status" => {
                 let _: EmptyArgs = parse_args(args)?;
@@ -2536,10 +2186,7 @@ impl VergeMcpHandler {
                 let parsed: TapListFlowsArgs = parse_args(args)?;
                 let limit = validate_tap_limit(parsed.limit)?;
                 validate_tap_cursor(parsed.cursor)?;
-                let host = parsed
-                    .host
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty());
+                let host = trim_non_empty(parsed.host);
                 let kind = validate_tap_kind(parsed.kind)?;
                 let has_filter = host.is_some() || kind.is_some();
                 let (out, _) = self
@@ -2624,31 +2271,16 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, summary))
             }
             "tap_update_scope" => {
-                let parsed: TapUpdateScopeArgs = parse_args(args)?;
-                let input = McpTapUpdateScopeInput {
-                    add_domains: parsed.add_domains,
-                    remove_domains: parsed.remove_domains,
-                    add_processes: parsed.add_processes,
-                    remove_processes: parsed.remove_processes,
-                    add_bypass_hosts: parsed.add_bypass_hosts,
-                    remove_bypass_hosts: parsed.remove_bypass_hosts,
-                    scope_mode: parsed.scope_mode,
-                    upstream_mode: parsed.upstream_mode,
-                    block_quic: parsed.block_quic,
-                    storage_mb: parsed.storage_mb,
-                    confirmed: parsed.confirmed,
-                };
+                let input: McpTapUpdateScopeInput = parse_args(args)?;
                 let out = self.backend.tap_update_scope(auth.clone(), input).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "tap_control" => {
                 let mut parsed: TapControlArgs = parse_args(args)?;
                 parsed.action = validate_tap_control_action(&parsed.action)?;
                 parsed.validate()?;
                 let out = self.backend.tap_control(auth.clone(), parsed).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "tap_inspect_flow" => {
                 let mut parsed: super::backend::TapInspectFlowArgs = parse_args(args)?;
@@ -2680,8 +2312,8 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, summary))
             }
             "tap_update_rules" => {
-                let parsed: TapUpdateRulesArgs = parse_args(args)?;
-                if let Some(ref breakpoints) = parsed.breakpoints {
+                let input: McpTapUpdateRulesInput = parse_args(args)?;
+                if let Some(ref breakpoints) = input.breakpoints {
                     for bp in breakpoints {
                         let stage = bp.stage.trim().to_ascii_lowercase();
                         if !matches!(stage.as_str(), "" | "request" | "response") {
@@ -2692,11 +2324,6 @@ impl VergeMcpHandler {
                         }
                     }
                 }
-                let input = McpTapUpdateRulesInput {
-                    groups: parsed.groups,
-                    values: parsed.values,
-                    breakpoints: parsed.breakpoints,
-                };
                 let mut out = self.backend.tap_update_rules(auth.clone(), input).await?;
                 redact_tap_rules(
                     &mut out.ruleset,
@@ -2705,23 +2332,14 @@ impl VergeMcpHandler {
                         include_value_names: false,
                     },
                 );
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             "tap_compose" => {
-                let parsed: TapComposeArgs = parse_args(args)?;
-                let url = validate_tap_compose_url(&parsed.url)?;
-                let method = validate_tap_compose_method(parsed.method)?;
-                let input = McpTapComposeInput {
-                    url,
-                    method,
-                    headers: parsed.headers,
-                    body: parsed.body,
-                    confirmed: parsed.confirmed,
-                };
+                let mut input: McpTapComposeInput = parse_args(args)?;
+                input.url = validate_tap_compose_url(&input.url)?;
+                input.method = validate_tap_compose_method(input.method)?;
                 let out = self.backend.tap_compose(auth.clone(), input).await?;
-                let summary = out.summary.clone();
-                Ok((to_json_value(out)?, summary))
+                with_summary!(out)
             }
             other => Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -2729,6 +2347,10 @@ impl VergeMcpHandler {
             )),
         }
     }
+}
+
+fn trim_non_empty(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 fn validate_tap_limit(limit: Option<usize>) -> Result<usize, AppError> {
@@ -2931,9 +2553,7 @@ fn normalize_pipeline_scope(
             "scope must be 'global' or 'profile'",
         ));
     }
-    let profile_id = raw_profile_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let profile_id = trim_non_empty(raw_profile_id);
     if scope == "global" && !allow_global_target_profile && profile_id.is_some() {
         return Err(AppError::new(
             ErrorCode::InvalidInput,

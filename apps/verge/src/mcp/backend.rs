@@ -575,14 +575,23 @@ pub struct McpNodesListOutput {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "NodeUpsertArgs")]
 pub struct McpNodeUpsertInput {
+    /// Omit to create new manual node(s) (8 lowercase hex digits); provide an existing `node_id` to update a single node in place (preserving `node_id` across password/session rotations). Rejected when `yaml` defines multiple proxy entries.
     pub node_id: Option<String>,
+    /// Optional human-readable display name for single-node upsert. Pass empty string "" to clear and use runtime `PROTO · server:port`. Rejected when `yaml` defines multiple proxy entries (set per-node `name` in YAML or omit `display_name`).
     pub display_name: Option<String>,
+    /// Optional node tags (deduplicated, trimmed). Applied to every imported node on batch YAML creation; omit when updating a single node to keep existing tags.
     pub tags: Option<Vec<String>>,
+    /// Single proxy share URI (`socks5://`, `vless://`, `ss://`). Mutually exclusive with `yaml` and `proxy`.
     pub uri: Option<String>,
+    /// Native Mihomo proxy YAML: accepts a single proxy mapping, a bare YAML sequence (`- type: ...`), or a `{ proxies: [...] }` list. Multi-entry YAML validates upfront and imports atomically (single disk write, single revision bump, single Undo snapshot; duplicate content creates distinct nodes). Mutually exclusive with `uri` and `proxy`.
     pub yaml: Option<String>,
+    /// Structured Mihomo single proxy mapping object (`type`, `server`, `port`, credentials, etc.). Mutually exclusive with `uri` and `yaml`. Keep `[REDACTED]` on unchanged credentials for same destination to auto-preserve secrets.
     pub proxy: Option<serde_json::Value>,
+    /// Optional optimistic-concurrency revision returned by `verge_nodes_list`; write is rejected with Conflict on mismatch.
     pub expected_revision: Option<u64>,
 }
 
@@ -634,15 +643,19 @@ pub struct McpNodeDeleteOutput {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "NodeProbeIpArgs")]
 pub struct McpNodeProbeIpInput {
+    /// Manual or subscription node IDs (8-char hex pool IDs) to probe via an isolated ephemeral `verge-mihomo` process (combined batch limit: 24 targets per call).
     pub node_ids: Option<Vec<String>>,
+    /// Node references (`manual:<id>` or `sub:<profile_id>:<id>`) to probe (combined batch limit: 24 targets per call). Read-only `provider:...` refs are rejected.
     pub node_refs: Option<Vec<String>>,
-    /// Optional ordered dialer node IDs (`[entry, ..., immediate_dialer]`) explicitly overriding
-    /// each target's native dialer chain. Pass `Some(vec![])` to force direct probing; omit (`None`)
-    /// to respect existing composed / native dialer chains.
+    /// Optional ordered dialer pool node IDs `[entry, ..., immediate_dialer]` overriding the target's native/composed `dialer-proxy` chain (`[]` probes direct without dialers). Omit to respect the target's existing composed or native chain.
     pub dialers: Option<Vec<String>>,
+    /// Optional profile ID for compiled manual-node `dialer-proxy` chains when `dialers` is omitted. Subscription nodes always use the original `source.yaml` proxies.
     pub profile_id: Option<String>,
+    /// Optional per-node probe timeout in seconds (clamped to 5..=30, default 15).
     pub timeout_secs: Option<u64>,
 }
 
@@ -876,16 +889,28 @@ pub struct McpDeleteProfileOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "UpdateNetworkSettingsArgs")]
 pub struct McpUpdateNetworkSettingsInput {
+    /// Mixed HTTP/SOCKS listen port (1..=65535). High-impact: may interrupt active connections.
     pub mixed_port: Option<u16>,
+    /// Allow LAN devices to connect to the local proxy port.
     pub allow_lan: Option<bool>,
+    /// Enable IPv6 handling in Mihomo.
     pub ipv6: Option<bool>,
+    /// Enable unified delay calculation.
     pub unified_delay: Option<bool>,
+    /// Mihomo log level: silent, error, warning, info, or debug.
     pub log_level: Option<String>,
+    /// Toggle OS system proxy. High-impact: may briefly interrupt active connections or this MCP session.
     pub system_proxy_enabled: Option<bool>,
+    /// Toggle TUN virtual interface. High-impact: may briefly interrupt active connections or this MCP session.
     pub tun_enabled: Option<bool>,
+    /// Toggle Verge DNS override layer. High-impact: changes system DNS resolution.
     pub dns_override_enabled: Option<bool>,
+    /// Optional inner YAML mapping for Mihomo `dns` section (without outer `dns:` key).
     pub dns_yaml: Option<String>,
+    /// Set true only after presenting the impact preview and getting explicit user confirmation for high-impact connectivity changes. Low-risk changes (log_level, unified_delay) apply directly.
     pub confirmed: Option<bool>,
 }
 
@@ -965,18 +990,32 @@ pub struct McpSystemProxyOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "UpdateSystemProxyArgs")]
 pub struct McpUpdateSystemProxyInput {
+    /// Toggle OS system proxy on or off. High-impact: requires confirmed=true after user confirmation.
     pub enabled: Option<bool>,
+    /// Proxy host IP or hostname (default 127.0.0.1). High-impact: requires confirmed=true when changed.
     pub host: Option<String>,
+    /// Replace the entire custom bypass list (mutually exclusive with add_bypass / remove_bypass). Clearing a non-empty list requires confirmed=true.
     pub bypass: Option<Vec<String>>,
+    /// Incrementally append custom bypass entries without clearing existing ones (mutually exclusive with bypass). Low-risk: applies directly.
     pub add_bypass: Option<Vec<String>>,
+    /// Incrementally remove specific custom bypass entries (mutually exclusive with bypass). Low-risk: applies directly.
     pub remove_bypass: Option<Vec<String>>,
+    /// Prepend Verge's default local/LAN bypass list. Setting to false is high-impact and requires confirmed=true.
     pub use_default_bypass: Option<bool>,
+    /// Validate bypass entries against standard host/CIDR/wildcard syntax.
     pub validate_bypass: Option<bool>,
+    /// Toggle PAC auto-proxy mode instead of manual HTTP/HTTPS/SOCKS proxy. High-impact: requires confirmed=true when changed.
     pub pac_mode: Option<bool>,
+    /// Custom PAC JavaScript template (supports %proxy_host% and %mixed-port%). High-impact: requires confirmed=true when changed.
     pub pac_script: Option<String>,
+    /// Enable background system proxy guard to restore unexpected external changes. Low-risk: applies directly.
     pub guard_enabled: Option<bool>,
+    /// System proxy guard polling interval in seconds (1..=86400). Low-risk: applies directly.
     pub guard_interval_secs: Option<u64>,
+    /// Set true only after showing the returned impact preview to the user for high-impact changes (enabled, host, pac_mode, pac_script, use_default_bypass=false, or clearing bypass).
     pub confirmed: Option<bool>,
 }
 
@@ -1076,13 +1115,22 @@ pub struct McpAutomationOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "UpdateAutomationArgs")]
 pub struct McpUpdateAutomationInput {
+    /// Toggle Network Doctor background observation.
     pub observe_enabled: Option<bool>,
+    /// Toggle active connectivity probes in Network Doctor / smart failover.
     pub active_probes_enabled: Option<bool>,
+    /// Partial update for smart failover policy (`enabled`, `target_groups`, `failure_threshold`, `cooldown_secs`).
     pub failover_policy: Option<McpFailoverPolicyPatch>,
+    /// Replace the entire network scenes list (max 32 rules; mutually exclusive with upsert_scene / delete_scene_id).
     pub network_scenes: Option<Vec<McpNetworkScene>>,
+    /// Add or update a single network scene by `id` without touching other scenes (mutually exclusive with network_scenes).
     pub upsert_scene: Option<McpNetworkScene>,
+    /// Delete a single network scene by `id` without touching other scenes (mutually exclusive with network_scenes).
     pub delete_scene_id: Option<String>,
+    /// Set true only after presenting the impact warning to the user when adding or modifying a network scene whose action sets `system_proxy`.
     pub confirmed: Option<bool>,
 }
 
@@ -1109,14 +1157,24 @@ pub struct McpRevertFailoverOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "UpdateTailscaleSettingsArgs")]
 pub struct McpUpdateTailscaleSettingsInput {
+    /// Enable or disable Verge's managed Tailscale outbound. High-impact: requires confirmed=true (first-time sign-in requires browser authentication in Verge Settings).
     pub enabled: Option<bool>,
+    /// Tailscale device hostname label (1..=63 ASCII letters/digits/hyphens).
     pub hostname: Option<String>,
+    /// Route Tailscale CGNAT IPs (100.64.0.0/10) through Tailscale.
     pub route_ips: Option<bool>,
+    /// Enable MagicDNS resolution for Tailnet hosts.
     pub magic_dns: Option<bool>,
+    /// CIDR subnets accepted and routed through Tailscale (e.g. `["10.10.0.0/16"]`).
     pub subnets: Option<Vec<String>>,
+    /// Tailnet IPv4 exit node (e.g. `"100.64.1.1"`), or empty string `""` to clear. High-impact: requires confirmed=true when changed.
     pub exit_node: Option<String>,
+    /// Set true to clear the configured exit node (mutually exclusive with a non-empty exit_node). High-impact when clearing an active exit node.
     pub clear_exit_node: Option<bool>,
+    /// Set true only after presenting the impact warning to the user for toggling `enabled` or changing `exit_node`.
     pub confirmed: Option<bool>,
 }
 
@@ -1159,12 +1217,20 @@ pub struct McpAppSettingsOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "UpdateAppSettingsArgs")]
 pub struct McpUpdateAppSettingsInput {
+    /// UI theme preference: `"system"`, `"light"`, or `"dark"`.
     pub theme: Option<String>,
+    /// UI language locale (e.g. `"en"`, `"zh-CN"`).
     pub language: Option<String>,
+    /// GUI log viewer ring limit (100..=5000).
     pub log_limit: Option<u16>,
+    /// Global show/hide window hotkey (e.g. `"CmdOrCtrl+Shift+V"`), or empty string `""` to disable.
     pub global_hotkey: Option<String>,
+    /// Set true to clear/disable the global hotkey (mutually exclusive with a non-empty global_hotkey).
     pub clear_global_hotkey: Option<bool>,
+    /// Saved TailRemote HTTPS `.ts.net` desktop bookmarks (up to 64 entries).
     pub tailremote_targets: Option<Vec<McpTailRemoteTarget>>,
 }
 
@@ -1290,17 +1356,30 @@ pub struct McpTapConfigOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "TapUpdateScopeArgs")]
 pub struct McpTapUpdateScopeInput {
+    /// Domains or wildcard suffixes (e.g. `api.example.com`, `*.example.net`) to add incrementally.
     pub add_domains: Option<Vec<String>>,
+    /// Domains to remove incrementally from the capture scope.
     pub remove_domains: Option<Vec<String>>,
+    /// Process names (e.g. `curl`, `Google Chrome`) to add incrementally.
     pub add_processes: Option<Vec<String>>,
+    /// Process names to remove incrementally from the capture scope.
     pub remove_processes: Option<Vec<String>>,
+    /// Bypass hosts (skip TLS decryption) to add incrementally.
     pub add_bypass_hosts: Option<Vec<String>>,
+    /// Bypass hosts to remove incrementally.
     pub remove_bypass_hosts: Option<Vec<String>>,
+    /// Capture scope mode: `"targeted"` or `"all_http"`. Switching to `"all_http"` requires `confirmed: true`.
     pub scope_mode: Option<String>,
+    /// Upstream mode after decryption: `"mihomo_loopback"` (default) or `"direct"`.
     pub upstream_mode: Option<String>,
+    /// Whether to reject UDP/443 QUIC for captured targets so clients fall back to HTTPS/TCP.
     pub block_quic: Option<bool>,
+    /// Local SQLite capture cache size in MB (16..=10240).
     pub storage_mb: Option<u32>,
+    /// Must be `true` when switching `scope_mode` from `"targeted"` to `"all_http"`.
     pub confirmed: Option<bool>,
 }
 
@@ -1555,9 +1634,14 @@ pub struct McpTapRulesetOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "TapUpdateRulesArgs")]
 pub struct McpTapUpdateRulesInput {
+    /// Full list of Whistle rule groups `{ id, name, enabled, source }` to apply.
     pub groups: Vec<McpTapRuleGroup>,
+    /// Optional named Whistle values map (`{ key: value }`).
     pub values: Option<BTreeMap<String, String>>,
+    /// Optional list of breakpoint rules `{ id, pattern, stage: "request" | "response", enabled }`.
     pub breakpoints: Option<Vec<McpTapBreakpointRule>>,
 }
 
@@ -1571,11 +1655,18 @@ pub struct McpTapUpdateRulesOutput {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "TapComposeArgs")]
 pub struct McpTapComposeInput {
+    /// Target `http://` or `https://` URL to send through the MitM capture proxy.
     pub url: String,
+    /// Optional HTTP method (default `"GET"`).
     pub method: Option<String>,
+    /// Optional HTTP request headers (`{ name: [values...] }`).
     pub headers: Option<BTreeMap<String, Vec<String>>>,
+    /// Optional request body string.
     pub body: Option<String>,
+    /// Must be `true` to confirm sending the request through the capture chain.
     pub confirmed: Option<bool>,
 }
 
