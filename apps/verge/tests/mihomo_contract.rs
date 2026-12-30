@@ -524,6 +524,37 @@ fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
     );
     assert_eq!(parsed_probe["dns"]["ipv6"].as_bool(), Some(false));
     assert!(parsed_probe["dns"].get("listen").is_none());
+    assert_eq!(
+        parsed_probe["dns"]["default-nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect::<Vec<_>>(),
+        vec!["system", "223.5.5.5", "119.29.29.29"]
+    );
+    assert_eq!(
+        parsed_probe["dns"]["proxy-server-nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "system",
+            "https://223.5.5.5/dns-query",
+            "https://doh.pub/dns-query",
+        ]
+    );
+    assert_eq!(
+        parsed_probe["dns"]["nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect::<Vec<_>>(),
+        vec!["system"]
+    );
 
     let dir = TestDir::new();
     let probe_yaml_path = dir.0.join("probe.yaml");

@@ -32,6 +32,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -56,6 +57,7 @@ pub const CORE_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PROBE_DIR_PREFIX: &str = "probe-";
 const MAX_STDERR_BYTES: usize = 16 * 1024;
+const OUTPUT_COLLECT_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_CHAIN_DEPTH: usize = 64;
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const READINESS_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
@@ -461,17 +463,17 @@ fn build_ephemeral_probe_yaml_with(
     dns.insert(yaml_key("ipv6"), serde_yaml::Value::Bool(false));
     dns.insert(
         yaml_key("default-nameserver"),
-        yaml_strings(&["system", "223.5.5.5", "119.29.29.29", "1.1.1.1"]),
+        yaml_strings(&["system", "223.5.5.5", "119.29.29.29"]),
     );
     dns.insert(
-        yaml_key("nameserver"),
+        yaml_key("proxy-server-nameserver"),
         yaml_strings(&[
             "system",
             "https://223.5.5.5/dns-query",
             "https://doh.pub/dns-query",
-            "1.1.1.1",
         ]),
     );
+    dns.insert(yaml_key("nameserver"), yaml_strings(&["system"]));
 
     let mut root = serde_yaml::Mapping::new();
     root.insert(
@@ -523,8 +525,8 @@ pub struct EphemeralProbeCore {
     child: Option<Child>,
     #[cfg(windows)]
     child_job: Option<super::WindowsProcessJob>,
-    stdout_reader: Option<thread::JoinHandle<Vec<u8>>>,
-    stderr_reader: Option<thread::JoinHandle<Vec<u8>>>,
+    stdout_reader: Option<OutputPipeReader>,
+    stderr_reader: Option<OutputPipeReader>,
     tmp_dir: PathBuf,
     endpoints: Vec<ProbeEndpoint>,
 }
@@ -630,8 +632,8 @@ impl EphemeralProbeCore {
 
         let stdout = child.stdout.take().expect("piped ephemeral probe stdout");
         let stderr = child.stderr.take().expect("piped ephemeral probe stderr");
-        core.stdout_reader = Some(spawn_bounded_output_reader(stdout));
-        core.stderr_reader = Some(spawn_bounded_output_reader(stderr));
+        core.stdout_reader = Some(OutputPipeReader::spawn(stdout));
+        core.stderr_reader = Some(OutputPipeReader::spawn(stderr));
         core.child = Some(child);
 
         core.wait_for_ports_ready(
@@ -663,7 +665,7 @@ impl EphemeralProbeCore {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
-                let _ = kill_process_group(&child);
+                let _ = kill_process_group_pid(child.id());
             }
             let _ = child.kill();
             #[cfg(windows)]
@@ -680,40 +682,49 @@ impl EphemeralProbeCore {
 
     fn collect_redacted_output(
         &mut self,
+        max_wait: Duration,
         session_user: &str,
         session_pass: &str,
         proxy_secrets: &[String],
     ) -> String {
-        let stdout_bytes = self
+        let collect_deadline = Instant::now() + max_wait.min(OUTPUT_COLLECT_TIMEOUT);
+        let stdout_output = self
             .stdout_reader
             .take()
-            .and_then(|reader| reader.join().ok())
+            .map(|reader| {
+                reader.collect_bounded(collect_deadline.saturating_duration_since(Instant::now()))
+            })
             .unwrap_or_default();
-        let stderr_bytes = self
+        let stderr_output = self
             .stderr_reader
             .take()
-            .and_then(|reader| reader.join().ok())
+            .map(|reader| {
+                reader.collect_bounded(collect_deadline.saturating_duration_since(Instant::now()))
+            })
             .unwrap_or_default();
         redact_probe_output(
-            &stdout_bytes,
-            &stderr_bytes,
+            &stdout_output,
+            &stderr_output,
             session_user,
             session_pass,
             proxy_secrets,
         )
     }
 
-    /// Kills and reaps the ephemeral `verge-mihomo` child, joins the stdout/stderr
-    /// reader threads, and deletes the temporary working directory.
+    /// Kills and reaps the ephemeral `verge-mihomo` child, drains the stdout/stderr
+    /// reader threads within a bounded window, and deletes the temporary working directory.
     ///
     /// Idempotent and invoked automatically by [`Drop`].
     pub fn shutdown(&mut self) {
         self.kill_and_reap_child();
+        let collect_deadline = Instant::now() + OUTPUT_COLLECT_TIMEOUT;
         if let Some(reader) = self.stdout_reader.take() {
-            let _ = reader.join();
+            let _ =
+                reader.collect_bounded(collect_deadline.saturating_duration_since(Instant::now()));
         }
         if let Some(reader) = self.stderr_reader.take() {
-            let _ = reader.join();
+            let _ =
+                reader.collect_bounded(collect_deadline.saturating_duration_since(Instant::now()));
         }
         let _ = fs::remove_dir_all(&self.tmp_dir);
     }
@@ -730,18 +741,34 @@ impl EphemeralProbeCore {
         let deadline = Instant::now() + timeout;
 
         loop {
-            if let Some(status) = self
-                .child
-                .as_mut()
-                .expect("ephemeral probe child spawned")
-                .try_wait()
-                .map_err(core_io_error)?
-            {
-                // `try_wait` already reaped the child; clear handle so `Drop`
-                // never signals a potentially recycled PID.
+            let exited_status = {
+                let child = self.child.as_mut().expect("ephemeral probe child spawned");
+                let pid = child.id();
+                child.try_wait().map_err(core_io_error)?.map(|s| (pid, s))
+            };
+            if let Some((exited_pid, status)) = exited_status {
+                // `try_wait` already reaped the main child; clear handle so `Drop`
+                // never signals a potentially recycled PID, and immediately terminate
+                // any remaining descendants in the process group / Windows job so
+                // inherited stdout/stderr fds cannot hang output collection.
                 self.child = None;
-                let detail =
-                    self.collect_redacted_output(session_user, session_pass, proxy_secrets);
+                #[cfg(unix)]
+                {
+                    let _ = kill_process_group_pid(exited_pid);
+                }
+                #[cfg(not(unix))]
+                let _ = exited_pid;
+                #[cfg(windows)]
+                {
+                    self.child_job = None;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let detail = self.collect_redacted_output(
+                    remaining,
+                    session_user,
+                    session_pass,
+                    proxy_secrets,
+                );
                 let message = if detail.is_empty() {
                     format!("ephemeral probe core exited prematurely ({status})")
                 } else {
@@ -756,8 +783,12 @@ impl EphemeralProbeCore {
 
             if Instant::now() >= deadline {
                 self.kill_and_reap_child();
-                let detail =
-                    self.collect_redacted_output(session_user, session_pass, proxy_secrets);
+                let detail = self.collect_redacted_output(
+                    OUTPUT_COLLECT_TIMEOUT,
+                    session_user,
+                    session_pass,
+                    proxy_secrets,
+                );
                 let message = if detail.is_empty() {
                     format!(
                         "ephemeral probe core timed out waiting for {} loopback listener(s) after {}ms",
@@ -1261,19 +1292,99 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-fn spawn_bounded_output_reader<R>(mut stream: R) -> thread::JoinHandle<Vec<u8>>
-where
-    R: Read + Send + 'static,
-{
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stream
-            .by_ref()
-            .take(MAX_STDERR_BYTES as u64)
-            .read_to_end(&mut bytes);
-        let _ = io::copy(&mut stream, &mut io::sink());
-        bytes
-    })
+#[derive(Default)]
+struct CapturedPipeOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+struct OutputPipeReader {
+    shared: Arc<Mutex<CapturedPipeOutput>>,
+    done_rx: mpsc::Receiver<()>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl OutputPipeReader {
+    fn spawn<R>(mut stream: R) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        let shared = Arc::new(Mutex::new(CapturedPipeOutput::default()));
+        let shared_clone = Arc::clone(&shared);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut captured_len = 0usize;
+            let mut truncated = false;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !truncated {
+                            let remaining = MAX_STDERR_BYTES.saturating_sub(captured_len);
+                            let take = n.min(remaining);
+                            if take > 0 || n > remaining {
+                                let mut guard = shared_clone
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                                if take > 0 {
+                                    guard.bytes.extend_from_slice(&buf[..take]);
+                                    captured_len += take;
+                                }
+                                if n > remaining {
+                                    guard.truncated = true;
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        Self {
+            shared,
+            done_rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn collect_bounded(mut self, timeout: Duration) -> CapturedPipeOutput {
+        let finished = if timeout.is_zero() {
+            self.done_rx.try_recv().is_ok()
+        } else {
+            self.done_rx.recv_timeout(timeout).is_ok()
+        };
+        if finished && let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let mut out = {
+            let guard = self
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            CapturedPipeOutput {
+                bytes: guard.bytes.clone(),
+                truncated: guard.truncated,
+            }
+        };
+        if !finished && !out.bytes.ends_with(b"\n") {
+            out.truncated = true;
+        }
+        out
+    }
+}
+
+fn complete_pipe_bytes(output: &CapturedPipeOutput) -> &[u8] {
+    if !output.truncated {
+        return &output.bytes;
+    }
+    match output.bytes.iter().rposition(|&b| b == b'\n') {
+        Some(last_nl) => &output.bytes[..last_nl],
+        None => &[],
+    }
 }
 
 fn collect_proxy_secrets(targets: &[ProbeTargetSpec]) -> Vec<String> {
@@ -1302,14 +1413,14 @@ fn collect_proxy_secrets(targets: &[ProbeTargetSpec]) -> Vec<String> {
 }
 
 fn redact_probe_output(
-    stdout_bytes: &[u8],
-    stderr_bytes: &[u8],
+    stdout_output: &CapturedPipeOutput,
+    stderr_output: &CapturedPipeOutput,
     session_user: &str,
     session_pass: &str,
     proxy_secrets: &[String],
 ) -> String {
-    let stdout_raw = String::from_utf8_lossy(stdout_bytes);
-    let stderr_raw = String::from_utf8_lossy(stderr_bytes);
+    let stdout_raw = String::from_utf8_lossy(complete_pipe_bytes(stdout_output));
+    let stderr_raw = String::from_utf8_lossy(complete_pipe_bytes(stderr_output));
     let stdout_trimmed = stdout_raw.trim();
     let stderr_trimmed = stderr_raw.trim();
     let combined = match (stdout_trimmed.is_empty(), stderr_trimmed.is_empty()) {
@@ -1318,32 +1429,33 @@ fn redact_probe_output(
         (true, false) => stderr_trimmed.to_owned(),
         (false, false) => format!("{stdout_trimmed}\n{stderr_trimmed}"),
     };
-    let bounded = if combined.len() > MAX_STDERR_BYTES {
-        let mut end = MAX_STDERR_BYTES;
-        while end > 0 && !combined.is_char_boundary(end) {
-            end -= 1;
-        }
-        &combined[..end]
-    } else {
-        combined.as_str()
-    };
     let mut sensitive: Vec<&str> = Vec::with_capacity(proxy_secrets.len() + 1);
     sensitive.push(session_user);
     for secret in proxy_secrets {
         sensitive.push(secret.as_str());
     }
-    crate::application::redact_sensitive_text(bounded, session_pass, &sensitive).into_owned()
+    // Redact the full available text BEFORE enforcing the final diagnostic length cap
+    // so a secret straddling the truncation boundary can never leak a plaintext prefix.
+    let redacted =
+        crate::application::redact_sensitive_text(&combined, session_pass, &sensitive).into_owned();
+    if redacted.len() <= MAX_STDERR_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_STDERR_BYTES;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
 }
 
 #[cfg(unix)]
-fn kill_process_group(child: &Child) -> io::Result<()> {
-    let raw_pid = child.id();
+fn kill_process_group_pid(raw_pid: u32) -> io::Result<()> {
     if raw_pid == 0 {
         return Ok(());
     }
     let pgid = -(raw_pid as libc::pid_t);
-    // SAFETY: `child` was spawned with `.process_group(0)` and has not been
-    // reaped yet, so its PID still reserves the process group ID.
+    // SAFETY: `child` was spawned with `.process_group(0)`, so its PID is the
+    // process group ID for the ephemeral core and any descendants it spawned.
     if unsafe { libc::kill(pgid, libc::SIGKILL) } == 0 {
         return Ok(());
     }
@@ -1510,9 +1622,20 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
+        assert_eq!(default_ns, vec!["system", "223.5.5.5", "119.29.29.29"]);
+        let proxy_ns: Vec<&str> = doc["dns"]["proxy-server-nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
         assert_eq!(
-            default_ns,
-            vec!["system", "223.5.5.5", "119.29.29.29", "1.1.1.1"]
+            proxy_ns,
+            vec![
+                "system",
+                "https://223.5.5.5/dns-query",
+                "https://doh.pub/dns-query",
+            ]
         );
         let ns: Vec<&str> = doc["dns"]["nameserver"]
             .as_sequence()
@@ -1520,15 +1643,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(
-            ns,
-            vec![
-                "system",
-                "https://223.5.5.5/dns-query",
-                "https://doh.pub/dns-query",
-                "1.1.1.1"
-            ]
-        );
+        assert_eq!(ns, vec!["system"]);
 
         // Forbidden keys MUST NOT be present.
         assert!(doc.get("tun").is_none());
@@ -2000,6 +2115,108 @@ mod tests {
         assert!(err.message.contains("parse config failed"));
         assert!(!err.message.contains("super-secret-stdout-pw"));
         assert!(err.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_probe_output_redacts_before_truncation_and_drops_cut_pipe_tail() {
+        let secret = "Z9X8Y7W6_BOUNDARY_SECRET";
+
+        // 1. Pipe hit 16 KiB cap with a partial secret prefix on the final cut line:
+        //    the incomplete final line must be dropped before redaction.
+        let mut cut_bytes = b"level=warning msg=keep-complete-line\n".to_vec();
+        let pad_len = MAX_STDERR_BYTES - cut_bytes.len() - 4;
+        cut_bytes.extend(std::iter::repeat_n(b'a', pad_len));
+        cut_bytes.extend_from_slice(b"Z9X8");
+        assert_eq!(cut_bytes.len(), MAX_STDERR_BYTES);
+        let cut_out = CapturedPipeOutput {
+            bytes: cut_bytes,
+            truncated: true,
+        };
+        let redacted_cut = redact_probe_output(
+            &cut_out,
+            &CapturedPipeOutput::default(),
+            "vp-user",
+            "vp-pass",
+            &[secret.to_owned()],
+        );
+        assert!(redacted_cut.contains("keep-complete-line"));
+        assert!(!redacted_cut.contains("Z9X8"));
+
+        // 2. Combined stdout + stderr exceeds 16 KiB with a secret straddling the
+        //    combined boundary: full redaction must run BEFORE final truncation.
+        let stdout_full = CapturedPipeOutput {
+            bytes: vec![b'x'; MAX_STDERR_BYTES - 3],
+            truncated: false,
+        };
+        let stderr_full = CapturedPipeOutput {
+            bytes: format!("pw={secret}").into_bytes(),
+            truncated: false,
+        };
+        let redacted_combined = redact_probe_output(
+            &stdout_full,
+            &stderr_full,
+            "vp-user",
+            "vp-pass",
+            &[secret.to_owned()],
+        );
+        assert!(!redacted_combined.contains("Z9"));
+        assert!(!redacted_combined.contains(secret));
+        assert!(redacted_combined.len() <= MAX_STDERR_BYTES);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn spawn_early_exit_with_inherited_stdout_descendant_does_not_hang() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new("early-exit-inherited-stdout");
+        let compiled = root.0.join("compiled");
+        let pid_file = root.0.join("descendant.pid");
+        let script = root.0.join("leaky-stdout-mihomo.sh");
+        // Spawn a background child inheriting stdout (with stderr closed) and exit immediately.
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'level=fatal msg=early-failure\n'\n/bin/sleep 60 2>/dev/null &\nprintf '%s\n' $! > '{}'\nexit 2\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = ProbeTargetSpec {
+            id: "manual:nd_inherit".to_owned(),
+            target_proxy_name: "Node-Inherit".to_owned(),
+            proxies: vec![socks5_proxy(
+                "Node-Inherit",
+                "203.0.113.1",
+                1080,
+                "pw-inherit",
+                None,
+            )],
+        };
+
+        let started = Instant::now();
+        let err = EphemeralProbeCore::spawn_with_timeout(
+            &script,
+            &compiled,
+            &[target],
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CoreUnavailable);
+        assert!(err.message.contains("exited prematurely"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "early exit with inherited stdout descendant hung for {:?}",
+            started.elapsed()
+        );
+
+        if let Ok(pid_text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
+        {
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        }
     }
 
     #[test]
