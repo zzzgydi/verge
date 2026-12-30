@@ -4407,6 +4407,346 @@ fn nodepool_compact_960x640_layout_fits_without_clipping(cx: &mut TestAppContext
 }
 
 #[test]
+fn nodepool_subscription_color_hash_is_deterministic_spread_and_wcag_aa_in_both_themes() {
+    use std::collections::HashSet;
+
+    use crate::i18n::Lang;
+    use gpui_kit::{Hsla, Rgba};
+
+    use super::nodepool::{
+        NodeSourceBadgeKind, SUBSCRIPTION_PALETTE_LEN, format_node_table_id,
+        format_source_cell_display, subscription_color_key, subscription_hash,
+        subscription_palette_index, subscription_palette_slot, subscription_pill_colors,
+    };
+
+    fn srgb_to_linear(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+        let ca = Rgba::from(a);
+        let cb = Rgba::from(b);
+        let la = 0.2126 * srgb_to_linear(ca.r)
+            + 0.7152 * srgb_to_linear(ca.g)
+            + 0.0722 * srgb_to_linear(ca.b);
+        let lb = 0.2126 * srgb_to_linear(cb.r)
+            + 0.7152 * srgb_to_linear(cb.g)
+            + 0.0722 * srgb_to_linear(cb.b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    // Determinism: identical subscription keys always resolve to the same hash, slot, and colors.
+    for key in ["sub_main", "主用的配置", "dog1", "Airport Main"] {
+        assert_eq!(subscription_hash(key), subscription_hash(key));
+        assert_eq!(
+            subscription_palette_index(key),
+            subscription_palette_index(key)
+        );
+        assert_eq!(
+            subscription_pill_colors(key, false),
+            subscription_pill_colors(key, false)
+        );
+        assert_eq!(
+            subscription_pill_colors(key, true),
+            subscription_pill_colors(key, true)
+        );
+    }
+
+    // Distribution: distinct subscriptions spread cleanly across the curated palette.
+    let sample_keys = [
+        "主用的配置",
+        "dog1",
+        "sub_main",
+        "Airport Main",
+        "sub_hk",
+        "sub_jp",
+        "work-sub",
+        "backup",
+        "pro-1",
+        "pro-2",
+        "cat-cloud",
+        "my-sub",
+    ];
+    let used_slots: HashSet<usize> = sample_keys
+        .iter()
+        .map(|key| subscription_palette_index(key))
+        .collect();
+    assert!(
+        used_slots.len() >= 6,
+        "distinct subscriptions should spread across palette slots, got {used_slots:?}"
+    );
+
+    // Every palette slot meets WCAG AA (>= 4.5:1) and stays softly desaturated in both themes.
+    assert!((8..=10).contains(&SUBSCRIPTION_PALETTE_LEN));
+    for slot in 0..SUBSCRIPTION_PALETTE_LEN {
+        for dark in [false, true] {
+            let colors = subscription_palette_slot(slot, dark);
+            let ratio = contrast_ratio(colors.fg, colors.bg);
+            assert!(
+                ratio >= 4.5,
+                "slot {slot} (dark={dark}) must meet WCAG AA contrast, got {ratio:.2}"
+            );
+            assert!(
+                colors.fg.s <= 0.72,
+                "slot {slot} (dark={dark}) must avoid harsh neon saturation, got s={:.2}",
+                colors.fg.s
+            );
+            assert_ne!(colors.bg, colors.border);
+            assert_ne!(colors.fg, colors.bg);
+        }
+    }
+
+    // ID column & Source column display formatting across manual, subscription, and provider rows.
+    let manual = sample_node_entry(
+        "manual",
+        Some("nd_us_home"),
+        "manual:nd_us_home",
+        "US Residential",
+        "hysteria2",
+    );
+    assert_eq!(format_node_table_id(&manual).as_deref(), Some("nd_us_ho"));
+    assert_eq!(subscription_color_key(&manual), None);
+    let manual_en = format_source_cell_display(&manual, Lang::En);
+    assert_eq!(manual_en.kind, NodeSourceBadgeKind::Manual);
+    assert_eq!(manual_en.label, "Manual");
+    let manual_zh = format_source_cell_display(&manual, Lang::ZhCn);
+    assert_eq!(manual_zh.kind, NodeSourceBadgeKind::Manual);
+    assert_eq!(manual_zh.label, "手动");
+
+    let mut sub = sample_node_entry(
+        "subscription",
+        Some("a1b2c3d4"),
+        "sub:sub_main:a1b2c3d4",
+        "Tokyo-AnyTLS",
+        "anytls",
+    );
+    sub.profile_name = Some("主用的配置".into());
+    assert_eq!(format_node_table_id(&sub).as_deref(), Some("a1b2c3d4"));
+    assert_eq!(subscription_color_key(&sub), Some("sub_main"));
+    let sub_zh = format_source_cell_display(&sub, Lang::ZhCn);
+    assert_eq!(
+        sub_zh.kind,
+        NodeSourceBadgeKind::Subscription {
+            color_key: "sub_main".into()
+        }
+    );
+    assert_eq!(sub_zh.label, "主用的配置");
+    assert_eq!(sub_zh.tooltip.as_deref(), Some("订阅 · 主用的配置"));
+    let sub_en = format_source_cell_display(&sub, Lang::En);
+    assert_eq!(sub_en.tooltip.as_deref(), Some("Subscription · 主用的配置"));
+
+    // Subscription without profile_id falls back to profile_name for deterministic color key,
+    // and strips sha256: prefix when deriving the 8-char table ID from node_ref.
+    let mut sub_fallback = sample_node_entry(
+        "subscription",
+        None,
+        "sub:dog1:sha256:abcdef123456",
+        "SG-01",
+        "vless",
+    );
+    sub_fallback.profile_id = None;
+    sub_fallback.profile_name = Some("dog1".into());
+    assert_eq!(
+        format_node_table_id(&sub_fallback).as_deref(),
+        Some("abcdef12")
+    );
+    assert_eq!(subscription_color_key(&sub_fallback), Some("dog1"));
+
+    // Read-only provider node without an 8-char pool ID yields None (rendered as muted `—`).
+    let provider = sample_node_entry(
+        "provider",
+        None,
+        "provider:sub_main:hk-provider:HK-P1",
+        "HK-Mieru",
+        "mieru",
+    );
+    assert_eq!(format_node_table_id(&provider), None);
+    assert_eq!(subscription_color_key(&provider), None);
+    let provider_en = format_source_cell_display(&provider, Lang::En);
+    assert_eq!(provider_en.kind, NodeSourceBadgeKind::Provider);
+    assert_eq!(provider_en.label, "Provider · hk-provider");
+    assert_eq!(
+        provider_en.tooltip.as_deref(),
+        Some("Provider · hk-provider · Airport Main")
+    );
+}
+
+#[gpui_kit::test]
+fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_960px(
+    cx: &mut TestAppContext,
+) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+
+    let manual = sample_node_entry(
+        "manual",
+        Some("nd_us_home"),
+        "manual:nd_us_home",
+        "US Residential",
+        "hysteria2",
+    );
+    let mut sub = sample_node_entry(
+        "subscription",
+        Some("a1b2c3d4"),
+        "sub:sub_main:a1b2c3d4",
+        "Tokyo-AnyTLS",
+        "anytls",
+    );
+    sub.profile_name = Some("主用的配置".into());
+    let provider = sample_node_entry(
+        "provider",
+        None,
+        "provider:sub_main:hk-provider:HK-P1",
+        "HK-Mieru",
+        "mieru",
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.core_status = crate::ui::CoreStatus::Running;
+            v.state.nodes = vec![manual, sub, provider];
+            cx.notify();
+        });
+    });
+
+    for (width, height, is_wide) in [(1280., 760., true), (960., 640., false)] {
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+        cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        while rx.try_recv().is_ok() {}
+
+        let pool_bounds = cx.debug_bounds("profiles-nodepool-view").unwrap();
+        let h_id = cx
+            .debug_bounds("nodepool-col-header-id")
+            .expect("ID column header must render");
+        let h_name = cx
+            .debug_bounds("nodepool-col-header-name")
+            .expect("Node Name column header must render");
+        let h_source = cx
+            .debug_bounds("nodepool-col-header-source")
+            .expect("Source column header must render");
+        let h_exit = cx
+            .debug_bounds("nodepool-col-header-exit")
+            .expect("Exit column header must render");
+        let h_refs = cx
+            .debug_bounds("nodepool-col-header-references")
+            .expect("References column header must render");
+        let h_delay = cx
+            .debug_bounds("nodepool-col-header-delay")
+            .expect("Delay column header must render");
+        let h_actions = cx
+            .debug_bounds("nodepool-col-header-actions")
+            .expect("Actions column header must render");
+
+        // Column order: ID -> Node -> Source -> Exit -> References -> Delay -> Actions.
+        assert!(h_id.right() <= h_name.left());
+        assert!(h_name.right() <= h_source.left());
+        assert!(h_source.right() <= h_exit.left());
+        assert!(h_exit.right() <= h_refs.left());
+        assert!(h_refs.right() <= h_delay.left());
+        assert!(h_delay.right() <= h_actions.left());
+        assert!(
+            h_actions.right() <= pool_bounds.right(),
+            "headers must not clip at {width}x{height}"
+        );
+
+        if is_wide {
+            assert!(
+                (h_id.size.width - gpui_kit::px(super::nodepool::ID_COL_WIDTH)).abs()
+                    <= gpui_kit::px(0.5)
+            );
+            assert!(
+                (h_source.size.width - gpui_kit::px(super::nodepool::SOURCE_COL_WIDTH)).abs()
+                    <= gpui_kit::px(0.5)
+            );
+            assert!(
+                (h_delay.size.width - gpui_kit::px(super::nodepool::DELAY_COL_WIDTH)).abs()
+                    <= gpui_kit::px(0.5)
+            );
+        }
+
+        let headers = [
+            ("id", h_id),
+            ("name", h_name),
+            ("source", h_source),
+            ("exit", h_exit),
+            ("refs", h_refs),
+            ("delay", h_delay),
+            ("actions", h_actions),
+        ];
+
+        for idx in 0..3 {
+            let row = cx.debug_bounds(&format!("nodepool-row-{idx}")).unwrap();
+            assert!(
+                row.size.height <= gpui_kit::px(60.),
+                "row {idx} at {width}x{height} must stay compact without 3rd-line wrapping: {row:?}"
+            );
+
+            for (col_key, header_bounds) in headers {
+                let cell_selector = format!("nodepool-{col_key}-cell-{idx}");
+                let cell = cx
+                    .debug_bounds(&cell_selector)
+                    .unwrap_or_else(|| panic!("missing cell {cell_selector}"));
+                assert!(
+                    (cell.origin.x - header_bounds.origin.x).abs() <= gpui_kit::px(0.5),
+                    "row {idx} col {col_key} left misaligned at {width}x{height}: cell={cell:?}, header={header_bounds:?}"
+                );
+                assert!(
+                    (cell.size.width - header_bounds.size.width).abs() <= gpui_kit::px(0.5),
+                    "row {idx} col {col_key} width misaligned at {width}x{height}: cell={cell:?}, header={header_bounds:?}"
+                );
+            }
+
+            // Col 1: single-line non-wrapping ID badge / muted em-dash inside ID cell.
+            let id_cell = cx.debug_bounds(&format!("nodepool-id-cell-{idx}")).unwrap();
+            let id_badge = cx.debug_bounds(&format!("nodepool-id-{idx}")).unwrap();
+            assert!(
+                id_badge.size.height <= gpui_kit::px(22.),
+                "row {idx} ID must stay single-line: {id_badge:?}"
+            );
+            assert!(
+                id_badge.left() >= id_cell.left() - gpui_kit::px(0.5)
+                    && id_badge.right() <= id_cell.right() + gpui_kit::px(0.5),
+                "row {idx} ID badge must stay inside ID column"
+            );
+
+            // Col 2: display name + protocol pill inside Node column.
+            let name_cell = cx
+                .debug_bounds(&format!("nodepool-name-cell-{idx}"))
+                .unwrap();
+            let name_el = cx.debug_bounds(&format!("nodepool-name-{idx}")).unwrap();
+            let proto_el = cx
+                .debug_bounds(&format!("nodepool-protocol-{idx}"))
+                .unwrap();
+            assert!(
+                name_el.left() >= name_cell.left() - gpui_kit::px(0.5)
+                    && name_el.right() <= name_cell.right() + gpui_kit::px(0.5)
+                    && proto_el.left() >= name_cell.left() - gpui_kit::px(0.5)
+                    && proto_el.right() <= name_cell.right() + gpui_kit::px(0.5),
+                "row {idx} name and protocol pill must stay inside Name column"
+            );
+
+            // Col 3: Manual / Subscription / Provider pill inside Source column.
+            let source_cell = cx
+                .debug_bounds(&format!("nodepool-source-cell-{idx}"))
+                .unwrap();
+            let source_el = cx.debug_bounds(&format!("nodepool-source-{idx}")).unwrap();
+            assert!(
+                source_el.left() >= source_cell.left() - gpui_kit::px(0.5)
+                    && source_el.right() <= source_cell.right() + gpui_kit::px(0.5),
+                "row {idx} source pill must stay inside Source column"
+            );
+        }
+    }
+}
+
+#[test]
 fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
     use super::nodepool::{
         NodeSourceFilter, effective_node_name, extract_node_address, format_node_redacted_yaml,

@@ -29,11 +29,14 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 pub(crate) const DELAY_COL_WIDTH: f32 = 66.;
+pub(crate) const ID_COL_WIDTH: f32 = 80.;
+pub(crate) const SOURCE_COL_WIDTH: f32 = 144.;
 const CHECKBOX_COL_WIDTH: f32 = 24.;
-const EXIT_COL_WIDTH: f32 = 240.;
-const REFS_COL_WIDTH: f32 = 128.;
-const ACTIONS_COL_WIDTH: f32 = 104.;
-const COMPACT_TABLE_BREAKPOINT: f32 = 880.;
+const EXIT_COL_WIDTH: f32 = 220.;
+const REFS_COL_WIDTH: f32 = 112.;
+const ACTIONS_COL_WIDTH: f32 = 100.;
+const COMPACT_TABLE_BREAKPOINT: f32 = 900.;
+const STANDARD_TABLE_BREAKPOINT: f32 = 1040.;
 const BATCH_DELAY_MAX_TARGETS: usize = 24;
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TEST_TIMEOUT_MS: u32 = 5_000;
@@ -41,9 +44,10 @@ const PROBE_DEFAULT_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Clone, Copy)]
 struct TableLayout {
-    compact: bool,
     checkbox: f32,
+    id: f32,
     name_min: f32,
+    source: f32,
     exit: f32,
     refs: f32,
     actions: f32,
@@ -53,23 +57,36 @@ struct TableLayout {
 fn table_layout_for_width(content_width: f32) -> TableLayout {
     if content_width < COMPACT_TABLE_BREAKPOINT {
         TableLayout {
-            compact: true,
-            checkbox: 20.,
-            name_min: 140.,
-            exit: 176.,
+            checkbox: 18.,
+            id: 76.,
+            name_min: 104.,
+            source: 104.,
+            exit: 124.,
+            refs: 72.,
+            actions: 88.,
+            gap: 6.,
+        }
+    } else if content_width < STANDARD_TABLE_BREAKPOINT {
+        TableLayout {
+            checkbox: 22.,
+            id: 78.,
+            name_min: 136.,
+            source: 132.,
+            exit: 172.,
             refs: 96.,
-            actions: 92.,
+            actions: 96.,
             gap: 8.,
         }
     } else {
         TableLayout {
-            compact: false,
             checkbox: CHECKBOX_COL_WIDTH,
-            name_min: 160.,
+            id: ID_COL_WIDTH,
+            name_min: 168.,
+            source: SOURCE_COL_WIDTH,
             exit: EXIT_COL_WIDTH,
             refs: REFS_COL_WIDTH,
             actions: ACTIONS_COL_WIDTH,
-            gap: 12.,
+            gap: 10.,
         }
     }
 }
@@ -1339,6 +1356,289 @@ pub(crate) fn format_node_source(node: &McpNodePoolEntry) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SubscriptionPillColors {
+    pub(crate) bg: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) fg: Hsla,
+}
+
+#[derive(Clone, Copy)]
+struct SubscriptionSwatch {
+    light_fg: u32,
+    light_bg: u32,
+    light_border: u32,
+    dark_fg: u32,
+    dark_bg: u32,
+    dark_border: u32,
+}
+
+/// Curated low-saturation tinted hues aligned with Verge's restrained desktop palette.
+/// Each slot maintains >= 4.5:1 WCAG AA text contrast in both Light and Dark themes.
+const SUBSCRIPTION_PALETTE: &[SubscriptionSwatch] = &[
+    // Violet
+    SubscriptionSwatch {
+        light_fg: 0x5c4282,
+        light_bg: 0xf3eff9,
+        light_border: 0xd9cde9,
+        dark_fg: 0xcfbbe8,
+        dark_bg: 0x262033,
+        dark_border: 0x45395c,
+    },
+    // Indigo
+    SubscriptionSwatch {
+        light_fg: 0x454c8a,
+        light_bg: 0xf0f1fa,
+        light_border: 0xd1d4eb,
+        dark_fg: 0xb5baf0,
+        dark_bg: 0x202236,
+        dark_border: 0x393d63,
+    },
+    // Steel Blue
+    SubscriptionSwatch {
+        light_fg: 0x2f588f,
+        light_bg: 0xeef3fa,
+        light_border: 0xcad8eb,
+        dark_fg: 0xa2bfe8,
+        dark_bg: 0x1d2636,
+        dark_border: 0x334563,
+    },
+    // Sky
+    SubscriptionSwatch {
+        light_fg: 0x22607d,
+        light_bg: 0xedf5f9,
+        light_border: 0xc4dce8,
+        dark_fg: 0x91c6de,
+        dark_bg: 0x1a2832,
+        dark_border: 0x2e495c,
+    },
+    // Teal
+    SubscriptionSwatch {
+        light_fg: 0x226662,
+        light_bg: 0xedf6f5,
+        light_border: 0xc3dedc,
+        dark_fg: 0x8bc9c4,
+        dark_bg: 0x192a2b,
+        dark_border: 0x2d4d4d,
+    },
+    // Sage
+    SubscriptionSwatch {
+        light_fg: 0x2d6647,
+        light_bg: 0xeef6f1,
+        light_border: 0xc5decb,
+        dark_fg: 0x92cca9,
+        dark_bg: 0x1b2b23,
+        dark_border: 0x304f40,
+    },
+    // Amber
+    SubscriptionSwatch {
+        light_fg: 0x805121,
+        light_bg: 0xfaf3eb,
+        light_border: 0xe6d2ba,
+        dark_fg: 0xdbb582,
+        dark_bg: 0x2e241a,
+        dark_border: 0x54402a,
+    },
+    // Terracotta
+    SubscriptionSwatch {
+        light_fg: 0x8c4435,
+        light_bg: 0xfaf1ee,
+        light_border: 0xe8ccc4,
+        dark_fg: 0xe3a496,
+        dark_bg: 0x30201e,
+        dark_border: 0x593834,
+    },
+    // Rose
+    SubscriptionSwatch {
+        light_fg: 0x8a3d5a,
+        light_bg: 0xf9f0f4,
+        light_border: 0xe6cad6,
+        dark_fg: 0xe0a2b9,
+        dark_bg: 0x301f27,
+        dark_border: 0x573645,
+    },
+];
+
+pub(crate) const SUBSCRIPTION_PALETTE_LEN: usize = SUBSCRIPTION_PALETTE.len();
+
+const FNV1A_32_OFFSET_BASIS: u32 = 0x811c_9dc5;
+const FNV1A_32_PRIME: u32 = 0x0100_0193;
+
+/// Deterministic FNV-1a 32-bit hash for stable per-subscription badge color assignment.
+pub(crate) fn subscription_hash(key: &str) -> u32 {
+    let mut hash = FNV1A_32_OFFSET_BASIS;
+    for &byte in key.as_bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(FNV1A_32_PRIME);
+    }
+    hash
+}
+
+pub(crate) fn subscription_palette_index(key: &str) -> usize {
+    (subscription_hash(key) as usize) % SUBSCRIPTION_PALETTE_LEN
+}
+
+pub(crate) fn subscription_palette_slot(index: usize, dark: bool) -> SubscriptionPillColors {
+    let swatch = SUBSCRIPTION_PALETTE[index % SUBSCRIPTION_PALETTE_LEN];
+    if dark {
+        SubscriptionPillColors {
+            bg: rgb(swatch.dark_bg).into(),
+            border: rgb(swatch.dark_border).into(),
+            fg: rgb(swatch.dark_fg).into(),
+        }
+    } else {
+        SubscriptionPillColors {
+            bg: rgb(swatch.light_bg).into(),
+            border: rgb(swatch.light_border).into(),
+            fg: rgb(swatch.light_fg).into(),
+        }
+    }
+}
+
+pub(crate) fn subscription_pill_colors(key: &str, dark: bool) -> SubscriptionPillColors {
+    subscription_palette_slot(subscription_palette_index(key), dark)
+}
+
+pub(crate) fn subscription_color_key(node: &McpNodePoolEntry) -> Option<&str> {
+    if node.origin != "subscription" {
+        return None;
+    }
+    node.profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            node.profile_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NodeSourceBadgeKind {
+    Manual,
+    Provider,
+    Subscription { color_key: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NodeSourceCellDisplay {
+    pub(crate) kind: NodeSourceBadgeKind,
+    pub(crate) label: String,
+    pub(crate) tooltip: Option<String>,
+}
+
+/// Returns the compact 8-character pool ID for the table's ID column, or `None` for read-only
+/// provider entries without a pool ID (rendered as muted `—`).
+pub(crate) fn format_node_table_id(node: &McpNodePoolEntry) -> Option<String> {
+    if is_provider_readonly(node) {
+        return node
+            .node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| id.chars().take(crate::config::nodes::NODE_ID_LEN).collect());
+    }
+    if let Some(id) = node
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.chars().take(crate::config::nodes::NODE_ID_LEN).collect());
+    }
+    if let Some(id) = node.node_ref.strip_prefix("manual:") {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Some(
+                trimmed
+                    .chars()
+                    .take(crate::config::nodes::NODE_ID_LEN)
+                    .collect(),
+            );
+        }
+    }
+    if let Some(rest) = node.node_ref.strip_prefix("sub:")
+        && let Some((_, id)) = rest.split_once(':')
+    {
+        let raw = id.trim();
+        let trimmed = raw.strip_prefix("sha256:").unwrap_or(raw);
+        if !trimmed.is_empty() {
+            return Some(
+                trimmed
+                    .chars()
+                    .take(crate::config::nodes::NODE_ID_LEN)
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+pub(crate) fn format_source_cell_display(
+    node: &McpNodePoolEntry,
+    lang: Lang,
+) -> NodeSourceCellDisplay {
+    match node.origin.as_str() {
+        "manual" => NodeSourceCellDisplay {
+            kind: NodeSourceBadgeKind::Manual,
+            label: tr(lang, "profiles.nodepool.origin.manual").to_owned(),
+            tooltip: None,
+        },
+        "provider" => {
+            let origin_word = tr(lang, "profiles.nodepool.origin.provider");
+            let primary_provider = node
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| format_node_source(node));
+            let label = match primary_provider {
+                Some(ref name) => format!("{origin_word} · {name}"),
+                None => origin_word.to_owned(),
+            };
+            let tooltip = format_node_source(node)
+                .map(|detail| {
+                    i18n::fmt(
+                        lang,
+                        "profiles.nodepool.source_provider_tip",
+                        &[("name", &detail)],
+                    )
+                })
+                .or_else(|| Some(origin_word.to_owned()));
+            NodeSourceCellDisplay {
+                kind: NodeSourceBadgeKind::Provider,
+                label,
+                tooltip,
+            }
+        }
+        _ => {
+            let sub_name = format_node_source(node);
+            let label = sub_name
+                .clone()
+                .unwrap_or_else(|| tr(lang, "profiles.nodepool.origin.subscription").to_owned());
+            let color_key = subscription_color_key(node)
+                .unwrap_or(label.as_str())
+                .to_owned();
+            let tooltip = Some(match sub_name {
+                Some(ref name) => i18n::fmt(
+                    lang,
+                    "profiles.nodepool.source_subscription_tip",
+                    &[("name", name)],
+                ),
+                None => tr(lang, "profiles.nodepool.origin.subscription").to_owned(),
+            });
+            NodeSourceCellDisplay {
+                kind: NodeSourceBadgeKind::Subscription { color_key },
+                label,
+                tooltip,
+            }
+        }
+    }
+}
+
 pub(crate) fn extract_node_address(node: &McpNodePoolEntry) -> Option<String> {
     if let Some(map) = node.proxy.as_ref().and_then(|v| v.as_object())
         && let Some(server) = map
@@ -2222,35 +2522,79 @@ fn render_table_header(
         )
         .child(
             div()
+                .debug_selector(|| "nodepool-col-header-id".into())
+                .w(px(layout.id))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .truncate()
+                .whitespace_nowrap()
+                .child(tr(lang, "profiles.nodepool.col.id")),
+        )
+        .child(
+            div()
+                .debug_selector(|| "nodepool-col-header-name".into())
                 .flex_1()
                 .min_w(px(layout.name_min))
+                .overflow_hidden()
+                .truncate()
+                .whitespace_nowrap()
                 .child(tr(lang, "profiles.nodepool.col.name")),
         )
         .child(
             div()
+                .debug_selector(|| "nodepool-col-header-source".into())
+                .w(px(layout.source))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .truncate()
+                .whitespace_nowrap()
+                .child(tr(lang, "profiles.nodepool.col.source")),
+        )
+        .child(
+            div()
+                .debug_selector(|| "nodepool-col-header-exit".into())
                 .w(px(layout.exit))
                 .flex_shrink_0()
+                .overflow_hidden()
+                .truncate()
+                .whitespace_nowrap()
                 .child(tr(lang, "profiles.nodepool.col.exit")),
         )
         .child(
             div()
+                .debug_selector(|| "nodepool-col-header-references".into())
                 .w(px(layout.refs))
                 .flex_shrink_0()
+                .overflow_hidden()
+                .truncate()
+                .whitespace_nowrap()
                 .child(tr(lang, "profiles.nodepool.col.references")),
         )
         .child(
             h_flex()
+                .debug_selector(|| "nodepool-col-header-delay".into())
                 .w(px(DELAY_COL_WIDTH))
                 .flex_shrink_0()
+                .overflow_hidden()
                 .justify_end()
-                .child(tr(lang, "profiles.nodepool.col.delay")),
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(tr(lang, "profiles.nodepool.col.delay")),
+                ),
         )
         .child(
             h_flex()
+                .debug_selector(|| "nodepool-col-header-actions".into())
                 .w(px(layout.actions))
                 .flex_shrink_0()
+                .overflow_hidden()
                 .justify_end()
-                .child(tr(lang, "profiles.nodepool.col.actions")),
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(tr(lang, "profiles.nodepool.col.actions")),
+                ),
         )
         .into_any_element()
 }
@@ -2377,25 +2721,6 @@ fn render_node_row(
     let row_selector = format!("nodepool-row-{idx}");
     let detail_node = node.clone();
 
-    let (origin_label, origin_color) = match node.origin.as_str() {
-        "manual" => (
-            tr(lang, "profiles.nodepool.origin.manual"),
-            cx.theme().primary,
-        ),
-        "provider" => (
-            tr(lang, "profiles.nodepool.origin.provider"),
-            cx.theme().warning,
-        ),
-        _ => (
-            tr(lang, "profiles.nodepool.origin.subscription"),
-            cx.theme().muted_foreground,
-        ),
-    };
-
-    let secondary_source = format_node_source(node);
-    let short_id = format_node_short_id(node);
-    let full_ref_tip = node.node_ref.clone();
-
     let checkbox = render_checkbox(
         SharedString::from(format!("nodepool-check-{idx}")),
         format!("nodepool-check-{idx}"),
@@ -2412,100 +2737,9 @@ fn render_node_row(
         cx,
     );
 
-    let name_col = v_flex()
-        .flex_1()
-        .min_w(px(layout.name_min))
-        .overflow_hidden()
-        .gap(px(4.))
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("nodepool-name-{idx}")))
-                        .debug_selector(move || format!("nodepool-name-{idx}"))
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .font_medium()
-                        .text_color(if node.hidden {
-                            cx.theme().muted_foreground
-                        } else {
-                            cx.theme().foreground
-                        })
-                        .child(effective_node_name(node).to_owned()),
-                )
-                .when(node.hidden, |line| {
-                    line.child(tag_pill(
-                        tr(lang, "profiles.nodepool.hidden_badge"),
-                        false,
-                        cx,
-                    ))
-                }),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .flex_wrap()
-                .child(semantic_badge(origin_label, origin_color, cx))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(cx.theme().muted.opacity(0.8))
-                        .font_family(mono.clone())
-                        .text_size(px(10.5))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(node.protocol.to_ascii_uppercase()),
-                )
-                .when_some(secondary_source, |row, source| {
-                    row.child(
-                        div()
-                            .debug_selector(move || format!("nodepool-source-{idx}"))
-                            .min_w_0()
-                            .max_w(px(if layout.compact { 120. } else { 180. }))
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(source),
-                    )
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("nodepool-id-{idx}")))
-                        .debug_selector(move || format!("nodepool-id-{idx}"))
-                        .min_w_0()
-                        .max_w(px(if layout.compact { 112. } else { 160. }))
-                        .truncate()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(cx.theme().muted.opacity(0.55))
-                        .font_family(mono.clone())
-                        .text_size(px(10.5))
-                        .text_color(cx.theme().muted_foreground)
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(full_ref_tip.clone()).build(window, cx)
-                        })
-                        .child(short_id),
-                )
-                .children(
-                    node.tags
-                        .iter()
-                        .take(2)
-                        .map(|tag| tag_pill(tag.clone(), false, cx)),
-                ),
-        );
-
+    let id_col = render_id_column(idx, node, layout.id, &mono, cx);
+    let name_col = render_name_column(idx, node, layout.name_min, &mono, lang, cx);
+    let source_col = render_source_column(idx, node, layout.source, lang, cx);
     let exit_col = render_exit_column(idx, node, view, layout.exit, &mono, cx);
     let refs_col = render_references_column(idx, &node.references, layout.refs, lang, cx);
     let delay_col = render_delay_column(idx, node, view, cx);
@@ -2517,7 +2751,7 @@ fn render_node_row(
         .relative()
         .w_full()
         .px(px(metrics::PAGE_INSET))
-        .py(px(9.))
+        .py(px(8.))
         .gap(px(layout.gap))
         .items_center()
         .cursor_pointer()
@@ -2552,12 +2786,15 @@ fn render_node_row(
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(checkbox),
         )
+        .child(id_col)
         .child(name_col)
+        .child(source_col)
         .child(exit_col)
         .child(refs_col)
         .child(
             div()
                 .id(SharedString::from(format!("nodepool-delay-cell-{idx}")))
+                .debug_selector(move || format!("nodepool-delay-cell-{idx}"))
                 .w(px(DELAY_COL_WIDTH))
                 .flex_shrink_0()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2565,6 +2802,249 @@ fn render_node_row(
                 .child(delay_col),
         )
         .child(actions_col)
+        .into_any_element()
+}
+
+fn render_id_column(
+    idx: usize,
+    node: &McpNodePoolEntry,
+    col_width: f32,
+    mono: &SharedString,
+    cx: &App,
+) -> AnyElement {
+    let dark = cx.theme().is_dark();
+    let full_ref_tip = node.node_ref.clone();
+    let badge = if let Some(short_id) = format_node_table_id(node) {
+        div()
+            .id(SharedString::from(format!("nodepool-id-{idx}")))
+            .debug_selector(move || format!("nodepool-id-{idx}"))
+            .max_w_full()
+            .truncate()
+            .whitespace_nowrap()
+            .px(px(5.))
+            .py(px(1.))
+            .rounded(px(4.))
+            .bg(cx.theme().muted.opacity(if dark { 0.72 } else { 0.75 }))
+            .font_family(mono.clone())
+            .font_features(appearance::tabular_nums())
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(move |window, cx| Tooltip::new(full_ref_tip.clone()).build(window, cx))
+            .child(short_id)
+    } else {
+        div()
+            .id(SharedString::from(format!("nodepool-id-{idx}")))
+            .debug_selector(move || format!("nodepool-id-{idx}"))
+            .whitespace_nowrap()
+            .font_family(mono.clone())
+            .font_features(appearance::tabular_nums())
+            .text_size(px(11.5))
+            .line_height(px(16.))
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(move |window, cx| Tooltip::new(full_ref_tip.clone()).build(window, cx))
+            .child("—")
+    };
+
+    h_flex()
+        .debug_selector(move || format!("nodepool-id-cell-{idx}"))
+        .w(px(col_width))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .items_center()
+        .child(badge)
+        .into_any_element()
+}
+
+fn render_name_column(
+    idx: usize,
+    node: &McpNodePoolEntry,
+    name_min: f32,
+    mono: &SharedString,
+    lang: Lang,
+    cx: &App,
+) -> AnyElement {
+    let protocol = node.protocol.trim().to_ascii_uppercase();
+    let protocol_opt = (!protocol.is_empty()).then_some(protocol);
+
+    v_flex()
+        .debug_selector(move || format!("nodepool-name-cell-{idx}"))
+        .flex_1()
+        .min_w(px(name_min))
+        .overflow_hidden()
+        .gap(px(3.))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("nodepool-name-{idx}")))
+                        .debug_selector(move || format!("nodepool-name-{idx}"))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .font_medium()
+                        .text_color(if node.hidden {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .child(effective_node_name(node).to_owned()),
+                )
+                .when(node.hidden, |line| {
+                    line.child(tag_pill(
+                        tr(lang, "profiles.nodepool.hidden_badge"),
+                        false,
+                        cx,
+                    ))
+                }),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .gap_1p5()
+                .when_some(protocol_opt, |row, protocol| {
+                    row.child(
+                        div()
+                            .debug_selector(move || format!("nodepool-protocol-{idx}"))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(cx.theme().muted.opacity(0.8))
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
+                            .line_height(px(14.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(protocol),
+                    )
+                })
+                .children(
+                    node.tags
+                        .iter()
+                        .take(2)
+                        .map(|tag| tag_pill(tag.clone(), false, cx)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_source_column(
+    idx: usize,
+    node: &McpNodePoolEntry,
+    col_width: f32,
+    lang: Lang,
+    cx: &App,
+) -> AnyElement {
+    let dark = cx.theme().is_dark();
+    let display = format_source_cell_display(node, lang);
+    let label = display.label;
+    let tooltip = display.tooltip;
+
+    let pill = match display.kind {
+        NodeSourceBadgeKind::Manual => h_flex()
+            .id(SharedString::from(format!("nodepool-source-{idx}")))
+            .debug_selector(move || format!("nodepool-source-{idx}"))
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .items_center()
+            .px(px(7.))
+            .h(px(22.))
+            .rounded(px(5.))
+            .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.8 }))
+            .border_1()
+            .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.8 }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            ),
+        NodeSourceBadgeKind::Provider => h_flex()
+            .id(SharedString::from(format!("nodepool-source-{idx}")))
+            .debug_selector(move || format!("nodepool-source-{idx}"))
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .items_center()
+            .px(px(7.))
+            .h(px(22.))
+            .rounded(px(5.))
+            .bg(transparent_black())
+            .border_1()
+            .border_color(cx.theme().border)
+            .when_some(tooltip, |pill, tip| {
+                pill.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            ),
+        NodeSourceBadgeKind::Subscription { color_key } => {
+            let colors = subscription_pill_colors(&color_key, dark);
+            h_flex()
+                .id(SharedString::from(format!("nodepool-source-{idx}")))
+                .debug_selector(move || format!("nodepool-source-{idx}"))
+                .max_w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .gap(px(5.))
+                .px(px(7.))
+                .h(px(22.))
+                .rounded(px(5.))
+                .bg(colors.bg)
+                .border_1()
+                .border_color(colors.border)
+                .when_some(tooltip, |pill, tip| {
+                    pill.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
+                .child(
+                    div()
+                        .size(px(5.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(colors.fg),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .font_medium()
+                        .text_color(colors.fg)
+                        .child(label),
+                )
+        }
+    };
+
+    h_flex()
+        .debug_selector(move || format!("nodepool-source-cell-{idx}"))
+        .w(px(col_width))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .items_center()
+        .child(pill)
         .into_any_element()
 }
 
@@ -2580,8 +3060,10 @@ fn render_exit_column(
 
     if is_provider_readonly(node) {
         return div()
+            .debug_selector(move || format!("nodepool-exit-cell-{idx}"))
             .w(px(col_width))
             .flex_shrink_0()
+            .overflow_hidden()
             .truncate()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
@@ -2630,6 +3112,7 @@ fn render_exit_column(
         let meta_line = meta_parts.join(" · ");
 
         return v_flex()
+            .debug_selector(move || format!("nodepool-exit-cell-{idx}"))
             .w(px(col_width))
             .flex_shrink_0()
             .min_w_0()
@@ -2704,8 +3187,10 @@ fn render_exit_column(
     let button_error_tip = probe_error.clone();
 
     h_flex()
+        .debug_selector(move || format!("nodepool-exit-cell-{idx}"))
         .w(px(col_width))
         .flex_shrink_0()
+        .overflow_hidden()
         .items_center()
         .gap_2()
         .child(if let Some(err) = probe_error {
@@ -2796,8 +3281,10 @@ fn render_references_column(
 ) -> AnyElement {
     if references.is_empty() {
         return div()
+            .debug_selector(move || format!("nodepool-refs-cell-{idx}"))
             .w(px(col_width))
             .flex_shrink_0()
+            .overflow_hidden()
             .truncate()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
@@ -2826,6 +3313,7 @@ fn render_references_column(
 
     h_flex()
         .id(SharedString::from(format!("nodepool-refs-{idx}")))
+        .debug_selector(move || format!("nodepool-refs-cell-{idx}"))
         .w(px(col_width))
         .flex_shrink_0()
         .min_w_0()
@@ -2985,6 +3473,7 @@ fn render_actions_column(
 
     h_flex()
         .id(SharedString::from(format!("nodepool-actions-cell-{idx}")))
+        .debug_selector(move || format!("nodepool-actions-cell-{idx}"))
         .w(px(col_width))
         .flex_shrink_0()
         .items_center()
