@@ -316,6 +316,7 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
             maintenance: false,
             channel: "stable".into(),
             agent: false,
+            hotkey_events: false,
         },
     )
     .unwrap();
@@ -800,6 +801,7 @@ fn slow_provider_update_does_not_block_concurrent_ipc_and_orders_followup_list()
             maintenance: false,
             channel: "stable".into(),
             agent: false,
+            hotkey_events: false,
         },
     )
     .unwrap();
@@ -1005,6 +1007,7 @@ fn slow_rule_download_keeps_old_runtime_and_ipc_available() {
             maintenance: false,
             channel: "stable".into(),
             agent: false,
+            hotkey_events: false,
         },
     )
     .unwrap();

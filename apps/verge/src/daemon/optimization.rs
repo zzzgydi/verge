@@ -49,6 +49,7 @@ mod tests {
                 maintenance: false,
                 channel: "stable".into(),
                 agent: false,
+                hotkey_events: false,
             },
         )
         .unwrap();

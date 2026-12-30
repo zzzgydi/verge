@@ -72,6 +72,14 @@ struct ConnectionHandle {
     socket: IpcStream,
     writer_done: Receiver<()>,
     graceful: Arc<AtomicBool>,
+    hotkey_events: Arc<AtomicBool>,
+}
+
+impl ConnectionHandle {
+    fn accepts(&self, event: &RealtimeEvent) -> bool {
+        !matches!(event, RealtimeEvent::GlobalHotkeyStatus(_))
+            || self.hotkey_events.load(Ordering::Relaxed)
+    }
 }
 
 /// Keep slow GUI clients from retaining hundreds of full connection snapshots.
@@ -192,6 +200,7 @@ impl IpcServer {
         let (done_tx, writer_done) = mpsc::channel();
         let graceful = Arc::new(AtomicBool::new(false));
         let writer_graceful = graceful.clone();
+        let hotkey_events = Arc::new(AtomicBool::new(false));
         if stream
             .set_write_timeout(Some(std::time::Duration::from_secs(2)))
             .is_err()
@@ -205,6 +214,7 @@ impl IpcServer {
                 socket: stream,
                 writer_done,
                 graceful,
+                hotkey_events: hotkey_events.clone(),
             },
         );
         std::thread::spawn(move || {
@@ -238,7 +248,11 @@ impl IpcServer {
                         maintenance,
                         channel,
                         agent,
-                    }) => (protocol_version, app_version, maintenance, channel, agent),
+                        hotkey_events: requested,
+                    }) => {
+                        hotkey_events.store(requested, Ordering::Relaxed);
+                        (protocol_version, app_version, maintenance, channel, agent)
+                    }
                     _ => {
                         let _ = events_tx.send(IpcServerEvent::Disconnected { conn_id });
                         return;
@@ -319,6 +333,7 @@ impl IpcServer {
             };
             let batch: Vec<RealtimeEvent> = events
                 .iter()
+                .filter(|event| handle.accepts(event))
                 .filter(|event| match event_topic(event) {
                     Some(topic) => topics.contains(&topic),
                     None => true,
@@ -345,6 +360,7 @@ impl IpcServer {
         let mut delivered = HashSet::new();
         if let Some(primary_id) = primary
             && let Some(handle) = connections.get(&primary_id)
+            && handle.accepts(&event)
         {
             let _ = handle
                 .writer_tx
@@ -352,7 +368,10 @@ impl IpcServer {
             delivered.insert(primary_id);
         }
         for (&conn_id, handle) in connections.iter() {
-            if delivered.contains(&conn_id) || !subscriptions.contains_key(&conn_id) {
+            if !handle.accepts(&event)
+                || delivered.contains(&conn_id)
+                || !subscriptions.contains_key(&conn_id)
+            {
                 continue;
             }
             let _ = handle
@@ -508,6 +527,7 @@ mod tests {
                 maintenance: false,
                 channel: "stable".into(),
                 agent: false,
+                hotkey_events: false,
             },
         )
         .unwrap();
@@ -518,6 +538,8 @@ mod tests {
             panic!("connected expected")
         };
         server.try_claim_primary(conn_id);
+        // The client opted out, so it must see Closed next without an unknown wire variant.
+        server.broadcast_gui_realtime(RealtimeEvent::GlobalHotkeyStatus(Default::default()));
         server.shutdown();
         assert!(
             matches!(frame::read_message::<ClientMessage>(&mut stream).unwrap(), ClientMessage::Closed { reason } if reason == "daemon_shutdown")
@@ -636,6 +658,7 @@ mod tests {
                 socket: local,
                 writer_done: mpsc::channel().1,
                 graceful: Arc::new(AtomicBool::new(false)),
+                hotkey_events: Arc::new(AtomicBool::new(false)),
             },
         );
         server.send(99, ClientMessage::ActivateWindow).unwrap();

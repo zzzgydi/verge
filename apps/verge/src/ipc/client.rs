@@ -101,6 +101,7 @@ impl IpcClient {
                 maintenance: false,
                 channel: crate::identity::AppChannel::current().id().into(),
                 agent: false,
+                hotkey_events: true,
             },
         )
         .map_err(ConnectError::Io)?;

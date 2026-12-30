@@ -74,6 +74,7 @@ pub fn stop_dev_daemon() -> Result<(), AppError> {
             maintenance: true,
             channel: "dev".into(),
             agent: false,
+            hotkey_events: false,
         },
     )
     .map_err(stop_error)?;
@@ -151,6 +152,7 @@ mod tests {
                 maintenance: true,
                 channel: "dev".into(),
                 agent: false,
+                hotkey_events: false,
             },
         )
         .unwrap();
@@ -212,6 +214,7 @@ mod tests {
                     maintenance,
                     channel: channel.into(),
                     agent: false,
+                    hotkey_events: false,
                 },
             )
             .unwrap();

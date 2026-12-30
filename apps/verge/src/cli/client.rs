@@ -79,6 +79,7 @@ impl DaemonClient {
                 maintenance: false,
                 channel: crate::identity::AppChannel::current().id().into(),
                 agent: true,
+                hotkey_events: false,
             },
         )
         .map_err(|e| {
