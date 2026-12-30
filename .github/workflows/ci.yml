@@ -14,8 +14,39 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Select platforms and check scripts
+    runs-on: ubuntu-24.04
+    outputs:
+      scope: ${{ steps.platforms.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select platforms
+        id: platforms
+        run: python3 scripts/ci_scope.py
+
+      - uses: actions/setup-python@v7
+        if: steps.platforms.outputs.scope != 'docs'
+        with:
+          python-version: '3.13'
+
+      - name: Check packaging scripts and run Python tests
+        if: steps.platforms.outputs.scope != 'docs'
+        run: |
+          for script in scripts/*.sh apps/verge/scripts/build-macos-app.sh; do
+            bash -n "$script"
+          done
+          python3 -m pip install --only-binary=:all: cryptography==51.0.1
+          python3 -m unittest scripts/test_*.py
+
   macos:
     name: macOS (arm64)
+    needs: preflight
+    if: needs.preflight.outputs.scope == 'full'
     runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
@@ -50,17 +81,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Check packaging script syntax
-        run: |
-          for script in scripts/*.sh apps/verge/scripts/build-macos-app.sh; do
-            bash -n "$script"
-          done
-
-      - name: Run packaging and signing tests
-        run: |
-          python3 -m pip install --only-binary=:all: cryptography==51.0.1
-          python3 -m unittest scripts/test_*.py
-
       - name: Verify headless DMG layout
         run: |
           export VERGE_DIST_DIR="$RUNNER_TEMP/dmg-test"
@@ -76,6 +96,8 @@ jobs:
         run: ./scripts/check-rust-workspaces.sh
 
   desktop:
+    needs: preflight
+    if: needs.preflight.outputs.scope != 'docs'
     uses: ./.github/workflows/desktop.yml
     with:
       test: true

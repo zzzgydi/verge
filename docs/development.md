@@ -145,6 +145,14 @@ binary in the data directory, followed by the bundled binary.
 
 ## Testing
 
+CI checks shell syntax and Python tests on Ubuntu before starting platform jobs.
+Changes limited to Markdown, `docs/`, `site/`, or `skills/` skip all platform jobs.
+Other pushes to `main` and all manual CI runs test every platform.
+On `v2` and pull requests, Linux and Windows run by default. CI adds macOS
+for native platform, helper, build, and packaging changes, and when a changed
+Rust file contains Apple-specific markers in either revision. Use **Run workflow**
+on **CI** to request a full check for changes with indirect platform effects.
+
 If GitHub fails to assign a Mac, the default branch's `Retry unassigned macOS CI`
 workflow can rerun that job up to twice while the commit is current. It requires
 a failed CI run, no runner or steps, and an explicit acquisition failure annotation.
