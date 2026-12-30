@@ -1,12 +1,13 @@
 use crate::{
     domain::{AppCommand, AppCommandOutput, ProfileId},
     i18n::tr,
-    pages::components::status_pill,
+    pages::{EmptyState, components::status_pill},
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Side, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Side, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
@@ -30,6 +31,7 @@ pub(crate) struct ScriptEditor {
     published: Option<String>,
     has_draft: bool,
     revision: String,
+    load_error: Option<String>,
     connected: bool,
 }
 
@@ -76,22 +78,25 @@ impl MainView {
             published: None,
             has_draft: false,
             revision: String::new(),
+            load_error: None,
             connected: true,
         });
         self.script_editor = Some(editor.clone());
         let command = AppCommand::GetProfileScript { id: scope };
         let request = self.dispatch_sheet_request(UiAction::ProfileScript(command), cx);
-        editor.update(cx, |state, cx| {
-            state.request = request;
-            cx.notify();
-        });
-        if request.is_none() {
-            let message = self
-                .state
+        let dispatch_error = request.is_none().then(|| {
+            self.state
                 .last_error
                 .as_ref()
                 .map(|error| error.message.clone())
-                .unwrap_or_else(|| tr(lang, "connection.incompatible").into());
+                .unwrap_or_else(|| tr(lang, "connection.incompatible").into())
+        });
+        editor.update(cx, |state, cx| {
+            state.request = request;
+            state.load_error = dispatch_error.clone();
+            cx.notify();
+        });
+        if let Some(message) = dispatch_error {
             window.push_notification(Notification::error(message).autohide(false), cx);
         }
         editor
@@ -194,6 +199,7 @@ impl MainView {
                 published,
                 has_draft: true,
                 revision: String::new(),
+                load_error: None,
                 connected: self.state.connection_notice.is_none(),
             });
             self.script_editor = Some(editor);
@@ -403,6 +409,9 @@ impl MainView {
         editor.update(cx, |state, cx| {
             state.connected = true;
             state.request = request;
+            if request.is_some() {
+                state.load_error = None;
+            }
             cx.notify();
         });
         cx.notify();
@@ -496,7 +505,12 @@ impl MainView {
         editor.update(cx, |state, cx| {
             state.request = None;
             match result {
-                Err(error) => error_message = Some(error.message.clone()),
+                Err(error) => {
+                    if !state.loaded {
+                        state.load_error = Some(error.message.clone());
+                    }
+                    error_message = Some(error.message.clone());
+                }
                 Ok(result) => match &result.output {
                     AppCommandOutput::ProfileScript(script) => {
                         state.enabled = script.active.is_some();
@@ -550,6 +564,7 @@ impl MainView {
                                 cx,
                             );
                         }
+                        state.load_error = None;
                         state.loaded = true;
                     }
                     AppCommandOutput::ScriptPreview(preview) => {
@@ -669,6 +684,8 @@ pub(super) fn render_inline_script(
         &current_source,
     );
     let discard_scope = scope.cloned();
+    let retry_scope = scope.cloned();
+    let load_error = (!loaded).then(|| state.load_error.clone()).flatten();
     let selected_profile = state.profile.clone();
     let has_profile = selected_profile.is_some();
     let target_name = selected_profile
@@ -1092,7 +1109,34 @@ pub(super) fn render_inline_script(
                     }),
             )
         })
-        .child(
+        .child(if let Some(err) = load_error {
+            div()
+                .debug_selector(|| "profiles-inline-script-load-error".into())
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_6()
+                .child(
+                    EmptyState::new(IconName::TriangleAlert, tr(lang, "alert.op_failed"), err)
+                        .action(
+                            Button::new("retry-inline-script")
+                                .debug_selector(|| "retry-inline-script".into())
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .when(!busy, |b| b.cursor_pointer())
+                                .icon(IconName::RefreshCw)
+                                .label(tr(lang, "common.refresh"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reload_inline_script(retry_scope.clone(), window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
             div()
                 .debug_selector(|| "profiles-inline-script-editor".into())
                 .flex_1()
@@ -1106,8 +1150,9 @@ pub(super) fn render_inline_script(
                         .readonly(!loaded || busy)
                         .rounded_none()
                         .h_full(),
-                ),
-        )
+                )
+                .into_any_element()
+        })
         .into_any_element()
 }
 

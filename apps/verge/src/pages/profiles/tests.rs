@@ -6423,3 +6423,117 @@ fn inline_script_operation_error_toasts_without_shifting_editor(cx: &mut TestApp
         "script error notification must not shrink editor height"
     );
 }
+
+#[gpui_kit::test]
+fn inline_script_initial_load_failure_shows_retry_empty_state_without_toolbar_shift(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(main_id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
+    let first_load = rx.try_recv().expect("initial GetProfileScript dispatched");
+    cx.run_until_parked();
+    let toolbar_before = cx
+        .debug_bounds("profiles-script-toolbar")
+        .expect("script toolbar must render");
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &first_load,
+                    Err(AppError::new(
+                        ErrorCode::StorageFailed,
+                        "failed to read global script",
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let toolbar_after = cx
+        .debug_bounds("profiles-script-toolbar")
+        .expect("script toolbar must stay visible");
+    assert!(
+        (toolbar_after.origin.y - toolbar_before.origin.y).abs() <= gpui_kit::px(0.5)
+            && (toolbar_after.size.height - toolbar_before.size.height).abs() <= gpui_kit::px(0.5),
+        "initial script load failure must not shift toolbar"
+    );
+    assert!(
+        cx.debug_bounds("profiles-inline-script-load-error")
+            .is_some(),
+        "initial script load failure must render empty-state error in editor body"
+    );
+    let retry_btn = cx
+        .debug_bounds("retry-inline-script")
+        .expect("retry button must render in load-error empty state");
+    cx.simulate_click(retry_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+
+    let retry_load = rx
+        .try_recv()
+        .expect("clicking retry must dispatch GetProfileScript");
+    assert!(matches!(
+        retry_load.request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: None })
+    ));
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &retry_load,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){return c;}".into(),
+                            active: None,
+                            published: None,
+                            has_draft: false,
+                            revision: "rev-retry-1".into(),
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("profiles-inline-script-load-error")
+            .is_none(),
+        "successful retry must clear load-error empty state"
+    );
+    assert!(
+        cx.debug_bounds("profiles-inline-script-editor").is_some(),
+        "successful retry must restore script editor"
+    );
+}
