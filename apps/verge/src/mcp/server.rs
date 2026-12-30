@@ -211,7 +211,7 @@ struct ExplainRuleArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MergeYamlArgs {
-    /// Structured MergeConfig YAML document (`rules: [{key, op, ...}]`).
+    /// A `pipeline.yaml` v1 document (`version: 1` and `steps`) or allowed raw Clash/Mihomo YAML overrides.
     yaml: String,
 }
 
@@ -852,7 +852,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("Explain Rule", false)),
         Tool::new(
             "verge_merge_preview",
-            "Preview a redacted diff of changed top-level keys on the active profile for a candidate MergeConfig YAML without saving.",
+            "Preview a redacted diff of changed top-level keys on the active profile for a `pipeline.yaml` v1 document or allowed raw Clash/Mihomo YAML overrides without saving.",
             schema_for_type::<MergeYamlArgs>(),
         )
         .with_output_schema::<McpMergePreviewOutput>()
@@ -915,7 +915,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("Add Pinned Rule", false, true, false)),
         Tool::new(
             "verge_merge_apply",
-            "Validate and atomically apply a MergeConfig YAML for safe routing/runtime keys (listeners, DNS, TUN, external-controller are strictly blocked) with automatic rollback.",
+            "Validate and atomically apply a `pipeline.yaml` v1 document or allowed raw Clash/Mihomo YAML overrides with automatic rollback. Listeners, DNS, TUN, and external-controller changes are strictly blocked.",
             schema_for_type::<MergeYamlArgs>(),
         )
         .with_output_schema::<McpMergeApplyOutput>()
@@ -1381,7 +1381,7 @@ impl ServerHandler for VergeMcpHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let name = request.name.to_string();
-        if self.get_tool(&name).is_none() {
+        if !self.tools.iter().any(|tool| tool.name.as_ref() == name) {
             return Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),
                 None,
@@ -1408,7 +1408,7 @@ impl ServerHandler for VergeMcpHandler {
         }
 
         let execution = tokio::select! {
-            result = self.execute_tool(&name, &args, &auth) => result,
+            result = self.execute_tool(&name, args, &auth) => result,
             _ = context.ct.cancelled(), if name == "tap_wait_events" => {
                 Err(AppError::new(ErrorCode::Conflict, "MitM wait cancelled"))
             }
@@ -1743,7 +1743,7 @@ impl VergeMcpHandler {
     async fn execute_tool(
         &self,
         name: &str,
-        args: &Map<String, Value>,
+        args: Map<String, Value>,
         auth: &AuthContext,
     ) -> Result<(Value, String), AppError> {
         match name {
@@ -2844,8 +2844,8 @@ fn safe_audit_error_summary(tool_name: &str, write_action: bool, error: &AppErro
     error.message.clone()
 }
 
-fn parse_args<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, AppError> {
-    serde_json::from_value(Value::Object(args.clone())).map_err(|_| {
+fn parse_args<T: DeserializeOwned>(args: Map<String, Value>) -> Result<T, AppError> {
+    serde_json::from_value(Value::Object(args)).map_err(|_| {
         AppError::new(
             ErrorCode::InvalidInput,
             "invalid arguments: malformed, missing, or unrecognized tool parameters",

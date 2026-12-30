@@ -62,15 +62,9 @@ pub async fn serve_listener(
             "https://localhost:*",
             "https://[::1]:*",
         ]);
-    let factory_state = state.clone();
-    let factory_backend = backend.clone();
+    let handler = VergeMcpHandler::new(state.clone(), backend);
     let mcp_service = StreamableHttpService::new(
-        move || {
-            Ok(VergeMcpHandler::new(
-                factory_state.clone(),
-                factory_backend.clone(),
-            ))
-        },
+        move || Ok(handler.clone()),
         Arc::new(NeverSessionManager::default()),
         config,
     );
@@ -219,8 +213,8 @@ async fn handle_mcp_request(
             Ok(bytes) => bytes,
             Err(resp) => return *resp,
         };
-        if let Some(write_tool) = inspect_write_tool_call(&bytes)
-            && !auth.effective_write
+        if !auth.effective_write
+            && let Some(write_tool) = inspect_write_tool_call(&bytes)
         {
             let summary = if auth.global_access_mode == McpAccessMode::ReadOnly {
                 "Blocked write tool while Verge MCP is in read_only mode"

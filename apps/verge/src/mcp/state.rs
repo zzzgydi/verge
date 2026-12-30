@@ -137,6 +137,16 @@ struct McpInner {
     undo_buffer: McpUndoBuffer,
 }
 
+impl McpInner {
+    fn enabled_static_token(&self) -> Option<String> {
+        if self.store.settings().static_token_enabled {
+            self.store.static_token().map(str::to_owned)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct McpSharedState {
     inner: Mutex<McpInner>,
     cimd_resolver: CimdResolver,
@@ -230,6 +240,14 @@ impl McpSharedState {
         inner.last_error = last_error;
     }
 
+    pub fn static_token(&self) -> Option<String> {
+        self.inner.lock().unwrap().enabled_static_token()
+    }
+
+    pub fn undo_history_count(&self) -> usize {
+        self.inner.lock().unwrap().undo_buffer.len()
+    }
+
     pub fn snapshot(&self) -> McpSnapshot {
         let now = Self::now_unix();
         let mut inner = self.inner.lock().unwrap();
@@ -237,11 +255,7 @@ impl McpSharedState {
         let settings = inner.store.settings().clone();
         let running = inner.bound_port.is_some();
         let bound_url = inner.bound_port.map(canonical_resource_uri);
-        let static_token = if settings.static_token_enabled {
-            inner.store.static_token().map(str::to_owned)
-        } else {
-            None
-        };
+        let static_token = inner.enabled_static_token();
         let recent_calls = inner.audit_log.iter().rev().cloned().collect();
         let mut pending_auth_requests: Vec<PendingMcpAuthRequest> = inner
             .pending_auths

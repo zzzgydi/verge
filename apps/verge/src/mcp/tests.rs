@@ -2111,7 +2111,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert!(instructions.contains("verge_set_profile_script"));
     assert!(instructions.contains("verge_revert_last_change"));
 
-    // 2. tools/list: all 55 tools with inputSchema, outputSchema, and annotations
+    // 2. tools/list: all tools with inputSchema, outputSchema, and annotations
     let tools_resp = post_mcp(
         &client,
         port,
@@ -2122,6 +2122,17 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 66);
+    for name in ["verge_merge_preview", "verge_merge_apply"] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        for description in [
+            &tool["description"],
+            &tool["inputSchema"]["properties"]["yaml"]["description"],
+        ] {
+            let text = description.as_str().unwrap();
+            assert!(text.contains("pipeline.yaml") && text.contains("Clash/Mihomo"));
+            assert!(!text.contains("rules: [{key, op"));
+        }
+    }
     for ro_pipeline_tool in [
         "verge_pipeline_get",
         "verge_pipeline_preview",
@@ -4024,6 +4035,7 @@ fn oauth_2_1_full_flow_pkce_csrf_scopes_refresh_revocation_and_origin_guards() {
         .ensure_static_token()
         .unwrap()
         .unwrap();
+    assert!(handle.shared_state().static_token().as_ref() == Some(&static_tok1));
     assert_eq!(
         post_mcp(
             &client,
@@ -4043,6 +4055,7 @@ fn oauth_2_1_full_flow_pkce_csrf_scopes_refresh_revocation_and_origin_guards() {
             static_token_enabled: false,
         })
         .unwrap();
+    assert!(handle.shared_state().static_token().is_none());
     assert_eq!(
         post_mcp(
             &client,
@@ -4063,6 +4076,7 @@ fn oauth_2_1_full_flow_pkce_csrf_scopes_refresh_revocation_and_origin_guards() {
         })
         .unwrap();
     let static_tok2 = handle.rotate_static_token().unwrap().static_token.unwrap();
+    assert!(handle.shared_state().static_token().as_ref() == Some(&static_tok2));
     assert_eq!(
         post_mcp(
             &client,

@@ -1175,7 +1175,60 @@ fn mcp_connections_redacts_sensitive_fields_and_enforces_combined_limit() {
     assert_eq!(capped.closed_connections.as_ref().unwrap().len(), 0);
     assert_eq!(capped.matched_connections, 7);
 
-    // 3) Filtering cannot act as an oracle for redacted secret tokens.
+    // An active ID outside the page still suppresses its closed copy.
+    let mut overlapping = closed.clone();
+    overlapping[0].connection.id.clone_from(&active[2].id);
+    let snapshot = ConnectionSnapshot {
+        upload_total: 100,
+        download_total: 200,
+        connection_count: 12,
+        connections: active.clone(),
+    };
+    let deduped = super::mcp::build_mcp_connections_output(
+        snapshot.clone(),
+        overlapping.clone(),
+        Some("  ".into()),
+        None,
+        2,
+        true,
+        "ctrl-sec-42",
+        &sensitive,
+    );
+    assert_eq!(deduped.total_connections, 12);
+    assert_eq!(deduped.matched_connections, 6);
+    assert_eq!(deduped.connections.len(), 2);
+    assert!(deduped.closed_connections.unwrap().is_empty());
+
+    let filtered = super::mcp::build_mcp_connections_output(
+        snapshot.clone(),
+        overlapping,
+        None,
+        Some("jp-01".into()),
+        1,
+        true,
+        "ctrl-sec-42",
+        &sensitive,
+    );
+    assert_eq!(filtered.matched_connections, 3);
+    assert!(filtered.connections.is_empty());
+    let page = filtered.closed_connections.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, "c2");
+
+    // Filtering cannot act as an oracle for redacted secret tokens or path segments.
+    let chain_oracle = super::mcp::build_mcp_connections_output(
+        snapshot,
+        Vec::new(),
+        None,
+        Some("alice".into()),
+        1,
+        false,
+        "ctrl-sec-42",
+        &sensitive,
+    );
+    assert_eq!(chain_oracle.matched_connections, 0);
+    assert!(chain_oracle.closed_connections.is_none());
+
     let oracle = super::mcp::build_mcp_connections_output(
         ConnectionSnapshot {
             upload_total: 100,
@@ -4252,6 +4305,10 @@ fn daemon_mcp_v2_destructive_confirmation_network_risk_and_bounded_five_undo() {
     // Bounded 5-snapshot ring buffer check!
     let snap = backend.mcp.snapshot();
     assert_eq!(
+        backend.mcp.shared_state().undo_history_count(),
+        snap.undo_history_count
+    );
+    assert_eq!(
         snap.undo_history_count,
         crate::domain::MAX_AI_UNDO_SNAPSHOTS
     );
@@ -4296,7 +4353,7 @@ fn daemon_mcp_v2_destructive_confirmation_network_risk_and_bounded_five_undo() {
         7897
     );
     assert!(!backend.profiles.network_settings().unwrap().dns_override);
-    assert_eq!(backend.mcp.snapshot().undo_history_count, 1);
+    assert_eq!(backend.mcp.shared_state().undo_history_count(), 1);
 
     assert_no_bak_files(&dir);
     server.shutdown();

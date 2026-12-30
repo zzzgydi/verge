@@ -366,12 +366,6 @@ pub(super) enum DaemonMcpTask {
         id: i64,
         reply: oneshot::Sender<Result<McpTapFlowSummary, AppError>>,
     },
-    TapSearchFlows {
-        host: String,
-        limit: usize,
-        cursor: Option<i64>,
-        reply: oneshot::Sender<Result<McpTapFlowsOutput, AppError>>,
-    },
     TapGetConfig(oneshot::Sender<Result<McpTapConfigOutput, AppError>>),
     TapUpdateScope {
         auth: AuthContext,
@@ -1151,12 +1145,7 @@ impl McpBackend for DaemonMcpBackend {
         limit: usize,
         cursor: Option<i64>,
     ) -> BoxFutureResult<McpTapFlowsOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapSearchFlows {
-            host,
-            limit,
-            cursor,
-            reply,
-        })
+        self.tap_list_flows(limit, cursor, Some(host), None)
     }
 
     fn tap_get_config(&self) -> BoxFutureResult<McpTapConfigOutput> {
@@ -2179,11 +2168,7 @@ pub(super) fn handle_task(
                         let raw_next_merge =
                             crate::config::upsert_pinned_rule(&current_profile_merge, &rule)?;
                         let sensitive = backend.sensitive_values();
-                        let refs: Vec<&str> = sensitive
-                            .iter()
-                            .filter(|v| !v.is_empty())
-                            .map(String::as_str)
-                            .collect();
+                        let refs = sensitive_refs(&sensitive);
                         let diff = backend.profiles.preview_profile_merge_diff(
                             &pid,
                             &raw_next_merge,
@@ -2575,11 +2560,7 @@ pub(super) fn handle_task(
                         &backend.profiles,
                     )?;
                     let sensitive = backend.sensitive_values();
-                    let sensitive_refs: Vec<&str> = sensitive
-                        .iter()
-                        .filter(|value| !value.is_empty())
-                        .map(String::as_str)
-                        .collect();
+                    let sensitive_refs = sensitive_refs(&sensitive);
                     let (yaml, _, _, _) = crate::config::redact_yaml_str(
                         &output.yaml,
                         &backend.config.secret,
@@ -2623,11 +2604,7 @@ pub(super) fn handle_task(
                         };
                         let node_count = composed.node_count;
                         let sensitive = backend.sensitive_values();
-                        let sensitive_refs: Vec<&str> = sensitive
-                            .iter()
-                            .filter(|value| !value.is_empty())
-                            .map(String::as_str)
-                            .collect();
+                        let sensitive_refs = sensitive_refs(&sensitive);
                         let (yaml, _, _, _) = crate::config::redact_yaml_str(
                             &composed.yaml,
                             &backend.config.secret,
@@ -2672,19 +2649,15 @@ pub(super) fn handle_task(
                     crate::config::summarize_yaml_counts(&parsed);
                 let limit = clamp_yaml_max_chars(max_chars);
                 let sensitive = backend.sensitive_values();
-                let sensitive_refs: Vec<&str> = sensitive
-                    .iter()
-                    .filter(|v| !v.is_empty())
-                    .map(String::as_str)
-                    .collect();
-                let (yaml, yaml_truncated, total_yaml_chars, top_level_keys) =
-                    crate::config::redact_yaml_str(
-                        &raw_yaml,
-                        &backend.config.secret,
-                        &sensitive_refs,
-                        section.as_deref(),
-                        limit,
-                    )?;
+                let sensitive_refs = sensitive_refs(&sensitive);
+                let (yaml, yaml_truncated, total_yaml_chars, top_level_keys) = redact_profile_yaml(
+                    &parsed,
+                    &backend.config.secret,
+                    &sensitive_refs,
+                    section.as_deref(),
+                    limit,
+                )?;
+                let redact = text_redactor(backend, &sensitive_refs);
                 let script = backend.profiles.script(Some(&profile.id))?;
                 let (auto_update_enabled, update_interval_minutes) =
                     summarize_update_policy(&profile.update_policy);
@@ -2705,8 +2678,8 @@ pub(super) fn handle_task(
                     yaml_truncated,
                     total_yaml_chars,
                     script_enabled: script.active.is_some(),
-                    script_active: script.active.map(|src| backend.redact_log_text(&src)),
-                    script_draft: backend.redact_log_text(&script.draft),
+                    script_active: script.active.as_deref().map(&redact),
+                    script_draft: redact(&script.draft),
                 })
             })();
             let _ = reply.send(result);
@@ -2717,11 +2690,7 @@ pub(super) fn handle_task(
                 let global_merge_enabled = backend.profiles.global_merge_enabled();
                 let merge_rule_count = backend.profiles.merge().steps.len();
                 let sensitive = backend.sensitive_values();
-                let sensitive_refs: Vec<&str> = sensitive
-                    .iter()
-                    .filter(|v| !v.is_empty())
-                    .map(String::as_str)
-                    .collect();
+                let sensitive_refs = sensitive_refs(&sensitive);
                 let merge_yaml = crate::config::redact_merge_yaml_str(
                     &raw_merge,
                     &backend.config.secret,
@@ -2729,18 +2698,18 @@ pub(super) fn handle_task(
                     DEFAULT_PROFILE_YAML_MAX_CHARS,
                 )?;
                 let global_script = backend.profiles.script(None)?;
-                let network_settings = current_network_settings_summary(backend)?;
+                let network_settings =
+                    network_settings_summary_with_refs(backend, &sensitive_refs)?;
+                let redact = text_redactor(backend, &sensitive_refs);
                 let dns_yaml = network_settings.dns_yaml.clone();
-                let undo_history_count = backend.mcp.snapshot().undo_history_count;
+                let undo_history_count = backend.mcp.shared_state().undo_history_count();
                 Ok(McpGlobalLayersOutput {
                     merge_yaml,
                     global_merge_enabled,
                     merge_rule_count,
                     global_script_enabled: global_script.active.is_some(),
-                    global_script_active: global_script
-                        .active
-                        .map(|src| backend.redact_log_text(&src)),
-                    global_script_draft: backend.redact_log_text(&global_script.draft),
+                    global_script_active: global_script.active.as_deref().map(&redact),
+                    global_script_draft: redact(&global_script.draft),
                     dns_yaml,
                     network_settings,
                     undo_history_count,
@@ -2761,27 +2730,22 @@ pub(super) fn handle_task(
                 let effective = backend.profiles.effective_value_ephemeral(&profile.id)?;
                 let (proxy_count, proxy_group_count, rule_count) =
                     crate::config::summarize_yaml_counts(&effective);
-                let raw_merged = serde_yaml::to_string(&effective)
-                    .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
                 let limit = clamp_yaml_max_chars(max_chars);
                 let sensitive = backend.sensitive_values();
-                let sensitive_refs: Vec<&str> = sensitive
-                    .iter()
-                    .filter(|v| !v.is_empty())
-                    .map(String::as_str)
-                    .collect();
+                let sensitive_refs = sensitive_refs(&sensitive);
                 let (merged_yaml, yaml_truncated, total_yaml_chars, top_level_keys) =
-                    crate::config::redact_yaml_str(
-                        &raw_merged,
+                    redact_profile_yaml(
+                        &effective,
                         &backend.config.secret,
                         &sensitive_refs,
                         section.as_deref(),
                         limit,
                     )?;
+                let redact = text_redactor(backend, &sensitive_refs);
                 let (mihomo_valid, mihomo_validation_error) =
                     match backend.validate_compiled_offline(&effective) {
                         Ok(()) => (true, None),
-                        Err(err) => (false, Some(backend.redact_log_text(&err.message))),
+                        Err(err) => (false, Some(redact(&err.message))),
                     };
                 let source_kind: String = profile.kind_str().into();
                 Ok(McpMergedProfilePreviewOutput {
@@ -2826,6 +2790,9 @@ pub(super) fn handle_task(
                 } else {
                     None
                 };
+                let sensitive = backend.sensitive_values();
+                let sensitive_refs = sensitive_refs(&sensitive);
+                let redact = text_redactor(backend, &sensitive_refs);
                 let before_value = crate::config::redact_yaml_value(
                     &backend.profiles.effective_value_ephemeral(&target.id)?,
                 );
@@ -2836,9 +2803,7 @@ pub(super) fn handle_task(
                         &target.id,
                         enabled.then_some(script.as_str()),
                     )
-                    .map_err(|err| {
-                        AppError::new(err.code, backend.redact_log_text(&err.message))
-                    })?;
+                    .map_err(|err| AppError::new(err.code, redact(&err.message)))?;
                 let after_value = crate::config::redact_yaml_value(
                     &crate::config::parse_yaml_mapping(&preview.yaml)?,
                 );
@@ -2847,14 +2812,8 @@ pub(super) fn handle_task(
                 let (mihomo_valid, mihomo_validation_error) =
                     match backend.validate_compiled_offline(&mihomo_candidate) {
                         Ok(()) => (true, None),
-                        Err(err) => (false, Some(backend.redact_log_text(&err.message))),
+                        Err(err) => (false, Some(redact(&err.message))),
                     };
-                let sensitive = backend.sensitive_values();
-                let sensitive_refs: Vec<&str> = sensitive
-                    .iter()
-                    .filter(|v| !v.is_empty())
-                    .map(String::as_str)
-                    .collect();
                 let diff = compute_script_diff_summary(
                     &before_value,
                     &after_value,
@@ -2874,11 +2833,7 @@ pub(super) fn handle_task(
                 if diff.changed_top_level_keys.is_empty() {
                     warnings.push("脚本未对合并后的配置产生任何变更。".into());
                 }
-                let console_logs = preview
-                    .logs
-                    .into_iter()
-                    .map(|line| backend.redact_log_text(&line))
-                    .collect();
+                let console_logs = preview.logs.into_iter().map(|line| redact(&line)).collect();
                 Ok(McpPreviewScriptOutput {
                     scope,
                     profile_id: target.id.as_str().to_owned(),
@@ -3075,97 +3030,15 @@ pub(super) fn handle_task(
             enabled,
             reply,
         } => {
-            let result = (|| {
-                backend.mcp.shared_state().revalidate_write(&auth)?;
-                if enabled && script.trim().is_empty() {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "script must not be empty when enabled is true",
-                    ));
-                }
-                let profile =
-                    resolve_profile_target(backend, Some(profile_id.as_str()), None, false)?;
-                let previous_script = backend.profiles.script(Some(&profile.id))?;
-                let previous_script_state =
-                    backend.profiles.load_script_state(Some(&profile.id))?;
-                let previous_script_enabled = backend.profiles.script_enabled(Some(&profile.id))?;
-                let previous_script_enabled_override =
-                    backend.profiles.script_enabled_override(Some(&profile.id));
-                let validated = backend.profiles.validate_agent_script_write(
-                    Some(&profile.id),
-                    &script,
-                    enabled,
-                )?;
-                for (_, _, after_value) in &validated {
-                    backend.validate_compiled_offline(after_value)?;
-                }
-                let (_, before_value, after_value) = validated
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
-                let sensitive = backend.sensitive_values();
-                let sensitive_refs: Vec<&str> = sensitive
-                    .iter()
-                    .filter(|v| !v.is_empty())
-                    .map(String::as_str)
-                    .collect();
-                let diff = compute_script_diff_summary(
-                    &crate::config::redact_yaml_value(&before_value),
-                    &crate::config::redact_yaml_value(&after_value),
-                    &backend.config.secret,
-                    &sensitive_refs,
-                );
-                backend.mcp.shared_state().revalidate_write(&auth)?;
-                let next_script = crate::script::ProfileScript {
-                    draft: if !script.trim().is_empty() {
-                        script.clone()
-                    } else {
-                        previous_script.draft.clone()
-                    },
-                    active: enabled.then(|| script.clone()),
-                    ..Default::default()
-                };
-                backend.apply_profile_script_atomically(Some(&profile.id), next_script)?;
-                let reloaded =
-                    backend.engine.is_some() && backend.profiles.selected() == Some(&profile.id);
-                tray_state.invalidate();
-                broadcast_profiles_list(backend, server);
-                let after_fingerprint =
-                    compute_profile_script_fingerprint(backend, Some(&profile.id))?
-                        .unwrap_or_default();
-                let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
-                    "profile_script",
-                    profile.id.as_str(),
-                    format!(
-                        "{} script for profile '{}'",
-                        if enabled { "Enabled" } else { "Disabled" },
-                        profile.name
-                    ),
-                    after_fingerprint,
-                    McpUndoPayload::ProfileScript {
-                        scope: Some(profile.id.clone()),
-                        target_name: profile.name.clone(),
-                        previous_published: previous_script_state.published,
-                        previous_draft: previous_script_state.draft,
-                        previous_enabled: previous_script_enabled,
-                        previous_enabled_override: previous_script_enabled_override,
-                    },
-                );
-                Ok(McpSetScriptOutput {
-                    scope: "profile".into(),
-                    profile_id: Some(profile.id.as_str().to_owned()),
-                    profile_name: Some(profile.name.clone()),
-                    enabled,
-                    reloaded,
-                    snapshot_id,
-                    diff: Some(diff),
-                    summary: if enabled {
-                        format!("Saved and enabled script for profile '{}'", profile.name)
-                    } else {
-                        format!("Disabled script for profile '{}'", profile.name)
-                    },
-                })
-            })();
+            let result = handle_set_script(
+                backend,
+                server,
+                tray_state,
+                &auth,
+                Some(&profile_id),
+                script,
+                enabled,
+            );
             let _ = reply.send(result);
         }
         DaemonMcpTask::SetGlobalScript {
@@ -3174,101 +3047,8 @@ pub(super) fn handle_task(
             enabled,
             reply,
         } => {
-            let result = (|| {
-                backend.mcp.shared_state().revalidate_write(&auth)?;
-                if enabled && script.trim().is_empty() {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "script must not be empty when enabled is true",
-                    ));
-                }
-                if enabled && backend.profiles.list().is_empty() {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "Import a profile before enabling a script",
-                    ));
-                }
-                let previous_script = backend.profiles.script(None)?;
-                let previous_script_state = backend.profiles.load_script_state(None)?;
-                let previous_script_enabled = backend.profiles.script_enabled(None)?;
-                let previous_script_enabled_override =
-                    backend.profiles.script_enabled_override(None);
-                let validated = backend
-                    .profiles
-                    .validate_agent_script_write(None, &script, enabled)?;
-                for (_, _, after_value) in &validated {
-                    backend.validate_compiled_offline(after_value)?;
-                }
-                let preview_id = resolve_global_script_preview_profile(backend, None)
-                    .ok()
-                    .map(|p| p.id);
-                let diff = preview_id.and_then(|pid| {
-                    let (_, before_value, after_value) = validated
-                        .iter()
-                        .find(|(id, _, _)| id == &pid)
-                        .or_else(|| validated.first())?;
-                    let sensitive = backend.sensitive_values();
-                    let sensitive_refs: Vec<&str> = sensitive
-                        .iter()
-                        .filter(|v| !v.is_empty())
-                        .map(String::as_str)
-                        .collect();
-                    Some(compute_script_diff_summary(
-                        &crate::config::redact_yaml_value(before_value),
-                        &crate::config::redact_yaml_value(after_value),
-                        &backend.config.secret,
-                        &sensitive_refs,
-                    ))
-                });
-                backend.mcp.shared_state().revalidate_write(&auth)?;
-                let next_script = crate::script::ProfileScript {
-                    draft: if !script.trim().is_empty() {
-                        script.clone()
-                    } else {
-                        previous_script.draft.clone()
-                    },
-                    active: enabled.then(|| script.clone()),
-                    ..Default::default()
-                };
-                backend.apply_profile_script_atomically(None, next_script)?;
-                let reloaded = backend.engine.is_some() && backend.profiles.selected().is_some();
-                tray_state.invalidate();
-                broadcast_profiles_list(backend, server);
-                let after_fingerprint =
-                    compute_profile_script_fingerprint(backend, None)?.unwrap_or_default();
-                let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
-                    "global_script",
-                    "global",
-                    if enabled {
-                        "Enabled global profile script"
-                    } else {
-                        "Disabled global profile script"
-                    },
-                    after_fingerprint,
-                    McpUndoPayload::ProfileScript {
-                        scope: None,
-                        target_name: "global".into(),
-                        previous_published: previous_script_state.published,
-                        previous_draft: previous_script_state.draft,
-                        previous_enabled: previous_script_enabled,
-                        previous_enabled_override: previous_script_enabled_override,
-                    },
-                );
-                Ok(McpSetScriptOutput {
-                    scope: "global".into(),
-                    profile_id: None,
-                    profile_name: None,
-                    enabled,
-                    reloaded,
-                    snapshot_id,
-                    diff,
-                    summary: if enabled {
-                        "Saved and enabled global script".into()
-                    } else {
-                        "Disabled global script".into()
-                    },
-                })
-            })();
+            let result =
+                handle_set_script(backend, server, tray_state, &auth, None, script, enabled);
             let _ = reply.send(result);
         }
         DaemonMcpTask::UpdateProfileMeta {
@@ -3874,39 +3654,6 @@ pub(super) fn handle_task(
                             .filter(|v| !v.is_empty())
                             .map(|_| "request failed".into());
                         Ok(summary)
-                    })
-                    .map_err(sanitize_tap_mcp_error);
-                let _ = reply.send(result);
-            });
-        }
-        DaemonMcpTask::TapSearchFlows {
-            host,
-            limit,
-            cursor,
-            reply,
-        } => {
-            backend.reap_tap_if_exited();
-            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
-                let _ = reply.send(Err(tap_not_running_error()));
-                return;
-            };
-            thread::spawn(move || {
-                let filter = crate::tap::TapFlowFilter {
-                    host: Some(host),
-                    path: None,
-                    method: None,
-                    status: None,
-                    keyword: None,
-                    kind: None,
-                    limit: Some(limit),
-                    cursor,
-                };
-                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
-                    .and_then(|client| client.list_flow_metadata(&filter))
-                    .map(|page| McpTapFlowsOutput {
-                        flows: page.flows.iter().map(sanitize_tap_flow_summary).collect(),
-                        next_cursor: page.next_cursor,
-                        commit_seq: page.commit_seq,
                     })
                     .map_err(sanitize_tap_mcp_error);
                 let _ = reply.send(result);
@@ -5095,6 +4842,104 @@ fn current_unix_timestamp() -> i64 {
         .as_secs() as i64
 }
 
+fn sensitive_refs(values: &[String]) -> Vec<&str> {
+    values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .collect()
+}
+
+fn text_redactor<'a>(backend: &'a Backend, sensitive: &'a [&str]) -> impl Fn(&str) -> String + 'a {
+    move |text| {
+        crate::application::redact_sensitive_text(text, &backend.config.secret, sensitive)
+            .into_owned()
+    }
+}
+
+// Keep the section and truncation contract of config::redact_yaml_str for already parsed profiles.
+fn redact_profile_yaml(
+    parsed: &serde_yaml::Value,
+    secret: &str,
+    sensitive: &[&str],
+    section: Option<&str>,
+    max_chars: usize,
+) -> Result<(String, bool, usize, Vec<String>), AppError> {
+    let map = parsed.as_mapping().ok_or_else(|| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            "profile YAML root must be a mapping",
+        )
+    })?;
+    let mut keys: Vec<_> = map
+        .keys()
+        .filter_map(|key| key.as_str().map(str::to_owned))
+        .collect();
+    keys.sort();
+    let section = section.map(str::trim).filter(|key| !key.is_empty());
+    let redacted = if let Some(key) = section {
+        let value = map.get(key).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!("top-level YAML section '{key}' not found"),
+            )
+        })?;
+        // Retain the parent key so credential and DNS redaction use the same context.
+        let mut wrapper = serde_yaml::Mapping::new();
+        wrapper.insert(serde_yaml::Value::String(key.to_owned()), value.clone());
+        crate::config::redact_yaml_value(&serde_yaml::Value::Mapping(wrapper))
+    } else {
+        crate::config::redact_yaml_value(parsed)
+    };
+    let rendered = serde_yaml::to_string(&redacted)
+        .map_err(|err| AppError::new(ErrorCode::StorageFailed, err.to_string()))?;
+    let scrubbed = crate::application::redact_sensitive_text(&rendered, secret, sensitive);
+    let total_chars = scrubbed.chars().count();
+    if total_chars <= max_chars {
+        let yaml = match scrubbed {
+            std::borrow::Cow::Borrowed(_) => rendered,
+            std::borrow::Cow::Owned(yaml) => yaml,
+        };
+        return Ok((yaml, false, total_chars, keys));
+    }
+    let truncated: String = scrubbed.chars().take(max_chars).collect();
+    let hint = if section.is_some() {
+        "increase `max_chars` (up to 262144) to inspect more of this section"
+    } else {
+        "pass `section` to inspect a specific top-level key or increase `max_chars` (up to 262144)"
+    };
+    Ok((
+        format!("{truncated}\n# ... (truncated at {max_chars} of {total_chars} chars; {hint})"),
+        true,
+        total_chars,
+        keys,
+    ))
+}
+
+#[test]
+fn parsed_profile_yaml_matches_string_redaction_and_truncation() {
+    let raw = "rules: [直连, proxy]\npassword: sample-password\nnote: 控制示例 sample-secret extra-value\ndns:\n  nameserver: [\"https://dns.example.org/path?key=example\"]\n";
+    let parsed = crate::config::parse_yaml_mapping(raw).unwrap();
+    let sensitive = ["extra-value"];
+    for section in [
+        None,
+        Some(" "),
+        Some(" rules "),
+        Some("password"),
+        Some("dns"),
+        Some("note"),
+        Some("missing"),
+    ] {
+        for limit in [9, 1024] {
+            assert_eq!(
+                redact_profile_yaml(&parsed, "sample-secret", &sensitive, section, limit),
+                crate::config::redact_yaml_str(raw, "sample-secret", &sensitive, section, limit),
+                "section={section:?}, limit={limit}"
+            );
+        }
+    }
+}
+
 fn clamp_yaml_max_chars(requested: Option<usize>) -> usize {
     requested
         .unwrap_or(DEFAULT_PROFILE_YAML_MAX_CHARS)
@@ -5215,6 +5060,135 @@ fn resolve_global_script_preview_profile(
     })
 }
 
+fn handle_set_script(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    profile_id: Option<&str>,
+    script: String,
+    enabled: bool,
+) -> Result<McpSetScriptOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    if enabled && script.trim().is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "script must not be empty when enabled is true",
+        ));
+    }
+    let profile = profile_id
+        .map(|id| resolve_profile_target(backend, Some(id), None, false))
+        .transpose()?;
+    let scope = profile.as_ref().map(|profile| &profile.id);
+    if scope.is_none() && enabled && backend.profiles.list().is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Import a profile before enabling a script",
+        ));
+    }
+
+    let previous = backend.profiles.load_script_state(scope)?;
+    let previous_enabled = backend.profiles.script_enabled(scope)?;
+    let previous_enabled_override = backend.profiles.script_enabled_override(scope);
+    let validated = backend
+        .profiles
+        .validate_agent_script_write(scope, &script, enabled)?;
+    for (_, _, after) in &validated {
+        backend.validate_compiled_offline(after)?;
+    }
+    // Global writes validate every profile, but show only the selected profile's diff.
+    let preview = if scope.is_some() {
+        Some(
+            validated
+                .first()
+                .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?,
+        )
+    } else {
+        resolve_global_script_preview_profile(backend, None)
+            .ok()
+            .and_then(|target| {
+                validated
+                    .iter()
+                    .find(|(id, _, _)| id == &target.id)
+                    .or_else(|| validated.first())
+            })
+    };
+    let diff = preview.map(|(_, before, after)| {
+        let sensitive = backend.sensitive_values();
+        compute_script_diff_summary(
+            &crate::config::redact_yaml_value(before),
+            &crate::config::redact_yaml_value(after),
+            &backend.config.secret,
+            &sensitive_refs(&sensitive),
+        )
+    });
+    drop(validated);
+
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let next_script = crate::script::ProfileScript {
+        draft: if script.trim().is_empty() {
+            previous.editor_source().unwrap_or_default().to_owned()
+        } else {
+            script.clone()
+        },
+        active: enabled.then_some(script),
+        ..Default::default()
+    };
+    backend.apply_profile_script_atomically(scope, next_script)?;
+    let reloaded = backend.engine.is_some()
+        && backend
+            .profiles
+            .selected()
+            .is_some_and(|selected| scope.is_none_or(|id| selected == id));
+    tray_state.invalidate();
+    broadcast_profiles_list(backend, server);
+    let after_fingerprint = compute_profile_script_fingerprint(backend, scope)?.unwrap_or_default();
+    let action = if enabled { "Enabled" } else { "Disabled" };
+    let saved = if enabled {
+        "Saved and enabled"
+    } else {
+        "Disabled"
+    };
+    let (kind, target_name, undo_summary, summary) = match &profile {
+        Some(profile) => (
+            "profile_script",
+            profile.name.as_str(),
+            format!("{action} script for profile '{}'", profile.name),
+            format!("{saved} script for profile '{}'", profile.name),
+        ),
+        None => (
+            "global_script",
+            "global",
+            format!("{action} global profile script"),
+            format!("{saved} global script"),
+        ),
+    };
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        kind,
+        scope.map_or("global", ProfileId::as_str),
+        undo_summary,
+        after_fingerprint,
+        McpUndoPayload::ProfileScript {
+            scope: scope.cloned(),
+            target_name: target_name.to_owned(),
+            previous_published: previous.published,
+            previous_draft: previous.draft,
+            previous_enabled,
+            previous_enabled_override,
+        },
+    );
+    Ok(McpSetScriptOutput {
+        scope: if scope.is_some() { "profile" } else { "global" }.into(),
+        profile_id: scope.map(|id| id.as_str().to_owned()),
+        profile_name: profile.map(|profile| profile.name),
+        enabled,
+        reloaded,
+        snapshot_id,
+        diff,
+        summary,
+    })
+}
+
 fn generate_unique_profile_id(backend: &Backend, name: &str) -> Result<ProfileId, AppError> {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -5330,8 +5304,16 @@ fn resolve_next_update_policy(
 fn current_network_settings_summary(
     backend: &mut Backend,
 ) -> Result<McpNetworkSettingsSummary, AppError> {
+    let sensitive = backend.sensitive_values();
+    network_settings_summary_with_refs(backend, &sensitive_refs(&sensitive))
+}
+
+fn network_settings_summary_with_refs(
+    backend: &mut Backend,
+    sensitive: &[&str],
+) -> Result<McpNetworkSettingsSummary, AppError> {
     let core = backend.profiles.network_settings()?;
-    let dns_yaml = redact_dns_yaml(backend, &core.dns_yaml);
+    let dns_yaml = redact_dns_yaml(backend, &core.dns_yaml, sensitive);
     let system_proxy_enabled = backend
         .system_proxy
         .state()
@@ -5355,6 +5337,15 @@ fn current_network_settings_summary(
         dns_yaml,
         system_proxy_enabled,
         tun_enabled,
+    })
+}
+
+fn high_impact_warning(reasons: &[&str]) -> Option<String> {
+    (!reasons.is_empty()).then(|| {
+        format!(
+            "{}。请先向用户展示改动并确认后再传入 confirmed: true 重新调用。",
+            reasons.join("；")
+        )
     })
 }
 
@@ -5476,13 +5467,8 @@ fn handle_update_network_settings(
     }
 
     let confirmed = input.confirmed.unwrap_or(false);
-    let is_high_impact = !high_impact_reasons.is_empty();
-    let impact_warning = is_high_impact.then(|| {
-        format!(
-            "{}。请先向用户展示改动并确认后再传入 confirmed: true 重新调用。",
-            high_impact_reasons.join("；")
-        )
-    });
+    let impact_warning = high_impact_warning(&high_impact_reasons);
+    let is_high_impact = impact_warning.is_some();
 
     if is_high_impact && !confirmed {
         return Ok(ProfileWrite::Immediate(McpUpdateNetworkSettingsOutput {
@@ -6400,6 +6386,75 @@ fn validate_delay_inputs(
     Ok((target.to_owned(), url.to_owned(), timeout_ms))
 }
 
+fn probe_group_members(
+    members: &[String],
+    probe: impl Fn(&str) -> Result<u32, AppError> + Sync + std::panic::RefUnwindSafe,
+) -> Vec<McpGroupDelayItem> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let ordered = std::sync::Mutex::new(vec![None; members.len()]);
+    thread::scope(|scope| {
+        for _ in 0..members.len().min(6) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(node) = members.get(index) else {
+                        break;
+                    };
+                    // Previously a failed thread join omitted only that member.
+                    let Ok(result) = std::panic::catch_unwind(|| probe(node)) else {
+                        continue;
+                    };
+                    let item = match result {
+                        Ok(delay_ms) => McpGroupDelayItem {
+                            proxy: node.clone(),
+                            delay_ms: Some(delay_ms),
+                            reachable: true,
+                            error: None,
+                        },
+                        Err(err) => McpGroupDelayItem {
+                            proxy: node.clone(),
+                            delay_ms: None,
+                            reachable: false,
+                            error: Some(err.message),
+                        },
+                    };
+                    ordered.lock().unwrap()[index] = Some(item);
+                }
+            });
+        }
+    });
+    ordered
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn group_delay_workers_preserve_member_order_and_probe_errors() {
+    let members: Vec<_> = (0..19).map(|i| format!("node-{i}")).collect();
+    let workers = std::sync::Mutex::new(std::collections::HashSet::new());
+    let results = probe_group_members(&members, |node| {
+        workers.lock().unwrap().insert(thread::current().id());
+        if node == "node-7" {
+            Err(AppError::new(ErrorCode::ProxyDelayFailed, "unreachable"))
+        } else {
+            Ok(15)
+        }
+    });
+    assert!(workers.into_inner().unwrap().len() <= 6);
+    assert_eq!(results.len(), members.len());
+    for (index, item) in results.iter().enumerate() {
+        assert_eq!(item.proxy, members[index]);
+        assert_eq!(item.reachable, index != 7);
+        assert_eq!(item.delay_ms, (index != 7).then_some(15));
+        assert_eq!(item.error.as_deref(), (index == 7).then_some("unreachable"));
+    }
+}
+
 fn test_group_delay_blocking(
     config: &super::BackendConfig,
     group_name: &str,
@@ -6420,39 +6475,11 @@ fn test_group_delay_blocking(
     };
     let members = group.members;
     let tested_count = members.len();
-    let mut results = Vec::with_capacity(tested_count);
-    for chunk in members.chunks(6) {
-        let mut handles = Vec::with_capacity(chunk.len());
-        for member in chunk {
-            let cfg = config.clone();
-            let node = member.clone();
-            let probe_url = url.to_owned();
-            handles.push(thread::spawn(move || {
-                match cfg
-                    .build_runtime()
-                    .and_then(|mut rt| rt.delay(&node, &probe_url, timeout_ms))
-                {
-                    Ok(delay_ms) => McpGroupDelayItem {
-                        proxy: node,
-                        delay_ms: Some(delay_ms),
-                        reachable: true,
-                        error: None,
-                    },
-                    Err(err) => McpGroupDelayItem {
-                        proxy: node,
-                        delay_ms: None,
-                        reachable: false,
-                        error: Some(err.message),
-                    },
-                }
-            }));
-        }
-        for handle in handles {
-            if let Ok(item) = handle.join() {
-                results.push(item);
-            }
-        }
-    }
+    let mut results = probe_group_members(&members, |node| {
+        config
+            .build_runtime()
+            .and_then(|mut rt| rt.delay(node, url, timeout_ms))
+    });
     results.sort_by(|a, b| match (a.delay_ms, b.delay_ms) {
         (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.proxy.cmp(&b.proxy)),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -6555,11 +6582,7 @@ fn format_helper_status(
         HelperStatus::Incompatible {
             message, reason, ..
         } => {
-            let refs: Vec<&str> = sensitive
-                .iter()
-                .filter(|v| !v.is_empty())
-                .map(String::as_str)
-                .collect();
+            let refs = sensitive_refs(sensitive);
             McpHelperStatus::Incompatible {
                 message: crate::application::redact_sensitive_text(&message, secret, &refs)
                     .into_owned(),
@@ -6582,22 +6605,17 @@ fn external_controller_summary(
     }
 }
 
-fn redact_dns_yaml(backend: &Backend, raw_dns_yaml: &str) -> String {
-    let sensitive = backend.sensitive_values();
-    let sensitive_refs: Vec<&str> = sensitive
-        .iter()
-        .filter(|v| !v.is_empty())
-        .map(String::as_str)
-        .collect();
+fn redact_dns_yaml(backend: &Backend, raw_dns_yaml: &str, sensitive: &[&str]) -> String {
     crate::config::redact_dns_yaml_str(
         raw_dns_yaml,
         &backend.config.secret,
-        &sensitive_refs,
+        sensitive,
         DEFAULT_PROFILE_YAML_MAX_CHARS,
     )
     .unwrap_or_else(|_| {
         let url_scrubbed = crate::config::redact_dns_urls_in_text(raw_dns_yaml);
-        backend.redact_log_text(&url_scrubbed)
+        crate::application::redact_sensitive_text(&url_scrubbed, &backend.config.secret, sensitive)
+            .into_owned()
     })
 }
 
@@ -7261,13 +7279,8 @@ fn handle_update_system_proxy_task(
     }
 
     let confirmed = input.confirmed.unwrap_or(false);
-    let is_high_impact = !high_impact_reasons.is_empty();
-    let impact_warning = is_high_impact.then(|| {
-        format!(
-            "{}。请先向用户展示改动并确认后再传入 confirmed: true 重新调用。",
-            high_impact_reasons.join("；")
-        )
-    });
+    let impact_warning = high_impact_warning(&high_impact_reasons);
+    let is_high_impact = impact_warning.is_some();
 
     if (is_high_impact && !confirmed) || changes_summary.is_empty() {
         let pac_script_redacted = backend.redact_log_text(&current_settings.pac_script);
@@ -8004,13 +8017,8 @@ fn handle_update_tailscale_settings(
     }
 
     let confirmed = input.confirmed.unwrap_or(false);
-    let is_high_impact = !high_impact_reasons.is_empty();
-    let impact_warning = is_high_impact.then(|| {
-        format!(
-            "{}。请先向用户展示改动并确认后再传入 confirmed: true 重新调用。",
-            high_impact_reasons.join("；")
-        )
-    });
+    let impact_warning = high_impact_warning(&high_impact_reasons);
+    let is_high_impact = impact_warning.is_some();
 
     if is_high_impact && !confirmed {
         return Ok(ProfileWrite::Immediate(McpUpdateTailscaleSettingsOutput {
@@ -8334,11 +8342,7 @@ pub(crate) fn build_mcp_connections_output(
     secret: &str,
     sensitive_values: &[String],
 ) -> McpConnectionsOutput {
-    let sensitive_refs: Vec<&str> = sensitive_values
-        .iter()
-        .filter(|value| !value.is_empty())
-        .map(String::as_str)
-        .collect();
+    let sensitive_refs = sensitive_refs(sensitive_values);
     let host_q = host
         .as_deref()
         .map(|value| value.trim().to_ascii_lowercase())
@@ -8348,15 +8352,17 @@ pub(crate) fn build_mcp_connections_output(
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
     let total_connections = snapshot.connection_count.max(snapshot.connections.len());
-    let active_ids: std::collections::HashSet<String> = if include_closed {
-        snapshot
+    let mut closed = include_closed.then_some(closed_snapshot);
+    if let Some(rows) = &mut closed
+        && !rows.is_empty()
+    {
+        let active_ids: std::collections::HashSet<&str> = snapshot
             .connections
             .iter()
-            .map(|conn| conn.id.clone())
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+            .map(|conn| conn.id.as_str())
+            .collect();
+        rows.retain(|row| !active_ids.contains(row.connection.id.as_str()));
+    }
     let to_entry = |conn: crate::domain::Connection, closed: bool| McpConnectionEntry {
         id: conn.id,
         network: conn.network,
@@ -8393,35 +8399,46 @@ pub(crate) fn build_mcp_connections_output(
         }
         true
     };
-    let active_matched: Vec<McpConnectionEntry> = snapshot
-        .connections
-        .into_iter()
-        .map(|conn| to_entry(conn, false))
-        .filter(&matches_filters)
-        .collect();
-    let active_matched_count = active_matched.len();
-    let connections: Vec<McpConnectionEntry> = active_matched.into_iter().take(limit).collect();
-    let remaining_limit = limit.saturating_sub(connections.len());
-    let (closed_connections, closed_matched_count) = if include_closed {
-        let closed_matched: Vec<McpConnectionEntry> = closed_snapshot
-            .into_iter()
-            .filter(|entry| !active_ids.contains(&entry.connection.id))
-            .map(|entry| to_entry(entry.connection, true))
-            .filter(&matches_filters)
-            .collect();
-        let count = closed_matched.len();
-        (
-            Some(closed_matched.into_iter().take(remaining_limit).collect()),
-            count,
-        )
-    } else {
-        (None, 0)
+    let mut active = snapshot.connections;
+    let mut matched_connections = 0;
+    let filtered = host_q.is_some() || chain_q.is_some();
+    if !filtered {
+        matched_connections = active.len() + closed.as_ref().map_or(0, Vec::len);
+        active.truncate(limit);
+        if let Some(rows) = &mut closed {
+            rows.truncate(limit - active.len());
+        }
+    }
+    let mut remaining = limit;
+    let mut select = |conn, closed| {
+        let entry = to_entry(conn, closed);
+        // Filters must see only redacted fields, even when counting beyond the page.
+        if filtered {
+            if !matches_filters(&entry) {
+                return None;
+            }
+            matched_connections += 1;
+        }
+        if remaining == 0 {
+            return None;
+        }
+        remaining -= 1;
+        Some(entry)
     };
+    let connections = active
+        .into_iter()
+        .filter_map(|conn| select(conn, false))
+        .collect();
+    let closed_connections = closed.map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| select(row.connection, true))
+            .collect()
+    });
     McpConnectionsOutput {
         upload_total: snapshot.upload_total,
         download_total: snapshot.download_total,
         total_connections,
-        matched_connections: active_matched_count + closed_matched_count,
+        matched_connections,
         connections,
         closed_connections,
     }
@@ -8731,20 +8748,23 @@ fn redacted_pipeline_views(
     cfg: &crate::config::pipeline::PipelineConfig,
 ) -> Result<(serde_json::Value, String), AppError> {
     let sensitive = backend.sensitive_values();
-    let sensitive_refs: Vec<&str> = sensitive
-        .iter()
-        .filter(|v| !v.is_empty())
-        .map(String::as_str)
-        .collect();
+    redacted_pipeline_views_with_refs(backend, cfg, &sensitive_refs(&sensitive))
+}
+
+fn redacted_pipeline_views_with_refs(
+    backend: &Backend,
+    cfg: &crate::config::pipeline::PipelineConfig,
+    sensitive_refs: &[&str],
+) -> Result<(serde_json::Value, String), AppError> {
     let mut pipeline_json = crate::config::pipeline::redact_pipeline_for_mcp(cfg);
-    scrub_json_sensitive(&mut pipeline_json, &backend.config.secret, &sensitive_refs);
+    scrub_json_sensitive(&mut pipeline_json, &backend.config.secret, sensitive_refs);
     let redacted_cfg = crate::config::pipeline::redact_pipeline_config_for_mcp(cfg);
     let rendered = serde_yaml::to_string(&redacted_cfg)
         .map_err(|err| AppError::new(ErrorCode::StorageFailed, err.to_string()))?;
     let pipeline_yaml = crate::application::redact_sensitive_text(
         &rendered,
         &backend.config.secret,
-        &sensitive_refs,
+        sensitive_refs,
     )
     .into_owned();
     Ok((pipeline_json, pipeline_yaml))
@@ -9249,11 +9269,8 @@ fn handle_pipeline_preview(
     };
     crate::config::pipeline::restore_pipeline_placeholders(&current_draft, &mut candidate)?;
     let sensitive = backend.sensitive_values();
-    let sensitive_refs: Vec<&str> = sensitive
-        .iter()
-        .filter(|v| !v.is_empty())
-        .map(String::as_str)
-        .collect();
+    let sensitive_refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &sensitive_refs);
     let (diff, effective_value, raw_warnings) = backend
         .profiles
         .preview_pipeline_diff_ephemeral(
@@ -9263,7 +9280,7 @@ fn handle_pipeline_preview(
             &backend.config.secret,
             &sensitive_refs,
         )
-        .map_err(|err| AppError::new(err.code, backend.redact_log_text(&err.message)))?;
+        .map_err(|err| AppError::new(err.code, redact(&err.message)))?;
     let has_enabled_js = candidate
         .steps
         .iter()
@@ -9276,14 +9293,14 @@ fn handle_pipeline_preview(
     let (mihomo_valid, mihomo_validation_error) =
         match backend.validate_compiled_offline(&mihomo_candidate) {
             Ok(()) => (true, None),
-            Err(err) => (false, Some(backend.redact_log_text(&err.message))),
+            Err(err) => (false, Some(redact(&err.message))),
         };
-    let (pipeline, _) = redacted_pipeline_views(backend, &candidate)?;
+    let (pipeline, _) = redacted_pipeline_views_with_refs(backend, &candidate, &sensitive_refs)?;
     let warnings = raw_warnings
         .into_iter()
         .map(|w| McpPipelineWarning {
             step_id: w.step_id,
-            message: backend.redact_log_text(&w.message),
+            message: redact(&w.message),
         })
         .collect();
     Ok(McpPipelinePreviewOutput {
