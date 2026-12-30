@@ -2661,8 +2661,9 @@ mod tests {
     fn helper_client_distinguishes_ready_and_not_installed() {
         use std::os::unix::net::UnixListener;
 
-        let directory = TestDir::new();
-        let socket = directory.0.join("helper.sock");
+        // macOS limits sockaddr_un paths to 103 bytes, even with a long TMPDIR.
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = directory.path().join("helper.sock");
         assert_eq!(
             MacHelperClient::new(&socket).status(),
             HelperStatus::NotInstalled
@@ -2741,8 +2742,9 @@ mod tests {
             }
         }
 
-        let directory = TestDir::new();
-        let socket = directory.0.join("helper.sock");
+        // macOS limits sockaddr_un paths to 103 bytes, even with a long TMPDIR.
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = directory.path().join("helper.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let (source, _peer) = UnixStream::pair().unwrap();
         // SAFETY: getuid has no preconditions.
