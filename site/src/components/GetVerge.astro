@@ -21,6 +21,7 @@ const packages = [
   <div class="platforms">
     {packages.map(([platform, target, format, file]) => (
       <a href={releases + '/latest/download/' + file}
+         data-download={file}
          aria-label={`${zh ? '下载' : 'Download'} Verge — ${platform} (${target}, ${format})`}>
         <span>{platform}<small>{target}</small></span>
         <small>{format}</small>

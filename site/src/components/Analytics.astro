@@ -1,0 +1,57 @@
+---
+interface Props { zh: boolean; settings?: boolean }
+const { zh, settings = false } = Astro.props
+---
+<section id="analytics" class:list={{ settings }} hidden aria-label={zh ? '网站统计' : 'Website analytics'}>
+  {settings ? (
+    <p role="status">
+      <span data-state="unset">{zh ? '尚未选择，统计已关闭。' : 'No preference saved. Analytics is off.'}</span>
+      <span data-state="allow" hidden>{zh ? '已允许网站统计。' : 'Website analytics is on.'}</span>
+      <span data-state="deny" hidden>{zh ? '已拒绝网站统计。' : 'Website analytics is off.'}</span>
+    </p>
+  ) : (
+    <p>
+      {zh ? '允许使用 Google Analytics Cookie 统计官网访问量、下载按钮和 GitHub 链接的点击次数吗？'
+          : 'Allow Google Analytics cookies to measure site visits and clicks on downloads and GitHub links?'}
+      <a href={zh ? '/privacy/' : '/en/privacy/'}>{zh ? '隐私说明' : 'Privacy'}</a>
+    </p>
+  )}
+  <div>
+    <button type="button" value="deny">{zh ? '拒绝' : 'Decline'}</button>
+    <button type="button" value="allow">{zh ? '允许' : 'Allow'}</button>
+  </div>
+</section>
+
+<script src="../analytics.ts"></script>
+
+<style>
+  section {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px 20px;
+    font-size: 14px;
+    background: var(--paper);
+    border-block: 1px solid var(--line);
+    padding: 14px 0;
+  }
+  section:not(.settings) {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    justify-content: center;
+    padding-inline: 18px;
+  }
+  p { max-width: 58ch }
+  a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px }
+  div { display: flex; gap: 10px }
+  button {
+    min-width: 80px;
+    min-height: 40px;
+    padding: 6px 16px;
+    border-radius: 8px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+  }
+  button:hover, button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft) }
+</style>

@@ -218,7 +218,7 @@ footer a:last-child { display: flex; padding: 6px }
   .meta { gap: 8px; font-size: 12px }
   .cta a { font-size: 15px; height: 44px; padding: 0 18px }
   .mast nav { margin-left: 6px }
-  footer { gap: 14px; font-size: 13px }
+  footer { flex-wrap: wrap; gap: 14px; font-size: 13px }
   footer .brand { font-size: 17px }
   footer .brand span { display: none }
 }

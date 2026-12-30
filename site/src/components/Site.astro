@@ -1,5 +1,6 @@
 ---
 import { ArrowUp, Languages, Moon, Sun } from 'lucide-react'
+import Analytics from './Analytics.astro'
 import Brand from './Brand.astro'
 import GitHub from './GitHub.astro'
 import '../site.css'
@@ -70,9 +71,11 @@ const canonical = new URL(zh ? path : '/en' + path, Astro.site)
       <Brand href={home} />
       <span>GPL-3.0+</span>
       <a href={docs}>{zh ? '文档' : 'Docs'}</a>
+      <a href={home + 'privacy/'}>{zh ? '隐私' : 'Privacy'}</a>
       <a href={repo}>GitHub</a>
       <a href="#top" aria-label={zh ? '返回顶部' : 'Back to top'}><ArrowUp size={18}/></a>
     </footer>
+    {path !== '/privacy/' && <Analytics {zh} />}
     <script>
       const root = document.documentElement
       const button = document.querySelector<HTMLButtonElement>('#theme')!

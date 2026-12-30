@@ -24,6 +24,12 @@ Choose one project setup. A Direct Upload project cannot later be switched to Gi
 
 Verify the Pages preview, including `/en/`, a guide deep link, the theme switch and a missing URL. Then add `useverge.app` under [Custom domains](https://developers.cloudflare.com/pages/configuration/custom-domains/) on the Pages project in the account holding the zone. The apex domain must be associated with the project before directing traffic to it.
 
+## Website analytics
+
+Only `https://useverge.app` loads Google Analytics 4, on the home page and guides after an explicit opt-in. The bilingual privacy pages (`/privacy/` and `/en/privacy/`) let visitors change that choice without loading Google Analytics. Local previews, other origins and the 404 page stay untracked. The public measurement ID in `src/analytics.ts` needs no API secret.
+
+Keep enhanced measurement off for this stream. In addition to standard page and session events, the site sends `file_download` with the package filename for download clicks and `github_click` for other GitHub links. Neither confirms a completed download or installation. Verify that no Google tag loads before consent, that each click is counted once, and that declining on the privacy page clears the site's GA cookies.
+
 ## Content
 
 - Keep the four `releases/latest/download/` filenames in `src/components/GetVerge.astro` in sync with the release workflow. Link macOS users to the DMG. The macOS ZIP is for the in-app updater. Keep build commands in the bilingual build guides.

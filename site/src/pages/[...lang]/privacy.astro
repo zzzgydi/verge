@@ -1,0 +1,45 @@
+---
+import Analytics from '../../components/Analytics.astro'
+import Site from '../../components/Site.astro'
+import '../../guides.css'
+
+export function getStaticPaths() {
+  return [{ params: { lang: undefined } }, { params: { lang: 'en' } }]
+}
+const zh = !Astro.params.lang
+const title = zh ? '官网隐私说明' : 'Website privacy'
+const description = zh ? '了解 Verge 官网如何使用 Cookie，随时更改统计偏好。'
+  : 'Learn how the Verge website uses cookies and change your analytics preference.'
+---
+<Site {zh} title={title + ' — Verge'} {description} path="/privacy/">
+  <article class="chapter">
+    <h1>{title}</h1>
+    <p class="lead">{zh ? '网站统计默认关闭。无论是否允许，你都可以阅读文档和下载 Verge。'
+      : 'Analytics is off by default. You can always read the guides and download Verge.'}</p>
+    <Analytics {zh} settings />
+    <div class="prose">
+      {zh ? (
+        <>
+          <h2>统计范围</h2>
+          <p>只有你允许后，官网首页和文档才会加载 Google Analytics 4。Google 使用第一方 Cookie 区分浏览器和访问会话，帮助我们了解访问来源、页面浏览量、各平台安装包的点击次数和 GitHub 链接点击次数。点击下载不代表下载或安装成功。</p>
+          <p>我们向统计服务提供页面路径、来源站点和所点击的公开链接路径，去掉网址参数和片段。Google 还会处理浏览器、设备和大致地理位置等信息。我们关闭了广告个性化。<a href="https://policies.google.com/technologies/partner-sites?hl=zh-CN">了解 Google 如何处理数据</a>。</p>
+          <p>这项统计仅限官网。官网不连接 Verge 桌面客户端，也无法读取你的订阅、代理配置或网络流量。</p>
+          <h2>更改选择</h2>
+          <p>本网站在浏览器本地保存你的选择。随时从页脚进入本页，选择“拒绝”即可停止后续统计并清除本站的 GA Cookie。撤回不会删除之前已发送的数据。本页不加载 Google Analytics。</p>
+        </>
+      ) : (
+        <>
+          <h2>What we measure</h2>
+          <p>Only after you allow it do the home page and guides load Google Analytics 4. Google uses first-party cookies to distinguish browsers and sessions. We measure traffic sources, page views, and clicks on platform downloads and GitHub links. A click does not confirm a download or installation.</p>
+          <p>We send the page path, referring site and public link paths without query strings or fragments. Google also processes browser, device and approximate location information. Ad personalization is disabled. <a href="https://policies.google.com/technologies/partner-sites?hl=en">How Google uses data</a>.</p>
+          <p>Analytics runs only on this website. The site never connects to the Verge desktop app and cannot read your subscriptions, proxy settings or network traffic.</p>
+          <h2>Change your choice</h2>
+          <p>We save your choice in this browser. Return here from the footer and select “Decline” to stop future measurement and clear this site’s GA cookies. This does not erase data already sent. This page never loads Google Analytics.</p>
+        </>
+      )}
+    </div>
+  </article>
+</Site>
+<style>
+  article { max-width: 720px; margin: 0 auto; padding: 48px 20px 72px }
+</style>
