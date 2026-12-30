@@ -3648,6 +3648,19 @@ fn profiles_topbar_subtab_switcher_and_nodepool_navigation(cx: &mut TestAppConte
     assert!(cx.debug_bounds("profiles-nodepool-view").is_none());
 }
 
+fn choose_pool_item(cx: &mut VisualTestContext, button: &'static str, steps: i32) {
+    let trigger = cx.debug_bounds(button).unwrap();
+    cx.simulate_click(trigger.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    for _ in 0..steps.abs() {
+        cx.simulate_keystrokes(if steps < 0 { "up" } else { "down" });
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
 #[gpui_kit::test]
 fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     cx: &mut TestAppContext,
@@ -3781,19 +3794,8 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     // Stale revision telemetry pill appears on stale subscription row.
     assert!(cx.debug_bounds("nodepool-stale-2").is_some());
 
-    // Reference guard: delete on referenced manual node is disabled and dispatches nothing.
-    let del_referenced = cx.debug_bounds("nodepool-delete-0").unwrap();
-    cx.simulate_click(del_referenced.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        rx.try_recv().is_err(),
-        "referenced manual node delete button must be disabled"
-    );
-
-    // Delete on unreferenced manual node dispatches DeleteManualNode.
-    let del_unreferenced = cx.debug_bounds("nodepool-delete-1").unwrap();
-    cx.simulate_click(del_unreferenced.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
+    // The last enabled action on an unreferenced manual node is Delete.
+    choose_pool_item(cx, "nodepool-more-1", -1);
     assert!(
         matches!(
             rx.try_recv().expect("DeleteManualNode dispatched").request,
@@ -3815,7 +3817,7 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     );
 
     // Provider row is read-only: no delete button, and checkbox does not select it.
-    assert!(cx.debug_bounds("nodepool-delete-3").is_none());
+    assert!(cx.debug_bounds("nodepool-probe-readonly-3").is_some());
     let provider_check = cx.debug_bounds("nodepool-check-3").unwrap();
     cx.simulate_click(provider_check.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
@@ -3848,11 +3850,12 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     ));
     assert!(cx.debug_bounds("nodepool-row-4").is_some());
 
-    // Hiding a selected row dispatches SetNodeHidden and clears it from selected_refs.
-    let hide_row0 = cx.debug_bounds("nodepool-hide-0").unwrap();
-    cx.simulate_click(hide_row0.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
-    assert!(rx.try_recv().is_ok());
+    // Delete is disabled for referenced nodes, so Up skips it and selects Hide.
+    choose_pool_item(cx, "nodepool-more-0", -1);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::SetNodeHidden { hidden: true, .. })
+    ));
     assert!(
         cx.debug_bounds("nodepool-selection-bar").is_none(),
         "hiding the only selected node must clear it from selection"
@@ -4015,6 +4018,8 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     cx.run_until_parked();
     while rx.try_recv().is_ok() {}
 
+    assert!(cx.debug_bounds("nodepool-id-0").is_none());
+    choose_pool_item(cx, "nodepool-columns", 1);
     // Row metadata renders recognizable IDs and specific subscription/provider sources.
     assert!(cx.debug_bounds("nodepool-id-0").is_some());
     assert!(cx.debug_bounds("nodepool-id-1").is_some());
@@ -4022,11 +4027,11 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     assert!(cx.debug_bounds("nodepool-id-2").is_some());
     assert!(cx.debug_bounds("nodepool-source-2").is_some());
 
-    // Clicking checkbox, delay, disabled delete, or disabled provider checkbox must NOT open detail dialog.
+    // Clicking checkbox, delay, or disabled provider controls must NOT open detail dialog.
     for selector in [
         "nodepool-check-0",
         "nodepool-delay-0",
-        "nodepool-delete-0",
+        "nodepool-probe-readonly-2",
         "nodepool-check-2",
     ] {
         let bounds = cx.debug_bounds(selector).unwrap();
@@ -4092,10 +4097,8 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     cx.run_until_parked();
     assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
 
-    // Clicking provider row opens Detail Dialog with metadata only (no YAML or Show Secrets button).
-    let provider_name = cx.debug_bounds("nodepool-name-2").unwrap();
-    cx.simulate_click(provider_name.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
+    // The row menu opens the same read-only provider details.
+    choose_pool_item(cx, "nodepool-more-2", 1);
     assert!(cx.debug_bounds("nodepool-detail-dialog").is_some());
     assert!(cx.debug_bounds("nodepool-detail-provider-notice").is_some());
     assert!(cx.debug_bounds("nodepool-detail-yaml").is_none());
@@ -4104,6 +4107,16 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     cx.simulate_click(close_btn.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    // Editing directly from the action menu must target the subscription, not the row index.
+    choose_pool_item(cx, "nodepool-more-1", 2);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetNodeYaml { ref node_ref, .. })
+            if node_ref == "sub:sub_main:sha256:abcdef123456"
+    ));
+    assert!(cx.debug_bounds("nodepool-detail-dialog").is_none());
+    cx.update(|window, cx| window.close_dialog(cx));
 }
 
 #[gpui_kit::test]
@@ -4387,8 +4400,8 @@ fn nodepool_compact_960x640_layout_fits_without_clipping(cx: &mut TestAppContext
     let pool_bounds = cx.debug_bounds("profiles-nodepool-view").unwrap();
     let row0 = cx.debug_bounds("nodepool-row-0").unwrap();
     let delay0 = cx.debug_bounds("nodepool-delay-0").unwrap();
-    let hide0 = cx.debug_bounds("nodepool-hide-0").unwrap();
-    let delete0 = cx.debug_bounds("nodepool-delete-0").unwrap();
+    let probe = cx.debug_bounds("nodepool-probe-row-0").unwrap();
+    let more = cx.debug_bounds("nodepool-more-0").unwrap();
 
     assert!(
         (delay0.size.width - gpui_kit::px(super::nodepool::DELAY_COL_WIDTH)).abs()
@@ -4397,9 +4410,9 @@ fn nodepool_compact_960x640_layout_fits_without_clipping(cx: &mut TestAppContext
     );
     assert!(
         delay0.right() <= pool_bounds.right()
-            && hide0.right() <= pool_bounds.right()
-            && delete0.right() <= pool_bounds.right(),
-        "compact 960x640 layout must not clip right-hand columns: pool={pool_bounds:?}, delay={delay0:?}, hide={hide0:?}, delete={delete0:?}"
+            && probe.right() <= pool_bounds.right()
+            && more.right() <= pool_bounds.right(),
+        "compact 960x640 layout must not clip right-hand columns: pool={pool_bounds:?}, delay={delay0:?}, probe={probe:?}, more={more:?}"
     );
     assert!(
         (row0.right() - pool_bounds.right()).abs() <= gpui_kit::px(1.5),
@@ -4598,6 +4611,13 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
         "anytls",
     );
     sub.profile_name = Some("主用的配置".into());
+    sub.delay_ms = Some(1175);
+    sub.metrics = Some(serde_json::from_value(serde_json::json!({
+        "revision": "sample", "probed_at": 1, "revision_stale": false,
+        "ipv4": {"ip": "198.51.100.123", "country_code": "US", "ip_type": "residential",
+                 "asn": "AS64500", "org": "Example Network Services", "probed_at": 1, "provider_id": "sample"},
+        "ipv6": {"ip": "2001:db8::1", "probed_at": 1, "provider_id": "sample"}
+    })).unwrap());
     let provider = sample_node_entry(
         "provider",
         None,
@@ -4616,13 +4636,34 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
         });
     });
 
-    for (width, height, is_wide) in [(1280., 760., true), (960., 640., false)] {
+    for (width, height, is_wide) in [
+        (1280., 800., true),
+        (960., 640., false),
+        (994., 720., false),
+    ] {
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
         cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
         cx.run_until_parked();
         while rx.try_recv().is_ok() {}
 
         let pool_bounds = cx.debug_bounds("profiles-nodepool-view").unwrap();
+        assert!(cx.debug_bounds("nodepool-col-header-id").is_none());
+        assert!(cx.debug_bounds("nodepool-col-header-references").is_none());
+        assert!(cx.debug_bounds("nodepool-name-cell-1").unwrap().size.width >= gpui_kit::px(190.));
+        assert!(cx.debug_bounds("nodepool-ip-1").unwrap().size.width >= gpui_kit::px(96.));
+        assert!(cx.debug_bounds("nodepool-probe-row-1").is_some());
+        let heading = cx.debug_bounds("nodepool-delay-heading").unwrap();
+        for key in ["nodepool-delay-value-0", "nodepool-delay-value-1"] {
+            let value = cx.debug_bounds(key).unwrap();
+            assert!(
+                (value.right() - heading.right()).abs() <= gpui_kit::px(0.5),
+                "{value:?} vs {heading:?}"
+            );
+        }
+        let toolbar = cx.debug_bounds("nodepool-filter-toolbar").unwrap();
+        assert!(toolbar.size.height <= gpui_kit::px(46.), "{toolbar:?}");
+        choose_pool_item(cx, "nodepool-columns", 1);
+        choose_pool_item(cx, "nodepool-columns", 4);
         let h_id = cx
             .debug_bounds("nodepool-col-header-id")
             .expect("ID column header must render");
@@ -4796,6 +4837,9 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
                 "row {idx} source pill must stay inside Source column"
             );
         }
+        choose_pool_item(cx, "nodepool-columns", -1);
+        assert!(cx.debug_bounds("nodepool-id-cell-0").is_none());
+        assert!(cx.debug_bounds("nodepool-refs-cell-0").is_none());
     }
 }
 
@@ -5051,8 +5095,10 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
             if node_refs == &["sub:airport:a1b2c3d4"]
     ));
 
+    choose_pool_item(cx, "nodepool-columns", 5);
+    assert!(cx.debug_bounds("nodepool-delay-0").is_none());
     let sub_delay = cx
-        .debug_bounds("nodepool-delay-0")
+        .debug_bounds("nodepool-test-row-0")
         .expect("subscription node must expose Delay test button");
     cx.simulate_click(sub_delay.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
@@ -5068,7 +5114,7 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
     // Provider node (row 1) allows native provider delay testing when core is online,
     // while remaining strictly read-only for Probe IP and batch selection.
     let prov_delay = cx
-        .debug_bounds("nodepool-delay-1")
+        .debug_bounds("nodepool-test-row-1")
         .expect("provider node must expose Delay test button");
     cx.simulate_click(prov_delay.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
@@ -5147,9 +5193,7 @@ fn nodepool_hidden_preference_hidden_count_and_loading_probe_error_states(cx: &m
     while rx.try_recv().is_ok() {}
 
     // Clicking Hide on row 0 while nodes_include_hidden=false must follow up with ListNodes(include_hidden=false).
-    let hide_btn = cx.debug_bounds("nodepool-hide-0").unwrap();
-    cx.simulate_click(hide_btn.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
+    choose_pool_item(cx, "nodepool-more-0", -2);
     let hide_req = rx.try_recv().expect("SetNodeHidden dispatched");
     assert!(matches!(
         hide_req.request,
