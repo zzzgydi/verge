@@ -1399,21 +1399,12 @@ impl MainView {
         let mut status_error_toast = None;
         let session_changed = self.mitm_page.update(cx, |page, cx| {
             page.sync_ui_prefs(mitm_ui_prefs);
-            match status.last_error.as_deref() {
-                Some(err) if !err.trim().is_empty() => {
-                    if page.last_notified_status_error.as_deref() != Some(err) {
-                        page.last_notified_status_error = Some(err.to_owned());
-                        // Command failures already toast via gui.rs::toast_for; only surface
-                        // async daemon status errors (e.g. unexpected verge-tapd exit) here.
-                        if last_command_error.as_deref() != Some(err) {
-                            status_error_toast = Some(err.to_owned());
-                        }
-                    }
-                }
-                _ => {
-                    page.last_notified_status_error = None;
-                }
-            }
+            status_error_toast = resolve_status_error_toast(
+                &mut page.last_notified_status_error,
+                status.running,
+                status.last_error.as_deref(),
+                last_command_error.as_deref(),
+            );
             page.sync_with_status(&status, exported.as_deref(), lang, window, cx)
         });
         if let Some(err) = status_error_toast {
@@ -2498,5 +2489,117 @@ pub(crate) fn format_duration_ms(ms: i64) -> String {
         format!("{:.2} s", ms as f64 / 1_000.0)
     } else {
         format!("{ms} ms")
+    }
+}
+
+fn resolve_status_error_toast(
+    last_notified: &mut Option<String>,
+    running: bool,
+    status_last_error: Option<&str>,
+    last_command_error: Option<&str>,
+) -> Option<String> {
+    match status_last_error {
+        Some(err) if !err.trim().is_empty() => {
+            if last_notified.as_deref() != Some(err) {
+                *last_notified = Some(err.to_owned());
+                // Command failures already toast via gui.rs::toast_for; only surface
+                // async daemon status errors (e.g. unexpected verge-tapd exit) here.
+                if last_command_error != Some(err) {
+                    return Some(err.to_owned());
+                }
+            }
+            None
+        }
+        // Only reset dedup when capture is actually running again; transient client-side
+        // clears (e.g. after exporting CA) must not cause the same daemon startup error
+        // to re-toast on the next GetStatus snapshot.
+        _ if running => {
+            *last_notified = None;
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod status_error_tests {
+    use super::resolve_status_error_toast;
+
+    #[test]
+    fn transient_clear_while_stopped_does_not_retoast_same_startup_error() {
+        let mut dedup = None;
+        // 1. Start Err(A): gui.rs toasts A; page records dedup key without double-toasting.
+        assert_eq!(
+            resolve_status_error_toast(&mut dedup, false, Some("port in use"), Some("port in use")),
+            None
+        );
+        assert_eq!(dedup.as_deref(), Some("port in use"));
+
+        // 2. Export CA while stopped: UiState transiently clears tap_status.last_error to None.
+        assert_eq!(
+            resolve_status_error_toast(&mut dedup, false, None, None),
+            None
+        );
+        assert_eq!(dedup.as_deref(), Some("port in use"));
+
+        // 3. Subsequent GetStatus snapshot still carries daemon's same error A -> must not re-toast.
+        assert_eq!(
+            resolve_status_error_toast(&mut dedup, false, Some("port in use"), None),
+            None
+        );
+
+        // 4. A genuinely different error while stopped surfaces once.
+        assert_eq!(
+            resolve_status_error_toast(&mut dedup, false, Some("permission denied"), None),
+            Some("permission denied".to_owned())
+        );
+        assert_eq!(
+            resolve_status_error_toast(&mut dedup, false, Some("permission denied"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn async_unexpected_exit_toasts_once_and_rearms_after_running() {
+        let mut dedup = None;
+        // Running cleanly resets dedup.
+        assert_eq!(
+            resolve_status_error_toast(&mut dedup, true, None, None),
+            None
+        );
+        // Unexpected verge-tapd exit arrives via GetStatus (no command error) -> toast once.
+        assert_eq!(
+            resolve_status_error_toast(
+                &mut dedup,
+                false,
+                Some("verge-tapd exited unexpectedly"),
+                None,
+            ),
+            Some("verge-tapd exited unexpectedly".to_owned())
+        );
+        // Repeated polls with same status do not re-toast.
+        assert_eq!(
+            resolve_status_error_toast(
+                &mut dedup,
+                false,
+                Some("verge-tapd exited unexpectedly"),
+                None,
+            ),
+            None
+        );
+        // Once capture starts running again, a future unexpected exit will toast once again.
+        assert_eq!(
+            resolve_status_error_toast(&mut dedup, true, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_status_error_toast(
+                &mut dedup,
+                false,
+                Some("verge-tapd exited unexpectedly"),
+                None,
+            ),
+            Some("verge-tapd exited unexpectedly".to_owned())
+        );
     }
 }
