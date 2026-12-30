@@ -1427,12 +1427,14 @@ impl Backend {
         let guard = try_acquire_node_delay_slot(&self.active_node_delay_jobs)?;
         let probed_at = unix_timestamp()?;
         let pool = self.profiles.pool_proxies()?;
+        let mut dns_resolver = mcp::ProbeDnsResolver::new(&self.profiles);
         let mut rows = Vec::with_capacity(relays.len() + 1);
         let mut specs = Vec::with_capacity(relays.len() + 1);
         for dialers in std::iter::once(vec![]).chain(relays.iter().map(|relay| vec![relay.clone()]))
         {
-            let target =
+            let mut target =
                 mcp::prepare_route_from_pool(&pool, node_id, node_id.to_owned(), &dialers)?;
+            target.spec.dns = dns_resolver.resolve_route_dns(None, node_id, &dialers, None);
             specs.push(target.spec);
             rows.push(crate::config::NodeMetricsEntry {
                 node_id: node_id.to_owned(),
@@ -1744,70 +1746,92 @@ impl Backend {
                         metrics: Vec::new(),
                     });
                 }
-                for chunk in
-                    ephemeral_targets.chunks(crate::mihomo::probe::MAX_TARGETS_PER_EPHEMERAL_CORE)
-                {
-                    let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
-                        chunk.iter().map(|target| target.spec.clone()).collect();
-                    let batch_result = crate::mihomo::probe::run_probe_batch(
-                        &worker,
-                        &binary,
-                        &compiled_dir,
-                        &specs,
-                        |endpoint| match crate::network_test::probe_delay_via_proxy(
-                            &endpoint.proxy_url,
-                            &test_url,
-                            timeout_ms,
-                        ) {
-                            Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
-                                node_ref: endpoint.target_id.clone(),
-                                delay_ms: Some(delay_ms),
-                                error: None,
-                            },
-                            Err(error) => crate::domain::NodeDelayCompletedItem {
-                                node_ref: endpoint.target_id.clone(),
-                                delay_ms: None,
-                                error: Some(error),
-                            },
-                        },
-                    );
-                    let (items, metrics) = match batch_result {
-                        Ok(items) => {
-                            let metrics: Vec<(bool, crate::config::NodeMetricsEntry)> = chunk
-                                .iter()
-                                .zip(items.iter())
-                                .filter_map(|(target, item)| {
-                                    let delay_ms = item.delay_ms.filter(|&d| d > 0)?;
-                                    let is_manual = target.node_ref.starts_with("manual:");
-                                    Some((
-                                        is_manual,
-                                        crate::config::NodeMetricsEntry {
-                                            node_id: target.node_id.clone(),
-                                            dialers: target.dialers.clone(),
-                                            revision: target.node_revision.clone(),
-                                            ipv4: None,
-                                            ipv6: None,
-                                            delay_ms: Some(delay_ms),
-                                            probed_at,
-                                        },
-                                    ))
-                                })
-                                .collect();
-                            (items, metrics)
-                        }
-                        Err(error) => (
-                            chunk
-                                .iter()
-                                .map(|target| crate::domain::NodeDelayCompletedItem {
-                                    node_ref: target.node_ref.clone(),
+                // Group targets by effective DNS fingerprint before chunking into
+                // <= 8-target streaming batches so mixed-subscription delay runs
+                // never spawn redundant ephemeral cores or mix conflicting policies.
+                let mut grouped_indices: Vec<Vec<usize>> = Vec::new();
+                let mut group_by_fp: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for (idx, target) in ephemeral_targets.iter().enumerate() {
+                    let fp = crate::mihomo::probe::dns_config_fingerprint(target.spec.dns.as_ref());
+                    if let Some(&group_idx) = group_by_fp.get(&fp) {
+                        grouped_indices[group_idx].push(idx);
+                    } else {
+                        let group_idx = grouped_indices.len();
+                        group_by_fp.insert(fp, group_idx);
+                        grouped_indices.push(vec![idx]);
+                    }
+                }
+                for group in grouped_indices {
+                    for index_chunk in
+                        group.chunks(crate::mihomo::probe::MAX_TARGETS_PER_EPHEMERAL_CORE)
+                    {
+                        let chunk: Vec<&mcp::PreparedProbeTarget> = index_chunk
+                            .iter()
+                            .map(|&idx| &ephemeral_targets[idx])
+                            .collect();
+                        let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
+                            chunk.iter().map(|target| target.spec.clone()).collect();
+                        let batch_result = crate::mihomo::probe::run_probe_batch(
+                            &worker,
+                            &binary,
+                            &compiled_dir,
+                            &specs,
+                            |endpoint| match crate::network_test::probe_delay_via_proxy(
+                                &endpoint.proxy_url,
+                                &test_url,
+                                timeout_ms,
+                            ) {
+                                Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
+                                    node_ref: endpoint.target_id.clone(),
+                                    delay_ms: Some(delay_ms),
+                                    error: None,
+                                },
+                                Err(error) => crate::domain::NodeDelayCompletedItem {
+                                    node_ref: endpoint.target_id.clone(),
                                     delay_ms: None,
-                                    error: Some(error.clone()),
-                                })
-                                .collect(),
-                            Vec::new(),
-                        ),
-                    };
-                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items, metrics });
+                                    error: Some(error),
+                                },
+                            },
+                        );
+                        let (items, metrics) = match batch_result {
+                            Ok(items) => {
+                                let metrics: Vec<(bool, crate::config::NodeMetricsEntry)> = chunk
+                                    .iter()
+                                    .zip(items.iter())
+                                    .filter_map(|(target, item)| {
+                                        let delay_ms = item.delay_ms.filter(|&d| d > 0)?;
+                                        let is_manual = target.node_ref.starts_with("manual:");
+                                        Some((
+                                            is_manual,
+                                            crate::config::NodeMetricsEntry {
+                                                node_id: target.node_id.clone(),
+                                                dialers: target.dialers.clone(),
+                                                revision: target.node_revision.clone(),
+                                                ipv4: None,
+                                                ipv6: None,
+                                                delay_ms: Some(delay_ms),
+                                                probed_at,
+                                            },
+                                        ))
+                                    })
+                                    .collect();
+                                (items, metrics)
+                            }
+                            Err(error) => (
+                                chunk
+                                    .iter()
+                                    .map(|target| crate::domain::NodeDelayCompletedItem {
+                                        node_ref: target.node_ref.clone(),
+                                        delay_ms: None,
+                                        error: Some(error.clone()),
+                                    })
+                                    .collect(),
+                                Vec::new(),
+                            ),
+                        };
+                        let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items, metrics });
+                    }
                 }
             });
         }

@@ -10263,11 +10263,128 @@ fn extract_chain_with_group_hint(
     })
 }
 
+fn active_dns_override_yaml(profiles: &crate::config::FileProfileStore) -> Option<&str> {
+    profiles
+        .network_override_ref()
+        .filter(|settings| settings.dns_override)
+        .map(|settings| settings.dns_yaml.as_str())
+}
+
+fn resolve_profile_probe_dns(
+    profiles: &crate::config::FileProfileStore,
+    profile_id: &ProfileId,
+) -> Option<crate::mihomo::probe::ProbeDnsConfig> {
+    let mut dns = profiles
+        .yaml(profile_id)
+        .ok()
+        .map(|raw| crate::mihomo::probe::extract_probe_dns_config(&raw))
+        .unwrap_or_default();
+    if let Some(override_yaml) = active_dns_override_yaml(profiles) {
+        dns = dns.with_dns_override(override_yaml);
+    }
+    (!dns.is_empty()).then_some(dns)
+}
+
+pub(super) struct ProbeDnsResolver<'a> {
+    profiles: &'a crate::config::FileProfileStore,
+    sub_index: Option<crate::config::SubscriptionNodeIndex>,
+    profile_dns_cache: BTreeMap<String, Option<crate::mihomo::probe::ProbeDnsConfig>>,
+}
+
+impl<'a> ProbeDnsResolver<'a> {
+    pub(super) fn new(profiles: &'a crate::config::FileProfileStore) -> Self {
+        Self {
+            profiles,
+            sub_index: None,
+            profile_dns_cache: BTreeMap::new(),
+        }
+    }
+
+    fn dns_for_profile(&mut self, pid: &ProfileId) -> Option<crate::mihomo::probe::ProbeDnsConfig> {
+        self.profile_dns_cache
+            .entry(pid.as_str().to_owned())
+            .or_insert_with(|| resolve_profile_probe_dns(self.profiles, pid))
+            .clone()
+    }
+
+    fn profile_for_pool_id(&mut self, raw: &str) -> Option<ProfileId> {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("manual:") {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("sub:") {
+            let (pid, _) = rest.split_once(':')?;
+            return ProfileId::parse(pid.trim()).ok();
+        }
+        if self.profiles.nodes().get(trimmed).is_some() {
+            return None;
+        }
+        let index = self
+            .sub_index
+            .get_or_insert_with(|| crate::config::SubscriptionNodeIndex::build(self.profiles));
+        index.profile_for_node(trimmed)
+    }
+
+    fn resolve_manual_dns(
+        &mut self,
+        explicit_profile_id: Option<&ProfileId>,
+    ) -> Option<crate::mihomo::probe::ProbeDnsConfig> {
+        if let Some(pid) = explicit_profile_id.or_else(|| self.profiles.selected()) {
+            return self.dns_for_profile(pid);
+        }
+        if let Some(override_yaml) = active_dns_override_yaml(self.profiles) {
+            let dns =
+                crate::mihomo::probe::ProbeDnsConfig::default().with_dns_override(override_yaml);
+            return (!dns.is_empty()).then_some(dns);
+        }
+        None
+    }
+
+    pub(super) fn resolve_route_dns(
+        &mut self,
+        target_profile_hint: Option<&ProfileId>,
+        target_node_id: &str,
+        dialers: &[String],
+        explicit_profile_id: Option<&ProfileId>,
+    ) -> Option<crate::mihomo::probe::ProbeDnsConfig> {
+        let mut involved_profiles: Vec<ProfileId> = Vec::new();
+        let mut push_profile = |pid: ProfileId| {
+            if !involved_profiles.iter().any(|existing| existing == &pid) {
+                involved_profiles.push(pid);
+            }
+        };
+        if let Some(pid) = target_profile_hint {
+            push_profile(pid.clone());
+        } else if let Some(pid) = self.profile_for_pool_id(target_node_id) {
+            push_profile(pid);
+        }
+        for dialer in dialers {
+            if let Some(pid) = self.profile_for_pool_id(dialer) {
+                push_profile(pid);
+            }
+        }
+        if involved_profiles.is_empty() {
+            return self.resolve_manual_dns(explicit_profile_id);
+        }
+        let mut merged: Option<crate::mihomo::probe::ProbeDnsConfig> = None;
+        for pid in involved_profiles {
+            if let Some(dns) = self.dns_for_profile(&pid) {
+                merged = Some(match merged {
+                    None => dns,
+                    Some(existing) => existing.merge_with(&dns),
+                });
+            }
+        }
+        merged
+    }
+}
+
 struct CachedSourceProxies {
     indexed: BTreeMap<String, serde_yaml::Mapping>,
     name_by_id: std::collections::HashMap<String, String>,
     id_by_name: BTreeMap<String, String>,
     groups: std::collections::HashSet<String>,
+    dns: Option<crate::mihomo::probe::ProbeDnsConfig>,
 }
 
 impl CachedSourceProxies {
@@ -10284,11 +10401,13 @@ impl CachedSourceProxies {
             .iter()
             .map(|(name, id)| (id.clone(), name.clone()))
             .collect();
+        let dns = resolve_profile_probe_dns(profiles, id);
         Ok(Self {
             indexed,
             name_by_id,
             id_by_name,
             groups,
+            dns,
         })
     }
 
@@ -10391,6 +10510,7 @@ fn resolve_probe_target(
     raw_target: RawProbeTarget,
     context_profile: Option<&CompiledContext>,
     source_cache: &mut BTreeMap<String, Result<CachedSourceProxies, AppError>>,
+    dns_resolver: &mut ProbeDnsResolver<'_>,
 ) -> Result<PreparedProbeTarget, AppError> {
     Ok(match raw_target {
         RawProbeTarget::ManualId(node_id) => {
@@ -10464,12 +10584,13 @@ fn resolve_probe_target(
             } else {
                 format!("{node_ref}@{}", dialers.join(">"))
             };
+            let dns = dns_resolver.resolve_manual_dns(context_profile.map(|ctx| &ctx.profile_id));
             PreparedProbeTarget {
                 spec: crate::mihomo::probe::ProbeTargetSpec {
                     id: spec_id,
                     target_proxy_name,
                     proxies: closure,
-                    dns: None,
+                    dns,
                 },
                 node_ref,
                 node_id: record.node_id.clone(),
@@ -10535,7 +10656,7 @@ fn resolve_probe_target(
                     id: spec_id,
                     target_proxy_name: target_proxy_name.clone(),
                     proxies: closure,
-                    dns: None,
+                    dns: cached.dns.clone(),
                 },
                 node_ref,
                 node_id: target_node_id,
@@ -10648,13 +10769,21 @@ pub(super) fn prepare_node_probe_batch(
         .clamp(MIN_NODE_PROBE_TIMEOUT_SECS, MAX_NODE_PROBE_TIMEOUT_SECS);
 
     let mut source_cache = BTreeMap::new();
+    let mut dns_resolver = ProbeDnsResolver::new(profiles);
     let mut seen_keys: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
     let mut prepared_targets = Vec::with_capacity(raw_targets.len());
 
     if let Some(explicit_dialers) = input.dialers.as_deref() {
+        let explicit_profile_id = input
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ProfileId::parse)
+            .transpose()?;
         let pool = profiles.pool_proxies()?;
         for raw_target in raw_targets {
-            let (target_id, node_ref) = match raw_target {
+            let (target_id, node_ref, target_profile_hint) = match raw_target {
                 RawProbeTarget::ManualId(node_id) => {
                     let record = profiles.nodes().get(&node_id).ok_or_else(|| {
                         AppError::new(
@@ -10662,7 +10791,11 @@ pub(super) fn prepare_node_probe_batch(
                             format!("manual node '{node_id}' not found"),
                         )
                     })?;
-                    (record.node_id.clone(), format!("manual:{}", record.node_id))
+                    (
+                        record.node_id.clone(),
+                        format!("manual:{}", record.node_id),
+                        None,
+                    )
                 }
                 RawProbeTarget::Subscription {
                     profile_id,
@@ -10676,10 +10809,17 @@ pub(super) fn prepare_node_probe_batch(
                     let (target_node_id, _) = cached.resolve_selector(&profile_id, &selector)?;
                     let node_ref =
                         crate::config::subscription_node_ref(profile_id.as_str(), &target_node_id);
-                    (target_node_id, node_ref)
+                    (target_node_id, node_ref, Some(profile_id))
                 }
             };
-            let prepared = prepare_route_from_pool(&pool, &target_id, node_ref, explicit_dialers)?;
+            let mut prepared =
+                prepare_route_from_pool(&pool, &target_id, node_ref, explicit_dialers)?;
+            prepared.spec.dns = dns_resolver.resolve_route_dns(
+                target_profile_hint.as_ref(),
+                &target_id,
+                explicit_dialers,
+                explicit_profile_id.as_ref(),
+            );
             let dedup_key = (prepared.node_id.clone(), prepared.dialers.clone());
             if seen_keys.insert(dedup_key) {
                 prepared_targets.push(prepared);
@@ -10715,6 +10855,7 @@ pub(super) fn prepare_node_probe_batch(
                 raw_target,
                 context_profile.as_ref(),
                 &mut source_cache,
+                &mut dns_resolver,
             )?;
             let dedup_key = (prepared.node_id.clone(), prepared.dialers.clone());
             if seen_keys.insert(dedup_key) {
@@ -10876,6 +11017,7 @@ pub(super) fn prepare_node_delay_batch(
     }
 
     let mut source_cache = BTreeMap::new();
+    let mut dns_resolver = ProbeDnsResolver::new(profiles);
     let mut ephemeral_targets = Vec::new();
     let mut provider_targets = Vec::new();
     let mut immediate_errors = Vec::new();
@@ -10930,7 +11072,7 @@ pub(super) fn prepare_node_delay_batch(
                 continue;
             }
         };
-        match resolve_probe_target(profiles, target, None, &mut source_cache) {
+        match resolve_probe_target(profiles, target, None, &mut source_cache, &mut dns_resolver) {
             Ok(mut prepared) => {
                 prepared.node_ref = raw_ref.clone();
                 prepared.spec.id = raw_ref;
@@ -11056,6 +11198,289 @@ mod node_list_tests {
         assert!(out_corrupt.nodes.iter().any(|node| node.name == "HK-Good"));
         assert_eq!(out_corrupt.warnings.len(), 1);
         assert!(out_corrupt.warnings[0].contains("Broken Sub"));
+
+        backend.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_batch_delay_and_routes_inherit_profile_and_override_dns_configs() {
+        let (mut backend, dir) = super::super::tests::test_backend("probe-dns-wiring");
+
+        let sub_a_id = ProfileId::parse("sub_a").unwrap();
+        let sub_a_yaml = r#"
+mode: rule
+hosts:
+  "host-a.example.com": 198.51.100.10
+dns:
+  enable: true
+  nameserver-policy:
+    "+.sub-a.example.com":
+      - https://doh-a.example.net:2096/dns-query/11111111-1111-1111-1111-111111111111#skip-cert-verify=true
+    "geosite:cn": 223.5.5.5
+proxies:
+  - name: Node-A
+    type: socks5
+    server: n1.sub-a.example.com
+    port: 1080
+    password: pa
+"#;
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    sub_a_id.clone(),
+                    "Sub A",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                sub_a_yaml,
+            )
+            .unwrap();
+
+        let sub_b_id = ProfileId::parse("sub_b").unwrap();
+        let sub_b_yaml = r#"
+mode: rule
+dns:
+  enable: true
+  nameserver-policy:
+    "+.sub-b.example.com":
+      - https://doh-b.example.net:2096/dns-query/22222222-2222-2222-2222-222222222222#skip-cert-verify=true
+proxies:
+  - name: Node-B
+    type: socks5
+    server: n1.sub-b.example.com
+    port: 1080
+    password: pb
+"#;
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    sub_b_id.clone(),
+                    "Sub B",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                sub_b_yaml,
+            )
+            .unwrap();
+
+        let manual = backend
+            .profiles
+            .upsert_manual_node(
+                UpsertManualNodeInput {
+                    node_id: None,
+                    display_name: Some("Manual-Exit".into()),
+                    hidden: None,
+                    tags: None,
+                    proxy: serde_yaml::from_str(
+                        "type: socks5\nserver: 198.51.100.50\nport: 1080\npassword: pm\n",
+                    )
+                    .unwrap(),
+                },
+                None,
+                100,
+            )
+            .unwrap();
+
+        let sub_a_node = backend
+            .profiles
+            .subscription_nodes(Some(&sub_a_id))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let sub_b_node = backend
+            .profiles
+            .subscription_nodes(Some(&sub_b_id))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let sub_a_ref = format!("sub:{}:{}", sub_a_id.as_str(), sub_a_node.node_id);
+        let sub_b_ref = format!("sub:{}:{}", sub_b_id.as_str(), sub_b_node.node_id);
+        let manual_ref = format!("manual:{}", manual.node_id);
+
+        // 1. Subscription nodes inherit their own profile's DNS; manual node with no active
+        //    profile and no dns_override falls back to baseline (`dns: None`).
+        let batch = super::prepare_node_probe_batch(
+            &backend.profiles,
+            &crate::mcp::backend::McpNodeProbeIpInput {
+                node_ids: None,
+                node_refs: Some(vec![
+                    sub_a_ref.clone(),
+                    sub_b_ref.clone(),
+                    manual_ref.clone(),
+                ]),
+                dialers: None,
+                profile_id: None,
+                timeout_secs: Some(15),
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.targets.len(), 3);
+        let dns_a = batch.targets[0].spec.dns.as_ref().expect("sub_a DNS");
+        assert!(
+            dns_a
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-a.example.com")
+        );
+        assert!(dns_a.hosts.contains_key("host-a.example.com"));
+        let dns_b = batch.targets[1].spec.dns.as_ref().expect("sub_b DNS");
+        assert!(
+            dns_b
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-b.example.com")
+        );
+        assert_ne!(dns_a.fingerprint(), dns_b.fingerprint());
+        assert!(batch.targets[2].spec.dns.is_none());
+
+        // 2. Manual node with explicit `profile_id` inherits that profile's DNS.
+        let manual_explicit = super::prepare_node_probe_batch(
+            &backend.profiles,
+            &crate::mcp::backend::McpNodeProbeIpInput {
+                node_ids: Some(vec![manual.node_id.clone()]),
+                node_refs: None,
+                dialers: None,
+                profile_id: Some(sub_a_id.as_str().to_owned()),
+                timeout_secs: Some(15),
+            },
+        )
+        .unwrap();
+        assert!(
+            manual_explicit.targets[0]
+                .spec
+                .dns
+                .as_ref()
+                .expect("explicit profile DNS")
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-a.example.com")
+        );
+
+        // 3. Node delay batch inherits subscription profile DNS as well.
+        let delay_batch = super::prepare_node_delay_batch(
+            &backend.profiles,
+            &[sub_a_ref.clone(), manual_ref.clone()],
+            "https://www.gstatic.com/generate_204",
+            5000,
+            false,
+        )
+        .unwrap();
+        assert_eq!(delay_batch.ephemeral_targets.len(), 2);
+        assert!(
+            delay_batch.ephemeral_targets[0]
+                .spec
+                .dns
+                .as_ref()
+                .expect("delay sub_a DNS")
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-a.example.com")
+        );
+
+        // 4. Route DNS resolver inherits subscription relay's DNS when manual landing dials
+        //    through a subscription relay, and merges when chaining across two profiles.
+        let mut resolver = super::ProbeDnsResolver::new(&backend.profiles);
+        let relay_route_dns = resolver
+            .resolve_route_dns(
+                None,
+                &manual.node_id,
+                std::slice::from_ref(&sub_a_node.node_id),
+                None,
+            )
+            .expect("manual->sub_a route must inherit sub_a DNS");
+        assert!(
+            relay_route_dns
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-a.example.com")
+        );
+        let cross_route_dns = resolver
+            .resolve_route_dns(
+                None,
+                &sub_a_node.node_id,
+                std::slice::from_ref(&sub_b_node.node_id),
+                None,
+            )
+            .expect("sub_a->sub_b route must merge both profiles' DNS");
+        assert!(
+            cross_route_dns
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-a.example.com")
+        );
+        assert!(
+            cross_route_dns
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-b.example.com")
+        );
+
+        // 5. Selecting an active profile lets manual nodes inherit it; enabling global
+        //    `dns_override` overlays `settings_network.dns_yaml` while preserving profile hosts.
+        backend.profiles.select(&sub_b_id).unwrap();
+        let manual_active = super::prepare_node_probe_batch(
+            &backend.profiles,
+            &crate::mcp::backend::McpNodeProbeIpInput {
+                node_ids: Some(vec![manual.node_id.clone()]),
+                node_refs: None,
+                dialers: None,
+                profile_id: None,
+                timeout_secs: Some(15),
+            },
+        )
+        .unwrap();
+        assert!(
+            manual_active.targets[0]
+                .spec
+                .dns
+                .as_ref()
+                .expect("active profile DNS")
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-b.example.com")
+        );
+
+        let mut net = backend.profiles.network_settings().unwrap();
+        net.dns_override = true;
+        net.dns_yaml = r#"
+enable: true
+nameserver-policy:
+  "+.override.example.com":
+    - https://doh-override.example.net/dns-query
+"#
+        .into();
+        backend.profiles.set_network_override(Some(net)).unwrap();
+
+        let overridden = super::prepare_node_probe_batch(
+            &backend.profiles,
+            &crate::mcp::backend::McpNodeProbeIpInput {
+                node_ids: None,
+                node_refs: Some(vec![sub_a_ref]),
+                dialers: None,
+                profile_id: None,
+                timeout_secs: Some(15),
+            },
+        )
+        .unwrap();
+        let overlaid_dns = overridden.targets[0]
+            .spec
+            .dns
+            .as_ref()
+            .expect("overridden DNS");
+        assert!(
+            overlaid_dns
+                .proxy_server_nameserver_policy
+                .contains_key("+.override.example.com")
+        );
+        assert!(
+            !overlaid_dns
+                .proxy_server_nameserver_policy
+                .contains_key("+.sub-a.example.com")
+        );
+        assert!(overlaid_dns.hosts.contains_key("host-a.example.com"));
 
         backend.shutdown();
         let _ = fs::remove_dir_all(&dir);
