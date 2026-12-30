@@ -6931,3 +6931,162 @@ fn inline_script_initial_load_failure_shows_retry_empty_state_without_toolbar_sh
         "successful retry must restore script editor"
     );
 }
+
+#[gpui_kit::test]
+fn composer_wizard_collapsible_verge_merge_validates_hydrates_and_persists(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{ComposedGroupSpec, ComposedNode, ComposedRecipe, ComposedRouting};
+
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
+
+    let existing_id = ProfileId::parse("workflow-merge").unwrap();
+    let mut initial_merge = serde_json::Map::new();
+    initial_merge.insert("tcp-concurrent".into(), serde_json::json!(true));
+    let existing_recipe = ComposedRecipe {
+        version: 1,
+        nodes: vec![ComposedNode {
+            node_id: "nd_hk".into(),
+            alias: Some("HK-Entry".into()),
+            dialer: None,
+        }],
+        groups: vec![ComposedGroupSpec {
+            name: "Proxy".into(),
+            group_type: "select".into(),
+            proxies: vec!["HK-Entry".into()],
+            url: None,
+            interval: None,
+        }],
+        routing: ComposedRouting {
+            download_proxy: None,
+            rules: Vec::new(),
+            fallback: "Proxy".into(),
+        },
+        verge_merge: Some(initial_merge.clone()),
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.nodes = vec![sample_node_entry(
+                "manual",
+                Some("nd_hk"),
+                "manual:nd_hk",
+                "HK-Entry",
+                "socks5",
+            )];
+            super::composer::open(
+                v,
+                Some((existing_id.clone(), "Merged Flow".into(), existing_recipe)),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // Navigate to Step 3 (Routing): Additional Config (YAML) must be collapsed by default.
+    let step_routing = cx.debug_bounds("composer-step-routing").unwrap();
+    cx.simulate_click(step_routing.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-merge-toggle").is_some());
+    assert!(
+        cx.debug_bounds("composer-merge-editor").is_none(),
+        "Additional Config (YAML) section must start collapsed by default"
+    );
+
+    // Previewing while collapsed preserves hydrated verge_merge verbatim.
+    let collapsed_preview = cx.debug_bounds("composer-preview-btn").unwrap();
+    cx.simulate_click(collapsed_preview.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let hydrated_req = rx
+        .try_recv()
+        .expect("hydrated PreviewComposition dispatched");
+    let UiRequest::Profile(AppCommand::PreviewComposition { recipe: hydrated }) =
+        &hydrated_req.request
+    else {
+        panic!(
+            "expected PreviewComposition, got {:?}",
+            hydrated_req.request
+        );
+    };
+    assert_eq!(hydrated.verge_merge, Some(initial_merge));
+
+    // Expanding shows the YAML editor and fixed-height validation status row.
+    let toggle = cx.debug_bounds("composer-merge-toggle").unwrap();
+    cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let editor_bounds = cx.debug_bounds("composer-merge-editor").unwrap();
+    let status_bounds_valid = cx.debug_bounds("composer-merge-status").unwrap();
+
+    // Entering a reserved key shows live validation error without jumping layout height and blocks Submit.
+    cx.simulate_click(editor_bounds.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("proxies: []");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-merge-error-badge").is_some());
+    let status_bounds_invalid = cx.debug_bounds("composer-merge-status").unwrap();
+    assert_eq!(
+        status_bounds_valid.size.height, status_bounds_invalid.size.height,
+        "live validation error must not cause layout height jump"
+    );
+
+    let submit_blocked = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_blocked.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+
+    // Replacing with valid top-level YAML clears the error and persists into recipe.verge_merge.
+    let editor_bounds = cx.debug_bounds("composer-merge-editor").unwrap();
+    cx.simulate_click(editor_bounds.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("tcp-concurrent: true");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("mode: global");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-merge-error-badge").is_none());
+
+    let preview_btn = cx.debug_bounds("composer-preview-btn").unwrap();
+    cx.simulate_click(preview_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let preview_req = rx.try_recv().expect("PreviewComposition dispatched");
+    let UiRequest::Profile(AppCommand::PreviewComposition { recipe }) = &preview_req.request else {
+        panic!("expected PreviewComposition, got {:?}", preview_req.request);
+    };
+    let preview_merge = recipe
+        .verge_merge
+        .as_ref()
+        .expect("verge_merge must be set");
+    assert_eq!(
+        preview_merge.get("tcp-concurrent"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        preview_merge.get("mode"),
+        Some(&serde_json::json!("global"))
+    );
+
+    let submit_btn = cx.debug_bounds("nodepool-compose-submit").unwrap();
+    cx.simulate_click(submit_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req = rx.try_recv().expect("ComposeProfile dispatched");
+    let UiRequest::Profile(AppCommand::ComposeProfile { id, name, recipe }) = &req.request else {
+        panic!("expected ComposeProfile, got {:?}", req.request);
+    };
+    assert_eq!(id.as_ref(), Some(&existing_id));
+    assert_eq!(name, "Merged Flow");
+    let saved_merge = recipe
+        .verge_merge
+        .as_ref()
+        .expect("verge_merge must persist");
+    assert_eq!(
+        saved_merge.get("tcp-concurrent"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(saved_merge.get("mode"), Some(&serde_json::json!("global")));
+}

@@ -1,0 +1,16 @@
+{
+  "en": {
+    "profiles.composer.merge.title": "Additional Config (YAML)",
+    "profiles.composer.merge.optional_badge": "Optional",
+    "profiles.composer.merge.keys_badge": "{count} keys",
+    "profiles.composer.merge.invalid_badge": "Invalid YAML",
+    "profiles.composer.merge.hint": "Top-level Clash/Mihomo keys (sniffer, hosts, tcp-concurrent, dns…). Excludes proxies, proxy-groups, rules, rule-providers."
+  },
+  "zh-CN": {
+    "profiles.composer.merge.title": "附加配置（YAML）",
+    "profiles.composer.merge.optional_badge": "可选",
+    "profiles.composer.merge.keys_badge": "{count} 项",
+    "profiles.composer.merge.invalid_badge": "YAML 无效",
+    "profiles.composer.merge.hint": "顶层 Clash/Mihomo 键（如 sniffer、hosts、tcp-concurrent、dns 等），不可覆写 proxies、proxy-groups、rules、rule-providers。"
+  }
+}

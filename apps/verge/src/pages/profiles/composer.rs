@@ -21,7 +21,7 @@ use gpui_kit::component::{
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -169,6 +169,10 @@ struct ComposerState {
     routing_download_proxy: Option<String>,
     routing_fallback: String,
     routes: Vec<RouteDraftState>,
+    merge_editor: Entity<EditorState>,
+    merge_expanded: bool,
+    merge_error: Option<String>,
+    merge_key_count: usize,
     next_uid: u64,
     submission: Entity<DialogSubmission>,
     _subscriptions: Vec<Subscription>,
@@ -377,6 +381,26 @@ impl ComposerState {
             InputState::new(window, cx)
                 .placeholder(tr(lang, "profiles.composer.nodes.search_placeholder"))
         });
+        let initial_merge_yaml = existing_recipe
+            .as_ref()
+            .and_then(|r| r.verge_merge.as_ref())
+            .filter(|map| !map.is_empty())
+            .and_then(|map| serde_yaml::to_string(map).ok())
+            .unwrap_or_default();
+        let (initial_merge_count, initial_merge_error) =
+            match crate::config::parse_composed_verge_merge_yaml(&initial_merge_yaml) {
+                Ok(Some(map)) => (map.len(), None),
+                Ok(None) => (0, None),
+                Err(err) => (0, Some(err.message)),
+            };
+        let merge_editor = cx.new(|cx| {
+            let state = EditorState::new(window, cx).language("yaml");
+            if initial_merge_yaml.is_empty() {
+                state
+            } else {
+                state.default_value(initial_merge_yaml)
+            }
+        });
         let submission = cx.new(|_| DialogSubmission::default());
 
         let name_sub = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
@@ -388,6 +412,15 @@ impl ComposerState {
             if matches!(event, InputEvent::Change) && this.step == WizardStep::Nodes {
                 cx.notify();
             }
+        });
+        let merge_sub = cx.subscribe(&merge_editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.clear_error(cx);
+                this.refresh_merge_validation(cx);
+            }
+        });
+        let merge_obs = cx.observe(&merge_editor, |this, _, cx| {
+            this.refresh_merge_validation(cx);
         });
 
         let pool_index: HashMap<String, usize> = pool_nodes
@@ -421,9 +454,13 @@ impl ComposerState {
             routing_download_proxy: None,
             routing_fallback: DEFAULT_PRIMARY_GROUP.to_owned(),
             routes: Vec::new(),
+            merge_editor,
+            merge_expanded: false,
+            merge_error: initial_merge_error,
+            merge_key_count: initial_merge_count,
             next_uid: 1,
             submission,
-            _subscriptions: vec![name_sub, search_sub],
+            _subscriptions: vec![name_sub, search_sub, merge_sub, merge_obs],
         };
 
         if let Some(recipe) = existing_recipe {
@@ -523,6 +560,20 @@ impl ComposerState {
             state.error = Some(message);
             cx.notify();
         });
+    }
+
+    fn refresh_merge_validation(&mut self, cx: &mut Context<Self>) {
+        let raw = self.merge_editor.read(cx).value().to_string();
+        let (next_count, next_error) = match crate::config::parse_composed_verge_merge_yaml(&raw) {
+            Ok(Some(map)) => (map.len(), None),
+            Ok(None) => (0, None),
+            Err(err) => (0, Some(err.message)),
+        };
+        if self.merge_key_count != next_count || self.merge_error != next_error {
+            self.merge_key_count = next_count;
+            self.merge_error = next_error;
+            cx.notify();
+        }
     }
 
     fn used_names(&self, cx: &App) -> HashSet<String> {
@@ -1574,6 +1625,10 @@ impl ComposerState {
             });
         }
 
+        let raw_merge = self.merge_editor.read(cx).value().to_string();
+        let verge_merge = crate::config::parse_composed_verge_merge_yaml(&raw_merge)
+            .map_err(|err| err.message)?;
+
         Ok((
             name,
             ComposedRecipe {
@@ -1585,7 +1640,7 @@ impl ComposerState {
                     rules,
                     fallback,
                 },
-                verge_merge: None,
+                verge_merge,
             },
         ))
     }
@@ -3762,6 +3817,12 @@ fn render_step_routing(
     );
     let add_rs_state = state_entity.clone();
     let add_custom_state = state_entity.clone();
+    let pending = state.submission.read(cx).pending;
+    let merge_editor = state.merge_editor.clone();
+    let merge_expanded = state.merge_expanded;
+    let merge_error = state.merge_error.clone();
+    let merge_key_count = state.merge_key_count;
+    let toggle_merge_state = state_entity.clone();
 
     v_flex()
         .w_full()
@@ -4269,6 +4330,148 @@ fn render_step_routing(
                                 .into_any_element()
                         }),
                 ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .rounded(px(8.))
+                .bg(well_bg)
+                .border_1()
+                .border_color(if merge_error.is_some() {
+                    cx.theme().danger
+                } else {
+                    border
+                })
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .id("composer-merge-toggle")
+                        .debug_selector(|| "composer-merge-toggle".into())
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .when(merge_expanded, |row| row.border_b_1().border_color(border))
+                        .on_click(move |_, _, cx| {
+                            toggle_merge_state.update(cx, |s, cx| {
+                                s.merge_expanded = !s.merge_expanded;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(if merge_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(13.))
+                                    .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(tr(lang, "profiles.composer.merge.title")),
+                                ),
+                        )
+                        .child(if merge_error.is_some() {
+                            div()
+                                .debug_selector(|| "composer-merge-error-badge".into())
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(cx.theme().danger.opacity(0.14))
+                                .text_size(px(10.5))
+                                .font_medium()
+                                .text_color(cx.theme().danger)
+                                .child(tr(lang, "profiles.composer.merge.invalid_badge"))
+                                .into_any_element()
+                        } else if merge_key_count > 0 {
+                            tag_pill(
+                                i18n::fmt(
+                                    lang,
+                                    "profiles.composer.merge.keys_badge",
+                                    &[("count", &merge_key_count.to_string())],
+                                ),
+                                false,
+                                cx,
+                            )
+                            .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "profiles.composer.merge.optional_badge"))
+                                .into_any_element()
+                        }),
+                )
+                .when(merge_expanded, |panel| {
+                    let status_text = merge_error
+                        .clone()
+                        .unwrap_or_else(|| tr(lang, "profiles.composer.merge.hint").to_owned());
+                    let tooltip_err = merge_error.clone();
+                    panel.child(
+                        v_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .debug_selector(|| "composer-merge-editor".into())
+                                    .w_full()
+                                    .h(px(120.))
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .border_1()
+                                    .border_color(if merge_error.is_some() {
+                                        cx.theme().danger
+                                    } else {
+                                        border
+                                    })
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .child(
+                                        Editor::new(&merge_editor)
+                                            .bordered(false)
+                                            .readonly(pending)
+                                            .h_full(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-merge-status")
+                                    .debug_selector(|| "composer-merge-status".into())
+                                    .w_full()
+                                    .h(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .text_color(if merge_error.is_some() {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .when_some(tooltip_err, |el, err| {
+                                        el.tooltip(move |window, cx| {
+                                            Tooltip::new(err.clone()).build(window, cx)
+                                        })
+                                    })
+                                    .child(div().w_full().truncate().child(status_text)),
+                            ),
+                    )
+                }),
         )
         .into_any_element()
 }
