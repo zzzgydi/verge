@@ -654,6 +654,47 @@ pub fn load(paths: &DataPaths) -> Result<Vec<RuleSet>, AppError> {
     Ok(rulesets)
 }
 
+/// Return the set of built-in ruleset IDs.
+pub(crate) fn builtin_ids() -> Result<HashSet<String>, AppError> {
+    Ok(load_builtin_rulesets()?
+        .into_iter()
+        .map(|rule| rule.id)
+        .collect())
+}
+
+/// Load only user custom rulesets from `config/rulesets.json`.
+pub(crate) fn load_custom(paths: &DataPaths) -> Result<Vec<RuleSet>, AppError> {
+    let ids = builtin_ids()?;
+    load_custom_rulesets(paths, &ids)
+}
+
+/// Atomically replace user custom rulesets in `config/rulesets.json` (used by MCP UndoRing v2).
+pub(crate) fn replace_custom(paths: &DataPaths, rulesets: &[RuleSet]) -> Result<(), AppError> {
+    let ids = builtin_ids()?;
+    let mut normalized = Vec::with_capacity(rulesets.len());
+    let mut seen_ids = HashSet::new();
+    for rule in rulesets {
+        let validated = normalize_and_validate_ruleset(rule.clone(), false, false)?;
+        if ids.contains(&validated.id) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "custom ruleset '{}' conflicts with a built-in ruleset id",
+                    validated.id
+                ),
+            ));
+        }
+        if !seen_ids.insert(validated.id.clone()) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("duplicate custom ruleset id '{}'", validated.id),
+            ));
+        }
+        normalized.push(validated);
+    }
+    save_custom_rulesets(paths, &normalized)
+}
+
 /// Create or update a user custom ruleset in `config/rulesets.json` (atomic `0600`).
 ///
 /// For `file` rulesets, privately copies the user-selected local file (`0600`) into

@@ -37,7 +37,8 @@ use super::{
         McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
         McpPipelinePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
         McpProfilesOutput, McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput,
-        McpRulesOutput, McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput,
+        McpRuleSetDeleteOutput, McpRuleSetUpsertInput, McpRuleSetUpsertOutput,
+        McpRuleSetsListOutput, McpRulesOutput, McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput,
         McpSetScriptOutput, McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput,
         McpTailscaleStatusOutput, McpTapComposeInput, McpTapComposeOutput, McpTapConfigOutput,
         McpTapControlOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapInspectFlowOutput,
@@ -85,6 +86,8 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_node_probe_ip"
             | "verge_compose_profile"
             | "verge_regenerate_composed_profile"
+            | "verge_ruleset_upsert"
+            | "verge_ruleset_delete"
             | "verge_create_local_profile"
             | "verge_update_profile_yaml"
             | "verge_set_profile_script"
@@ -433,6 +436,15 @@ struct RegenerateComposedProfileArgs {
     profile_id: String,
     /// When true, previews the regenerated redacted YAML without saving to disk or reloading Mihomo (works in ReadOnly mode).
     dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RuleSetDeleteArgs {
+    /// Custom ruleset ID to delete (built-in and desktop file-backed rulesets cannot be deleted over MCP).
+    id: String,
+    /// Must be true to confirm deletion after reviewing the confirmation preview.
+    confirmed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -889,6 +901,27 @@ fn build_tools() -> Vec<Tool> {
         )
         .with_output_schema::<McpComposeProfileOutput>()
         .annotate(write_annotations("Regenerate Composed Profile", false, false, false)),
+        Tool::new(
+            "verge_rulesets_list",
+            "List all built-in and custom Rule Sets (for Composed profile routing), composed-profile reference counts, unreadable composed recipes, and built-in routing templates (`basic`, `domestic`, `on_demand`, `custom`). Redacts URL credentials/queries and omits local filesystem paths.",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpRuleSetsListOutput>()
+        .annotate(read_annotations("List Rule Sets", false)),
+        Tool::new(
+            "verge_ruleset_upsert",
+            "Create or update a custom `inline` or `http` Rule Set in `config/rulesets.json`. Rejects `file` sources (local disk reads), built-in ID overwrites, desktop file-backed ruleset overwrites, and non-public/credentialed URLs. Records an UndoRing v2 snapshot.",
+            schema_for_type::<McpRuleSetUpsertInput>(),
+        )
+        .with_output_schema::<McpRuleSetUpsertOutput>()
+        .annotate(write_annotations("Upsert Rule Set", false, true, false)),
+        Tool::new(
+            "verge_ruleset_delete",
+            "Delete a custom `inline` or `http` Rule Set from `config/rulesets.json`. Blocks deletion if built-in, desktop file-backed, unreadable composed recipes exist, or referenced by any composed profile. Call without `confirmed: true` first for a confirmation preview; records an UndoRing v2 snapshot when deleted.",
+            schema_for_type::<RuleSetDeleteArgs>(),
+        )
+        .with_output_schema::<McpRuleSetDeleteOutput>()
+        .annotate(write_annotations("Delete Rule Set", true, false, false)),
         Tool::new(
             "verge_get_profile_detail",
             "Read any Verge profile (active or inactive): metadata, source kind (local/remote/composed), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
@@ -2099,6 +2132,36 @@ impl VergeMcpHandler {
                         profile_id,
                         parsed.dry_run.unwrap_or(false),
                     )
+                    .await?;
+                with_summary!(out)
+            }
+            "verge_rulesets_list" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.rulesets_list().await?;
+                let summary = format!(
+                    "Loaded {} rule sets and {} routing templates",
+                    out.rulesets.len(),
+                    out.templates.len()
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_ruleset_upsert" => {
+                let input: McpRuleSetUpsertInput = parse_args(args)?;
+                let out = self.backend.ruleset_upsert(auth.clone(), input).await?;
+                with_summary!(out)
+            }
+            "verge_ruleset_delete" => {
+                let parsed: RuleSetDeleteArgs = parse_args(args)?;
+                let id = parsed.id.trim().to_owned();
+                if id.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "ruleset id must not be empty",
+                    ));
+                }
+                let out = self
+                    .backend
+                    .ruleset_delete(auth.clone(), id, parsed.confirmed.unwrap_or(false))
                     .await?;
                 with_summary!(out)
             }

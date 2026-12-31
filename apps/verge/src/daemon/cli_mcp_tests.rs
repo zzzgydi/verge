@@ -12700,3 +12700,438 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_rulesets_crud_security_references_and_undo() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-b2");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let socket = unique_sock("mcp-b2");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // 1. Seed a desktop file-backed ruleset and a desktop credentialed http ruleset.
+    let local_file = dir.join("desktop-rules.yaml");
+    fs::write(&local_file, "payload:\n  - '+.corp.example.com'\n").unwrap();
+    let paths = backend.profiles.paths();
+    crate::config::rulesets::upsert(
+        &paths,
+        crate::domain::RuleSet {
+            id: "desktop_file_rs".into(),
+            name: "Desktop File RS".into(),
+            category: "custom".into(),
+            source: "file".into(),
+            behavior: "domain".into(),
+            format: "yaml".into(),
+            url: None,
+            path: Some(local_file.to_string_lossy().into_owned()),
+            payload: Vec::new(),
+            interval: None,
+            builtin: false,
+        },
+    )
+    .unwrap();
+    crate::config::rulesets::upsert(
+        &paths,
+        crate::domain::RuleSet {
+            id: "desktop_secret_http".into(),
+            name: "Desktop Secret HTTP".into(),
+            category: "custom".into(),
+            source: "http".into(),
+            behavior: "domain".into(),
+            format: "yaml".into(),
+            url: Some("https://rules.example.com/list.yaml?token=super-secret-rs-tok".into()),
+            path: None,
+            payload: Vec::new(),
+            interval: Some(86400),
+            builtin: false,
+        },
+    )
+    .unwrap();
+
+    // 2. verge_rulesets_list exposes built-ins + templates, redacts query URLs, and hides file paths.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetsList(tx),
+    );
+    let listed = rx.blocking_recv().unwrap().unwrap();
+    assert!(listed.rulesets.iter().any(|r| r.id == "private" && r.builtin));
+    assert_eq!(listed.templates.len(), 4);
+    let file_item = listed
+        .rulesets
+        .iter()
+        .find(|r| r.id == "desktop_file_rs")
+        .unwrap();
+    assert!(file_item.has_managed_file);
+    let http_item = listed
+        .rulesets
+        .iter()
+        .find(|r| r.id == "desktop_secret_http")
+        .unwrap();
+    assert_eq!(http_item.url.as_deref(), Some("[REDACTED_URL]"));
+    let listed_json = serde_json::to_string(&listed).unwrap();
+    assert!(!listed_json.contains("super-secret-rs-tok"));
+    assert!(!listed_json.contains("desktop-rules.yaml"));
+
+    // 3. Security guards on verge_ruleset_upsert: reject file source, desktop file overwrite, builtin overwrite, private/credentialed URLs.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpRuleSetUpsertInput {
+                id: "evil_file".into(),
+                name: "Evil File".into(),
+                category: None,
+                source: "file".into(),
+                behavior: "domain".into(),
+                format: "yaml".into(),
+                url: None,
+                payload: None,
+                interval: None,
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpRuleSetUpsertInput {
+                id: "desktop_file_rs".into(),
+                name: "Clobber".into(),
+                category: None,
+                source: "inline".into(),
+                behavior: "domain".into(),
+                format: "yaml".into(),
+                url: None,
+                payload: Some(vec!["+.example.com".into()]),
+                interval: None,
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpRuleSetUpsertInput {
+                id: "private".into(),
+                name: "Clobber Builtin".into(),
+                category: None,
+                source: "inline".into(),
+                behavior: "domain".into(),
+                format: "yaml".into(),
+                url: None,
+                payload: Some(vec!["+.example.com".into()]),
+                interval: None,
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    for bad_url in [
+        "http://127.0.0.1:8080/rules.yaml",
+        "http://192.168.1.1/rules.yaml",
+        "https://user:pass@rules.example.com/list.yaml",
+        "[REDACTED_URL]",
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::RuleSetUpsert {
+                auth: auth.clone(),
+                input: crate::mcp::backend::McpRuleSetUpsertInput {
+                    id: "bad_http_rs".into(),
+                    name: "Bad HTTP".into(),
+                    category: None,
+                    source: "http".into(),
+                    behavior: "domain".into(),
+                    format: "yaml".into(),
+                    url: Some(bad_url.into()),
+                    payload: None,
+                    interval: Some(3600),
+                },
+                reply: tx,
+            },
+        );
+        assert!(
+            rx.blocking_recv().unwrap().is_err(),
+            "expected ruleset upsert to reject URL {bad_url}"
+        );
+    }
+
+    // 4. Create inline ruleset via MCP, reference it from a composed profile, verify delete & undo reference guards.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpRuleSetUpsertInput {
+                id: "mcp_custom_ai".into(),
+                name: "MCP Custom AI".into(),
+                category: Some("ai".into()),
+                source: "inline".into(),
+                behavior: "domain".into(),
+                format: "yaml".into(),
+                url: None,
+                payload: Some(vec!["+.openai.com".into()]),
+                interval: None,
+            },
+            reply: tx,
+        },
+    );
+    let created_rs = rx.blocking_recv().unwrap().unwrap();
+    assert!(created_rs.created);
+    assert!(created_rs.undo_snapshot_id.is_some());
+
+    // Create a node + composed profile referencing `mcp_custom_ai`.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: Some("RS-Node".into()),
+                uri: Some("ss://YWVzLTEyOC1nY206cGFzczEyMw==@198.51.100.30:8388#RS-Node".into()),
+                proxy: None,
+                yaml: None,
+                tags: None,
+                expected_revision: None,
+            },
+            reply: tx,
+        },
+    );
+    let node_id = rx.blocking_recv().unwrap().unwrap().node_id;
+    let comp_recipe = crate::domain::ComposedRecipe {
+        version: 1,
+        nodes: vec![crate::domain::ComposedNode {
+            node_id,
+            alias: Some("RSNode".into()),
+            dialer: None,
+        }],
+        groups: vec![crate::domain::ComposedGroupSpec {
+            name: "Proxy".into(),
+            group_type: "select".into(),
+            proxies: vec!["RSNode".into(), "DIRECT".into()],
+            url: None,
+            interval: None,
+        }],
+        routing: crate::domain::ComposedRouting {
+            rules: vec![crate::domain::ComposedRoute {
+                ruleset: Some("mcp_custom_ai".into()),
+                rule: None,
+                target: "Proxy".into(),
+                download_proxy: None,
+            }],
+            fallback: "DIRECT".into(),
+            download_proxy: None,
+        },
+        verge_merge: None,
+    };
+    let comp_pid = ProfileId::parse("comp-b2").unwrap();
+    backend
+        .execute_profile(AppCommand::ComposeProfile {
+            id: Some(comp_pid.clone()),
+            name: "Composed B2".into(),
+            recipe: Box::new(comp_recipe),
+        })
+        .unwrap();
+
+    // Deleting referenced ruleset is blocked cleanly with blocked_by_references=true.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetDelete {
+            auth: auth.clone(),
+            id: "mcp_custom_ai".into(),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    let del_blocked = rx.blocking_recv().unwrap().unwrap();
+    assert!(!del_blocked.deleted);
+    assert!(del_blocked.blocked_by_references);
+    assert!(!del_blocked.references.is_empty());
+
+    // Undoing the ruleset creation is ALSO blocked with Conflict while referenced!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: created_rs.undo_snapshot_id.clone(),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    // 5. Deleting built-in and desktop file-backed rulesets is rejected.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetDelete {
+            auth: auth.clone(),
+            id: "private".into(),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetDelete {
+            auth: auth.clone(),
+            id: "desktop_file_rs".into(),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 6. Remove composed profile, then test soft confirmation -> delete -> UndoRing restore!
+    backend
+        .execute_profile(AppCommand::DeleteProfile { id: comp_pid })
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetDelete {
+            auth: auth.clone(),
+            id: "mcp_custom_ai".into(),
+            confirmed: false,
+            reply: tx,
+        },
+    );
+    let del_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(!del_preview.deleted);
+    assert!(del_preview.needs_confirmation);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetDelete {
+            auth: auth.clone(),
+            id: "mcp_custom_ai".into(),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    let del_ok = rx.blocking_recv().unwrap().unwrap();
+    assert!(del_ok.deleted);
+    assert!(del_ok.undo_snapshot_id.is_some());
+
+    // Undo restores `mcp_custom_ai` cleanly.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: del_ok.undo_snapshot_id.clone(),
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().reverted);
+    assert!(
+        crate::config::rulesets::load(&paths)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "mcp_custom_ai")
+    );
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

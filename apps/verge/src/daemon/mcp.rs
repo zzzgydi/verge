@@ -43,8 +43,10 @@ use crate::{
         McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
         McpPipelineWarning, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary,
         McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary,
-        McpProxyProtocolStatus, McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem,
-        McpRulesOutput, McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
+        McpProxyProtocolStatus, McpRevertChangeOutput, McpRevertFailoverOutput,
+        McpRoutingTemplate, McpRuleItem, McpRuleSetDeleteOutput, McpRuleSetItem,
+        McpRuleSetUpsertInput, McpRuleSetUpsertOutput, McpRuleSetsListOutput, McpRulesOutput,
+        McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
@@ -260,6 +262,18 @@ pub(super) enum DaemonMcpTask {
         profile_id: String,
         dry_run: bool,
         reply: oneshot::Sender<Result<McpComposeProfileOutput, AppError>>,
+    },
+    RuleSetsList(oneshot::Sender<Result<McpRuleSetsListOutput, AppError>>),
+    RuleSetUpsert {
+        auth: AuthContext,
+        input: McpRuleSetUpsertInput,
+        reply: oneshot::Sender<Result<McpRuleSetUpsertOutput, AppError>>,
+    },
+    RuleSetDelete {
+        auth: AuthContext,
+        id: String,
+        confirmed: bool,
+        reply: oneshot::Sender<Result<McpRuleSetDeleteOutput, AppError>>,
     },
     GetProfileDetail {
         profile_id: Option<String>,
@@ -568,6 +582,7 @@ impl McpBackend for DaemonMcpBackend {
         profiles() -> McpProfilesOutput => Profiles;
         run_diagnostics() -> McpDiagnosticsReportOutput => RunDiagnostics;
         get_global_layers() -> McpGlobalLayersOutput => GetGlobalLayers;
+        rulesets_list() -> McpRuleSetsListOutput => RuleSetsList;
         get_system_proxy() -> McpSystemProxyOutput => GetSystemProxy;
         get_automation() -> McpAutomationOutput => GetAutomation;
         get_app_settings() -> McpAppSettingsOutput => GetAppSettings;
@@ -710,6 +725,15 @@ impl McpBackend for DaemonMcpBackend {
             profile_id: String,
             dry_run: bool,
         ) -> McpComposeProfileOutput => RegenerateComposedProfile;
+        ruleset_upsert(
+            auth: AuthContext,
+            input: McpRuleSetUpsertInput,
+        ) -> McpRuleSetUpsertOutput => RuleSetUpsert;
+        ruleset_delete(
+            auth: AuthContext,
+            id: String,
+            confirmed: bool,
+        ) -> McpRuleSetDeleteOutput => RuleSetDelete;
         get_profile_detail(
             profile_id: Option<String>,
             name: Option<String>,
@@ -2431,6 +2455,29 @@ pub(super) fn handle_task(
                 ))
             })();
             dispatch_profile_write(backend, server, tray_state, event_tx, auth, reply, result);
+        }
+        DaemonMcpTask::RuleSetsList(reply) => {
+            let result = handle_rulesets_list(backend);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::RuleSetUpsert { auth, input, reply } => {
+            let result = handle_ruleset_upsert(backend, &auth, input);
+            if result.is_ok() {
+                tray_state.invalidate();
+            }
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::RuleSetDelete {
+            auth,
+            id,
+            confirmed,
+            reply,
+        } => {
+            let result = handle_ruleset_delete(backend, &auth, &id, confirmed);
+            if matches!(&result, Ok(out) if out.deleted) {
+                tray_state.invalidate();
+            }
+            let _ = reply.send(result);
         }
         DaemonMcpTask::GetProfileDetail {
             profile_id,
@@ -6084,6 +6131,43 @@ fn handle_revert_last_change(
                 backend.restore_node_pool(previous_nodes.clone(), previous_hidden_refs.clone())?;
             format!("Reverted manual node pool to previous snapshot (revision {revision})")
         }
+        McpUndoPayload::RuleSets {
+            previous_custom_rulesets,
+        } => {
+            let paths = backend.profiles.paths();
+            let (references, unreadable) = backend.rule_set_references();
+            if !unreadable.is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Cannot undo rule sets change while composed recipes are unreadable: {}",
+                        unreadable.join(", ")
+                    ),
+                ));
+            }
+            let current_custom = crate::config::rulesets::load_custom(&paths)?;
+            let restored_ids: std::collections::HashSet<&str> = previous_custom_rulesets
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect();
+            for rule in &current_custom {
+                if !restored_ids.contains(rule.id.as_str())
+                    && let Some(profiles) = references.get(&rule.id)
+                    && !profiles.is_empty()
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "Cannot undo rule set '{}' because it is referenced by composed profile(s): {}",
+                            rule.id,
+                            profiles.join(", ")
+                        ),
+                    ));
+                }
+            }
+            crate::config::rulesets::replace_custom(&paths, previous_custom_rulesets)?;
+            "Reverted custom rule sets to previous snapshot".into()
+        }
     };
 
     tray_state.invalidate();
@@ -6409,6 +6493,7 @@ fn compute_current_undo_target_fingerprint(
         }
         McpUndoPayload::TapRuleset { .. } => Ok(None),
         McpUndoPayload::NodePool { .. } => Ok(Some(compute_node_pool_fingerprint(backend))),
+        McpUndoPayload::RuleSets { .. } => compute_rulesets_fingerprint(backend).map(Some),
     }
 }
 
@@ -10395,6 +10480,284 @@ fn find_composed_profiles_referencing_node(backend: &Backend, node_id: &str) -> 
         }
     }
     affected
+}
+
+fn compute_rulesets_fingerprint(backend: &Backend) -> Result<String, AppError> {
+    let paths = backend.profiles.paths();
+    let custom = crate::config::rulesets::load_custom(&paths)?;
+    sha256_json("rulesets:v1", &custom)
+}
+
+fn redact_ruleset_for_mcp(backend: &Backend, rule: &crate::domain::RuleSet) -> McpRuleSetItem {
+    let sensitive = backend.sensitive_values();
+    let refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &refs);
+    let redacted_url = rule.url.as_deref().map(|raw| {
+        if raw.contains('@') || raw.contains('?') {
+            "[REDACTED_URL]".to_owned()
+        } else {
+            let scrubbed = redact(raw);
+            if scrubbed != raw {
+                "[REDACTED_URL]".to_owned()
+            } else {
+                scrubbed
+            }
+        }
+    });
+    McpRuleSetItem {
+        id: rule.id.clone(),
+        name: redact(&rule.name),
+        category: redact(&rule.category),
+        source: rule.source.clone(),
+        behavior: rule.behavior.clone(),
+        format: rule.format.clone(),
+        url: redacted_url,
+        has_managed_file: rule.source == "file" && rule.path.is_some(),
+        payload: rule.payload.iter().map(|line| redact(line)).collect(),
+        interval: rule.interval,
+        builtin: rule.builtin,
+    }
+}
+
+fn handle_rulesets_list(backend: &Backend) -> Result<McpRuleSetsListOutput, AppError> {
+    let paths = backend.profiles.paths();
+    let rulesets = crate::config::rulesets::load(&paths)?
+        .iter()
+        .map(|rule| redact_ruleset_for_mcp(backend, rule))
+        .collect();
+    let (references, unreadable) = backend.rule_set_references();
+    let templates = crate::config::rulesets::templates()
+        .into_iter()
+        .map(|(id, routing)| McpRoutingTemplate { id, routing })
+        .collect();
+    Ok(McpRuleSetsListOutput {
+        rulesets,
+        references,
+        unreadable,
+        templates,
+    })
+}
+
+fn handle_ruleset_upsert(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    input: McpRuleSetUpsertInput,
+) -> Result<McpRuleSetUpsertOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let source = input.source.trim().to_ascii_lowercase();
+    if source == "file" {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            "Local file-backed rule sets are not allowed over MCP; use 'inline' or 'http' (or manage file rule sets in the desktop app)",
+        ));
+    }
+    if source != "inline" && source != "http" {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "ruleset source must be 'inline' or 'http'",
+        ));
+    }
+    let validated_url = if source == "http" {
+        let raw_url = input.url.as_deref().map(str::trim).unwrap_or_default();
+        if raw_url.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "http ruleset requires a public HTTP(S) url",
+            ));
+        }
+        if raw_url.contains("[REDACTED") {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "ruleset url contains a redaction placeholder; provide the real public HTTP(S) URL",
+            ));
+        }
+        let parsed =
+            crate::mcp::security::validate_mcp_public_http_url(raw_url, false, "ruleset url")?;
+        Some(parsed.to_string())
+    } else {
+        if input
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "inline ruleset must not specify url",
+            ));
+        }
+        None
+    };
+
+    let paths = backend.profiles.paths();
+    let previous_custom = crate::config::rulesets::load_custom(&paths)?;
+    let trimmed_id = input.id.trim().to_ascii_lowercase();
+    if crate::config::rulesets::builtin_ids()?.contains(&trimmed_id) {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!("cannot overwrite built-in ruleset '{trimmed_id}'"),
+        ));
+    }
+    let existing = previous_custom.iter().find(|r| r.id == trimmed_id);
+    if existing.is_some_and(|r| r.source == "file") {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "cannot overwrite desktop file-backed ruleset '{trimmed_id}' over MCP"
+            ),
+        ));
+    }
+    let created = existing.is_none();
+
+    let candidate = crate::domain::RuleSet {
+        id: input.id,
+        name: input.name,
+        category: input.category.unwrap_or_else(|| "custom".into()),
+        source,
+        behavior: input.behavior,
+        format: input.format,
+        url: validated_url,
+        path: None,
+        payload: input.payload.unwrap_or_default(),
+        interval: input.interval,
+        builtin: false,
+    };
+    crate::config::rulesets::upsert(&paths, candidate)?;
+    let updated_custom = crate::config::rulesets::load_custom(&paths)?;
+    let saved = updated_custom
+        .iter()
+        .find(|r| r.id == trimmed_id)
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("saved ruleset '{trimmed_id}' could not be reloaded"),
+            )
+        })?;
+    let after_fingerprint = compute_rulesets_fingerprint(backend)?;
+    let action = if created { "Created" } else { "Updated" };
+    let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "rulesets",
+        saved.id.clone(),
+        format!("{action} custom ruleset '{}' ({})", saved.name, saved.id),
+        after_fingerprint,
+        McpUndoPayload::RuleSets {
+            previous_custom_rulesets: previous_custom,
+        },
+    );
+    let item = redact_ruleset_for_mcp(backend, saved);
+    let summary = format!("{action} custom ruleset '{}' ({})", item.name, item.id);
+    Ok(McpRuleSetUpsertOutput {
+        created,
+        ruleset: item,
+        undo_snapshot_id,
+        summary,
+    })
+}
+
+fn handle_ruleset_delete(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    id: &str,
+    confirmed: bool,
+) -> Result<McpRuleSetDeleteOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let trimmed_id = id.trim().to_ascii_lowercase();
+    if crate::config::rulesets::builtin_ids()?.contains(&trimmed_id) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("built-in ruleset '{trimmed_id}' cannot be deleted"),
+        ));
+    }
+    let paths = backend.profiles.paths();
+    let previous_custom = crate::config::rulesets::load_custom(&paths)?;
+    let existing = previous_custom
+        .iter()
+        .find(|r| r.id == trimmed_id)
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!("ruleset '{trimmed_id}' not found"),
+            )
+        })?
+        .clone();
+    if existing.source == "file" {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "desktop file-backed ruleset '{trimmed_id}' cannot be deleted over MCP"
+            ),
+        ));
+    }
+    let (references_map, unreadable) = backend.rule_set_references();
+    if !unreadable.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!(
+                "Cannot verify rule set references: unreadable composed recipe(s): {}",
+                unreadable.join(", ")
+            ),
+        ));
+    }
+    if let Some(refs) = references_map.get(&existing.id)
+        && !refs.is_empty()
+    {
+        return Ok(McpRuleSetDeleteOutput {
+            deleted: false,
+            needs_confirmation: false,
+            blocked_by_references: true,
+            id: existing.id.clone(),
+            name: existing.name.clone(),
+            references: refs.clone(),
+            impact_warning: None,
+            undo_snapshot_id: None,
+            summary: format!(
+                "Blocked deletion of ruleset '{}' ({}): referenced by composed profile(s): {}",
+                existing.name,
+                existing.id,
+                refs.join(", ")
+            ),
+        });
+    }
+    if !confirmed {
+        return Ok(McpRuleSetDeleteOutput {
+            deleted: false,
+            needs_confirmation: true,
+            blocked_by_references: false,
+            id: existing.id.clone(),
+            name: existing.name.clone(),
+            references: Vec::new(),
+            impact_warning: Some(format!(
+                "Will delete custom ruleset '{}' ({}) from config/rulesets.json. Confirm with the user and re-call with confirmed: true.",
+                existing.name, existing.id
+            )),
+            undo_snapshot_id: None,
+            summary: format!(
+                "Confirmation required before deleting ruleset '{}' ({})",
+                existing.name, existing.id
+            ),
+        });
+    }
+    crate::config::rulesets::delete(&paths, &existing.id)?;
+    let after_fingerprint = compute_rulesets_fingerprint(backend)?;
+    let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "rulesets",
+        existing.id.clone(),
+        format!("Deleted custom ruleset '{}' ({})", existing.name, existing.id),
+        after_fingerprint,
+        McpUndoPayload::RuleSets {
+            previous_custom_rulesets: previous_custom,
+        },
+    );
+    Ok(McpRuleSetDeleteOutput {
+        deleted: true,
+        needs_confirmation: false,
+        blocked_by_references: false,
+        id: existing.id.clone(),
+        name: existing.name.clone(),
+        references: Vec::new(),
+        impact_warning: None,
+        undo_snapshot_id,
+        summary: format!("Deleted custom ruleset '{}' ({})", existing.name, existing.id),
+    })
 }
 
 fn handle_node_delete(

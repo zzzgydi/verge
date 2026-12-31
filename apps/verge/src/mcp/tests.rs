@@ -35,8 +35,9 @@ use super::{
         McpPipelineMutationOutput, McpPipelinePreviewOutput, McpPreviewScriptOutput,
         McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
         McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus, McpRevertChangeOutput,
-        McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem, McpRulesOutput,
-        McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
+        McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem, McpRuleSetDeleteOutput,
+        McpRuleSetItem, McpRuleSetUpsertInput, McpRuleSetUpsertOutput, McpRuleSetsListOutput,
+        McpRulesOutput, McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
         McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput, McpStatusOutput,
         McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailscaleSettingsSummary,
@@ -1043,6 +1044,78 @@ impl McpBackend for MockBackend {
                 warnings: Vec::new(),
                 revision: if saved { 3 } else { 2 },
                 summary: "Mock regenerate composed profile".into(),
+            })
+        })
+    }
+
+    fn rulesets_list(&self) -> BoxFutureResult<McpRuleSetsListOutput> {
+        Box::pin(async move {
+            Ok(McpRuleSetsListOutput {
+                rulesets: vec![McpRuleSetItem {
+                    id: "private".into(),
+                    name: "Private".into(),
+                    category: "core".into(),
+                    source: "inline".into(),
+                    behavior: "classical".into(),
+                    format: "yaml".into(),
+                    url: None,
+                    has_managed_file: false,
+                    payload: vec!["IP-CIDR,127.0.0.0/8".into()],
+                    interval: None,
+                    builtin: true,
+                }],
+                references: std::collections::BTreeMap::new(),
+                unreadable: Vec::new(),
+                templates: Vec::new(),
+            })
+        })
+    }
+
+    fn ruleset_upsert(
+        &self,
+        _auth: AuthContext,
+        input: McpRuleSetUpsertInput,
+    ) -> BoxFutureResult<McpRuleSetUpsertOutput> {
+        Box::pin(async move {
+            let item = McpRuleSetItem {
+                id: input.id,
+                name: input.name,
+                category: input.category.unwrap_or_else(|| "custom".into()),
+                source: input.source,
+                behavior: input.behavior,
+                format: input.format,
+                url: input.url,
+                has_managed_file: false,
+                payload: input.payload.unwrap_or_default(),
+                interval: input.interval,
+                builtin: false,
+            };
+            Ok(McpRuleSetUpsertOutput {
+                created: true,
+                ruleset: item,
+                undo_snapshot_id: Some("undo_mock_rs_1".into()),
+                summary: "Mock ruleset upserted".into(),
+            })
+        })
+    }
+
+    fn ruleset_delete(
+        &self,
+        _auth: AuthContext,
+        id: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpRuleSetDeleteOutput> {
+        Box::pin(async move {
+            Ok(McpRuleSetDeleteOutput {
+                deleted: confirmed,
+                needs_confirmation: !confirmed,
+                blocked_by_references: false,
+                id,
+                name: "Mock Ruleset".into(),
+                references: Vec::new(),
+                impact_warning: (!confirmed).then(|| "confirm delete".into()),
+                undo_snapshot_id: confirmed.then(|| "undo_mock_rs_2".into()),
+                summary: "Mock ruleset delete".into(),
             })
         })
     }
@@ -2274,7 +2347,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 72);
+    assert_eq!(tools.len(), 75);
     for name in ["verge_merge_preview", "verge_merge_apply"] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         for description in [
@@ -2291,6 +2364,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_pipeline_preview",
         "verge_nodes_list",
         "verge_get_composition",
+        "verge_rulesets_list",
     ] {
         let found = tools
             .iter()
@@ -2315,6 +2389,8 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_node_probe_ip",
         "verge_compose_profile",
         "verge_regenerate_composed_profile",
+        "verge_ruleset_upsert",
+        "verge_ruleset_delete",
     ] {
         let found = tools
             .iter()
@@ -2389,6 +2465,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_update_system_proxy",
         "verge_update_tailscale_settings",
         "verge_update_geodata",
+        "verge_ruleset_delete",
     ] {
         let found = tools
             .iter()
@@ -2506,6 +2583,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "verge_get_composition",
             json!({ "profile_id": "composed_mock" }),
         ),
+        (113, "verge_rulesets_list", json!({})),
     ] {
         let resp = post_mcp(
             &client,
@@ -2698,6 +2776,26 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
                 "profile_id": "composed_mock"
             }),
         ),
+        (
+            143,
+            "verge_ruleset_upsert",
+            json!({
+                "id": "custom_ai",
+                "name": "Custom AI",
+                "source": "inline",
+                "behavior": "domain",
+                "format": "yaml",
+                "payload": ["+.openai.com"]
+            }),
+        ),
+        (
+            144,
+            "verge_ruleset_delete",
+            json!({
+                "id": "custom_ai",
+                "confirmed": true
+            }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -2717,16 +2815,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "write tool {name} error: {body}"
         );
     }
-    // All read + write tool calls are broadcast in real time; 31 of them are successful writes.
+    // All read + write tool calls are broadcast in real time; 33 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 61);
+        assert_eq!(recorded.len(), 64);
         assert_eq!(
             recorded
                 .iter()
                 .filter(|entry| entry.write_action && entry.ok)
                 .count(),
-            31
+            33
         );
     }
 
@@ -3035,8 +3133,8 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             entry.summary
         );
     }
-    // 61 tools + 2 failed writes + 4 resources + 6 prompts + 7 MitM guard calls = 80 McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 80);
+    // 64 tools + 2 failed writes + 4 resources + 6 prompts + 7 MitM guard calls = 83 McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 83);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 
@@ -3305,6 +3403,23 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
             20,
             "verge_regenerate_composed_profile",
             json!({ "profile_id": "composed_mock" }),
+        ),
+        (
+            21,
+            "verge_ruleset_upsert",
+            json!({
+                "id": "ro_rs",
+                "name": "RO RS",
+                "source": "inline",
+                "behavior": "domain",
+                "format": "yaml",
+                "payload": ["+.example.com"]
+            }),
+        ),
+        (
+            22,
+            "verge_ruleset_delete",
+            json!({ "id": "ro_rs", "confirmed": true }),
         ),
     ] {
         let resp = post_mcp(

@@ -1834,7 +1834,7 @@ impl Backend {
         }
     }
 
-    fn rule_set_references(
+    pub(super) fn rule_set_references(
         &self,
     ) -> (std::collections::BTreeMap<String, Vec<String>>, Vec<String>) {
         let mut unreadable = Vec::new();

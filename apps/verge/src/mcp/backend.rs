@@ -722,6 +722,91 @@ pub struct McpCompositionOutput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRuleSetItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    pub source: String,
+    pub behavior: String,
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub has_managed_file: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+    pub builtin: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRoutingTemplate {
+    pub id: String,
+    pub routing: crate::domain::ComposedRouting,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRuleSetsListOutput {
+    pub rulesets: Vec<McpRuleSetItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub references: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+    pub templates: Vec<McpRoutingTemplate>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "RuleSetUpsertArgs")]
+pub struct McpRuleSetUpsertInput {
+    /// Unique ruleset ID (ASCII letters/digits/hyphens/underscores, cannot overwrite built-in IDs).
+    pub id: String,
+    /// Display name for the ruleset.
+    pub name: String,
+    /// Optional category label (e.g. "custom", "ai", "streaming").
+    pub category: Option<String>,
+    /// Ruleset source type: `"inline"` or `"http"`. Local `"file"` sources are rejected over MCP.
+    pub source: String,
+    /// Mihomo rule-provider behavior: `"domain"`, `"ipcidr"`, or `"classical"`.
+    pub behavior: String,
+    /// Ruleset format: `"yaml"`, `"text"`, or `"mrs"` (`"inline"` requires `"yaml"` or `"text"`).
+    pub format: String,
+    /// Public HTTP(S) URL (required when `source == "http"`; blocks loopback/private/local/credentialed URLs).
+    pub url: Option<String>,
+    /// Inline rule payload entries (required when `source == "inline"`).
+    pub payload: Option<Vec<String>>,
+    /// Optional refresh interval in seconds for `"http"` rulesets.
+    pub interval: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRuleSetUpsertOutput {
+    pub created: bool,
+    pub ruleset: McpRuleSetItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRuleSetDeleteOutput {
+    pub deleted: bool,
+    pub needs_confirmation: bool,
+    pub blocked_by_references: bool,
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpMergeApplyOutput {
     pub applied: bool,
     pub summary: String,
@@ -1945,6 +2030,18 @@ pub trait McpBackend: Send + Sync + 'static {
         profile_id: String,
         dry_run: bool,
     ) -> BoxFutureResult<McpComposeProfileOutput>;
+    fn rulesets_list(&self) -> BoxFutureResult<McpRuleSetsListOutput>;
+    fn ruleset_upsert(
+        &self,
+        auth: AuthContext,
+        input: McpRuleSetUpsertInput,
+    ) -> BoxFutureResult<McpRuleSetUpsertOutput>;
+    fn ruleset_delete(
+        &self,
+        auth: AuthContext,
+        id: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpRuleSetDeleteOutput>;
     fn get_profile_detail(
         &self,
         profile_id: Option<String>,

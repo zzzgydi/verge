@@ -78,6 +78,9 @@ pub enum McpUndoPayload {
         previous_nodes: Vec<crate::config::ManualNodeRecord>,
         previous_hidden_refs: Vec<String>,
     },
+    RuleSets {
+        previous_custom_rulesets: Vec<crate::domain::RuleSet>,
+    },
 }
 
 impl McpUndoPayload {
@@ -214,6 +217,26 @@ impl McpUndoPayload {
                     .sum();
                 let refs_bytes: usize = previous_hidden_refs.iter().map(String::len).sum();
                 nodes_bytes + refs_bytes + 128
+            }
+            Self::RuleSets {
+                previous_custom_rulesets,
+            } => {
+                let bytes: usize = previous_custom_rulesets
+                    .iter()
+                    .map(|r| {
+                        r.id.len()
+                            + r.name.len()
+                            + r.category.len()
+                            + r.source.len()
+                            + r.behavior.len()
+                            + r.format.len()
+                            + r.url.as_ref().map_or(0, String::len)
+                            + r.path.as_ref().map_or(0, String::len)
+                            + r.payload.iter().map(String::len).sum::<usize>()
+                            + 64
+                    })
+                    .sum();
+                bytes + 128
             }
         }
     }
