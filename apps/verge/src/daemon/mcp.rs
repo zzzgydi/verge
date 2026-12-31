@@ -195,6 +195,14 @@ pub(super) enum DaemonMcpTask {
         expected_revision: Option<String>,
         reply: oneshot::Sender<Result<McpPipelineMutationOutput, AppError>>,
     },
+    PipelineSetEnabled {
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        enabled: bool,
+        expected_revision: Option<String>,
+        reply: oneshot::Sender<Result<McpPipelineMutationOutput, AppError>>,
+    },
     PipelinePreview {
         scope: String,
         profile_id: Option<String>,
@@ -288,6 +296,28 @@ pub(super) enum DaemonMcpTask {
         auth: AuthContext,
         script: String,
         enabled: bool,
+        reply: oneshot::Sender<Result<McpSetScriptOutput, AppError>>,
+    },
+    SetScriptEnabled {
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        enabled: bool,
+        reply: oneshot::Sender<Result<McpSetScriptOutput, AppError>>,
+    },
+    SaveScriptDraft {
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        script: String,
+        reply: oneshot::Sender<Result<McpSetScriptOutput, AppError>>,
+    },
+    PublishScriptDraft {
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        script: Option<String>,
+        expected_revision: String,
         reply: oneshot::Sender<Result<McpSetScriptOutput, AppError>>,
     },
     UpdateProfileMeta {
@@ -613,6 +643,13 @@ impl McpBackend for DaemonMcpBackend {
             step_ids: Vec<String>,
             expected_revision: Option<String>,
         ) -> McpPipelineMutationOutput => PipelineReorder;
+        pipeline_set_enabled(
+            auth: AuthContext,
+            scope: String,
+            profile_id: Option<String>,
+            enabled: bool,
+            expected_revision: Option<String>,
+        ) -> McpPipelineMutationOutput => PipelineSetEnabled;
         pipeline_preview(
             scope: String,
             profile_id: Option<String>,
@@ -693,6 +730,25 @@ impl McpBackend for DaemonMcpBackend {
             script: String,
             enabled: bool,
         ) -> McpSetScriptOutput => SetGlobalScript;
+        set_script_enabled(
+            auth: AuthContext,
+            scope: String,
+            profile_id: Option<String>,
+            enabled: bool,
+        ) -> McpSetScriptOutput => SetScriptEnabled;
+        save_script_draft(
+            auth: AuthContext,
+            scope: String,
+            profile_id: Option<String>,
+            script: String,
+        ) -> McpSetScriptOutput => SaveScriptDraft;
+        publish_script_draft(
+            auth: AuthContext,
+            scope: String,
+            profile_id: Option<String>,
+            script: Option<String>,
+            expected_revision: String,
+        ) -> McpSetScriptOutput => PublishScriptDraft;
         update_profile_meta(
             auth: AuthContext,
             profile_id: String,
@@ -1978,6 +2034,27 @@ pub(super) fn handle_task(
             }
             let _ = reply.send(result);
         }
+        DaemonMcpTask::PipelineSetEnabled {
+            auth,
+            scope,
+            profile_id,
+            enabled,
+            expected_revision,
+            reply,
+        } => {
+            let result = handle_pipeline_set_enabled(
+                backend,
+                &auth,
+                &scope,
+                profile_id.as_deref(),
+                enabled,
+                expected_revision.as_deref(),
+            );
+            if result.is_ok() {
+                tray_state.invalidate();
+            }
+            let _ = reply.send(result);
+        }
         DaemonMcpTask::PipelinePreview {
             scope,
             profile_id,
@@ -2278,7 +2355,10 @@ pub(super) fn handle_task(
                     total_yaml_chars,
                     script_enabled: script.active.is_some(),
                     script_active: script.active.as_deref().map(&redact),
+                    script_published: script.published.as_deref().map(&redact),
                     script_draft: redact(&script.draft),
+                    script_has_draft: script.has_draft,
+                    script_revision: script.revision,
                 })
             })();
             let _ = reply.send(result);
@@ -2308,7 +2388,10 @@ pub(super) fn handle_task(
                     merge_rule_count,
                     global_script_enabled: global_script.active.is_some(),
                     global_script_active: global_script.active.as_deref().map(&redact),
+                    global_script_published: global_script.published.as_deref().map(&redact),
                     global_script_draft: redact(&global_script.draft),
+                    global_script_has_draft: global_script.has_draft,
+                    global_script_revision: global_script.revision,
                     dns_yaml,
                     network_settings,
                     undo_history_count,
@@ -2654,6 +2737,62 @@ pub(super) fn handle_task(
         } => {
             let result =
                 handle_set_script(backend, server, tray_state, &auth, None, script, enabled);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::SetScriptEnabled {
+            auth,
+            scope,
+            profile_id,
+            enabled,
+            reply,
+        } => {
+            let result = handle_set_script_enabled(
+                backend,
+                server,
+                tray_state,
+                &auth,
+                &scope,
+                profile_id.as_deref(),
+                enabled,
+            );
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::SaveScriptDraft {
+            auth,
+            scope,
+            profile_id,
+            script,
+            reply,
+        } => {
+            let result = handle_save_script_draft(
+                backend,
+                server,
+                tray_state,
+                &auth,
+                &scope,
+                profile_id.as_deref(),
+                script,
+            );
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::PublishScriptDraft {
+            auth,
+            scope,
+            profile_id,
+            script,
+            expected_revision,
+            reply,
+        } => {
+            let result = handle_publish_script_draft(
+                backend,
+                server,
+                tray_state,
+                &auth,
+                &scope,
+                profile_id.as_deref(),
+                script,
+                expected_revision,
+            );
             let _ = reply.send(result);
         }
         DaemonMcpTask::UpdateProfileMeta {
@@ -4792,11 +4931,345 @@ fn handle_set_script(
             previous_enabled_override,
         },
     );
+    let after_state = backend.profiles.script(scope)?;
     Ok(McpSetScriptOutput {
         scope: if scope.is_some() { "profile" } else { "global" }.into(),
         profile_id: scope.map(|id| id.as_str().to_owned()),
         profile_name: profile.map(|profile| profile.name),
         enabled,
+        has_draft: after_state.has_draft,
+        revision: after_state.revision,
+        reloaded,
+        snapshot_id,
+        diff,
+        summary,
+    })
+}
+
+fn handle_set_script_enabled(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    scope_name: &str,
+    profile_id: Option<&str>,
+    enabled: bool,
+) -> Result<McpSetScriptOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let (scope_label, profile) = resolve_pipeline_scope(backend, scope_name, profile_id)?;
+    let scope = profile.as_ref().map(|p| &p.id);
+    if scope.is_none() && enabled && backend.profiles.list().is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Import a profile before enabling a script",
+        ));
+    }
+    let previous = backend.profiles.load_script_state(scope)?;
+    let previous_enabled = backend.profiles.script_enabled(scope)?;
+    let previous_enabled_override = backend.profiles.script_enabled_override(scope);
+    let candidate_source = if enabled {
+        let Some(published) = previous
+            .published
+            .as_deref()
+            .filter(|src| !src.trim().is_empty())
+        else {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "No published script exists to enable; publish a draft first via verge_publish_script_draft",
+            ));
+        };
+        published
+    } else {
+        ""
+    };
+    let redact_err = |err: AppError| AppError::new(err.code, backend.redact_log_text(&err.message));
+    let validated = backend
+        .profiles
+        .validate_agent_script_write(scope, candidate_source, enabled)
+        .map_err(redact_err)?;
+    for (_, _, after) in &validated {
+        backend.validate_compiled_offline(after).map_err(redact_err)?;
+    }
+    let preview = if scope.is_some() {
+        validated.first()
+    } else {
+        resolve_global_script_preview_profile(backend, None)
+            .ok()
+            .and_then(|target| {
+                validated
+                    .iter()
+                    .find(|(id, _, _)| id == &target.id)
+                    .or_else(|| validated.first())
+            })
+    };
+    let diff = preview.map(|(_, before, after)| {
+        let sensitive = backend.sensitive_values();
+        compute_script_diff_summary(
+            &crate::config::redact_yaml_value(before),
+            &crate::config::redact_yaml_value(after),
+            &backend.config.secret,
+            &sensitive_refs(&sensitive),
+        )
+    });
+    drop(validated);
+
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let now = current_unix_timestamp();
+    backend.execute_script_command(
+        AppCommand::SetScriptEnabled {
+            id: scope.cloned(),
+            enabled,
+        },
+        now,
+    )?;
+    let reloaded = backend.engine.is_some()
+        && backend
+            .profiles
+            .selected()
+            .is_some_and(|selected| scope.is_none_or(|id| selected == id));
+    tray_state.invalidate();
+    broadcast_profiles_list(backend, server);
+    let after_fingerprint = compute_profile_script_fingerprint(backend, scope)?.unwrap_or_default();
+    let after_state = backend.profiles.script(scope)?;
+    let action = if enabled { "Enabled" } else { "Disabled" };
+    let (kind, target_name, summary) = match &profile {
+        Some(p) => (
+            "profile_script",
+            p.name.as_str(),
+            format!("{action} published script for profile '{}'", p.name),
+        ),
+        None => (
+            "global_script",
+            "global",
+            format!("{action} published global script"),
+        ),
+    };
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        kind,
+        scope.map_or("global", ProfileId::as_str),
+        summary.clone(),
+        after_fingerprint,
+        McpUndoPayload::ProfileScript {
+            scope: scope.cloned(),
+            target_name: target_name.to_owned(),
+            previous_published: previous.published,
+            previous_draft: previous.draft,
+            previous_enabled,
+            previous_enabled_override,
+        },
+    );
+    Ok(McpSetScriptOutput {
+        scope: scope_label,
+        profile_id: scope.map(|id| id.as_str().to_owned()),
+        profile_name: profile.map(|p| p.name),
+        enabled: after_state.active.is_some(),
+        has_draft: after_state.has_draft,
+        revision: after_state.revision,
+        reloaded,
+        snapshot_id,
+        diff,
+        summary,
+    })
+}
+
+fn handle_save_script_draft(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    scope_name: &str,
+    profile_id: Option<&str>,
+    script: String,
+) -> Result<McpSetScriptOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let (scope_label, profile) = resolve_pipeline_scope(backend, scope_name, profile_id)?;
+    let scope = profile.as_ref().map(|p| &p.id);
+    let previous = backend.profiles.load_script_state(scope)?;
+    let previous_enabled = backend.profiles.script_enabled(scope)?;
+    let previous_enabled_override = backend.profiles.script_enabled_override(scope);
+    let now = current_unix_timestamp();
+    backend.execute_script_command(
+        AppCommand::SaveScriptDraft {
+            id: scope.cloned(),
+            source: script,
+        },
+        now,
+    )?;
+    tray_state.invalidate();
+    broadcast_profiles_list(backend, server);
+    let after_fingerprint = compute_profile_script_fingerprint(backend, scope)?.unwrap_or_default();
+    let after_state = backend.profiles.script(scope)?;
+    let (kind, target_name, summary) = match &profile {
+        Some(p) => (
+            "profile_script",
+            p.name.as_str(),
+            format!("Saved unpublished script draft for profile '{}'", p.name),
+        ),
+        None => (
+            "global_script",
+            "global",
+            "Saved unpublished global script draft".into(),
+        ),
+    };
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        kind,
+        scope.map_or("global", ProfileId::as_str),
+        summary.clone(),
+        after_fingerprint,
+        McpUndoPayload::ProfileScript {
+            scope: scope.cloned(),
+            target_name: target_name.to_owned(),
+            previous_published: previous.published,
+            previous_draft: previous.draft,
+            previous_enabled,
+            previous_enabled_override,
+        },
+    );
+    Ok(McpSetScriptOutput {
+        scope: scope_label,
+        profile_id: scope.map(|id| id.as_str().to_owned()),
+        profile_name: profile.map(|p| p.name),
+        enabled: after_state.active.is_some(),
+        has_draft: after_state.has_draft,
+        revision: after_state.revision,
+        reloaded: false,
+        snapshot_id,
+        diff: None,
+        summary,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_publish_script_draft(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    scope_name: &str,
+    profile_id: Option<&str>,
+    script: Option<String>,
+    expected_revision: String,
+) -> Result<McpSetScriptOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let (scope_label, profile) = resolve_pipeline_scope(backend, scope_name, profile_id)?;
+    let scope = profile.as_ref().map(|p| &p.id);
+    let previous = backend.profiles.load_script_state(scope)?;
+    let previous_enabled = backend.profiles.script_enabled(scope)?;
+    let previous_enabled_override = backend.profiles.script_enabled_override(scope);
+    if previous.revision != expected_revision {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!(
+                "script revision mismatch (expected '{expected_revision}', current '{}'); reload script detail before publishing",
+                previous.revision
+            ),
+        ));
+    }
+    let candidate = match script.as_deref() {
+        Some(src) => {
+            if src.trim().is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "script must not be empty when publishing",
+                ));
+            }
+            src
+        }
+        None => previous
+            .draft
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "No unpublished script draft to publish",
+                )
+            })?,
+    };
+    let redact_err = |err: AppError| AppError::new(err.code, backend.redact_log_text(&err.message));
+    let validated = backend
+        .profiles
+        .validate_agent_script_write(scope, candidate, true)
+        .map_err(redact_err)?;
+    for (_, _, after) in &validated {
+        backend.validate_compiled_offline(after).map_err(redact_err)?;
+    }
+    let preview = if scope.is_some() {
+        validated.first()
+    } else {
+        resolve_global_script_preview_profile(backend, None)
+            .ok()
+            .and_then(|target| {
+                validated
+                    .iter()
+                    .find(|(id, _, _)| id == &target.id)
+                    .or_else(|| validated.first())
+            })
+    };
+    let diff = preview.map(|(_, before, after)| {
+        let sensitive = backend.sensitive_values();
+        compute_script_diff_summary(
+            &crate::config::redact_yaml_value(before),
+            &crate::config::redact_yaml_value(after),
+            &backend.config.secret,
+            &sensitive_refs(&sensitive),
+        )
+    });
+    drop(validated);
+
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let now = current_unix_timestamp();
+    backend.execute_script_command(
+        AppCommand::PublishScriptDraft {
+            id: scope.cloned(),
+            source: script,
+            expected_revision,
+        },
+        now,
+    )?;
+    let reloaded = previous_enabled
+        && backend.engine.is_some()
+        && backend
+            .profiles
+            .selected()
+            .is_some_and(|selected| scope.is_none_or(|id| selected == id));
+    tray_state.invalidate();
+    broadcast_profiles_list(backend, server);
+    let after_fingerprint = compute_profile_script_fingerprint(backend, scope)?.unwrap_or_default();
+    let after_state = backend.profiles.script(scope)?;
+    let (kind, target_name, summary) = match &profile {
+        Some(p) => (
+            "profile_script",
+            p.name.as_str(),
+            format!("Published script draft for profile '{}'", p.name),
+        ),
+        None => (
+            "global_script",
+            "global",
+            "Published global script draft".into(),
+        ),
+    };
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        kind,
+        scope.map_or("global", ProfileId::as_str),
+        summary.clone(),
+        after_fingerprint,
+        McpUndoPayload::ProfileScript {
+            scope: scope.cloned(),
+            target_name: target_name.to_owned(),
+            previous_published: previous.published,
+            previous_draft: previous.draft,
+            previous_enabled,
+            previous_enabled_override,
+        },
+    );
+    Ok(McpSetScriptOutput {
+        scope: scope_label,
+        profile_id: scope.map(|id| id.as_str().to_owned()),
+        profile_name: profile.map(|p| p.name),
+        enabled: after_state.active.is_some(),
+        has_draft: after_state.has_draft,
+        revision: after_state.revision,
         reloaded,
         snapshot_id,
         diff,
@@ -8474,6 +8947,48 @@ fn resolve_pipeline_scope(
     }
 }
 
+fn compute_pipeline_warnings(
+    backend: &Backend,
+    scope: Option<&ProfileId>,
+    draft: &crate::config::pipeline::PipelineConfig,
+) -> Vec<McpPipelineWarning> {
+    if draft.steps.is_empty() {
+        return Vec::new();
+    }
+    let target_profile = match scope {
+        Some(profile_id) => Some(profile_id.clone()),
+        None => backend.profiles.selected().cloned().or_else(|| {
+            backend
+                .profiles
+                .list()
+                .first()
+                .map(|profile| profile.id.clone())
+        }),
+    };
+    let Some(target_id) = target_profile else {
+        return Vec::new();
+    };
+    let sensitive = backend.sensitive_values();
+    let refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &refs);
+    match backend.profiles.preview_pipeline_diff_ephemeral(
+        scope,
+        &target_id,
+        draft,
+        &backend.config.secret,
+        &refs,
+    ) {
+        Ok((_, _, raw_warnings)) => raw_warnings
+            .into_iter()
+            .map(|w| McpPipelineWarning {
+                step_id: w.step_id,
+                message: redact(&w.message),
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn handle_pipeline_get(
     backend: &Backend,
     scope: &str,
@@ -8488,6 +9003,7 @@ fn handle_pipeline_get(
             let enabled_override = backend.profiles.global_merge_enabled_override();
             let step_count = draft.steps.len();
             let (pipeline, pipeline_yaml) = redacted_pipeline_views(backend, &draft)?;
+            let warnings = compute_pipeline_warnings(backend, None, &draft);
             Ok(McpPipelineGetOutput {
                 scope,
                 profile_id: None,
@@ -8498,6 +9014,7 @@ fn handle_pipeline_get(
                 step_count,
                 pipeline,
                 pipeline_yaml,
+                warnings,
             })
         }
         Some(profile) => {
@@ -8507,6 +9024,7 @@ fn handle_pipeline_get(
             let enabled_override = backend.profiles.profile_merge_enabled_override(&profile.id);
             let step_count = draft.steps.len();
             let (pipeline, pipeline_yaml) = redacted_pipeline_views(backend, &draft)?;
+            let warnings = compute_pipeline_warnings(backend, Some(&profile.id), &draft);
             Ok(McpPipelineGetOutput {
                 scope,
                 profile_id: Some(profile.id.as_str().to_owned()),
@@ -8517,6 +9035,7 @@ fn handle_pipeline_get(
                 step_count,
                 pipeline,
                 pipeline_yaml,
+                warnings,
             })
         }
     }
@@ -8865,6 +9384,126 @@ fn handle_pipeline_reorder(
         &current_draft,
         next_cfg,
     )
+}
+
+fn handle_pipeline_set_enabled(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    scope: &str,
+    profile_id: Option<&str>,
+    enabled: bool,
+    expected_revision: Option<&str>,
+) -> Result<McpPipelineMutationOutput, AppError> {
+    let (scope, profile, current_draft) =
+        prepare_pipeline_mutation(backend, auth, scope, profile_id, expected_revision)?;
+    let action = if enabled { "enabled" } else { "disabled" };
+    let action_label = format!("agent pipeline {action}");
+    let effective_next = if enabled {
+        current_draft.clone()
+    } else {
+        PipelineConfig::default()
+    };
+    if enabled && profile.is_none() && backend.profiles.list().is_empty() {
+        let enabled_only = PipelineConfig {
+            version: current_draft.version,
+            steps: current_draft
+                .steps
+                .iter()
+                .filter(|step| step.enabled)
+                .cloned()
+                .collect(),
+        };
+        let empty = PipelineConfig::default();
+        validate_agent_pipeline_js_steps(backend, None, &empty, &enabled_only, &action_label)?;
+    }
+    let redact_err = |err: AppError| AppError::new(err.code, backend.redact_log_text(&err.message));
+    match profile {
+        None => {
+            backend
+                .profiles
+                .validate_agent_global_pipeline_toggle(&effective_next, &action_label)
+                .map_err(redact_err)?;
+            backend.mcp.shared_state().revalidate_write(auth)?;
+            let previous_merge_yaml = backend.profiles.merge_yaml()?;
+            let previous_merge_enabled_override = backend.profiles.global_merge_enabled_override();
+            let res = backend.execute_mcp_merge_write(&previous_merge_yaml, Some(enabled))?;
+            let after_fingerprint = compute_merge_config_fingerprint(backend)?;
+            let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+                "pipeline_config",
+                "global",
+                format!("Global pipeline {action}"),
+                after_fingerprint,
+                McpUndoPayload::MergeConfig {
+                    previous_merge_yaml,
+                    previous_merge_enabled_override,
+                },
+            );
+            let saved = backend.profiles.global_pipeline_draft().clone();
+            let revision = backend.profiles.global_pipeline_revision();
+            let current_enabled = backend.profiles.global_merge_enabled();
+            let step_count = saved.steps.len();
+            let (pipeline, _) = redacted_pipeline_views(backend, &saved)?;
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id: None,
+                applied: true,
+                action: action.to_owned(),
+                step_id: None,
+                revision,
+                enabled: current_enabled,
+                step_count,
+                pipeline,
+                undo_snapshot_id,
+                summary: res.summary,
+            })
+        }
+        Some(profile) => {
+            backend
+                .profiles
+                .validate_agent_profile_pipeline_toggle(&profile.id, &effective_next, &action_label)
+                .map_err(redact_err)?;
+            backend.mcp.shared_state().revalidate_write(auth)?;
+            let previous_merge_yaml = backend.profiles.profile_merge_yaml(&profile.id)?;
+            let previous_merge_enabled_override =
+                backend.profiles.profile_merge_enabled_override(&profile.id);
+            let res = backend.execute_mcp_profile_merge_write(
+                &profile.id,
+                &previous_merge_yaml,
+                Some(enabled),
+            )?;
+            let after_fingerprint = compute_profile_merge_config_fingerprint(backend, &profile.id)?;
+            let pid_str = profile.id.as_str().to_owned();
+            let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+                "profile_pipeline_config",
+                pid_str.clone(),
+                format!("Profile '{}' pipeline {action}", profile.name),
+                after_fingerprint,
+                McpUndoPayload::ProfileMergeConfig {
+                    profile_id: profile.id.clone(),
+                    previous_merge_yaml,
+                    previous_merge_enabled_override,
+                },
+            );
+            let saved = backend.profiles.profile_merge_draft(&profile.id);
+            let revision = backend.profiles.profile_pipeline_revision(&profile.id)?;
+            let current_enabled = backend.profiles.profile_merge_enabled(&profile.id);
+            let step_count = saved.steps.len();
+            let (pipeline, _) = redacted_pipeline_views(backend, &saved)?;
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id: Some(pid_str),
+                applied: true,
+                action: action.to_owned(),
+                step_id: None,
+                revision,
+                enabled: current_enabled,
+                step_count,
+                pipeline,
+                undo_snapshot_id,
+                summary: res.summary,
+            })
+        }
+    }
 }
 
 fn handle_pipeline_preview(

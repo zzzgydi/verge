@@ -11508,3 +11508,509 @@ steps:
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_pipeline_toggle_warnings_and_three_state_script_flow() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-b1-b7");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let socket = unique_sock("mcp-b1-b7");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+    let effective_yaml_str = |backend: &Backend, id: &ProfileId| {
+        serde_yaml::to_string(&backend.profiles.effective_value(id).unwrap()).unwrap()
+    };
+
+    let pid = ProfileId::parse("p-b1b7").unwrap();
+    let base_yaml = r#"mode: rule
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: base-secret-pass
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [NodeA, DIRECT]
+rules:
+  - MATCH,Proxy
+"#;
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile::new(
+                pid.clone(),
+                "B1B7 Profile",
+                ProfileSource::Local,
+                UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap(),
+            base_yaml,
+        )
+        .unwrap();
+    backend.profiles.select(&pid).unwrap();
+
+    // 1. Add a profile pipeline step referencing a missing node + a prepend-rules step.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            step: serde_json::json!({
+                "id": "missing-node-step",
+                "name": "Missing Pool Node",
+                "enabled": true,
+                "on-missing": "warn",
+                "op": "proxy-node",
+                "with": { "target": { "node-id": "deadbeef" } }
+            }),
+            position: None,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    let mut_out = rx.blocking_recv().unwrap().unwrap();
+    assert!(mut_out.enabled);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            step: serde_json::json!({
+                "id": "rule-step",
+                "name": "Add Example Rule",
+                "enabled": true,
+                "op": "prepend-rules",
+                "with": { "rules": ["DOMAIN,toggle-check.example.com,DIRECT"] }
+            }),
+            position: None,
+            expected_revision: Some(mut_out.revision.clone()),
+            reply: tx,
+        },
+    );
+    let mut_out2 = rx.blocking_recv().unwrap().unwrap();
+
+    // 2. verge_pipeline_get exposes redacted warnings (missing node ID).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineGet {
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            reply: tx,
+        },
+    );
+    let got = rx.blocking_recv().unwrap().unwrap();
+    assert!(
+        got.warnings
+            .iter()
+            .any(|w| w.step_id == "missing-node-step" && w.message.contains("deadbeef")),
+        "expected missing-node warning in verge_pipeline_get, got {:?}",
+        got.warnings
+    );
+
+    // 3. verge_pipeline_set_enabled: stale CAS fails with Conflict.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineSetEnabled {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            enabled: false,
+            expected_revision: Some("stale_rev".into()),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    // 4. Disable profile pipeline via verge_pipeline_set_enabled and verify effective YAML + undo.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineSetEnabled {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            enabled: false,
+            expected_revision: Some(mut_out2.revision.clone()),
+            reply: tx,
+        },
+    );
+    let toggled_off = rx.blocking_recv().unwrap().unwrap();
+    assert!(!toggled_off.enabled);
+    assert_eq!(toggled_off.action, "disabled");
+    assert!(toggled_off.undo_snapshot_id.is_some());
+    let eff_off = effective_yaml_str(&backend, &pid);
+    assert!(!eff_off.contains("toggle-check.example.com"));
+
+    // Undo restores enabled=true.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: toggled_off.undo_snapshot_id.clone(),
+            reply: tx,
+        },
+    );
+    let reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted.reverted);
+    assert!(backend.profiles.profile_merge_enabled(&pid));
+    let eff_on = effective_yaml_str(&backend, &pid);
+    assert!(eff_on.contains("toggle-check.example.com"));
+
+    // 5. Desktop-authored global pipeline mutating protected `dns:` cannot be disabled by MCP.
+    backend
+        .profiles
+        .set_merge_yaml(
+            "version: 1\nsteps:\n  - id: desktop-dns\n    name: Desktop DNS\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        dns:\n          enable: true\n          nameserver:\n            - 1.1.1.1\n",
+        )
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineSetEnabled {
+            auth: auth.clone(),
+            scope: "global".into(),
+            profile_id: None,
+            enabled: false,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    // Clean up global pipeline for subsequent script tests.
+    backend.profiles.set_merge_yaml("version: 1\nsteps: []\n").unwrap();
+
+    // 6. Enabling a pipeline that contains a disabled invalid JS step succeeds (does not run disabled step).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineSetEnabled {
+            auth: auth.clone(),
+            scope: "global".into(),
+            profile_id: None,
+            enabled: false,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    assert!(!rx.blocking_recv().unwrap().unwrap().enabled);
+    backend
+        .profiles
+        .set_merge_yaml(
+            "version: 1\nsteps:\n  - id: disabled-bad-js\n    name: Disabled Broken JS\n    enabled: false\n    op: js\n    with:\n      code: \"function main(c){ throw new Error('boom'); }\"\n",
+        )
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineSetEnabled {
+            auth: auth.clone(),
+            scope: "global".into(),
+            profile_id: None,
+            enabled: true,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().enabled);
+    backend.profiles.set_merge_yaml("version: 1\nsteps: []\n").unwrap();
+
+    // 7. 3-state script flow: save_draft -> detail metadata -> publish_draft (CAS + orthogonal enabled) -> set_script_enabled -> undo.
+    let draft_src = "function main(config) {\n  config.rules = ['DOMAIN,script-v2.example.com,DIRECT'].concat(config.rules || []);\n  return config;\n}\n";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SaveScriptDraft {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            script: draft_src.into(),
+            reply: tx,
+        },
+    );
+    let saved = rx.blocking_recv().unwrap().unwrap();
+    assert!(!saved.enabled);
+    assert!(saved.has_draft);
+    assert!(!saved.reloaded);
+    assert!(!saved.revision.is_empty());
+
+    // Profile detail reflects 3-state fields.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetProfileDetail {
+            profile_id: Some(pid.as_str().into()),
+            name: None,
+            section: None,
+            max_chars: None,
+            reply: tx,
+        },
+    );
+    let detail = rx.blocking_recv().unwrap().unwrap();
+    assert!(!detail.script_enabled);
+    assert!(detail.script_published.is_none());
+    assert!(detail.script_has_draft);
+    assert_eq!(detail.script_revision, saved.revision);
+
+    // Enabling before publishing is rejected.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetScriptEnabled {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // Publishing with wrong revision returns Conflict.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PublishScriptDraft {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            script: None,
+            expected_revision: "wrong_rev".into(),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    // Publishing inline script that mutates protected `dns` is rejected.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PublishScriptDraft {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            script: Some("function main(c){ c.dns = { enable: true, nameserver: ['8.8.8.8'] }; return c; }".into()),
+            expected_revision: saved.revision.clone(),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // Publish valid draft with matching CAS revision: preserves orthogonal enabled=false!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PublishScriptDraft {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            script: None,
+            expected_revision: saved.revision.clone(),
+            reply: tx,
+        },
+    );
+    let published = rx.blocking_recv().unwrap().unwrap();
+    assert!(!published.enabled, "publishing draft must not silently enable script");
+    assert!(!published.has_draft);
+    assert!(!published.reloaded);
+    assert!(!effective_yaml_str(&backend, &pid).contains("script-v2.example.com"));
+
+    // Now enable via verge_set_script_enabled -> effective YAML applies the published script.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetScriptEnabled {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    let enabled_out = rx.blocking_recv().unwrap().unwrap();
+    assert!(enabled_out.enabled);
+    assert!(effective_yaml_str(&backend, &pid).contains("script-v2.example.com"));
+
+    // Disable via verge_set_script_enabled -> keeps published script intact, undo re-enables.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetScriptEnabled {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            enabled: false,
+            reply: tx,
+        },
+    );
+    let disabled_out = rx.blocking_recv().unwrap().unwrap();
+    assert!(!disabled_out.enabled);
+    assert!(!effective_yaml_str(&backend, &pid).contains("script-v2.example.com"));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetProfileDetail {
+            profile_id: Some(pid.as_str().into()),
+            name: None,
+            section: None,
+            max_chars: None,
+            reply: tx,
+        },
+    );
+    let detail_after_disable = rx.blocking_recv().unwrap().unwrap();
+    assert!(!detail_after_disable.script_enabled);
+    assert!(detail_after_disable.script_published.is_some());
+    assert!(!detail_after_disable.script_has_draft);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: disabled_out.snapshot_id.clone(),
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().reverted);
+    assert!(effective_yaml_str(&backend, &pid).contains("script-v2.example.com"));
+
+    // Global layers also exposes 3-state global script fields.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SaveScriptDraft {
+            auth: auth.clone(),
+            scope: "global".into(),
+            profile_id: None,
+            script: "function main(c){ return c; }\n".into(),
+            reply: tx,
+        },
+    );
+    let g_saved = rx.blocking_recv().unwrap().unwrap();
+    assert!(g_saved.has_draft);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetGlobalLayers(tx),
+    );
+    let gl = rx.blocking_recv().unwrap().unwrap();
+    assert!(!gl.global_script_enabled);
+    assert!(gl.global_script_has_draft);
+    assert_eq!(gl.global_script_revision, g_saved.revision);
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

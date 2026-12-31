@@ -418,6 +418,8 @@ pub struct McpPipelineGetOutput {
     pub step_count: usize,
     pub pipeline: serde_json::Value,
     pub pipeline_yaml: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<McpPipelineWarning>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -746,7 +748,13 @@ pub struct McpProfileDetailOutput {
     pub script_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_active: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_published: Option<String>,
     pub script_draft: String,
+    #[serde(default)]
+    pub script_has_draft: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub script_revision: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -757,7 +765,13 @@ pub struct McpGlobalLayersOutput {
     pub global_script_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_script_active: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_script_published: Option<String>,
     pub global_script_draft: String,
+    #[serde(default)]
+    pub global_script_has_draft: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub global_script_revision: String,
     pub dns_yaml: String,
     pub network_settings: McpNetworkSettingsSummary,
     pub undo_history_count: usize,
@@ -853,6 +867,10 @@ pub struct McpSetScriptOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_name: Option<String>,
     pub enabled: bool,
+    #[serde(default)]
+    pub has_draft: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
     pub reloaded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
@@ -1850,6 +1868,14 @@ pub trait McpBackend: Send + Sync + 'static {
         step_ids: Vec<String>,
         expected_revision: Option<String>,
     ) -> BoxFutureResult<McpPipelineMutationOutput>;
+    fn pipeline_set_enabled(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        enabled: bool,
+        expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput>;
     fn pipeline_preview(
         &self,
         scope: String,
@@ -1944,6 +1970,28 @@ pub trait McpBackend: Send + Sync + 'static {
         auth: AuthContext,
         script: String,
         enabled: bool,
+    ) -> BoxFutureResult<McpSetScriptOutput>;
+    fn set_script_enabled(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        enabled: bool,
+    ) -> BoxFutureResult<McpSetScriptOutput>;
+    fn save_script_draft(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        script: String,
+    ) -> BoxFutureResult<McpSetScriptOutput>;
+    fn publish_script_draft(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        script: Option<String>,
+        expected_revision: String,
     ) -> BoxFutureResult<McpSetScriptOutput>;
     fn update_profile_meta(
         &self,

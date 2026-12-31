@@ -77,6 +77,7 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_pipeline_upsert_step"
             | "verge_pipeline_remove_step"
             | "verge_pipeline_reorder"
+            | "verge_pipeline_set_enabled"
             | "verge_node_upsert"
             | "verge_node_set_hidden"
             | "verge_node_delete"
@@ -86,6 +87,9 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_update_profile_yaml"
             | "verge_set_profile_script"
             | "verge_set_global_script"
+            | "verge_set_script_enabled"
+            | "verge_save_script_draft"
+            | "verge_publish_script_draft"
             | "verge_update_profile_meta"
             | "verge_delete_profile"
             | "verge_update_network_settings"
@@ -325,6 +329,19 @@ struct PipelineReorderArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct PipelineSetEnabledArgs {
+    /// Pipeline scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to the active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+    /// Target enabled state (`true` to enable pipeline execution, `false` to disable while preserving steps on disk).
+    enabled: bool,
+    /// Optional optimistic-concurrency revision hash returned by `verge_pipeline_get`.
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct PipelinePreviewArgs {
     /// Pipeline scope: "global" or "profile".
     scope: String,
@@ -451,6 +468,41 @@ struct SetGlobalScriptArgs {
     script: String,
     /// Set true to enable the global script, or false to disable it while retaining the draft.
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetScriptEnabledArgs {
+    /// Script scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+    /// Set true to enable executing the already-published script, or false to disable it without modifying or publishing any draft.
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SaveScriptDraftArgs {
+    /// Script scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+    /// JavaScript draft source to save to `*.draft.js` without publishing or reloading core.
+    script: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PublishScriptDraftArgs {
+    /// Script scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+    /// Optional replacement script source to publish directly; omit to publish the existing saved draft.
+    script: Option<String>,
+    /// Optimistic-concurrency revision token returned by `verge_get_profile_detail`, `verge_get_global_layers`, or `verge_save_script_draft`.
+    expected_revision: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -748,6 +800,13 @@ fn build_tools() -> Vec<Tool> {
         .with_output_schema::<McpPipelineMutationOutput>()
         .annotate(write_annotations("Reorder Pipeline Steps", false, true, false)),
         Tool::new(
+            "verge_pipeline_set_enabled",
+            "Enable or disable the global or per-profile `pipeline.yaml` v1 without modifying its steps (supports optional `expected_revision` CAS guard). Enforces agent network/control-plane key guards, validates `op: js` steps in Boa and `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            schema_for_type::<PipelineSetEnabledArgs>(),
+        )
+        .with_output_schema::<McpPipelineMutationOutput>()
+        .annotate(write_annotations("Toggle Pipeline Enabled", false, true, false)),
+        Tool::new(
             "verge_pipeline_preview",
             "Zero-write ephemeral preview of a candidate `pipeline.yaml` v1 (`pipeline_yaml` or `steps`): returns a comment-stripped redacted semantic view, redacted effective diff, pipeline warnings, and offline `mihomo -t` validation without modifying disk.",
             schema_for_type::<PipelinePreviewArgs>(),
@@ -852,6 +911,27 @@ fn build_tools() -> Vec<Tool> {
         )
         .with_output_schema::<McpSetScriptOutput>()
         .annotate(write_annotations("Set Global Script", false, true, false)),
+        Tool::new(
+            "verge_set_script_enabled",
+            "Orthogonally enable or disable an already-published global or per-profile JS script without resending its source or publishing unpublished drafts. Validates via Boa sandbox, network/control-plane guards, and `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            schema_for_type::<SetScriptEnabledArgs>(),
+        )
+        .with_output_schema::<McpSetScriptOutput>()
+        .annotate(write_annotations("Toggle Script Enabled", false, true, false)),
+        Tool::new(
+            "verge_save_script_draft",
+            "Save an unpublished JS transform draft (`*.draft.js`) for the global or per-profile scope without executing it, publishing it, or reloading Mihomo core. Returns the updated `revision` for CAS publishing via `verge_publish_script_draft` and records an UndoRing v2 snapshot.",
+            schema_for_type::<SaveScriptDraftArgs>(),
+        )
+        .with_output_schema::<McpSetScriptOutput>()
+        .annotate(write_annotations("Save Script Draft", false, true, false)),
+        Tool::new(
+            "verge_publish_script_draft",
+            "CAS-publish an existing saved JS draft (or optional inline `script`) to the active published script file (`*.js`) using `expected_revision`, preserving orthogonal `enabled` state (never silently enabling a disabled script). Validates via Boa sandbox, network/control-plane guards, and `mihomo -t`, reloads core if currently enabled, and records an UndoRing v2 snapshot.",
+            schema_for_type::<PublishScriptDraftArgs>(),
+        )
+        .with_output_schema::<McpSetScriptOutput>()
+        .annotate(write_annotations("Publish Script Draft", false, true, false)),
         Tool::new(
             "verge_update_profile_meta",
             "Update a profile's display name or automatic subscription update policy (interval updates are allowed for remote profiles only). Records a bounded undo snapshot.",
@@ -1816,6 +1896,23 @@ impl VergeMcpHandler {
                     .await?;
                 with_summary!(out)
             }
+            "verge_pipeline_set_enabled" => {
+                let parsed: PipelineSetEnabledArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let expected_revision = trim_non_empty(parsed.expected_revision);
+                let out = self
+                    .backend
+                    .pipeline_set_enabled(
+                        auth.clone(),
+                        scope,
+                        profile_id,
+                        parsed.enabled,
+                        expected_revision,
+                    )
+                    .await?;
+                with_summary!(out)
+            }
             "verge_pipeline_preview" => {
                 let parsed: PipelinePreviewArgs = parse_args(args)?;
                 let (scope, profile_id) =
@@ -2042,6 +2139,49 @@ impl VergeMcpHandler {
                 let out = self
                     .backend
                     .set_global_script(auth.clone(), parsed.script, parsed.enabled)
+                    .await?;
+                with_summary!(out)
+            }
+            "verge_set_script_enabled" => {
+                let parsed: SetScriptEnabledArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let out = self
+                    .backend
+                    .set_script_enabled(auth.clone(), scope, profile_id, parsed.enabled)
+                    .await?;
+                with_summary!(out)
+            }
+            "verge_save_script_draft" => {
+                let parsed: SaveScriptDraftArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let out = self
+                    .backend
+                    .save_script_draft(auth.clone(), scope, profile_id, parsed.script)
+                    .await?;
+                with_summary!(out)
+            }
+            "verge_publish_script_draft" => {
+                let parsed: PublishScriptDraftArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let expected_revision = parsed.expected_revision.trim().to_owned();
+                if expected_revision.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "expected_revision must not be empty",
+                    ));
+                }
+                let out = self
+                    .backend
+                    .publish_script_draft(
+                        auth.clone(),
+                        scope,
+                        profile_id,
+                        parsed.script,
+                        expected_revision,
+                    )
                     .await?;
                 with_summary!(out)
             }

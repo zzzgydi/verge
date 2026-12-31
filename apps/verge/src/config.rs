@@ -2811,6 +2811,79 @@ impl FileProfileStore {
         Ok(())
     }
 
+    pub(crate) fn validate_agent_global_pipeline_toggle(
+        &self,
+        effective_next: &PipelineConfig,
+        action: &str,
+    ) -> Result<(), AppError> {
+        for profile in self.list() {
+            let current_value = self.effective_value_ephemeral(&profile.id)?;
+            let profile_merge = self.profile_merge(&profile.id);
+            let next_value = self.apply_network(
+                self.compile_ephemeral_with_warnings_inner(
+                    &profile.id,
+                    &self.yaml(&profile.id)?,
+                    effective_next,
+                    &profile_merge,
+                    None,
+                    false,
+                )?
+                .0,
+            )?;
+            pipeline::ensure_no_dangerous_inbound_keys_mutated(
+                &current_value,
+                &next_value,
+                action,
+                &profile.name,
+            )?;
+            pipeline::ensure_protected_network_keys_unchanged(
+                &current_value,
+                &next_value,
+                action,
+                &profile.name,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_agent_profile_pipeline_toggle(
+        &self,
+        id: &ProfileId,
+        effective_next: &PipelineConfig,
+        action: &str,
+    ) -> Result<(), AppError> {
+        let profile = self
+            .list()
+            .iter()
+            .find(|p| &p.id == id)
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+        let current_value = self.effective_value_ephemeral(id)?;
+        let next_value = self.apply_network(
+            self.compile_ephemeral_with_warnings_inner(
+                id,
+                &self.yaml(id)?,
+                &self.merge,
+                effective_next,
+                None,
+                false,
+            )?
+            .0,
+        )?;
+        pipeline::ensure_no_dangerous_inbound_keys_mutated(
+            &current_value,
+            &next_value,
+            action,
+            &profile.name,
+        )?;
+        pipeline::ensure_protected_network_keys_unchanged(
+            &current_value,
+            &next_value,
+            action,
+            &profile.name,
+        )?;
+        Ok(())
+    }
+
     /// Zero-write ephemeral preview of a candidate Global or Profile `PipelineConfig`,
     /// returning `(redacted_diff, compiled_effective_value, pipeline_warnings)`.
     pub(crate) fn preview_pipeline_diff_ephemeral(

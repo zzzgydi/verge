@@ -727,6 +727,32 @@ impl McpBackend for MockBackend {
                 step_count: 0,
                 pipeline: serde_json::json!({ "version": 1, "steps": [] }),
                 pipeline_yaml: "version: 1\nsteps: []\n".into(),
+                warnings: Vec::new(),
+            })
+        })
+    }
+
+    fn pipeline_set_enabled(
+        &self,
+        _auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        enabled: bool,
+        _expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput> {
+        Box::pin(async move {
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id,
+                applied: true,
+                action: if enabled { "enabled" } else { "disabled" }.into(),
+                step_id: None,
+                revision: "rev_mock_5".into(),
+                enabled,
+                step_count: 0,
+                pipeline: serde_json::json!({ "version": 1, "steps": [] }),
+                undo_snapshot_id: Some("undo_mock_4".into()),
+                summary: "Pipeline enabled state updated".into(),
             })
         })
     }
@@ -1006,7 +1032,10 @@ impl McpBackend for MockBackend {
                 total_yaml_chars: 64,
                 script_enabled: false,
                 script_active: None,
+                script_published: None,
                 script_draft: String::new(),
+                script_has_draft: false,
+                script_revision: "script_rev_mock_1".into(),
             })
         })
     }
@@ -1020,7 +1049,10 @@ impl McpBackend for MockBackend {
                 merge_rule_count: 0,
                 global_script_enabled: false,
                 global_script_active: None,
+                global_script_published: None,
                 global_script_draft: String::new(),
+                global_script_has_draft: false,
+                global_script_revision: "global_script_rev_mock_1".into(),
                 dns_yaml: dns_yaml.clone(),
                 network_settings: McpNetworkSettingsSummary {
                     mixed_port: 7897,
@@ -1176,6 +1208,8 @@ impl McpBackend for MockBackend {
                 profile_id: Some(profile_id),
                 profile_name: Some("Primary Subscription".into()),
                 enabled,
+                has_draft: false,
+                revision: "script_rev_mock_2".into(),
                 reloaded: true,
                 snapshot_id: Some("undo_3".into()),
                 diff: None,
@@ -1196,10 +1230,82 @@ impl McpBackend for MockBackend {
                 profile_id: None,
                 profile_name: None,
                 enabled,
+                has_draft: false,
+                revision: "global_script_rev_mock_2".into(),
                 reloaded: true,
                 snapshot_id: Some("undo_4".into()),
                 diff: None,
                 summary: "Global script updated".into(),
+            })
+        })
+    }
+
+    fn set_script_enabled(
+        &self,
+        _auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        enabled: bool,
+    ) -> BoxFutureResult<McpSetScriptOutput> {
+        Box::pin(async move {
+            Ok(McpSetScriptOutput {
+                scope: scope.clone(),
+                profile_id: (scope == "profile").then(|| profile_id.unwrap_or_else(|| "sub_main".into())),
+                profile_name: (scope == "profile").then(|| "Primary Subscription".into()),
+                enabled,
+                has_draft: false,
+                revision: "script_rev_mock_3".into(),
+                reloaded: true,
+                snapshot_id: Some("undo_script_toggle".into()),
+                diff: None,
+                summary: "Script enabled state updated".into(),
+            })
+        })
+    }
+
+    fn save_script_draft(
+        &self,
+        _auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        _script: String,
+    ) -> BoxFutureResult<McpSetScriptOutput> {
+        Box::pin(async move {
+            Ok(McpSetScriptOutput {
+                scope: scope.clone(),
+                profile_id: (scope == "profile").then(|| profile_id.unwrap_or_else(|| "sub_main".into())),
+                profile_name: (scope == "profile").then(|| "Primary Subscription".into()),
+                enabled: false,
+                has_draft: true,
+                revision: "script_rev_mock_4".into(),
+                reloaded: false,
+                snapshot_id: Some("undo_script_draft".into()),
+                diff: None,
+                summary: "Script draft saved".into(),
+            })
+        })
+    }
+
+    fn publish_script_draft(
+        &self,
+        _auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        _script: Option<String>,
+        _expected_revision: String,
+    ) -> BoxFutureResult<McpSetScriptOutput> {
+        Box::pin(async move {
+            Ok(McpSetScriptOutput {
+                scope: scope.clone(),
+                profile_id: (scope == "profile").then(|| profile_id.unwrap_or_else(|| "sub_main".into())),
+                profile_name: (scope == "profile").then(|| "Primary Subscription".into()),
+                enabled: false,
+                has_draft: false,
+                revision: "script_rev_mock_5".into(),
+                reloaded: false,
+                snapshot_id: Some("undo_script_publish".into()),
+                diff: None,
+                summary: "Script draft published".into(),
             })
         })
     }
@@ -2121,7 +2227,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 66);
+    assert_eq!(tools.len(), 70);
     for name in ["verge_merge_preview", "verge_merge_apply"] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         for description in [
@@ -2151,6 +2257,10 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_pipeline_upsert_step",
         "verge_pipeline_remove_step",
         "verge_pipeline_reorder",
+        "verge_pipeline_set_enabled",
+        "verge_set_script_enabled",
+        "verge_save_script_draft",
+        "verge_publish_script_draft",
         "verge_node_upsert",
         "verge_node_set_hidden",
         "verge_node_delete",
@@ -2501,6 +2611,32 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
                 "confirmed": true
             }),
         ),
+        (
+            138,
+            "verge_pipeline_set_enabled",
+            json!({ "scope": "global", "enabled": false }),
+        ),
+        (
+            139,
+            "verge_set_script_enabled",
+            json!({ "scope": "profile", "profile_id": "sub_main", "enabled": false }),
+        ),
+        (
+            140,
+            "verge_save_script_draft",
+            json!({
+                "scope": "global",
+                "script": "function main(c){return c;}"
+            }),
+        ),
+        (
+            141,
+            "verge_publish_script_draft",
+            json!({
+                "scope": "global",
+                "expected_revision": "script_rev_mock_4"
+            }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -2520,16 +2656,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "write tool {name} error: {body}"
         );
     }
-    // All read + write tool calls are broadcast in real time; 26 of them are successful writes.
+    // All read + write tool calls are broadcast in real time; 30 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 55);
+        assert_eq!(recorded.len(), 59);
         assert_eq!(
             recorded
                 .iter()
                 .filter(|entry| entry.write_action && entry.ok)
                 .count(),
-            26
+            30
         );
     }
 
@@ -2820,8 +2956,8 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             entry.summary
         );
     }
-    // 55 tools + 1 failed write + 4 resources + 6 prompts + 7 MitM guard calls = 73 McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 73);
+    // 59 tools + 1 failed write + 4 resources + 6 prompts + 7 MitM guard calls = 77 McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 77);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 
@@ -3065,6 +3201,26 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
                     "verge-routing": { "rules": [], "fallback": "Proxy" }
                 }
             }),
+        ),
+        (
+            16,
+            "verge_pipeline_set_enabled",
+            json!({ "scope": "global", "enabled": false }),
+        ),
+        (
+            17,
+            "verge_set_script_enabled",
+            json!({ "scope": "global", "enabled": false }),
+        ),
+        (
+            18,
+            "verge_save_script_draft",
+            json!({ "scope": "global", "script": "function main(c){return c;}" }),
+        ),
+        (
+            19,
+            "verge_publish_script_draft",
+            json!({ "scope": "global", "expected_revision": "rev1" }),
         ),
     ] {
         let resp = post_mcp(
