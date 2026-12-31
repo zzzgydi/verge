@@ -379,7 +379,7 @@ fn commit(backend: &mut Backend, plan: Plan) -> Result<AppCommandResult, AppErro
             NetworkChange::Import(bundle, context) => {
                 backend.apply_settings_bundle(*bundle, context, Some(runtime))?;
                 (
-                    AppCommandOutput::ApplicationSettings(backend.settings_snapshot()),
+                    AppCommandOutput::ApplicationSettings(Box::new(backend.settings_snapshot())),
                     "Application settings imported",
                 )
             }
@@ -392,7 +392,7 @@ fn commit(backend: &mut Backend, plan: Plan) -> Result<AppCommandResult, AppErro
                     Some(runtime),
                 )?;
                 (
-                    AppCommandOutput::ApplicationSettings(backend.settings_snapshot()),
+                    AppCommandOutput::ApplicationSettings(Box::new(backend.settings_snapshot())),
                     "Application settings scope reset to defaults",
                 )
             }

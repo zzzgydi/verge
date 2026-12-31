@@ -2512,7 +2512,9 @@ impl Backend {
             }
             AppCommand::GetApplicationSettings => {
                 return Ok(AppCommandResult {
-                    output: AppCommandOutput::ApplicationSettings(self.settings_snapshot()),
+                    output: AppCommandOutput::ApplicationSettings(Box::new(
+                        self.settings_snapshot(),
+                    )),
                     summary: "Application settings loaded".into(),
                 });
             }
@@ -2587,7 +2589,9 @@ impl Backend {
             AppCommand::ImportApplicationSettings { source } => {
                 self.import_application_settings(source, command_context)?;
                 return Ok(AppCommandResult {
-                    output: AppCommandOutput::ApplicationSettings(self.settings_snapshot()),
+                    output: AppCommandOutput::ApplicationSettings(Box::new(
+                        self.settings_snapshot(),
+                    )),
                     summary: "Application settings imported".into(),
                 });
             }
@@ -2598,7 +2602,9 @@ impl Backend {
                     .then(crate::domain::CoreNetworkSettings::default);
                 self.persist_imported_settings(&settings, network)?;
                 return Ok(AppCommandResult {
-                    output: AppCommandOutput::ApplicationSettings(self.settings_snapshot()),
+                    output: AppCommandOutput::ApplicationSettings(Box::new(
+                        self.settings_snapshot(),
+                    )),
                     summary: "Application settings scope reset to defaults".into(),
                 });
             }
@@ -6229,9 +6235,9 @@ fn run_daemon_backend(
                     let response = UiResponse::Profile {
                         request: AppCommand::GetApplicationSettings,
                         result: Ok(AppCommandResult {
-                            output: AppCommandOutput::ApplicationSettings(
+                            output: AppCommandOutput::ApplicationSettings(Box::new(
                                 backend.settings_snapshot(),
-                            ),
+                            )),
                             summary: "Network scene applied".into(),
                         }),
                     };

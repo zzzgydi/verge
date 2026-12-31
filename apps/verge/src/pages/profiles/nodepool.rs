@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::appearance::{self, metrics};
-use crate::domain::{IpProviderKind, IpProviderSettings};
+use crate::domain::{IpProviderKind, IpProviderSettings, NodePoolColumnVisibility};
 use crate::format;
 use crate::i18n::{self, Lang, tr};
 use crate::mcp::backend::{McpIpFamilyObservation, McpNodePoolEntry, McpNodeReference};
@@ -39,7 +39,6 @@ const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TEST_TIMEOUT_MS: u32 = 5_000;
 const PROBE_DEFAULT_TIMEOUT_SECS: u64 = 15;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum NodeColumn {
     Id,
     Source,
@@ -59,38 +58,55 @@ struct TableLayout {
     gap: f32,
 }
 
-impl NodePoolState {
-    fn visible(&self, column: NodeColumn) -> bool {
-        let default = !matches!(column, NodeColumn::Id | NodeColumn::References);
-        default != self.toggled_columns.contains(&column)
+impl MainView {
+    fn node_pool_columns(&self) -> NodePoolColumnVisibility {
+        self.state
+            .application_settings
+            .as_ref()
+            .map_or(self.profiles_page.node_pool.local_columns, |snapshot| {
+                snapshot.settings.node_pool_columns
+            })
     }
 
+    fn set_node_pool_columns(&mut self, columns: NodePoolColumnVisibility, cx: &mut Context<Self>) {
+        if self.node_pool_columns() == columns {
+            return;
+        }
+        let Some(snapshot) = self.state.application_settings.as_mut() else {
+            // Keep the menu usable before the initial settings snapshot arrives.
+            self.profiles_page.node_pool.local_columns = columns;
+            cx.notify();
+            return;
+        };
+        snapshot.settings.node_pool_columns = columns;
+        let settings = snapshot.settings.clone();
+        self.dispatch(UiAction::UpdateSettings(settings), cx);
+    }
+}
+
+impl NodePoolColumnVisibility {
     fn table_layout(&self, width: f32) -> TableLayout {
         let compact = width < 960.;
-        let dense = compact && self.visible(NodeColumn::Id) && self.visible(NodeColumn::References);
+        let dense = compact && self.id && self.references;
         TableLayout {
             compact,
-            id: self
-                .visible(NodeColumn::Id)
-                .then_some(if compact { 70. } else { ID_COL_WIDTH }),
-            source: self.visible(NodeColumn::Source).then_some(if dense {
+            id: self.id.then_some(if compact { 70. } else { ID_COL_WIDTH }),
+            source: self.source.then_some(if dense {
                 92.
             } else if compact {
                 112.
             } else {
                 SOURCE_COL_WIDTH
             }),
-            exit: self.visible(NodeColumn::Exit).then_some(if dense {
+            exit: self.exit.then_some(if dense {
                 150.
             } else if compact {
                 176.
             } else {
                 220.
             }),
-            refs: self
-                .visible(NodeColumn::References)
-                .then_some(if compact { 68. } else { 96. }),
-            delay: self.visible(NodeColumn::Delay),
+            refs: self.references.then_some(if compact { 68. } else { 96. }),
+            delay: self.delay,
             gap: if dense {
                 6.
             } else if compact {
@@ -144,7 +160,7 @@ impl NodeSourceFilter {
 
 #[derive(Default)]
 pub struct NodePoolState {
-    toggled_columns: HashSet<NodeColumn>,
+    local_columns: NodePoolColumnVisibility,
     pub source_filter: NodeSourceFilter,
     /// Selected non-provider `node_ref` entries.
     pub selected_refs: HashSet<String>,
@@ -1946,7 +1962,7 @@ pub fn render_node_pool(
     let chrome_inset = metrics::WINDOW_INSET + 2.;
     let content_width =
         (f32::from(window.bounds().size.width) - sidebar_width - chrome_inset).max(0.);
-    let layout = view.profiles_page.node_pool.table_layout(content_width);
+    let layout = view.node_pool_columns().table_layout(content_width);
 
     let inputs = window.use_keyed_state("profiles-nodepool-inputs", cx, |window, cx| {
         NodePoolInputs::new(lang, window, cx)
@@ -2044,6 +2060,8 @@ fn render_filter_toolbar(
     let provider_tip = tr(lang, "profiles.nodepool.ip_source_tip");
 
     let entity = cx.entity().downgrade();
+    let current = view.node_pool_columns();
+    let is_default = current == NodePoolColumnVisibility::default();
     let columns = Button::new("nodepool-columns")
         .debug_selector(|| "nodepool-columns".into())
         .small()
@@ -2054,15 +2072,8 @@ fn render_filter_toolbar(
         .icon(gpui_kit::assets::IconName::Table2)
         .tooltip(tr(lang, "profiles.nodepool.columns"))
         .accessibility_label(tr(lang, "profiles.nodepool.columns"))
-        .when(
-            !view.profiles_page.node_pool.toggled_columns.is_empty(),
-            |b| b.text_color(cx.theme().primary),
-        )
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
-            let Some(view) = entity.upgrade() else {
-                return menu;
-            };
-            let pool = &view.read(cx).profiles_page.node_pool;
+        .when(!is_default, |b| b.text_color(cx.theme().primary))
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
             for (column, key) in [
                 (NodeColumn::Id, "profiles.nodepool.col.id"),
                 (NodeColumn::Source, "profiles.nodepool.col.source"),
@@ -2070,29 +2081,30 @@ fn render_filter_toolbar(
                 (NodeColumn::References, "profiles.nodepool.col.references"),
                 (NodeColumn::Delay, "profiles.nodepool.col.delay"),
             ] {
+                let mut next = current;
+                let field = match column {
+                    NodeColumn::Id => &mut next.id,
+                    NodeColumn::Source => &mut next.source,
+                    NodeColumn::Exit => &mut next.exit,
+                    NodeColumn::References => &mut next.references,
+                    NodeColumn::Delay => &mut next.delay,
+                };
+                let checked = *field;
+                *field = !checked;
                 let target = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(tr(lang, key))
-                        .checked(pool.visible(column))
-                        .on_click(move |_, _, cx| {
-                            let _ = target.update(cx, |view, cx| {
-                                let toggled = &mut view.profiles_page.node_pool.toggled_columns;
-                                if !toggled.remove(&column) {
-                                    toggled.insert(column);
-                                }
-                                cx.notify();
-                            });
-                        }),
-                );
+                menu = menu.item(PopupMenuItem::new(tr(lang, key)).checked(checked).on_click(
+                    move |_, _, cx| {
+                        let _ = target.update(cx, |view, cx| view.set_node_pool_columns(next, cx));
+                    },
+                ));
             }
             let target = entity.clone();
             menu.separator().item(
                 PopupMenuItem::new(tr(lang, "profiles.nodepool.columns_reset"))
-                    .disabled(pool.toggled_columns.is_empty())
+                    .disabled(is_default)
                     .on_click(move |_, _, cx| {
                         let _ = target.update(cx, |view, cx| {
-                            view.profiles_page.node_pool.toggled_columns.clear();
-                            cx.notify();
+                            view.set_node_pool_columns(NodePoolColumnVisibility::default(), cx);
                         });
                     }),
             )

@@ -3662,6 +3662,87 @@ fn choose_pool_item(cx: &mut VisualTestContext, button: &'static str, steps: i32
 }
 
 #[gpui_kit::test]
+fn nodepool_column_menu_persists_across_reopen_and_reset(cx: &mut TestAppContext) {
+    use crate::config::FileSettingsStore;
+    use crate::domain::{
+        ApplicationSettings, ApplicationSettingsSnapshot, NodePoolColumnVisibility,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let (view, rx, cx) = setup(cx);
+    let mut initial = ApplicationSettings::default();
+    initial.mitm_ui_prefs.columns.protocol = true;
+    let load = |cx: &mut VisualTestContext, settings: ApplicationSettings| {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state.page = crate::ui::Page::Profiles;
+                view.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+                view.profiles_page.node_pool = Default::default();
+                view.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings,
+                    data_directory: String::new(),
+                    app_version: None,
+                    network_scene_status: Default::default(),
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    };
+    load(cx, initial.clone());
+    while rx.try_recv().is_ok() {}
+
+    let save_and_reopen = || {
+        let UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings }) =
+            rx.try_recv().unwrap().request
+        else {
+            panic!("expected a settings update");
+        };
+        assert!(matches!(
+            rx.try_recv().unwrap().request,
+            UiRequest::Profile(AppCommand::GetApplicationSettings)
+        ));
+        FileSettingsStore::open(directory.path())
+            .unwrap()
+            .update(settings)
+            .unwrap();
+        FileSettingsStore::open(directory.path())
+            .unwrap()
+            .get()
+            .clone()
+    };
+
+    choose_pool_item(cx, "nodepool-columns", 1);
+    assert!(save_and_reopen().node_pool_columns.id);
+    choose_pool_item(cx, "nodepool-columns", 5);
+    let saved = save_and_reopen();
+    assert_eq!(
+        saved.node_pool_columns,
+        NodePoolColumnVisibility {
+            id: true,
+            delay: false,
+            ..Default::default()
+        }
+    );
+    assert_eq!(saved.mitm_ui_prefs, initial.mitm_ui_prefs);
+
+    load(cx, saved);
+    assert!(cx.debug_bounds("nodepool-col-header-id").is_some());
+    assert!(cx.debug_bounds("nodepool-col-header-delay").is_none());
+    assert!(
+        rx.try_recv().is_err(),
+        "loading preferences must not save them again"
+    );
+
+    choose_pool_item(cx, "nodepool-columns", -1);
+    let reset = save_and_reopen();
+    assert_eq!(reset, initial);
+    load(cx, reset);
+    assert!(cx.debug_bounds("nodepool-col-header-id").is_none());
+    assert!(cx.debug_bounds("nodepool-col-header-delay").is_some());
+}
+
+#[gpui_kit::test]
 fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     cx: &mut TestAppContext,
 ) {

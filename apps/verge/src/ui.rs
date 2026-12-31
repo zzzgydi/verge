@@ -1913,7 +1913,7 @@ impl UiState {
                 self.runtime_settings = Some(settings);
             }
             AppCommandOutput::ApplicationSettings(settings) => {
-                self.application_settings = Some(settings);
+                self.application_settings = Some(*settings);
             }
             AppCommandOutput::HelperStatus(status) => {
                 self.helper_status = Some(status);

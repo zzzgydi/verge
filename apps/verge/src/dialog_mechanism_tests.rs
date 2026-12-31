@@ -9205,9 +9205,9 @@ fn core_checks_only_install_the_reviewed_version_after_explicit_click(cx: &mut T
                                 UiResponse::Profile {
                                     request: command.clone(),
                                     result: Ok(AppCommandResult {
-                                        output: AppCommandOutput::ApplicationSettings(
+                                        output: AppCommandOutput::ApplicationSettings(Box::new(
                                             snapshot.clone(),
-                                        ),
+                                        )),
                                         summary: String::new(),
                                     }),
                                 },

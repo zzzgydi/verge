@@ -706,6 +706,14 @@ fn initial_snapshot_and_network_test_commands_remain_additive_in_v12() {
         crate::domain::MitmUiPrefs::default()
     );
 
+    assert_eq!(
+        decoded_legacy
+            .application_settings
+            .settings
+            .node_pool_columns,
+        crate::domain::NodePoolColumnVisibility::default()
+    );
+
     let site = crate::domain::NetworkTestSite {
         id: "custom-1".into(),
         name: "Claude".into(),

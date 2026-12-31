@@ -670,7 +670,7 @@ pub enum AppCommandOutput {
     Tailscale(TailscaleStatus),
     CoreNetworkSettings(CoreNetworkSettings),
     RuntimeSettings(RuntimeSettings),
-    ApplicationSettings(ApplicationSettingsSnapshot),
+    ApplicationSettings(Box<ApplicationSettingsSnapshot>),
     HelperStatus(HelperStatus),
     ApplicationSettingsExported {
         path: String,
@@ -931,6 +931,31 @@ pub struct ApplicationSettings {
     /// MitM 流量列表列显隐与主从分栏比例（经 Daemon 随 `settings.json` 持久化）。
     #[serde(default)]
     pub mitm_ui_prefs: MitmUiPrefs,
+    /// 节点池列表的可选列显隐，随应用设置持久化。
+    #[serde(default)]
+    pub node_pool_columns: NodePoolColumnVisibility,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodePoolColumnVisibility {
+    pub id: bool,
+    pub source: bool,
+    pub exit: bool,
+    pub references: bool,
+    pub delay: bool,
+}
+
+impl Default for NodePoolColumnVisibility {
+    fn default() -> Self {
+        Self {
+            id: false,
+            source: true,
+            exit: true,
+            references: false,
+            delay: true,
+        }
+    }
 }
 
 pub const MITM_SPLIT_RATIO_DEFAULT: f32 = 0.44;
@@ -1076,6 +1101,7 @@ impl Default for ApplicationSettings {
             tailremote_targets: Vec::new(),
             tap: TapCaptureConfig::default(),
             mitm_ui_prefs: MitmUiPrefs::default(),
+            node_pool_columns: NodePoolColumnVisibility::default(),
         }
     }
 }
