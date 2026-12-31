@@ -12261,6 +12261,43 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
             }
         }),
     );
+    verge_merge.insert(
+        "tls".into(),
+        serde_json::json!({
+            "certificate": "PUBLIC_CERT_DATA",
+            "key": "-----BEGIN PRIVATE KEY-----\nSECRET_TLS_KEY_MATERIAL_B3\n-----END PRIVATE KEY-----"
+        }),
+    );
+    // Also import a Local profile whose pool node is referenced in the composed recipe
+    // (must NOT be misreported in missing_node_ids!).
+    let sub_pid = ProfileId::parse("sub-pool-b3").unwrap();
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile::new(
+                sub_pid.clone(),
+                "Sub Pool B3",
+                ProfileSource::Local,
+                UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap(),
+            "mode: rule\nproxies:\n  - name: SubNode-B3\n    type: ss\n    server: 198.51.100.22\n    port: 8388\n    cipher: aes-128-gcm\n    password: sub-pool-secret-b3\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [SubNode-B3, DIRECT]\nrules:\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+    let sub_pool_node_id = backend
+        .profiles
+        .pool_proxies()
+        .unwrap()
+        .into_iter()
+        .find(|(_, map)| {
+            map.get(serde_yaml::Value::String("name".into()))
+                .and_then(serde_yaml::Value::as_str)
+                == Some("SubNode-B3")
+        })
+        .map(|(id, _)| id)
+        .expect("expected SubNode-B3 in unified node pool");
     let recipe = crate::domain::ComposedRecipe {
         version: 1,
         nodes: vec![
@@ -12270,15 +12307,21 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
                 dialer: None,
             },
             crate::domain::ComposedNode {
-                node_id: n2_id.clone(),
+                // Intentional surrounding whitespace to test trim-aware matching in delete hints & get_composition
+                node_id: format!("  {n2_id}  "),
                 alias: Some("Backup".into()),
+                dialer: None,
+            },
+            crate::domain::ComposedNode {
+                node_id: sub_pool_node_id.clone(),
+                alias: Some("SubNode".into()),
                 dialer: None,
             },
         ],
         groups: vec![crate::domain::ComposedGroupSpec {
             name: "Proxy".into(),
             group_type: "url-test".into(),
-            proxies: vec!["Home".into(), "Backup".into()],
+            proxies: vec!["Home".into(), "Backup".into(), "SubNode".into()],
             url: Some("https://check.example.test/ping?secret=group-tok-b3".into()),
             interval: Some(300),
         }],
@@ -12327,6 +12370,7 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
         "secret-bearer-b3",
         "group-tok-b3",
         "super-secret-pass",
+        "SECRET_TLS_KEY_MATERIAL_B3",
     ] {
         assert!(
             !got_json.contains(secret),
@@ -12417,9 +12461,10 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
     let regen_dry = rx.blocking_recv().unwrap().unwrap();
     assert!(regen_dry.dry_run);
     assert!(!regen_dry.saved);
-    assert_eq!(regen_dry.node_count, 1);
+    assert_eq!(regen_dry.node_count, 2);
     assert_eq!(regen_dry.missing_node_ids, vec![n2_id.clone()]);
     assert!(!regen_dry.yaml.contains("super-secret-pass"));
+    assert!(!regen_dry.yaml.contains("SECRET_TLS_KEY_MATERIAL_B3"));
     assert!(
         !backend
             .profiles
@@ -12478,7 +12523,7 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
     let regen_saved = rx.blocking_recv().unwrap().unwrap();
     assert!(!regen_saved.dry_run);
     assert!(regen_saved.saved);
-    assert_eq!(regen_saved.node_count, 2);
+    assert_eq!(regen_saved.node_count, 3);
     assert!(
         backend
             .profiles
@@ -12487,12 +12532,76 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
             .is_file()
     );
 
-    // 7. If desktop edited source.yaml to add a protected key (`external-controller`) not in composed.yaml,
-    //    MCP regeneration is blocked with PermissionDenied.
+    // 7a. If desktop removed a protected key (`dns:`) from source.yaml while composed.yaml still has it,
+    //     MCP regenerate must NOT re-introduce it (PermissionDenied).
     let comp_pid = ProfileId::parse(&comp_id).unwrap();
     let cur_source = backend.profiles.yaml(&comp_pid).unwrap();
+    let mut parsed_src: serde_yaml::Mapping = serde_yaml::from_str(&cur_source).unwrap();
+    parsed_src.remove(serde_yaml::Value::String("dns".into()));
+    let without_dns = serde_yaml::to_string(&parsed_src).unwrap();
+    let source_path = backend.profiles.paths().profile_dir(&comp_id).join("source.yaml");
+    fs::write(&source_path, &without_dns).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RegenerateComposedProfile {
+            auth: auth.clone(),
+            profile_id: comp_id.clone(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    // Restore original source.yaml before testing added protected key & active rule_job path.
+    fs::write(&source_path, &cur_source).unwrap();
+
+    // 7b. If desktop edited source.yaml to add a protected key (`external-controller`) not in composed.yaml,
+    //     MCP regeneration is blocked with PermissionDenied (including when active with Engine attached,
+    //     exercising rule_job::prepare).
+    backend.profiles.select(&comp_pid).unwrap();
+    let mihomo_work = backend.config.paths().mihomo_work_dir();
+    fs::create_dir_all(&mihomo_work).unwrap();
+    let runtime_yaml = backend.config.paths().runtime_config_yaml();
+    fs::write(&runtime_yaml, "mode: rule\n").unwrap();
+    let supervisor = crate::mihomo::CoreSupervisor::new(
+        crate::mihomo::MihomoConfig {
+            binary: backend.config.binary.clone(),
+            working_dir: mihomo_work,
+            controller: backend.config.controller,
+            secret: backend.config.secret.clone(),
+            max_restarts: 1,
+            restart_backoff: Duration::from_millis(50),
+            stop_timeout: Duration::from_secs(1),
+            log_capacity: 64,
+        },
+        runtime_yaml,
+    )
+    .unwrap();
+    let transport = crate::mihomo::TcpControllerTransport::new(
+        backend.config.controller,
+        backend.config.secret.clone(),
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    let runtime = crate::application::MihomoRuntime::new(
+        crate::mihomo::MihomoClient::new(transport),
+        backend.config.controller,
+        backend.config.secret.clone(),
+        crate::mihomo::RealtimeOptions::default(),
+    )
+    .unwrap();
+    backend.engine = Some(Engine {
+        supervisor,
+        runtime,
+    });
     fs::write(
-        backend.profiles.paths().profile_dir(&comp_id).join("source.yaml"),
+        &source_path,
         format!("external-controller: 127.0.0.1:9099\n{cur_source}"),
     )
     .unwrap();
@@ -12513,6 +12622,80 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
         rx.blocking_recv().unwrap().unwrap_err().code,
         ErrorCode::PermissionDenied
     );
+    // Also exercise rule_job::start directly on active composed profile with agent actor.
+    let mut command_buses = std::collections::HashMap::new();
+    let mut isolated_jobs = 0usize;
+    let (job_tx, job_rx) = tokio::sync::oneshot::channel();
+    super::rule_job::start(
+        &mut backend,
+        &event_tx,
+        &AppCommand::RegenerateComposedProfile {
+            id: comp_pid.clone(),
+        },
+        crate::domain::CommandContext {
+            actor: crate::domain::CommandActor::Agent,
+            approval: None,
+        },
+        super::rule_job::Origin::Mcp {
+            auth: auth.clone(),
+            reply: Box::new(move |_backend, _server, _tray, res| {
+                let _ = job_tx.send(res);
+            }),
+        },
+    );
+    // `prepare` fails synchronously with PermissionDenied and sends RulesChecked immediately.
+    let ev = _event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("expected RulesChecked event");
+    let DaemonEvent::RulesChecked(result) = ev else {
+        panic!("expected RulesChecked");
+    };
+    super::rule_job::finish(
+        &mut backend,
+        &server,
+        &mut command_buses,
+        &mut tray_state,
+        &event_tx,
+        &mut isolated_jobs,
+        result,
+    );
+    let job_err = job_rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(job_err.code, ErrorCode::PermissionDenied);
+
+    // 7c. Active composed regenerate via handle_task goes through async rule_job and rolls back
+    //     disk state cleanly when live core reload fails.
+    fs::write(&source_path, &cur_source).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RegenerateComposedProfile {
+            auth: auth.clone(),
+            profile_id: comp_id.clone(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    let ev2 = _event_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected RulesChecked event for active composed regenerate");
+    let DaemonEvent::RulesChecked(result2) = ev2 else {
+        panic!("expected RulesChecked for active composed regenerate");
+    };
+    super::rule_job::finish(
+        &mut backend,
+        &server,
+        &mut command_buses,
+        &mut tray_state,
+        &event_tx,
+        &mut isolated_jobs,
+        result2,
+    );
+    // Mock engine controller is not listening, so live reload fails and transactional rollback preserves source.yaml.
+    assert!(rx.blocking_recv().unwrap().is_err());
+    assert_eq!(backend.profiles.yaml(&comp_pid).unwrap(), cur_source);
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);

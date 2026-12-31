@@ -423,6 +423,7 @@ pub(crate) fn redact_dns_urls_in_text(raw: &str) -> String {
 struct YamlRedactContext {
     dns: bool,
     geox_url: bool,
+    tls: bool,
 }
 
 fn is_geox_url_parent_key(key: &str) -> bool {
@@ -458,11 +459,20 @@ fn redact_yaml_value_in_context(
                 let child_ctx = YamlRedactContext {
                     dns: ctx.dns || key_name.is_some_and(|name| name.eq_ignore_ascii_case("dns")),
                     geox_url: ctx.geox_url || key_name.is_some_and(is_geox_url_parent_key),
+                    tls: ctx.tls || key_name.is_some_and(|name| name.eq_ignore_ascii_case("tls")),
                 };
-                let next_val =
-                    if key_name.is_some_and(|name| should_redact_preview_entry(name, val)) {
-                        serde_yaml::Value::String("[REDACTED]".into())
-                    } else if ctx.geox_url
+                let next_val = if key_name
+                    .is_some_and(|name| should_redact_preview_entry(name, val))
+                    || (ctx.tls
+                        && key_name.is_some_and(|name| {
+                            matches!(
+                                name.trim().to_ascii_lowercase().as_str(),
+                                "key" | "private-key" | "private_key"
+                            )
+                        }))
+                {
+                    serde_yaml::Value::String("[REDACTED]".into())
+                } else if ctx.geox_url
                         && key_name.is_some_and(is_geox_url_field_key)
                         && unwrap_yaml_tagged(val)
                             .as_str()
@@ -499,6 +509,11 @@ fn redact_yaml_value_in_context(
             } else {
                 serde_yaml::Value::String(text.clone())
             }
+        }
+        serde_yaml::Value::String(text)
+            if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") =>
+        {
+            serde_yaml::Value::String("[REDACTED]".into())
         }
         serde_yaml::Value::String(text)
             if text.contains("://") && (text.contains('@') || text.contains('?')) =>
@@ -678,6 +693,7 @@ pub(crate) fn redact_dns_yaml_str(
         YamlRedactContext {
             dns: true,
             geox_url: false,
+            tls: false,
         },
     );
     let rendered = serde_yaml::to_string(&redacted_value).map_err(storage_error)?;
@@ -1904,7 +1920,7 @@ impl FileProfileStore {
         self.pool_proxies_for_ids(None)
     }
 
-    fn pool_proxies_for_ids(
+    pub(crate) fn pool_proxies_for_ids(
         &self,
         needed_ids: Option<&HashSet<&str>>,
     ) -> Result<std::collections::HashMap<String, serde_yaml::Mapping>, AppError> {

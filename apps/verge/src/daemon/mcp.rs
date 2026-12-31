@@ -10346,11 +10346,21 @@ fn handle_get_composition(
 ) -> Result<McpCompositionOutput, AppError> {
     let profile = resolve_profile_target(backend, profile_id, name, true)?;
     let recipe = backend.profiles.composed_recipe(&profile.id)?;
+    let needed_ids: std::collections::HashSet<&str> = recipe
+        .nodes
+        .iter()
+        .map(|entry| entry.node_id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let resolved_pool = backend.profiles.pool_proxies_for_ids(Some(&needed_ids))?;
     let mut missing_node_ids: Vec<String> = Vec::new();
-    let nodes = backend.profiles.nodes();
     for entry in &recipe.nodes {
-        if nodes.get(&entry.node_id).is_none() && !missing_node_ids.contains(&entry.node_id) {
-            missing_node_ids.push(entry.node_id.clone());
+        let trimmed = entry.node_id.trim();
+        if !trimmed.is_empty()
+            && !resolved_pool.contains_key(trimmed)
+            && !missing_node_ids.iter().any(|existing| existing == trimmed)
+        {
+            missing_node_ids.push(trimmed.to_owned());
         }
     }
     let has_previous_snapshot = backend
@@ -10369,13 +10379,17 @@ fn handle_get_composition(
 }
 
 fn find_composed_profiles_referencing_node(backend: &Backend, node_id: &str) -> Vec<String> {
+    let target = node_id.trim();
     let mut affected = Vec::new();
     for profile in backend.profiles.list() {
         if !profile.is_composed() {
             continue;
         }
         if let Ok(recipe) = backend.profiles.composed_recipe(&profile.id)
-            && recipe.nodes.iter().any(|entry| entry.node_id == node_id)
+            && recipe
+                .nodes
+                .iter()
+                .any(|entry| entry.node_id.trim() == target)
         {
             affected.push(format!("{} ({})", profile.name, profile.id.as_str()));
         }

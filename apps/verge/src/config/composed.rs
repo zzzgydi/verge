@@ -1059,40 +1059,59 @@ impl FileProfileStore {
         let existing_recipe = self.composed_recipe(id)?;
         validate_agent_composed_recipe_update(Some(&existing_recipe), recipe)?;
 
-        // Also guard against overwriting protected/dangerous keys present on the existing
-        // profile's source.yaml (even if added via desktop editing).
-        if let Ok(existing_source) = self.yaml(id)
-            && let Ok(parsed_existing) = super::parse_yaml_mapping(&existing_source)
-            && let Some(existing_map) = parsed_existing.as_mapping()
-        {
-            let next_merge_by_lower: HashMap<String, &serde_json::Value> = recipe
-                .verge_merge
-                .as_ref()
-                .into_iter()
-                .flat_map(|map| map.iter())
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
-                .collect();
-            for (raw_key, existing_val) in existing_map {
-                let Some(key_str) = raw_key.as_str() else {
-                    continue;
-                };
-                let lower = key_str.trim().to_ascii_lowercase();
-                if !is_protected_existing_source_key(&lower) {
-                    continue;
-                }
-                let next_yaml_val = next_merge_by_lower
-                    .get(&lower)
-                    .and_then(|v| serde_yaml::to_value(v).ok());
-                if next_yaml_val.as_ref() != Some(existing_val) {
-                    return Err(AppError::new(
-                        ErrorCode::PermissionDenied,
-                        format!(
-                            "agent composed profile overwrite would alter or remove protected network setting '{}' on profile '{}'",
-                            key_str.trim(),
-                            existing_profile.name
-                        ),
-                    ));
-                }
+        // Also guard against overwriting, removing, or re-introducing protected/dangerous
+        // keys relative to the existing profile's source.yaml (fail-closed if unreadable).
+        let existing_source = self.yaml(id)?;
+        let parsed_existing = super::parse_yaml_mapping(&existing_source)?;
+        let existing_map = parsed_existing.as_mapping().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("existing source.yaml for profile '{}' is not a YAML mapping", existing_profile.name),
+            )
+        })?;
+        let existing_by_lower: HashMap<String, (&str, &serde_yaml::Value)> = existing_map
+            .iter()
+            .filter_map(|(raw_key, val)| {
+                let key_str = raw_key.as_str()?.trim();
+                Some((key_str.to_ascii_lowercase(), (key_str, val)))
+            })
+            .collect();
+        let next_merge_by_lower: HashMap<String, (&str, &serde_json::Value)> = recipe
+            .verge_merge
+            .as_ref()
+            .into_iter()
+            .flat_map(|map| map.iter())
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), (k.trim(), v)))
+            .collect();
+        for (lower, (key_str, existing_val)) in &existing_by_lower {
+            if !is_protected_existing_source_key(lower) {
+                continue;
+            }
+            let next_yaml_val = next_merge_by_lower
+                .get(lower)
+                .and_then(|(_, v)| serde_yaml::to_value(v).ok());
+            if next_yaml_val.as_ref() != Some(*existing_val) {
+                return Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "agent composed profile overwrite would alter or remove protected network setting '{}' on profile '{}'",
+                        key_str, existing_profile.name
+                    ),
+                ));
+            }
+        }
+        for (lower, (key_str, _)) in &next_merge_by_lower {
+            if !is_protected_existing_source_key(lower) {
+                continue;
+            }
+            if !existing_by_lower.contains_key(lower) {
+                return Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "agent composed profile overwrite would re-introduce protected network setting '{}' removed from source.yaml on profile '{}'",
+                        key_str, existing_profile.name
+                    ),
+                ));
             }
         }
         Ok(())
