@@ -178,7 +178,10 @@ pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-footer { border-top: 1px solid var(--line); padding: 34px 0; gap: 24px; color: var(--muted); font-size: 14px }
+#get .policies { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; margin-top: 16px }
+#get .policies a { text-decoration: underline; text-underline-offset: 3px }
+#get .policies a:hover { color: var(--accent) }
+footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 34px 0; gap: 24px; color: var(--muted); font-size: 14px }
 footer .brand { font-size: 19px; margin-right: auto; color: var(--ink) }
 footer .brand span { width: 26px; height: 26px }
 footer a:last-child { display: flex; padding: 6px }

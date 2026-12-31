@@ -71,11 +71,13 @@ const canonical = new URL(zh ? path : '/en' + path, Astro.site)
       <Brand href={home} />
       <span>GPL-3.0+</span>
       <a href={docs}>{zh ? '文档' : 'Docs'}</a>
-      <a href={home + 'privacy/'}>{zh ? '隐私' : 'Privacy'}</a>
+      <a href={home + 'code-signing/'}>{zh ? '代码签名政策' : 'Code signing policy'}</a>
+      <a href={home + 'desktop-privacy/'}>{zh ? '客户端隐私' : 'Desktop privacy'}</a>
+      <a href={home + 'privacy/'}>{zh ? '官网隐私' : 'Website privacy'}</a>
       <a href={repo}>GitHub</a>
       <a href="#top" aria-label={zh ? '返回顶部' : 'Back to top'}><ArrowUp size={18}/></a>
     </footer>
-    {path !== '/privacy/' && <Analytics {zh} />}
+    {(path === '/' || path.startsWith('/docs/')) && <Analytics {zh} />}
     <script>
       const root = document.documentElement
       const button = document.querySelector<HTMLButtonElement>('#theme')!

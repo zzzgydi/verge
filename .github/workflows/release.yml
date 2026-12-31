@@ -251,6 +251,8 @@ jobs:
             echo 'Keep the extracted folders together and launch verge-gpui or verge-gpui.exe.'
             echo 'All packages include Mihomo and Verge Tap. Helper installation requires separate authorization.'
             echo
+            echo "Windows builds are unsigned. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/code-signing.md) / [Desktop privacy policy](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/desktop-privacy.md)"
+            echo
             echo '### Core package SHA-256 checksums'
             echo
             echo '```text'

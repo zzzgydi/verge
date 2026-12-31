@@ -1,0 +1,39 @@
+---
+import Site from '../../components/Site.astro'
+import '../../guides.css'
+import { Content as Signing } from '../../../../docs/code-signing.md'
+import { Content as SigningZh } from '../../../../docs/code-signing.zh-CN.md'
+import { Content as Privacy } from '../../../../docs/desktop-privacy.md'
+import { Content as PrivacyZh } from '../../../../docs/desktop-privacy.zh-CN.md'
+
+export function getStaticPaths() {
+  return [undefined, 'en'].flatMap(lang =>
+    ['code-signing', 'desktop-privacy'].map(policy => ({ params: { lang, policy } }))
+  )
+}
+
+const zh = !Astro.params.lang
+const signing = Astro.params.policy === 'code-signing'
+const title = signing
+  ? (zh ? '代码签名政策' : 'Code signing policy')
+  : (zh ? '桌面客户端隐私政策' : 'Desktop privacy policy')
+const description = signing
+  ? (zh ? '核对 Windows 下载文件，了解签名状态、签名范围和审批责任。' : 'Check Windows downloads, signing status, scope and release responsibilities.')
+  : (zh ? '了解 Verge 在设备上保存的数据、联网功能和清理方法。' : 'Learn what Verge stores locally, which services it contacts and how to remove your data.')
+const Policy = signing ? (zh ? SigningZh : Signing) : (zh ? PrivacyZh : Privacy)
+---
+<Site {zh} title={title + ' — Verge'} {description} path={'/' + Astro.params.policy + '/'}>
+  <article class="chapter prose">
+    <Policy />
+    <nav class="siblings" aria-label={zh ? '相关政策' : 'Related policies'}>
+      <a href={zh ? '/privacy/' : '/en/privacy/'}>{zh ? '官网隐私说明' : 'Website privacy'}</a>
+      <a rel="next" href={(zh ? '/' : '/en/') + (signing ? 'desktop-privacy/' : 'code-signing/')}>
+        {signing ? (zh ? '桌面客户端隐私政策' : 'Desktop privacy policy') : (zh ? '代码签名政策' : 'Code signing policy')}
+      </a>
+    </nav>
+  </article>
+</Site>
+<style>
+  article { max-width: 760px; margin: 0 auto; padding: 48px 20px 72px }
+  article :global(h1) { margin-bottom: 24px }
+</style>

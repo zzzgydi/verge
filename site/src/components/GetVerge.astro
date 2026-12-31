@@ -17,6 +17,10 @@ const packages = [
       <a href={releases} class="inline-link">{zh ? '查看发布版本' : 'View releases'} <ArrowUpRight size={16} /></a>
       <a href={docs + 'build/'} class="inline-link">{zh ? '构建指南' : 'Build guide'} <ArrowRight size={16} /></a>
     </div>
+    <p class="policies">
+      <a href={zh ? '/code-signing/' : '/en/code-signing/'}>{zh ? '代码签名政策（Code signing policy）' : 'Code signing policy'}</a>
+      <a href={zh ? '/desktop-privacy/' : '/en/desktop-privacy/'}>{zh ? '客户端隐私政策' : 'Desktop privacy policy'}</a>
+    </p>
   </div>
   <div class="platforms">
     {packages.map(([platform, target, format, file]) => (

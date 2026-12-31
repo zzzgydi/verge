@@ -40,6 +40,8 @@ Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Sim
 
 ## Installation
 
+Windows builds currently ship without Authenticode signatures. Before installing, read the [Code signing policy](docs/code-signing.md) and [Desktop privacy policy](docs/desktop-privacy.md).
+
 ### macOS (Primary — Apple Silicon, macOS 15+)
 
 Download `Verge-macos-arm64.dmg` from [GitHub Releases](https://github.com/zzzgydi/verge/releases), drag **Verge.app** into `/Applications`, and launch it.

@@ -2,7 +2,7 @@ import { guidePath, topics } from '../guides'
 import type { APIRoute } from 'astro'
 
 export const GET: APIRoute = ({ site }) => {
-  const paths = ['/', '/privacy/', ...topics.map(guidePath)]
+  const paths = ['/', '/privacy/', '/desktop-privacy/', '/code-signing/', ...topics.map(guidePath)]
   const urls = ['', '/en'].flatMap(prefix =>
     paths.map(path => `<url><loc>${new URL(prefix + path, site)}</loc></url>`)
   )

@@ -16,6 +16,7 @@ const description = zh ? '了解 Verge 官网如何使用 Cookie，随时更改�
     <h1>{title}</h1>
     <p class="lead">{zh ? '网站统计默认关闭。无论是否允许，你都可以阅读文档和下载 Verge。'
       : 'Analytics is off by default. You can always read the guides and download Verge.'}</p>
+    <p class="prose"><a href={zh ? '/desktop-privacy/' : '/en/desktop-privacy/'}>{zh ? '查看桌面客户端隐私政策' : 'Read the desktop privacy policy'}</a></p>
     <Analytics {zh} settings />
     <div class="prose">
       {zh ? (

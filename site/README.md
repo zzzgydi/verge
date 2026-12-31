@@ -20,7 +20,7 @@ Publish only **site/dist/**. The repository's top-level `dist/` is for the deskt
 Choose one project setup. A Direct Upload project cannot later be switched to Git integration in place.
 
 - [Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/). Build locally, then upload the contents of `site/dist/` to a Pages project. The folder or an archive should have `index.html` at its root.
-- [Git integration](https://developers.cloudflare.com/pages/configuration/build-configuration/). Select Pages, set the root directory to `site`, build command to `pnpm build`, and output directory to `dist`. Set `PNPM_VERSION=11.21.0` and `NODE_VERSION=24.24.0` in the build environment. Limit automatic builds to changes in `site/*` if desired.
+- [Git integration](https://developers.cloudflare.com/pages/configuration/build-configuration/). Select Pages, set the root directory to `site`, build command to `pnpm build`, and output directory to `dist`. Set `PNPM_VERSION=11.21.0` and `NODE_VERSION=24.24.0` in the build environment. If you filter builds by path, include `site/**`, `docs/code-signing*.md` and `docs/desktop-privacy*.md`. Both policy pages use the same Markdown sources as the repository.
 
 Verify the Pages preview, including `/en/`, a guide deep link, the theme switch and a missing URL. Then add `useverge.app` under [Custom domains](https://developers.cloudflare.com/pages/configuration/custom-domains/) on the Pages project in the account holding the zone. The apex domain must be associated with the project before directing traffic to it.
 
