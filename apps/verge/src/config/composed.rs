@@ -766,6 +766,45 @@ fn build_proxy_groups(
     Ok(groups)
 }
 
+// Use the same generated fields when checking protected settings on MCP regeneration.
+fn composed_overrides(recipe: &ComposedRecipe) -> Result<Mapping, AppError> {
+    let mut fields = Mapping::new();
+    if let Some(merge) = recipe.verge_merge.as_ref().filter(|map| !map.is_empty()) {
+        for (raw_key, json_val) in merge {
+            let trimmed = raw_key.trim();
+            let yaml_val = serde_yaml::to_value(json_val).map_err(|error| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid verge-merge value for key '{trimmed}': {error}"),
+                )
+            })?;
+            let target_key = if trimmed.eq_ignore_ascii_case("mode") {
+                yaml_key("mode")
+            } else {
+                yaml_key(trimmed)
+            };
+            fields.insert(target_key, yaml_val);
+        }
+    }
+    // A fresh installation has no saved network override yet. Respect explicit
+    // listeners (including a zero port) and leave the final network layer in charge.
+    if ![
+        "mixed-port",
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+        "listeners",
+    ]
+    .iter()
+    .any(|key| fields.contains_key(*key))
+    {
+        let port = crate::domain::CoreNetworkSettings::default().mixed_port;
+        fields.insert(yaml_key("mixed-port"), Value::Number(port.into()));
+    }
+    Ok(fields)
+}
+
 pub fn compose_profile_yaml(
     recipe: &ComposedRecipe,
     _nodes: &NodeStore,
@@ -992,23 +1031,7 @@ pub fn compose_profile_yaml(
     crate::config::rulesets::apply_routing(&mut root, &routing, &paths)?;
 
     debug_assert!(!root.contains_key(yaml_key("dns")));
-    if let Some(merge) = recipe.verge_merge.as_ref().filter(|map| !map.is_empty()) {
-        for (raw_key, json_val) in merge {
-            let trimmed = raw_key.trim();
-            let yaml_val = serde_yaml::to_value(json_val).map_err(|error| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    format!("invalid verge-merge value for key '{trimmed}': {error}"),
-                )
-            })?;
-            let target_key = if trimmed.eq_ignore_ascii_case("mode") {
-                yaml_key("mode")
-            } else {
-                yaml_key(trimmed)
-            };
-            root.insert(target_key, yaml_val);
-        }
-    }
+    root.extend(composed_overrides(recipe)?);
     let yaml = serde_yaml::to_string(&Value::Mapping(root))
         .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
 
@@ -1076,21 +1099,19 @@ impl FileProfileStore {
                 Some((key_str.to_ascii_lowercase(), (key_str, val)))
             })
             .collect();
-        let next_merge_by_lower: HashMap<String, (&str, &serde_json::Value)> = recipe
-            .verge_merge
-            .as_ref()
-            .into_iter()
-            .flat_map(|map| map.iter())
-            .map(|(k, v)| (k.trim().to_ascii_lowercase(), (k.trim(), v)))
+        let generated = composed_overrides(recipe)?;
+        let next_merge_by_lower: HashMap<String, (&str, &Value)> = generated
+            .iter()
+            .filter_map(|(key, value)| {
+                let key = key.as_str()?;
+                Some((key.to_ascii_lowercase(), (key, value)))
+            })
             .collect();
         for (lower, (key_str, existing_val)) in &existing_by_lower {
             if !is_protected_existing_source_key(lower) {
                 continue;
             }
-            let next_yaml_val = next_merge_by_lower
-                .get(lower)
-                .and_then(|(_, v)| serde_yaml::to_value(v).ok());
-            if next_yaml_val.as_ref() != Some(*existing_val) {
+            if next_merge_by_lower.get(lower).map(|(_, v)| *v) != Some(*existing_val) {
                 return Err(AppError::new(
                     ErrorCode::PermissionDenied,
                     format!(
@@ -2309,6 +2330,60 @@ rules:
             &v2_profile
         );
         assert_eq!(store.composed_recipe(&id).unwrap(), recipe_v2);
+    }
+
+    #[test]
+    fn composed_port_works_before_first_network_save_and_respects_overrides() {
+        let (_dir, mut store) = store("composed-port");
+        let exit = add_manual(&mut store, "Exit", 1080);
+        let mut spec = recipe(vec![node(&exit.node_id, None, None)], vec![], "Proxy");
+        let id = ProfileId::parse("composed").unwrap();
+        store
+            .compose_profile(id.clone(), "Fresh".into(), spec.clone(), 100)
+            .unwrap();
+        store.select(&id).unwrap();
+        assert!(store.network_override().is_none());
+        let mut settings = store.network_settings().unwrap();
+        let candidate = store
+            .prepare_runtime_candidate(
+                &id,
+                &store.yaml(&id).unwrap(),
+                "127.0.0.1:9090".parse().unwrap(),
+                "test",
+            )
+            .unwrap();
+        let runtime = parsed_composed(&fs::read_to_string(candidate.path()).unwrap());
+        assert_eq!(
+            runtime["mixed-port"].as_u64(),
+            Some(settings.mixed_port.into())
+        );
+        assert_eq!(
+            store.system_proxy_mixed_endpoint(&id).unwrap().port,
+            settings.mixed_port
+        );
+        store
+            .validate_agent_composed_profile_write(Some(&id), &spec)
+            .unwrap();
+
+        spec.verge_merge = parse_composed_verge_merge_yaml("mixed-port: 8888").unwrap();
+        store
+            .compose_profile(id.clone(), "Custom".into(), spec.clone(), 200)
+            .unwrap();
+        assert_eq!(store.system_proxy_mixed_endpoint(&id).unwrap().port, 8888);
+        settings.mixed_port = 9999;
+        store.set_network_override(Some(settings)).unwrap();
+        assert_eq!(store.system_proxy_mixed_endpoint(&id).unwrap().port, 9999);
+
+        for raw in ["mixed-port: 0", "port: 8888", "socks-port: 1081"] {
+            spec.verge_merge = parse_composed_verge_merge_yaml(raw).unwrap();
+            let generated = compose_profile_yaml(&spec, store.nodes(), &store).unwrap();
+            assert_eq!(
+                parsed_composed(&generated.yaml)
+                    .get("mixed-port")
+                    .and_then(Value::as_u64),
+                (raw == "mixed-port: 0").then_some(0)
+            );
+        }
     }
 
     #[test]
