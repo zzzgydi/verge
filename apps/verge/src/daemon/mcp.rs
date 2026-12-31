@@ -7534,33 +7534,26 @@ fn format_tun_failure_alert(backend: &Backend) -> Option<McpTunFailureAlert> {
 }
 
 fn sanitize_quarantine_rel_path(data_dir: &std::path::Path, raw: &str) -> String {
+    use std::path::Component;
+
     let path = std::path::Path::new(raw);
-    if path.is_relative() {
-        let mut clean = std::path::PathBuf::new();
-        let mut has_parent_dir = false;
-        for comp in path.components() {
-            match comp {
-                std::path::Component::Normal(seg) => clean.push(seg),
-                std::path::Component::CurDir => {}
-                _ => {
-                    has_parent_dir = true;
-                    break;
-                }
+    let relative = path.strip_prefix(data_dir).unwrap_or(path);
+    // MCP paths use '/' even when the notice contains native Windows paths.
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => parts.push(name.to_string_lossy()),
+            Component::CurDir => {}
+            _ => {
+                return path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
             }
         }
-        if !has_parent_dir && !clean.as_os_str().is_empty() {
-            return clean.display().to_string();
-        }
     }
-    if let Ok(rel) = path.strip_prefix(data_dir) {
-        let rendered = rel.display().to_string();
-        if !rendered.is_empty() {
-            return rendered;
-        }
-    }
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| raw.to_owned())
+    parts.join("/")
 }
 
 fn format_startup_config_quarantine(backend: &Backend) -> Option<McpStartupConfigQuarantine> {

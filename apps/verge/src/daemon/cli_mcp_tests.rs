@@ -13902,10 +13902,11 @@ fn mcp_v2_status_diagnostics_helper_and_app_settings() {
         diagnostics: format!("utun9 conflict ({secret})"),
     });
     backend.startup_config_quarantine = Some(crate::domain::StartupConfigQuarantineNotice {
-        backup_dir: dir.join("quarantine/2026-12-31").display().to_string(),
+        backup_dir: dir.join("quarantine").join("2026-12-31").display().to_string(),
         files: vec![
             "profiles/profiles.json".into(),
-            dir.join("config/settings.json").display().to_string(),
+            dir.join("config").join("settings.json").display().to_string(),
+            "../outside/private.json".into(),
         ],
     });
     backend.desktop_capabilities = crate::domain::DesktopCapabilities {
@@ -13943,6 +13944,7 @@ fn mcp_v2_status_diagnostics_helper_and_app_settings() {
         vec![
             "profiles/profiles.json".to_owned(),
             "config/settings.json".to_owned(),
+            "private.json".to_owned(),
         ]
     );
     let caps = status.desktop_capabilities.as_ref().unwrap();
