@@ -5,10 +5,10 @@ description: 在 macOS、Linux 或 Windows 上安装所需工具，从源码构�
 
 ## 获取源码
 
-先克隆公开仓库并进入项目根目录：
+下面的命令使用 v0.2.0 源码。要构建其他版本，请替换标签。
 
 ```bash
-git clone https://github.com/zzzgydi/verge.git
+git clone --branch v0.2.0 https://github.com/zzzgydi/verge.git
 cd verge
 ```
 
@@ -25,63 +25,50 @@ rustup update stable
 rustup component add --toolchain stable rustfmt clippy
 ```
 
-在仓库根目录打包：
+在仓库根目录运行打包命令。
 
 ```bash
 make release
 ```
 
-完成后会在 `dist/`（可通过环境变量 `VERGE_DIST_DIR` 指定其他绝对路径）生成以下产物：
+产物默认写入 `dist/`，也可以用 `VERGE_DIST_DIR` 指定其他绝对路径。
 
-- `Verge.app`：完整桌面应用包，内置校验后的 `verge-mihomo`、`verge-helper` 和 `verge-tapd`。
-- `Verge-macos-arm64.dmg` 与 `.sha256`：拖拽安装镜像及校验文件。本地和 CI 都使用 `assets/dmg/background.png`。
-- `Verge-macos-arm64.zip` 与 `.sha256`：应用内自更新压缩包及校验文件。
+- `Verge.app` 内置 Mihomo、Helper 和 Verge Tap，默认使用 ad hoc 签名。
+- `Verge-macos-arm64.dmg` 用于拖拽安装。打开后将应用拖入「应用程序」。
+- `Verge-macos-arm64.zip` 供应用内更新使用。DMG 和 ZIP 都有对应的 `.sha256` 文件。
 
-将 `Verge.app` 拖到「应用程序」文件夹后启动。
+只想调试界面时，可以用 `make dev` 启动数据独立的开发版。它不能更改系统代理、启用 TUN 或更新应用。结束调试时运行 `make dev-stop`。
 
-只想调试界面时，可以用 `make dev` 启动数据独立的开发版。它不能更改系统代理、TUN 或自更新设置。结束调试时运行 `make dev-stop`。
+## Linux（x86_64 和 ARM64）
 
-## Linux（x86_64）
+在目标架构上使用原生 GNU/Linux Rust 工具链。官方包基于 Ubuntu 24.04，glibc 基线为 2.39。在更新的系统上自行构建，可能需要更高版本的 glibc。
 
-除 Rust `1.100+` 和 Python 3 外，还需要桌面图形与音频系统开发库（Debian / Ubuntu 示例）：
-
-```bash
-sudo apt-get update
-sudo apt-get install -y --no-install-recommends \
-  pkg-config cmake libasound2-dev libfreetype-dev libfontconfig1-dev \
-  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-  libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-  libvulkan-dev libssl-dev
-```
+在 Ubuntu 上运行以下命令。第一个脚本使用 `sudo` 安装编译工具、图形和音频开发库。
 
 ```bash
+./scripts/install-linux-build-deps.sh
 ./scripts/build-linux-release.sh
 ```
 
-构建产物位于 `dist/`：
+`dist/` 中会生成 `Verge-linux-x86_64.tar.gz` 或 `Verge-linux-arm64.tar.gz` 和对应的 `.sha256` 文件。完整解压后运行 `./verge-gpui`。要安装到当前用户，运行 `./verge-gpui --install-for-user`，安装后可用 `~/.local/bin/verge cli status` 查询状态。
 
-- `Verge-linux-x86_64.tar.gz` 与 `.sha256`：便携压缩包，内含 `verge-gpui`、`sidecar/verge-mihomo`、`bin/verge-tapd` 和 `helper/verge-helper`。
+发布页还可能提供 deb、rpm、Arch 和 AppImage。各格式独立打包，实际可用格式以该版本的发布页为准。
 
-解压后保留压缩包里的目录结构，在解压目录运行 `./verge-gpui`。
+## Windows（x86_64 和 ARM64）
 
-## Windows（x86_64 / ARM64）
-
-需要 Rust `1.100+`（`msvc` 工具链，需已安装 Visual Studio C++ 构建工具）、PowerShell 5.1+ 和 Python 3。
-
-在 PowerShell 中运行：
+安装 Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK、PowerShell 5.1+ 和 Python 3。ARM64 构建还需要 Clang。安装 Inno Setup 6.3 或更高版本，将 `ISCC.exe` 的目录加入 `PATH`。
 
 ```powershell
-./scripts/build-windows-release.ps1
+.\scripts\build-windows-release.ps1
 ```
 
-构建产物位于 `dist/`：
+脚本默认按 Rust 主机架构构建。在 `dist/` 中找到对应的安装包和校验文件。文件名中的 `<arch>` 为 `x86_64` 或 `arm64`。
 
-- `Verge-windows-x86_64.zip` 与 `.sha256`：便携压缩包，内含 `verge-gpui.exe`、`sidecar/verge-mihomo.exe`、`bin/verge-tapd.exe` 和 `helper/verge-helper.exe`（在 Windows ARM64 环境构建时产物为 `Verge-windows-arm64.zip`，两种架构分别提供校验文件）。
+- `Verge-windows-<arch>-setup.exe` 安装到当前用户。
+- `Verge-windows-<arch>.zip` 用于便携运行。保留随附目录，运行 `verge-gpui.exe`。
 
-解压后保留同目录的组件，在 Windows 上运行 `verge-gpui.exe`。
+## 验证与更新
 
-## 抓包内核与验证
+可用 `./scripts/check-rust-workspaces.sh` 运行工作区测试和 Clippy。发布包使用 `assets/mihomo/manifest.json` 和 `assets/tap/manifest.json` 中的固定内核版本。调试[抓包](/docs/capture/)时，可以在运行应用前设置 `VERGE_TAPD_PATH` 指向本地程序。
 
-- **捆绑 `verge-tapd`**：构建时默认使用 `assets/tap/manifest.json` 固定的版本。测试本地内核时，可将 `VERGE_TAPD_PATH` 指向对应的可执行文件。用法见[流量抓包](/docs/capture/)。
-- **运行本地检查**：改过源码后可以运行 `./scripts/check-rust-workspaces.sh` 执行测试和 Clippy 检查。
-- **安装后开始使用**：打包完成后，回到 [快速开始](/docs/) 导入第一份配置并验证代理连通性。
+官方应用根据签名清单校验更新包的版本、大小和 SHA-256。自行构建时若没有嵌入有效的 `VERGE_UPDATE_PUBLIC_KEY`，应用无法验证或安装后续更新。可以从新标签重新构建，或从[下载区](/#get)安装正式版。

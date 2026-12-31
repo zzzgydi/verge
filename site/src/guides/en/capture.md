@@ -5,7 +5,7 @@ description: Inspect a response from your own test API by capturing a single req
 
 ## Check the capture component
 
-Proxying uses Mihomo. Verge includes `verge-tapd` and starts it on demand. You do not need the Verge Tap desktop app. Check Verge Tap under **Settings → Cores**. If it’s missing, check for updates. If there’s no build for your platform, you can [bundle a local copy when building Verge](/en/docs/build/).
+Proxying uses Mihomo. Verge includes `verge-tapd` and starts it on demand. You do not need the Verge Tap desktop app. Check Verge Tap under **Settings → Cores**. If it’s missing, check for updates. If bundled files are missing, extract a fresh copy of the full [official package](/en/#get).
 
 ## Limit capture to your target
 

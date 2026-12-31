@@ -3,9 +3,9 @@ import { ArrowRight, FileSliders, Network, Route, ScanSearch, SquareTerminal, Ac
 export default function Features({ zh, docs }: { zh: boolean; docs: string }) {
   const topics = [
     {
-      icon: FileSliders, path: 'profiles', title: zh ? '保留自己的规则' : 'Keep your own rules',
-      text: zh ? '导入订阅或本地 YAML，把常用规则单独写进覆写配置。下次更新订阅时，不用再改一遍。'
-        : 'Import a subscription or local YAML. Keep custom rules in a separate override so they survive the next update.',
+      icon: FileSliders, path: 'profiles', title: zh ? '组装自己的配置' : 'Build your own profile',
+      text: zh ? '从节点池选节点，组装代理组和分流规则。已有订阅也能单独加覆写，刷新后保留自己的规则。'
+        : 'Choose nodes from the pool and set up groups and routes. Store custom rules in overrides so they survive subscription updates.',
       link: zh ? '配置与覆写' : 'Profiles and overrides',
     },
     {

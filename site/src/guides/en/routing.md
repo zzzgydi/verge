@@ -25,14 +25,14 @@ Suppose a site that should use a direct connection goes through a proxy.
 2. Click **Pin route**. Choose **Exact domain** and select the direct policy. Choose **Domain suffix** only if you want to include subdomains.
 3. Review the preview, click **Apply rule** and open a new connection to check the result.
 
-Verge adds the rule at the top of the active profile’s [Profile Merge](/en/docs/profiles/). You can remove it there later.
+Verge saves the rule in the **Pinned Routes** step of the active profile’s [Profile Merge](/en/docs/profiles/). If the pipeline is off, enable it before testing with a new connection. To revert the last pin, click **Undo** in the notification.
 
 ## When to use TUN
 
 Start with **System Proxy** for browsers and other apps that respect system settings. Consider TUN for apps that ignore these settings or need UDP. TUN changes system routing, so choose a time when a brief interruption is acceptable.
 
-1. In **Settings → Network**, follow any prompts to install or repair the helper. On some platforms you manage it in **Settings → System**.
+1. In **Settings → System**, install, upgrade or repair the helper as prompted. This requires separate system authorization. Then open **Settings → Network**.
 2. Enable Mihomo DNS. You can omit `fake-ip-range`. If you set it explicitly, use `198.18.0.1/16`. The built-in DNS override template also works.
 3. Enable **TUN Mode**. You can usually turn off System Proxy to avoid overlapping routes. Reopen the app and check **Connections**.
 
-TUN starts off when Verge restarts. Turn TUN off before changing IPv6 settings.
+TUN starts off after a normal restart. During an in-app update, Verge tries to restore TUN if it was active. Check its status afterward. Turn TUN off before changing IPv6 settings.

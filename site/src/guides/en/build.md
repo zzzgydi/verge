@@ -5,10 +5,10 @@ description: Install platform prerequisites and build release packages of Verge 
 
 ## Get the source code
 
-Clone the public repository and enter the project directory:
+These commands check out v0.2.0. Substitute another release tag to build a different version.
 
 ```bash
-git clone https://github.com/zzzgydi/verge.git
+git clone --branch v0.2.0 https://github.com/zzzgydi/verge.git
 cd verge
 ```
 
@@ -29,57 +29,44 @@ rustup component add --toolchain stable rustfmt clippy
 make release
 ```
 
-Outputs are written to `dist/` (or an absolute path set via `VERGE_DIST_DIR`):
+The build writes to `dist/` by default. Set `VERGE_DIST_DIR` to use a different absolute path.
 
-- `Verge.app`: Standalone application bundle with verified `verge-mihomo`, `verge-helper`, and `verge-tapd`.
-- `Verge-macos-arm64.dmg` and `.sha256`: Drag-to-install disk image and checksum. Local and CI builds use `assets/dmg/background.png`.
-- `Verge-macos-arm64.zip` and `.sha256`: In-app updater archive and checksum.
+- `Verge.app` bundles Mihomo, the helper and Verge Tap. Local builds use ad hoc signing by default.
+- `Verge-macos-arm64.dmg` is the installer. Open it and drag Verge into Applications.
+- `Verge-macos-arm64.zip` is for in-app updates. Both the DMG and ZIP have a matching `.sha256` file.
 
-Drag `Verge.app` into Applications and open it.
+For UI development, `make dev` launches a separate copy with its own data. It cannot change the system proxy, enable TUN or update the app. Run `make dev-stop` when finished.
 
-For UI development, `make dev` launches a separate copy with its own data. This build cannot modify the system proxy, TUN or update settings. Run `make dev-stop` when finished.
+## Linux (x86_64 and ARM64)
 
-## Linux (x86_64)
+Build on the target architecture using a native GNU/Linux Rust toolchain. Official packages target Ubuntu 24.04 with a glibc 2.39 baseline. Building on a newer distribution may raise the glibc requirement.
 
-Along with Rust `1.100+` and Python 3, install the desktop graphics and audio development libraries (Debian / Ubuntu example):
-
-```bash
-sudo apt-get update
-sudo apt-get install -y --no-install-recommends \
-  pkg-config cmake libasound2-dev libfreetype-dev libfontconfig1-dev \
-  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-  libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-  libvulkan-dev libssl-dev
-```
+Run these commands on Ubuntu. The first script uses `sudo` to install build tools and development libraries for graphics and audio.
 
 ```bash
+./scripts/install-linux-build-deps.sh
 ./scripts/build-linux-release.sh
 ```
 
-Outputs in `dist/`:
+Look in `dist/` for `Verge-linux-x86_64.tar.gz` or `Verge-linux-arm64.tar.gz` and its `.sha256` file. Extract the full archive and run `./verge-gpui`. For a per-user install, run `./verge-gpui --install-for-user`. Once Verge is running, use `~/.local/bin/verge cli status` to check its status.
 
-- `Verge-linux-x86_64.tar.gz` and `.sha256`: Portable archive containing `verge-gpui`, `sidecar/verge-mihomo`, `bin/verge-tapd`, and `helper/verge-helper`.
+The release page may also offer deb, rpm, Arch and AppImage packages. Each format is built separately. Availability varies by release.
 
-Extract the archive and run `./verge-gpui` from the extracted directory. Keep the bundled folders together.
+## Windows (x86_64 and ARM64)
 
-## Windows (x86_64 / ARM64)
-
-Install Rust `1.100+` (`msvc` toolchain with Visual Studio C++ build tools), PowerShell 5.1+, and Python 3.
-
-Run in PowerShell:
+Install the Rust MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK, PowerShell 5.1+ and Python 3. ARM64 also requires Clang. Install Inno Setup 6.3 or later and add the directory containing `ISCC.exe` to `PATH`.
 
 ```powershell
-./scripts/build-windows-release.ps1
+.\scripts\build-windows-release.ps1
 ```
 
-Outputs in `dist/`:
+The script defaults to the Rust host architecture. Look in `dist/` for the two packages and their checksums. The `<arch>` in each filename is either `x86_64` or `arm64`.
 
-- `Verge-windows-x86_64.zip` and `.sha256`: Portable archive containing `verge-gpui.exe`, `sidecar/verge-mihomo.exe`, `bin/verge-tapd.exe`, and `helper/verge-helper.exe` (Windows ARM64 builds produce `Verge-windows-arm64.zip` with a separate checksum).
+- `Verge-windows-<arch>-setup.exe` installs Verge for the current user.
+- `Verge-windows-<arch>.zip` is portable. Extract the whole archive and run `verge-gpui.exe` with the bundled folders alongside it.
 
-Extract the archive and run `verge-gpui.exe` on Windows. Keep the other folders alongside it.
+## Verification and updates
 
-## Capture core and verification
+Run `./scripts/check-rust-workspaces.sh` for workspace tests and Clippy. Releases bundle the core versions pinned in `assets/mihomo/manifest.json` and `assets/tap/manifest.json`. To test a local [capture](/en/docs/capture/) binary, set `VERGE_TAPD_PATH` before launching the app.
 
-- **Bundling `verge-tapd`**: Builds use the version in `assets/tap/manifest.json`. To test a local build, set `VERGE_TAPD_PATH` to its executable. See [Traffic Capture](/en/docs/capture/) for usage.
-- **Run local checks**: Run `./scripts/check-rust-workspaces.sh` to run the Rust test suite and Clippy checks after source edits.
-- **Next step**: Once built and installed, head to [Quick Start](/en/docs/) to import your first profile and verify connectivity.
+Official builds use a signed manifest to verify the update version, size and SHA-256. Builds without a valid embedded `VERGE_UPDATE_PUBLIC_KEY` cannot verify or install a newer release in the app. Rebuild from a newer tag or [install the official release](/en/#get).

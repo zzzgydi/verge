@@ -21,7 +21,7 @@ VERGE="/Applications/Verge.app/Contents/MacOS/verge-gpui"
 "$VERGE" cli connections --host example.com --limit 20
 ```
 
-Linux 便携版在解压目录用 `./verge-gpui` 代替 `"$VERGE"`，Windows PowerShell 用 `.\verge-gpui.exe`。如果要交给脚本处理，在命令末尾加 `--json`。
+Linux 便携版在解压目录用 `./verge-gpui` 代替 `"$VERGE"`，Windows PowerShell 用 `.\verge-gpui.exe`。Linux 用户安装版也可直接执行 `~/.local/bin/verge cli status`。需要机器可读的结果时，在命令末尾加 `--json`。
 
 ## 让 AI 助手只读排查
 
@@ -33,8 +33,20 @@ MCP 默认关闭，只在本机监听。如果只用终端，不需要打开它�
 
 可以先问一句「请查一下 example.com 命中了哪条分流规则，只解释结果，不修改配置。」如果没有记录，先用浏览器访问一次目标网站。
 
+## 先预览，再决定是否修改
+
+只读模式下可以先让助手检查配置，预览改动。
+
+- 用 `verge_nodes_list` 查询节点来源和已有的出口指标，用 `verge_get_composition` 查看[组装配置](/docs/profiles/)中缺失的节点。
+- 用 `verge_pipeline_get` 查看全局或单配置的处理步骤和告警。改规则前，用 `verge_pipeline_preview` 预览结果和校验错误。
+- 用 `verge_rulesets_list` 查看规则集被哪些配置引用。新增一条固定分流规则时，让助手先调用 `verge_add_rule` 并传入 `dry_run: true`。这个工具只针对当前配置。
+
+真正修改配置需要在 Verge 选择 **读写控制**，并给客户端授予 `verge:write` 权限。遇到可能中断连接或删除数据的操作，请让助手说明影响，等你确认后再继续。重新生成组装配置等操作无法通过 MCP 撤销。
+
+支持 OAuth 的客户端无需静态令牌。若必须使用 **静态访问令牌**，请妥善保管复制出的配置。令牌泄露后应立即轮换。
+
 ## 收回访问权限
 
 在 **设置 → MCP** 查看调用记录，或从 **已授权客户端** 吊销某个客户端的授权。不再使用时可以直接关闭服务。
 
-只有需要助手修改配置时才考虑 **读写控制**。即使使用只读权限，查询结果也可能被 AI 客户端发送给它使用的模型。不要把密钥写在脚本、改写规则或配置注释里。
+即使使用只读权限，查询结果也可能被 AI 客户端发送给它使用的模型。不要把密钥写在脚本、改写规则或配置注释里。

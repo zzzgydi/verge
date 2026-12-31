@@ -21,7 +21,7 @@ To confirm the actual route, visit the site and look in **Connections**, or filt
 "$VERGE" cli connections --host example.com --limit 20
 ```
 
-In the extracted portable folder, replace `"$VERGE"` with `./verge-gpui` on Linux or `.\verge-gpui.exe` in Windows PowerShell. Append `--json` for output a script can read.
+In the extracted portable folder, replace `"$VERGE"` with `./verge-gpui` on Linux or `.\verge-gpui.exe` in Windows PowerShell. For a per-user Linux installation, try `~/.local/bin/verge cli status`. Append `--json` for output a script can read.
 
 ## Give an assistant read-only access
 
@@ -33,8 +33,20 @@ MCP is off by default and listens only on this computer. The CLI works without i
 
 Try asking “Which rule matched example.com? Explain the result without changing my settings.” If there’s no connection to inspect, visit the site once in your browser.
 
+## Preview a change before applying it
+
+An assistant can review the following in read-only mode.
+
+- Check node sources and cached exit data with `verge_nodes_list`. Use `verge_get_composition` to find missing nodes in a [composed profile](/en/docs/profiles/).
+- Ask for the steps and warnings from `verge_pipeline_get` for a global or profile pipeline. Review the result and validation errors with `verge_pipeline_preview`.
+- Check rule set references with `verge_rulesets_list`. To preview a pinned route, ask the assistant to call `verge_add_rule` with `dry_run: true`. This tool targets the active profile only.
+
+To make changes, enable **Read & Write** in Verge and grant the client `verge:write`. Ask the assistant to explain any operation that could interrupt connectivity or delete data and wait for your approval. Some actions, including regenerating a composed profile, cannot be undone through MCP.
+
+OAuth clients can connect without a static token. If you need a **Static Access Token**, keep the copied client configuration private and rotate the token if exposed.
+
 ## Revoke access
 
 Review calls in **Settings → MCP**. Revoke an authorized client there, or turn off the server entirely when you’re done.
 
-Grant write access only when the assistant needs to make changes. Even in read-only mode, the AI client may send results to its model provider. Keep secrets out of scripts, rewrite rules and configuration comments.
+Even in read-only mode, the AI client may send results to its model provider. Keep secrets out of scripts, rewrite rules and configuration comments.
