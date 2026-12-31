@@ -2676,12 +2676,13 @@ impl FileProfileStore {
         self.require_profile(id)?;
         let profile_merge = parse_merge_yaml(yaml)?;
         let post_script = self
-            .compile(
+            .compile_ephemeral_with_warnings_inner(
                 id,
                 &self.yaml(id)?,
                 &self.merge,
                 &profile_merge,
-                CompileMode::MergePreview,
+                None,
+                false,
             )?
             .0;
         let value = self.apply_network(post_script.clone())?;
@@ -2729,12 +2730,13 @@ impl FileProfileStore {
             let current_value = self.effective_value_ephemeral(&profile.id)?;
             let profile_merge = self.profile_merge(&profile.id);
             let next_value = self.apply_network(
-                self.compile(
+                self.compile_ephemeral_with_warnings_inner(
                     &profile.id,
                     &self.yaml(&profile.id)?,
                     next_pipeline,
                     &profile_merge,
-                    CompileMode::MergePreview,
+                    None,
+                    false,
                 )?
                 .0,
             )?;
@@ -2784,12 +2786,13 @@ impl FileProfileStore {
         pipeline::validate_agent_pipeline_update(&current_pipeline, next_pipeline)?;
         let current_value = self.effective_value_ephemeral(id)?;
         let next_value = self.apply_network(
-            self.compile(
+            self.compile_ephemeral_with_warnings_inner(
                 id,
                 &self.yaml(id)?,
                 &self.merge,
                 next_pipeline,
-                CompileMode::MergePreview,
+                None,
+                false,
             )?
             .0,
         )?;
@@ -2859,6 +2862,7 @@ impl FileProfileStore {
             &next_value,
             secret,
             extra_sensitive,
+            redact_js_input,
         );
         Ok((diff, next_value, warnings))
     }
@@ -4399,11 +4403,16 @@ fn build_redacted_merge_diff(
     next_value: &serde_yaml::Value,
     secret: &str,
     extra_sensitive: &[&str],
+    compare_redacted: bool,
 ) -> crate::domain::MergePreviewDiff {
-    let current_map = current_value.as_mapping();
-    let next_map = next_value.as_mapping();
+    let redacted_current = redact_yaml_value(current_value);
+    let redacted_next = redact_yaml_value(next_value);
+    let raw_current_map = current_value.as_mapping();
+    let raw_next_map = next_value.as_mapping();
+    let redacted_current_map = redacted_current.as_mapping();
+    let redacted_next_map = redacted_next.as_mapping();
     let mut keys: Vec<String> = Vec::new();
-    for map in [current_map, next_map].into_iter().flatten() {
+    for map in [raw_current_map, raw_next_map].into_iter().flatten() {
         for key in map.keys() {
             if let Some(name) = key.as_str()
                 && !keys.iter().any(|existing| existing == name)
@@ -4418,12 +4427,18 @@ fn build_redacted_merge_diff(
     let mut changes = Vec::new();
     for key in keys {
         let yaml_key = serde_yaml::Value::String(key.clone());
-        let before = current_map.and_then(|m| m.get(&yaml_key));
-        let after = next_map.and_then(|m| m.get(&yaml_key));
-        if before == after {
+        let raw_before = raw_current_map.and_then(|m| m.get(&yaml_key));
+        let raw_after = raw_next_map.and_then(|m| m.get(&yaml_key));
+        let red_before = redacted_current_map.and_then(|m| m.get(&yaml_key));
+        let red_after = redacted_next_map.and_then(|m| m.get(&yaml_key));
+        if compare_redacted {
+            if red_before == red_after {
+                continue;
+            }
+        } else if raw_before == raw_after {
             continue;
         }
-        let change_kind = match (before, after) {
+        let change_kind = match (raw_before, raw_after) {
             (None, Some(_)) => "added",
             (Some(_), None) => "removed",
             (Some(_), Some(_)) => "modified",
@@ -4431,9 +4446,9 @@ fn build_redacted_merge_diff(
         };
         changed_keys.push(key.clone());
         changes.push(crate::domain::MergeKeyChange {
-            before: before
+            before: red_before
                 .map(|value| render_redacted_preview_for_key(&key, value, secret, extra_sensitive)),
-            after: after
+            after: red_after
                 .map(|value| render_redacted_preview_for_key(&key, value, secret, extra_sensitive)),
             key,
             change_kind: change_kind.into(),

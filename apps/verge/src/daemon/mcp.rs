@@ -6026,6 +6026,7 @@ fn yaml_contains_redaction_placeholder(value: &serde_yaml::Value) -> bool {
         serde_yaml::Value::Mapping(map) => map.iter().any(|(k, v)| {
             yaml_contains_redaction_placeholder(k) || yaml_contains_redaction_placeholder(v)
         }),
+        serde_yaml::Value::Tagged(tagged) => yaml_contains_redaction_placeholder(&tagged.value),
         _ => false,
     }
 }

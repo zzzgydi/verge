@@ -10800,9 +10800,9 @@ proxy-providers:
 
 #[test]
 fn mcp_security_and_bug_fix_regressions() {
-    let (mut backend, dir) = super::tests::test_backend("mcp-bug-fix-regressions");
+    let (mut backend, dir) = super::tests::test_backend("mcp-fix");
     backend.config.binary = super::tests::test_validator_binary(&dir, true);
-    let socket = unique_sock("mcp-bug-fix-regressions");
+    let socket = unique_sock("mcp-fix");
     let (server, _incoming) = IpcServer::bind(&socket).unwrap();
     let mut tray_state = tray::TrayState::new();
     let (event_tx, _event_rx) = mpsc::channel();
@@ -11287,16 +11287,223 @@ steps:
         );
     }
 
-    // 11. P0: verge_update_geodata uses v2 runtime/mihomo path (does NOT fail with missing legacy data_dir/mihomo).
+    // 11. P0: verge_merge_preview with enabled JS + private dns/geox-url preserves top-level
+    //     redaction context (no private DoH/GeoX path leak) and produces zero spurious diffs on no-op JS.
+    let dns_geox_id = ProfileId::parse("dns-geox-sec").unwrap();
+    let dns_geox_yaml = r#"mode: rule
+dns:
+  enable: true
+  nameserver:
+    - https://dns.private.example/secret-doh-path-999
+geox-url:
+  geoip: https://mirror.example.test/private-geox-token/geoip.dat
+proxies:
+  - name: Secret-SS
+    type: ss
+    server: 198.51.100.42
+    port: 8388
+    cipher: aes-128-gcm
+    password: ultra-secret-proxy-pass
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Secret-SS, DIRECT]
+rules:
+  - MATCH,Proxy
+"#;
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile::new(
+                dns_geox_id.clone(),
+                "DNS GeoX Sec",
+                ProfileSource::Local,
+                UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap(),
+            dns_geox_yaml,
+        )
+        .unwrap();
+    backend.profiles.select(&dns_geox_id).unwrap();
+    let noop_js_pipeline = r#"version: 1
+steps:
+  - id: noop-js
+    name: Noop JS
+    enabled: true
+    op: js
+    with:
+      code: |
+        function main(config) { return config; }
+"#;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergePreview {
+            yaml: noop_js_pipeline.into(),
+            reply: tx,
+        },
+    );
+    let noop_preview = rx.blocking_recv().unwrap().unwrap();
+    let noop_json = serde_json::to_string(&noop_preview).unwrap();
+    assert!(
+        !noop_json.contains("secret-doh-path-999") && !noop_json.contains("private-geox-token"),
+        "JS preview must never leak private DNS/GeoX URL paths: {noop_json}"
+    );
+    assert!(
+        noop_preview.changed_keys.is_empty(),
+        "no-op JS preview must not emit spurious diffs for redacted fields: {:?}",
+        noop_preview.changed_keys
+    );
+
+    // 12. P1: double-encoded inner YAML placeholder in raw-yaml.with.yaml is rejected by MergeApply.
+    let inner_escaped_merge = "version: 1\nsteps:\n  - id: s-inner\n    name: Inner\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        proxies:\n          - name: P2\n            type: ss\n            server: 198.51.100.11\n            port: 8388\n            cipher: aes-128-gcm\n            password: \"\\u005bREDACTED\\u005d\"\n";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergeApply {
+            auth: auth.clone(),
+            yaml: inner_escaped_merge.into(),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 13. P2: tagged YAML-escaped placeholder in dns_yaml is rejected.
+    let tagged_dns = "enable: true\nnameserver:\n  - !custom \"https://dns.example.org/\\u005bREDACTED\\u005d\"\n";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkSettings {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkSettingsInput {
+                dns_override_enabled: Some(false),
+                dns_yaml: Some(tagged_dns.into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 14. P1: verge_add_rule(dry_run: true) with an enabled script writes zero `.preview` files.
+    backend
+        .profiles
+        .set_script(
+            Some(&dns_geox_id),
+            &crate::script::ProfileScript {
+                draft: "function main(c){return c;}".into(),
+                active: Some("function main(c){return c;}".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let compiled_dir = backend.config.paths().compiled_profile_dir(dns_geox_id.as_str());
+    let _ = fs::remove_dir_all(&compiled_dir);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::AddRule {
+            auth: auth.clone(),
+            rule: "DOMAIN,dry-cache-check.example.com,DIRECT".into(),
+            dry_run: true,
+            reply: tx,
+        },
+    );
+    let add_dry = rx.blocking_recv().unwrap().unwrap();
+    assert!(add_dry.dry_run);
+    let has_preview_files = fs::read_dir(&compiled_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".preview"));
+    assert!(
+        !has_preview_files,
+        "verge_add_rule(dry_run: true) must not write .preview compile cache files"
+    );
+
+    // 15. P0: DaemonMcpTask::UpdateGeoData(confirmed: true) resolves `runtime/mihomo` (not legacy `data_dir/mihomo`).
+    //     Placing a non-regular entry `runtime/mihomo/geoip.dat` makes `geo_asset` return `ValidationFailed`
+    //     deterministically offline (whereas legacy `data_dir/mihomo` would fail with `StorageFailed`/`ENOENT`).
     assert!(!dir.join("mihomo").exists());
-    fs::create_dir_all(backend.config.paths().mihomo_work_dir()).unwrap();
-    let (asset, path) = crate::application::geodata::geo_asset(
-        crate::domain::GeoDataKind::GeoIp,
-        &backend.config.paths().mihomo_work_dir(),
+    let mihomo_work = backend.config.paths().mihomo_work_dir();
+    fs::create_dir_all(mihomo_work.join("geoip.dat")).unwrap();
+    let mihomo_cfg = crate::mihomo::MihomoConfig {
+        binary: backend.config.binary.clone(),
+        working_dir: mihomo_work.clone(),
+        controller: backend.config.controller,
+        secret: backend.config.secret.clone(),
+        max_restarts: 1,
+        restart_backoff: Duration::from_millis(50),
+        stop_timeout: Duration::from_secs(1),
+        log_capacity: 64,
+    };
+    let runtime_yaml = backend.config.paths().runtime_config_yaml();
+    fs::write(&runtime_yaml, "mode: rule\n").unwrap();
+    let supervisor = crate::mihomo::CoreSupervisor::new(mihomo_cfg, runtime_yaml).unwrap();
+    let transport = crate::mihomo::TcpControllerTransport::new(
+        backend.config.controller,
+        backend.config.secret.clone(),
+        Duration::from_millis(200),
     )
     .unwrap();
-    assert_eq!(asset, "geoip.dat");
-    assert!(path.starts_with(dir.join("runtime").join("mihomo")));
+    let runtime = crate::application::MihomoRuntime::new(
+        crate::mihomo::MihomoClient::new(transport),
+        backend.config.controller,
+        backend.config.secret.clone(),
+        crate::mihomo::RealtimeOptions::default(),
+    )
+    .unwrap();
+    backend.engine = Some(Engine {
+        supervisor,
+        runtime,
+    });
+    let (geo_tx2, geo_rx2) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateGeoData {
+            auth: auth.clone(),
+            kind: "geoip".into(),
+            confirmed: true,
+            reply: geo_tx2,
+        },
+    );
+    let geo_err = geo_rx2.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(
+        geo_err.code,
+        ErrorCode::ValidationFailed,
+        "UpdateGeoData must inspect runtime/mihomo (got {geo_err:?})"
+    );
+    assert!(
+        geo_err.message.contains("regular file"),
+        "expected geo_asset regular-file error from runtime/mihomo, got: {}",
+        geo_err.message
+    );
+    assert!(!backend.geo_job_running);
+    assert!(!dir.join("updates").exists());
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);

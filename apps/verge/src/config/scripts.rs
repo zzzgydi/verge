@@ -711,7 +711,18 @@ impl FileProfileStore {
         } else {
             value
         };
-        let result = crate::script::transform(id, &profile.name, &script_input, scripts)?;
+        let result = crate::script::transform(id, &profile.name, &script_input, scripts).map_err(
+            |error| {
+                if redact_js_input {
+                    error
+                } else {
+                    AppError::new(
+                        ErrorCode::ValidationFailed,
+                        "Profile script failed. Open the script editor and preview it for details.",
+                    )
+                }
+            },
+        )?;
         pipeline_logs.extend(result.logs);
         Ok((
             serde_yaml::from_str(&result.yaml).map_err(storage_error)?,

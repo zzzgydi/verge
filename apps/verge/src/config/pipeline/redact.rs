@@ -292,10 +292,31 @@ pub fn restore_pipeline_placeholders(
                 {
                     continue;
                 }
-                if !is_redacted_placeholder_str(&raw_op.yaml) {
-                    continue;
-                }
-                let Some(cand_map) = parse_raw_yaml_mapping(&raw_op.yaml)? else {
+                if let Some(cand_map) = parse_raw_yaml_mapping(&raw_op.yaml)? {
+                    let mut candidate = serde_yaml::Value::Mapping(cand_map);
+                    if !is_redacted_placeholder_str(&raw_op.yaml)
+                        && ensure_no_redacted_placeholders(&candidate, &step.id, "pipeline raw-yaml")
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    if let Some(PipelineStep {
+                        op: PipelineOp::RawYaml(orig_raw),
+                        ..
+                    }) = orig_step
+                        && let Some(orig_map) = parse_raw_yaml_mapping(&orig_raw.yaml)?
+                    {
+                        let original = serde_yaml::Value::Mapping(orig_map);
+                        restore_redacted_yaml_value(&original, &mut candidate)?;
+                    }
+                    ensure_no_redacted_placeholders(&candidate, &step.id, "pipeline raw-yaml")?;
+                    raw_op.yaml = serde_yaml::to_string(&candidate).map_err(|error| {
+                        AppError::new(
+                            ErrorCode::StorageFailed,
+                            format!("failed to serialize restored raw-yaml: {error}"),
+                        )
+                    })?;
+                } else if is_redacted_placeholder_str(&raw_op.yaml) {
                     return Err(AppError::new(
                         ErrorCode::ValidationFailed,
                         format!(
@@ -303,24 +324,7 @@ pub fn restore_pipeline_placeholders(
                             step.id
                         ),
                     ));
-                };
-                let mut candidate = serde_yaml::Value::Mapping(cand_map);
-                if let Some(PipelineStep {
-                    op: PipelineOp::RawYaml(orig_raw),
-                    ..
-                }) = orig_step
-                    && let Some(orig_map) = parse_raw_yaml_mapping(&orig_raw.yaml)?
-                {
-                    let original = serde_yaml::Value::Mapping(orig_map);
-                    restore_redacted_yaml_value(&original, &mut candidate)?;
                 }
-                ensure_no_redacted_placeholders(&candidate, &step.id, "pipeline raw-yaml")?;
-                raw_op.yaml = serde_yaml::to_string(&candidate).map_err(|error| {
-                    AppError::new(
-                        ErrorCode::StorageFailed,
-                        format!("failed to serialize restored raw-yaml: {error}"),
-                    )
-                })?;
             }
             PipelineOp::UpsertGroup(group_op)
                 if group_op

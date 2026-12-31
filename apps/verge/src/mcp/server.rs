@@ -784,7 +784,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("Delete Manual Node", true, false, false)),
         Tool::new(
             "verge_node_probe_ip",
-            "On-demand isolated exit IPv4/IPv6, ASN, and IP-type probe for `manual` and `subscription` nodes (up to 24 targets per call, <= 32 targets per ephemeral `verge-mihomo` process, up to 6 concurrent standard / 4 custom IP requests, zero TUN/OS-proxy/controller side effects). Supports optional ordered `dialers` pool node IDs to explicitly override the target's dialer chain (`[]` for direct); omit `dialers` to respect existing composed or native chains. Rejects read-only `provider:...` refs. Persists node metrics permanently (updated by strictly newer probes, max 1,000 entries) in `profiles/node-metrics.json` keyed by `(node_id, dialers)` with a rename-invariant `revision`.",
+            "On-demand isolated exit IPv4/IPv6, ASN, and IP-type probe for `manual` and `subscription` nodes (up to 24 targets per call, <= 32 targets per ephemeral `verge-mihomo` process, up to 6 concurrent standard / 4 custom node workers each probing IPv4/IPv6 in parallel, zero TUN/OS-proxy/controller side effects). Supports optional ordered `dialers` pool node IDs to explicitly override the target's dialer chain (`[]` for direct); omit `dialers` to respect existing composed or native chains. Rejects read-only `provider:...` refs. Persists node metrics permanently (updated by strictly newer probes, max 1,000 entries) in `profiles/node-metrics.json` keyed by `(node_id, dialers)` with a rename-invariant `revision`.",
             schema_for_type::<McpNodeProbeIpInput>(),
         )
         .with_output_schema::<McpNodeProbeIpOutput>()
