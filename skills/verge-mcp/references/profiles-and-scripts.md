@@ -4,10 +4,12 @@ Load this reference when inspecting or editing Clash/Mihomo profiles, routing ru
 
 ## 1. Inspecting Profiles & Global Layers
 
-- `verge_profiles`: lists all saved profiles (active and inactive) with `id`, `name`, `source_kind` (`local` vs `remote`), and `is_active`.
-- `verge_get_profile_detail`: accepts `profile_id` or `name`. For large profiles, call once to inspect `top_level_keys`, then re-call with `section` (e.g. `"proxies"`, `"proxy-groups"`, `"rules"`, `"dns"`) to filter output. Output is still bounded by `max_chars`; raise `max_chars` up to `262144` if `yaml_truncated` is `true`.
-- `verge_get_global_layers`: returns global MergeConfig overrides, the global JS script, persisted redacted `dns_yaml` (returned even when `dns_override_enabled` is `false` so you can read before editing), non-secret network settings, and `undo_history_count`.
-- **Automatic scrubbing**: profile/config reads and previews scrub recognized sensitive fields—passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, and subscription URLs—and scripts pass through text redaction. Returned text can still retain unrecognized sensitive data, so avoid embedding raw secrets in scripts or YAML.
+- `verge_profiles`: lists all saved profiles (active and inactive) with `id`, `name`, `source_kind` (`local`, `remote`, or `composed`), and `is_active`.
+- `verge_get_profile_detail`: accepts `profile_id` or `name`. For large profiles, call once to inspect `top_level_keys`, then re-call with `section` (e.g. `"proxies"`, `"proxy-groups"`, `"rules"`, `"dns"`) to filter output. Output is still bounded by `max_chars`; raise `max_chars` up to `262144` if `yaml_truncated` is `true`. Also returns 3-state script metadata (`script_enabled`, `script_has_published`, `script_has_draft`, `script_revision`).
+- `verge_get_composition`: inspects a `composed` profile's stored `composed.yaml` recipe (with `verge-merge` and group URLs recursively redacted), `has_previous_snapshot`, and unified-pool `missing_node_ids`.
+- `verge_rulesets_list`: lists built-in and custom Rule Sets (URLs redacted, local paths omitted), composed-profile `references`, `unreadable` composed recipes, and the 4 built-in routing `templates` (`basic`, `domestic`, `on_demand`, `custom`).
+- `verge_get_global_layers`: returns global MergeConfig overrides, 3-state global JS script metadata (`global_script_enabled`, `global_script_has_published`, `global_script_has_draft`, `global_script_revision`), persisted redacted `dns_yaml` (returned even when `dns_override_enabled` is `false` so you can read before editing), non-secret network settings, and `undo_history_count`.
+- **Automatic scrubbing**: profile/config reads and previews scrub recognized sensitive fields—passwords, UUIDs, private keys, inline PEM TLS keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, and subscription URLs—and scripts pass through text redaction. Returned text can still retain unrecognized sensitive data, so avoid embedding raw secrets in scripts or YAML.
 
 ## 2. Editing Layers & Redaction Contract
 
@@ -18,10 +20,15 @@ Load this reference when inspecting or editing Clash/Mihomo profiles, routing ru
 - **`remote` subscription profile (`verge_set_profile_script` preferred)**
   - Prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes.
   - Calling `verge_update_profile_yaml` on a remote profile without `allow_remote_overwrite: true` mutates nothing and returns `{ needs_confirmation: true, recommended_tool: "verge_set_profile_script", impact_warning }`. Pass `allow_remote_overwrite: true` only after the user explicitly confirms overwriting the subscription YAML.
-- **Cross-profile rules & overrides**
+- **`composed` profile & Rule Sets (`verge_compose_profile` / `verge_regenerate_composed_profile` / `verge_ruleset_upsert` / `verge_ruleset_delete`)**
+  - Always inspect with `verge_get_composition` and preview with `dry_run: true` before saving or regenerating.
+  - Editing `source.yaml` directly on a `composed` profile via `verge_update_profile_yaml` does not modify `composed.yaml` and will be overwritten on the next regeneration (which rotates `source.yaml` into `previous.yaml`).
+  - `verge_ruleset_upsert` accepts `inline` (`format: "yaml"`) or public `http` URLs; local `file` sources and built-in/desktop-file overwrites are rejected. `verge_ruleset_delete` requires `confirmed: true` and blocks deletion when referenced by any composed profile.
+- **Cross-profile rules, Pipeline toggle & 3-state Scripts**
   - `verge_add_rule` (call with `dry_run: true` first) for pinned routing rules.
+  - `verge_pipeline_get` (returns scope-isolated `warnings` + `revision`), `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder`, and `verge_pipeline_set_enabled` (toggles enabled state without clobbering `pipeline.yaml` comments) for structured 9-op pipelines.
   - `verge_merge_apply` for safe top-level MergeConfig keys.
-  - `verge_set_global_script` for JS logic shared across all profiles.
+  - `verge_set_global_script` / `verge_set_profile_script` for one-step save+publish+toggle, or the orthogonal 3-state tools `verge_save_script_draft` -> `verge_publish_script_draft` (requires `expected_revision` CAS; preserves current `enabled` state) -> `verge_set_script_enabled` (On/Off toggle on the published script).
 - **Deleting a profile (`verge_delete_profile`)**
   - Carries `destructiveHint: true` and defaults to `confirmed: false`. Call without `confirmed: true` first, show the impact preview in chat, and re-call with `confirmed: true` only after explicit approval. Permanently deletes a non-active profile and **cannot be undone** via `verge_revert_last_change`.
 

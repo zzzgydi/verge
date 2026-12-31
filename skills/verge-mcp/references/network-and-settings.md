@@ -4,7 +4,11 @@ Load this reference when inspecting or modifying network settings, system proxy/
 
 ## 1. Domain-Specific Guidance
 
-- **Runtime & TUN status**: `verge_status` returns runtime status, `app_version`, `helper_status`, `data_directory`, and redacted `external_controller` (`{ enabled, address, has_secret }`, never exposes `secret`). When TUN mode is unavailable, check `verge_status.helper_status` first (`not_installed` / `incompatible` means the user must install or repair the privileged Helper manually in Verge Settings).
+- **Runtime & TUN status**: `verge_status` returns runtime status, `app_version`, `helper_status` (including `protocol_version`/`helper_version` when incompatible), `data_directory`, redacted `external_controller` (`{ enabled, address, has_secret }`, never exposes `secret`), redacted `tun_failure_alert` & `startup_config_quarantine` (also on `verge_doctor`), `desktop_capabilities`, and `global_hotkey_status`. When TUN mode is unavailable, check `verge_status.helper_status` and `verge_status.tun_failure_alert` first (`not_installed` / `incompatible` means the user must install or repair the privileged Helper manually in Verge Settings).
+- **Network Test config & Node Pool probes**:
+  - Inspect with `verge_get_network_test_config` (custom test sites with redacted URLs, active & custom IP/ASN provider with path/query redaction, and all 7 built-in presets).
+  - Update with `verge_update_network_test_config` (add/remove public HTTP(S) custom sites, switch preset, or configure/enable public HTTPS `custom` IP provider with `confirmed: true`; undoable and synced to GUI).
+  - Run isolated Node Pool latency tests with `verge_node_delay_test` (up to 24 `manual:`/`sub:`/`provider:` refs) or compare direct vs 1–23 relays with `verge_node_compare_routes`.
 - **DNS override**: before editing `dns_yaml`, read the persisted redacted `dns_yaml` via `verge_get_global_layers` (returned even when `dns_override_enabled` is `false`). **Do not round-trip `[REDACTED]` placeholders back into `verge_update_network_settings(dns_yaml=...)`**: unlike `verge_update_profile_yaml`, DNS writes replace `dns_yaml` verbatim without restoring redacted resolver tokens or paths. If the existing `dns_yaml` contains `[REDACTED]` endpoints, ask the user before overwriting or have them edit it in Verge Settings.
 - **System proxy bypass & PAC**:
   - Always inspect with `verge_get_system_proxy` first (`effective_bypass`, per-service `services[]`, `partial_enabled`).
@@ -17,9 +21,9 @@ Load this reference when inspecting or modifying network settings, system proxy/
   - Inspect with `verge_tailscale_status` (returns full persisted `settings` and `subnets` even when disabled).
   - Update with `verge_update_tailscale_settings`. First-time Tailscale sign-in still requires browser auth in Verge Settings.
 - **Safe app preferences & update check**:
-  - Use `verge_get_app_settings` + `verge_update_app_settings` (`theme`, `language`, `log_limit`, `global_hotkey` / `clear_global_hotkey`, `tailremote_targets`).
+  - Use `verge_get_app_settings` + `verge_update_app_settings` (`theme`, `accent_color` / `clear_accent_color`, `language`, `log_limit`, `update_channel`, `auto_update_checks`, `global_hotkey` / `clear_global_hotkey`, `tailremote_targets`).
   - Strictly excluded from MCP: `launch_at_login`, `mcp`, `external_controller`, helper install/uninstall, app quit/restart, and settings scope resets.
-  - `verge_check_app_update` is a read-only version check and never downloads or installs updates.
+  - `verge_check_app_update` is a read-only version check (reporting `channel`) and never downloads or installs updates.
 - **GeoData**:
   - `verge_update_geodata` (`kind`: `"geoip"` | `"geosite"` | `"country"`) downloads the official database and briefly reloads Mihomo core. Cannot be undone via `verge_revert_last_change`.
 
@@ -33,8 +37,10 @@ For **High** risk operations, call first without `confirmed: true`, show the ret
 | `verge_update_system_proxy`: `enabled`, `host`, `pac_mode`, `pac_script`, `use_default_bypass: false`, wildcard `*`/`*.*` bypass, or clearing all bypasses (`bypass: []` / `remove_bypass`) | **High** (`confirmed: true`) | Changes OS proxy mode/host/PAC, bypasses all traffic, or strips bypass rules; may disrupt active connections. Recorded in undo ring. |
 | `verge_update_automation`: adding or modifying `network_scenes` whose action sets `system_proxy` | **High** (`confirmed: true`) | Automatically toggles OS system proxy on network change; may briefly disrupt active connections. Recorded in undo ring. |
 | `verge_update_tailscale_settings`: `enabled`, `exit_node` / `clear_exit_node` | **High** (`confirmed: true`) | Changes Tailscale outbound or full-traffic exit node; first-time login requires browser sign-in in Verge Settings. Recorded in undo ring. |
+| `verge_update_network_test_config`: `custom_ip_provider` or `ip_provider_active: "custom"` | **High** (`confirmed: true`) | Routes exit-IP probes to a third-party HTTPS endpoint. Recorded in undo ring. |
 | `verge_update_geodata`: `kind` (`geoip` / `geosite` / `country`) | **High** (`confirmed: true`) | Downloads official Geo database and briefly reloads Mihomo core. **Not undoable** via `verge_revert_last_change`. |
 | `verge_update_network_settings`: `log_level`, `unified_delay`, `ipv6`, `allow_lan: false` | **Low** | Applies directly; recorded in undo ring. |
+| `verge_update_network_test_config`: `add_custom_site`, `remove_custom_site_id`, preset `ip_provider_active` (non-`custom`) | **Low** | Applies directly after public HTTP(S) URL validation; recorded in undo ring. |
 | `verge_update_system_proxy`: `add_bypass`, `remove_bypass` (non-emptying, non-wildcard-all), `guard_enabled`, `guard_interval_secs`, `validate_bypass` | **Low** | Applies directly after domain validation; recorded in undo ring. |
 | `verge_update_tailscale_settings`: `hostname`, `route_ips`, `magic_dns`, `subnets` | **Low** | Applies directly after domain validation; recorded in undo ring. |
 | `verge_update_automation` (without adding/modifying `action.system_proxy`), `verge_update_app_settings` | **Low** | Applies directly after domain validation; recorded in undo ring. |
