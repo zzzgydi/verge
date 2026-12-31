@@ -1778,22 +1778,69 @@ impl FileProfileStore {
             .collect()
     }
 
+    fn active_pipeline_nodes(&self) -> impl Iterator<Item = (&str, pipeline::OnMissing)> {
+        self.selected()
+            .into_iter()
+            .flat_map(|selected| {
+                std::iter::once(&self.merge).chain(self.profile_merges.get(selected.as_str()))
+            })
+            .flat_map(|config| &config.steps)
+            .filter_map(|step| match &step.op {
+                PipelineOp::ProxyNode(pipeline::ProxyNodeOp {
+                    target: pipeline::ProxyNodeTarget::NodeId(id),
+                    ..
+                }) if step.enabled => Some((id.as_str(), step.on_missing)),
+                _ => None,
+            })
+    }
+
     /// Returns true if the currently selected profile's enabled global or profile
     /// pipeline has at least one enabled step referencing `node_id`.
     pub fn active_profile_references_node(&self, node_id: &str) -> bool {
-        let Some(selected) = self.selected() else {
-            return false;
-        };
-        let in_global = pipeline::referenced_node_ids(&self.merge)
-            .into_iter()
-            .any(|(_, _, enabled, ref_id)| enabled && ref_id == node_id);
-        if in_global {
-            return true;
+        self.active_pipeline_nodes().any(|(id, _)| id == node_id)
+    }
+
+    fn protect_active_pipeline_nodes(
+        &self,
+        source: &ProfileId,
+        previous: &BTreeMap<String, String>,
+        next: Option<&BTreeMap<String, String>>,
+    ) -> Result<(), AppError> {
+        // A refresh of the selected profile has already compiled against its old
+        // lock. Keep every enabled reference in that candidate. Other sources
+        // may lose optional nodes, but must leave the active profile compilable.
+        let refreshing_selected = self.selected() == Some(source);
+        let mut required: HashSet<_> = self
+            .active_pipeline_nodes()
+            .filter_map(|(id, policy)| {
+                (refreshing_selected || policy == pipeline::OnMissing::Error).then_some(id)
+            })
+            .collect();
+        if required.is_empty() {
+            return Ok(());
         }
-        let profile_pipeline = self.profile_merge(selected);
-        pipeline::referenced_node_ids(&profile_pipeline)
-            .into_iter()
-            .any(|(_, _, enabled, ref_id)| enabled && ref_id == node_id)
+        if let Some(next) = next {
+            for id in next.values() {
+                required.remove(id.as_str());
+            }
+        }
+        if let Some((name, node_id)) = previous
+            .iter()
+            .find(|(_, id)| required.contains(id.as_str()))
+        {
+            let action = if next.is_some() {
+                "Refresh"
+            } else {
+                "Deletion"
+            };
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "{action} would remove '{name}' ({node_id}) used by the active Pipeline. Replace or disable the reference first."
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Delete a manual node after enforcing the full enabled + disabled pipeline
@@ -3796,34 +3843,8 @@ impl FileProfileStore {
             &nodes::compute_proxy_content_fingerprint,
             &external_used,
         )?;
-        // Compiling a replacement still sees the current on-disk ID map. Reject a
-        // candidate that would invalidate its own active Pipeline on commit.
-        if self.selected() == Some(id)
-            && let Some(previous) = old_node_ids
-        {
-            let referenced: HashSet<_> = pipeline::referenced_node_ids(&self.merge)
-                .into_iter()
-                .chain(
-                    self.profile_merges
-                        .get(id.as_str())
-                        .into_iter()
-                        .flat_map(pipeline::referenced_node_ids),
-                )
-                .filter_map(|(_, _, enabled, id)| enabled.then_some(id))
-                .collect();
-            if !referenced.is_empty() {
-                let remaining: HashSet<_> = next_node_ids.values().collect();
-                if let Some((name, node_id)) = previous.iter().find(|(_, node_id)| {
-                    referenced.contains(*node_id) && !remaining.contains(*node_id)
-                }) {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        format!(
-                            "Refresh would remove '{name}' ({node_id}) used by the active Pipeline. Replace or disable the reference first."
-                        ),
-                    ));
-                }
-            }
+        if let Some(previous) = old_node_ids {
+            self.protect_active_pipeline_nodes(id, previous, Some(&next_node_ids))?;
         }
         Ok(lock::ProfileLock::for_source_with_node_ids(
             new_yaml.as_bytes(),
@@ -4149,6 +4170,15 @@ impl FileProfileStore {
 
     pub fn delete(&mut self, id: &ProfileId) -> Result<(), AppError> {
         let index = self.profile_index(id)?;
+        if self.selected() != Some(id)
+            && !self.manifest.profiles[index].is_composed()
+            && self
+                .active_pipeline_nodes()
+                .any(|(_, policy)| policy == pipeline::OnMissing::Error)
+            && let Some(lock) = self.profile_lock(id)?
+        {
+            self.protect_active_pipeline_nodes(id, &lock.node_ids, None)?;
+        }
         let profile = self.manifest.profiles.remove(index);
         let previous_selected = self.manifest.selected.clone();
         let previous_merge_flag = self.manifest.profile_pipeline_enabled.remove(id.as_str());
@@ -7391,6 +7421,111 @@ proxies:
         );
         fs::remove_dir(&manifest_path).unwrap();
         fs::write(&manifest_path, saved_manifest).unwrap();
+    }
+
+    #[test]
+    fn active_pipeline_guards_cross_profile_refresh_and_delete_before_writing() {
+        for global in [false, true] {
+            let dir = TestDir::new("cross-profile-dependency");
+            let mut store = FileProfileStore::open(&dir.0).unwrap();
+            let source = ProfileId::parse("source").unwrap();
+            let active = ProfileId::parse("active").unwrap();
+            let yaml = "proxies:\n  - {name: Relay, type: socks5, server: 192.0.2.1, port: 1080}\n";
+            store
+                .import(profile("source", UpdatePolicy::Manual), yaml)
+                .unwrap();
+            store
+                .import(profile("active", UpdatePolicy::Manual), "proxies: []\n")
+                .unwrap();
+            store.select(&active).unwrap();
+            let node_id = store.profile_lock(&source).unwrap().unwrap().node_ids["Relay"].clone();
+            let pipeline = format!(
+                "version: 1\nsteps:\n  - id: relay\n    name: Relay\n    op: proxy-node\n    with: {{target: {{node-id: '{node_id}'}}}}\n"
+            );
+            if global {
+                store.set_merge_yaml(&pipeline).unwrap();
+            } else {
+                store.set_profile_merge_yaml(&active, &pipeline).unwrap();
+            }
+
+            // A unique rename preserves the ID and must not block the refresh.
+            let renamed = yaml.replace("Relay", "Renamed");
+            store.replace_yaml(&source, &renamed, 2_000).unwrap();
+            let lock = store.profile_lock(&source).unwrap().unwrap();
+            assert_eq!(lock.node_ids["Renamed"], node_id);
+            for error in [
+                store
+                    .replace_yaml(&source, &renamed.replace("1080", "1081"), 3_000)
+                    .unwrap_err(),
+                store
+                    .replace_yaml(&source, "proxies: []\n", 3_000)
+                    .unwrap_err(),
+                store.delete(&source).unwrap_err(),
+            ] {
+                assert_eq!(error.code, ErrorCode::Conflict);
+                assert!(error.message.contains(&node_id));
+            }
+            let mut store = FileProfileStore::open(&dir.0).unwrap();
+            assert_eq!(store.selected(), Some(&active));
+            assert_eq!(store.yaml(&source).unwrap(), renamed);
+            assert_eq!(store.profile_lock(&source).unwrap().unwrap(), lock);
+            assert_eq!(
+                fs::read_to_string(store.snapshot_path(&source)).unwrap(),
+                yaml
+            );
+            assert!(store.merged_yaml(&active).unwrap().contains("Renamed"));
+
+            if global {
+                store.set_merge_enabled(false).unwrap();
+            } else {
+                store.set_profile_merge_enabled(&active, false).unwrap();
+            }
+            store.delete(&source).unwrap();
+            assert!(store.merged_yaml(&active).is_ok());
+        }
+    }
+
+    #[test]
+    fn active_pipeline_allows_optional_disabled_and_inactive_cross_profile_references() {
+        let dir = TestDir::new("optional-cross-profile");
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+        let source = ProfileId::parse("source").unwrap();
+        let active = ProfileId::parse("active").unwrap();
+        let yaml = "proxies:\n  - {name: Relay, type: socks5, server: 192.0.2.1, port: 1080}\n";
+        store
+            .import(profile("source", UpdatePolicy::Manual), yaml)
+            .unwrap();
+        store
+            .import(profile("active", UpdatePolicy::Manual), "proxies: []\n")
+            .unwrap();
+        let node_id = store.profile_lock(&source).unwrap().unwrap().node_ids["Relay"].clone();
+        let optional = format!(
+            "version: 1\nsteps:\n  - id: relay\n    name: Relay\n    on-missing: warn\n    op: proxy-node\n    with: {{target: {{node-id: '{node_id}'}}}}\n"
+        );
+        store.set_profile_merge_yaml(&source, &optional).unwrap();
+        store.select(&source).unwrap();
+        // A selected source still compiles its replacement against the old lock.
+        assert_eq!(
+            store
+                .replace_yaml(&source, "proxies: []\n", 2_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        store
+            .set_profile_merge_yaml(
+                &source,
+                &optional.replace("on-missing: warn", "on-missing: error"),
+            )
+            .unwrap();
+        store.select(&active).unwrap();
+        store.set_profile_merge_yaml(&active, &optional).unwrap();
+        store
+            .set_merge_yaml(&optional.replace("on-missing: warn", "enabled: false"))
+            .unwrap();
+        store.replace_yaml(&source, "proxies: []\n", 3_000).unwrap();
+        assert!(store.merged_yaml(&active).is_ok());
+        store.delete(&source).unwrap();
     }
 
     #[test]
