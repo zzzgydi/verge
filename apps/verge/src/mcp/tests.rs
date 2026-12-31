@@ -21,7 +21,8 @@ use super::{
     McpServerHandle,
     backend::{
         BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
-        McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
+        McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomaticChecks, McpAutomationOutput,
+        McpBackend,
         McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
         McpConnectionEntry,
         McpConnectionsOutput, McpCreateLocalProfileOutput, McpCustomIpFieldMapping,
@@ -143,6 +144,10 @@ impl McpBackend for MockBackend {
                 address: "127.0.0.1:9097".into(),
                 has_secret: false,
             },
+            tun_failure_alert: None,
+            startup_config_quarantine: None,
+            desktop_capabilities: None,
+            global_hotkey_status: None,
         };
         Box::pin(async move { Ok(out) })
     }
@@ -384,6 +389,8 @@ impl McpBackend for MockBackend {
                 }),
                 static_config_audit: None,
                 last_error: None,
+                tun_failure_alert: None,
+                startup_config_quarantine: None,
             })
         })
     }
@@ -1814,8 +1821,15 @@ impl McpBackend for MockBackend {
         Box::pin(async move {
             Ok(McpAppSettingsOutput {
                 theme: "system".into(),
+                accent_color: None,
                 language: "en".into(),
                 log_limit: 500,
+                update_channel: "stable".into(),
+                auto_update_checks: McpAutomaticChecks {
+                    app: true,
+                    mihomo: false,
+                    tap: false,
+                },
                 launch_at_login: false,
                 global_hotkey: None,
                 tailremote_targets: Vec::new(),
@@ -1827,6 +1841,8 @@ impl McpBackend for MockBackend {
                     address: "127.0.0.1:9097".into(),
                     has_secret: false,
                 },
+                desktop_capabilities: None,
+                global_hotkey_status: None,
             })
         })
     }
@@ -1852,6 +1868,7 @@ impl McpBackend for MockBackend {
     fn check_app_update(&self) -> BoxFutureResult<McpAppUpdateStatusOutput> {
         Box::pin(async move {
             Ok(McpAppUpdateStatusOutput {
+                channel: "stable".into(),
                 current_version: Some("0.2.0".into()),
                 latest_version: "0.2.1".into(),
                 update_available: true,

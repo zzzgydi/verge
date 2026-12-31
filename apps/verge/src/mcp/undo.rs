@@ -63,8 +63,11 @@ pub enum McpUndoPayload {
     },
     AppSettings {
         previous_theme: ThemePreference,
+        previous_accent_color: Option<crate::domain::AccentColor>,
         previous_language: String,
         previous_log_limit: u16,
+        previous_update_channel: crate::application::signed_update::Channel,
+        previous_auto_update_checks: crate::domain::AutomaticChecks,
         previous_global_hotkey: Option<String>,
         previous_tailremote_targets: Vec<TailRemoteTarget>,
     },

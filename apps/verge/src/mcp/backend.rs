@@ -37,7 +37,68 @@ pub enum McpHelperStatus {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        helper_version: Option<String>,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTunFailureAlert {
+    pub id: u64,
+    pub reason: String,
+    pub initial_detail: String,
+    pub last_error: String,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backoff_seconds: Vec<u64>,
+    pub occurred_at: i64,
+    pub diagnostics: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpStartupConfigQuarantine {
+    pub backup_dir: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpDesktopCapabilities {
+    pub system_proxy_supported: bool,
+    pub desktop_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_desktop: Option<String>,
+    pub global_hotkey_uses_portal: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpGlobalHotkeyStatus {
+    pub backend: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpAutomaticChecks {
+    pub app: bool,
+    pub mihomo: bool,
+    pub tap: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpAutomaticChecksPatch {
+    /// Enable/disable automatic Verge app update checks.
+    pub app: Option<bool>,
+    /// Enable/disable automatic Mihomo sidecar update checks.
+    pub mihomo: Option<bool>,
+    /// Enable/disable automatic Verge Tap sidecar update checks.
+    pub tap: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -71,6 +132,14 @@ pub struct McpStatusOutput {
     pub data_directory: String,
     pub helper_status: McpHelperStatus,
     pub external_controller: McpExternalControllerSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_failure_alert: Option<McpTunFailureAlert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_config_quarantine: Option<McpStartupConfigQuarantine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_capabilities: Option<McpDesktopCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_hotkey_status: Option<McpGlobalHotkeyStatus>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -230,6 +299,10 @@ pub struct McpDoctorOutput {
     pub static_config_audit: Option<McpRuntimeAuditSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_failure_alert: Option<McpTunFailureAlert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_config_quarantine: Option<McpStartupConfigQuarantine>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1508,8 +1581,12 @@ pub struct McpTailRemoteTarget {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpAppSettingsOutput {
     pub theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
     pub language: String,
     pub log_limit: u16,
+    pub update_channel: String,
+    pub auto_update_checks: McpAutomaticChecks,
     pub launch_at_login: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_hotkey: Option<String>,
@@ -1519,6 +1596,10 @@ pub struct McpAppSettingsOutput {
     pub data_directory: String,
     pub helper_status: McpHelperStatus,
     pub external_controller: McpExternalControllerSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_capabilities: Option<McpDesktopCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_hotkey_status: Option<McpGlobalHotkeyStatus>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1527,10 +1608,18 @@ pub struct McpAppSettingsOutput {
 pub struct McpUpdateAppSettingsInput {
     /// UI theme preference: `"system"`, `"light"`, or `"dark"`.
     pub theme: Option<String>,
+    /// Custom UI accent color as 6-digit hex (`"#RRGGBB"` or `"RRGGBB"`), or empty string `""` to reset to brand default.
+    pub accent_color: Option<String>,
+    /// Set true to reset `accent_color` to brand default (mutually exclusive with a non-empty `accent_color`).
+    pub clear_accent_color: Option<bool>,
     /// UI language locale (e.g. `"en"`, `"zh-CN"`).
     pub language: Option<String>,
     /// GUI log viewer ring limit (100..=5000).
     pub log_limit: Option<u16>,
+    /// Update channel: `"stable"` or `"beta"`.
+    pub update_channel: Option<String>,
+    /// Partial patch for automatic update check flags (`app`, `mihomo`, `tap`).
+    pub auto_update_checks: Option<McpAutomaticChecksPatch>,
     /// Global show/hide window hotkey (e.g. `"CmdOrCtrl+Shift+V"`), or empty string `""` to disable.
     pub global_hotkey: Option<String>,
     /// Set true to clear/disable the global hotkey (mutually exclusive with a non-empty global_hotkey).
@@ -1551,6 +1640,7 @@ pub struct McpUpdateAppSettingsOutput {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpAppUpdateStatusOutput {
+    pub channel: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_version: Option<String>,
     pub latest_version: String,

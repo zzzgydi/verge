@@ -27,14 +27,14 @@ use crate::{
     },
     mcp::backend::{
         BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
-        McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
-        McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
-        McpConnectionEntry,
-        McpConnectionsOutput, McpCreateLocalProfileOutput, McpCustomIpFieldMapping,
-        McpCustomIpProviderSummary, McpDelayTestOutput,
-        McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
-        McpExternalControllerSummary, McpFailoverEventSummary, McpFailoverPolicy,
-        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus,
+        McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomaticChecks, McpAutomationOutput,
+        McpBackend, McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
+        McpConnectionEntry, McpConnectionsOutput, McpCreateLocalProfileOutput,
+        McpCustomIpFieldMapping, McpCustomIpProviderSummary, McpDelayTestOutput,
+        McpDeleteProfileOutput, McpDesktopCapabilities, McpDiagnosticsReportOutput, McpDoctorOutput,
+        McpExplainRuleOutput, McpExternalControllerSummary, McpFailoverEventSummary,
+        McpFailoverPolicy, McpGlobalHotkeyStatus, McpGlobalLayersOutput, McpGroupDelayItem,
+        McpGroupDelayOutput, McpHelperStatus,
         McpIpFamilyObservation, McpIpProviderPresetInfo, McpIpProviderSettingsSummary, McpLogItem,
         McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
         McpMergedProfilePreviewOutput, McpNetworkScene, McpNetworkSceneAction,
@@ -53,14 +53,14 @@ use crate::{
         McpRuleSetUpsertInput, McpRuleSetUpsertOutput, McpRuleSetsListOutput, McpRulesOutput,
         McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
-        McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
-        McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
-        McpTailscaleSettingsSummary, McpTailscaleStatusOutput, McpTapBreakpointRule,
-        McpTapComposeInput, McpTapComposeOutput, McpTapConfigOutput, McpTapControlOutput,
-        McpTapFlowSummary, McpTapFlowsOutput, McpTapInspectFlowOutput, McpTapOverriddenRule,
-        McpTapRuleGroup, McpTapRulesetOutput, McpTapStatusOutput, McpTapUpdateRulesInput,
-        McpTapUpdateRulesOutput, McpTapUpdateScopeInput, McpTapUpdateScopeOutput,
-        McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
+        McpStartupConfigQuarantine, McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput,
+        McpSystemProxyServiceStatus, McpSystemProxySettingsSummary, McpSystemProxyStateSummary,
+        McpTailRemoteTarget, McpTailscaleSettingsSummary, McpTailscaleStatusOutput,
+        McpTapBreakpointRule, McpTapComposeInput, McpTapComposeOutput, McpTapConfigOutput,
+        McpTapControlOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapInspectFlowOutput,
+        McpTapOverriddenRule, McpTapRuleGroup, McpTapRulesetOutput, McpTapStatusOutput,
+        McpTapUpdateRulesInput, McpTapUpdateRulesOutput, McpTapUpdateScopeInput,
+        McpTapUpdateScopeOutput, McpTunFailureAlert, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
         McpUpdateAutomationOutput, McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput,
         McpUpdateNetworkSettingsOutput, McpUpdateNetworkTestConfigInput,
         McpUpdateNetworkTestConfigOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
@@ -1031,6 +1031,10 @@ pub(super) fn handle_task(
             let app_version = super::current_app_version();
             let data_directory = backend.config.data_dir.display().to_string();
             let external_controller = external_controller_summary(core_network.as_ref());
+            let tun_failure_alert = format_tun_failure_alert(backend);
+            let startup_config_quarantine = format_startup_config_quarantine(backend);
+            let desktop_capabilities = Some(format_desktop_capabilities(backend));
+            let global_hotkey_status = Some(format_global_hotkey_status(backend));
             let sensitive = backend.sensitive_values();
             let secret = backend.config.secret.clone();
             thread::spawn(move || {
@@ -1068,6 +1072,10 @@ pub(super) fn handle_task(
                         data_directory,
                         helper_status,
                         external_controller,
+                        tun_failure_alert,
+                        startup_config_quarantine,
+                        desktop_capabilities,
+                        global_hotkey_status,
                     })
                 };
                 let _ = reply.send(result);
@@ -1249,6 +1257,8 @@ pub(super) fn handle_task(
                         detail,
                     }
                 });
+            let tun_failure_alert = format_tun_failure_alert(backend);
+            let startup_config_quarantine = format_startup_config_quarantine(backend);
             thread::spawn(move || {
                 let mut core_version = None;
                 let mut mode = None;
@@ -1281,6 +1291,8 @@ pub(super) fn handle_task(
                     latest_report: opt.report.as_ref().map(summarize_report_for_mcp),
                     static_config_audit,
                     last_error: opt.error,
+                    tun_failure_alert,
+                    startup_config_quarantine,
                 };
                 let _ = reply.send(Ok(output));
             });
@@ -3714,6 +3726,8 @@ pub(super) fn handle_task(
             let snapshot = backend.settings_snapshot();
             let core_network = backend.profiles.network_settings().ok();
             let external_controller = external_controller_summary(core_network.as_ref());
+            let desktop_capabilities = Some(format_desktop_capabilities(backend));
+            let global_hotkey_status = Some(format_global_hotkey_status(backend));
             let helper_config = backend.config.clone();
             let sensitive = backend.sensitive_values();
             let secret = backend.config.secret.clone();
@@ -3723,20 +3737,28 @@ pub(super) fn handle_task(
                     &secret,
                     &sensitive,
                 );
-                let out = build_app_settings_output(snapshot, helper_status, external_controller);
+                let out = build_app_settings_output(
+                    snapshot,
+                    helper_status,
+                    external_controller,
+                    desktop_capabilities,
+                    global_hotkey_status,
+                );
                 let _ = reply.send(Ok(out));
             });
         }
         DaemonMcpTask::UpdateAppSettings { auth, input, reply } => {
-            let result = handle_update_app_settings(backend, tray_state, &auth, input);
+            let result = handle_update_app_settings(backend, server, tray_state, &auth, input);
             let _ = reply.send(result);
         }
         DaemonMcpTask::CheckAppUpdate(reply) => {
             let channel = backend.settings.get().update_channel;
+            let channel_label = format_update_channel(channel).to_owned();
             let proxy = backend.local_proxy_url();
             thread::spawn(move || {
                 let result = super::updates::check_app(channel, proxy)
                 .map(|status| McpAppUpdateStatusOutput {
+                    channel: channel_label,
                     current_version: status.current_version,
                     latest_version: status.latest_version,
                     update_available: status.update_available,
@@ -6502,22 +6524,29 @@ fn handle_revert_last_change(
         }
         McpUndoPayload::AppSettings {
             previous_theme,
+            previous_accent_color,
             previous_language,
             previous_log_limit,
+            previous_update_channel,
+            previous_auto_update_checks,
             previous_global_hotkey,
             previous_tailremote_targets,
         } => {
             let current_hotkey = backend.settings.get().global_hotkey.clone();
             let mut next = backend.settings.get().clone();
             next.theme = *previous_theme;
+            next.accent_color = *previous_accent_color;
             next.language = previous_language.clone();
             next.log_limit = *previous_log_limit;
+            next.update_channel = *previous_update_channel;
+            next.auto_update_checks = *previous_auto_update_checks;
             next.global_hotkey = previous_global_hotkey.clone();
             next.tailremote_targets = previous_tailremote_targets.clone();
             backend.settings.update(next)?;
             if &current_hotkey != previous_global_hotkey {
                 backend.queue_hotkey_sync(previous_global_hotkey.as_deref());
             }
+            broadcast_app_settings(backend, server, "Reverted application settings");
             "Reverted application settings to previous snapshot".into()
         }
         McpUndoPayload::TapCaptureConfig { previous_config } => {
@@ -6870,11 +6899,14 @@ fn compute_tailscale_settings_fingerprint(backend: &Backend) -> Result<String, A
 fn compute_app_settings_fingerprint(backend: &Backend) -> Result<String, AppError> {
     let settings = backend.settings.get();
     sha256_json(
-        "app_settings:v1",
+        "app_settings:v2",
         &(
             settings.theme,
+            settings.accent_color,
             &settings.language,
             settings.log_limit,
+            settings.update_channel,
+            settings.auto_update_checks,
             &settings.global_hotkey,
             &settings.tailremote_targets,
         ),
@@ -7431,7 +7463,7 @@ fn select_fastest_candidate_blocking(
     Ok((best.0, best.1, candidates_considered))
 }
 
-fn format_helper_status(
+pub(super) fn format_helper_status(
     status: HelperStatus,
     secret: &str,
     sensitive: &[String],
@@ -7450,16 +7482,142 @@ fn format_helper_status(
             upgrade_available,
         },
         HelperStatus::Incompatible {
-            message, reason, ..
+            message,
+            reason,
+            protocol_version,
+            helper_version,
         } => {
             let refs = sensitive_refs(sensitive);
             McpHelperStatus::Incompatible {
                 message: crate::application::redact_sensitive_text(&message, secret, &refs)
                     .into_owned(),
                 reason: reason.map(|r| r.as_str().to_owned()),
+                protocol_version,
+                helper_version,
             }
         }
     }
+}
+
+fn format_update_channel(channel: crate::application::signed_update::Channel) -> &'static str {
+    match channel {
+        crate::application::signed_update::Channel::Stable => "stable",
+        crate::application::signed_update::Channel::Beta => "beta",
+    }
+}
+
+fn parse_update_channel(
+    raw: &str,
+) -> Result<crate::application::signed_update::Channel, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok(crate::application::signed_update::Channel::Stable),
+        "beta" => Ok(crate::application::signed_update::Channel::Beta),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("unsupported update_channel '{other}'; expected 'stable' or 'beta'"),
+        )),
+    }
+}
+
+fn format_tun_failure_alert(backend: &Backend) -> Option<McpTunFailureAlert> {
+    let alert = backend.tun_failure_alert.as_ref()?;
+    Some(McpTunFailureAlert {
+        id: alert.id,
+        reason: alert.reason.as_str().to_owned(),
+        initial_detail: backend.redact_log_text(&alert.initial_detail),
+        last_error: backend.redact_log_text(&alert.last_error),
+        attempts: alert.attempts,
+        backoff_seconds: alert.backoff_seconds.clone(),
+        occurred_at: alert.occurred_at,
+        diagnostics: backend.redact_log_text(&alert.diagnostics),
+    })
+}
+
+fn sanitize_quarantine_rel_path(data_dir: &std::path::Path, raw: &str) -> String {
+    let path = std::path::Path::new(raw);
+    if let Ok(rel) = path.strip_prefix(data_dir) {
+        let rendered = rel.display().to_string();
+        if !rendered.is_empty() {
+            return rendered;
+        }
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+fn format_startup_config_quarantine(backend: &Backend) -> Option<McpStartupConfigQuarantine> {
+    let notice = backend.startup_config_quarantine.as_ref()?;
+    let data_dir = &backend.config.data_dir;
+    Some(McpStartupConfigQuarantine {
+        backup_dir: backend
+            .redact_log_text(&sanitize_quarantine_rel_path(data_dir, &notice.backup_dir)),
+        files: notice
+            .files
+            .iter()
+            .map(|f| backend.redact_log_text(&sanitize_quarantine_rel_path(data_dir, f)))
+            .collect(),
+    })
+}
+
+fn format_desktop_capabilities(backend: &Backend) -> McpDesktopCapabilities {
+    let caps = &backend.desktop_capabilities;
+    let desktop_kind = match caps.desktop_kind {
+        crate::domain::DesktopEnvironmentKind::Native => "native",
+        crate::domain::DesktopEnvironmentKind::Gnome => "gnome",
+        crate::domain::DesktopEnvironmentKind::Kde => "kde",
+        crate::domain::DesktopEnvironmentKind::Unknown => "unknown",
+    }
+    .to_owned();
+    McpDesktopCapabilities {
+        system_proxy_supported: caps.system_proxy_supported,
+        desktop_kind,
+        detected_desktop: caps
+            .detected_desktop
+            .as_deref()
+            .map(|d| backend.redact_log_text(d)),
+        global_hotkey_uses_portal: caps.global_hotkey_uses_portal,
+    }
+}
+
+fn format_global_hotkey_status(backend: &Backend) -> McpGlobalHotkeyStatus {
+    let status = &backend.global_hotkey_status;
+    let backend_kind = match status.backend {
+        crate::domain::GlobalHotkeyBackendKind::Native => "native",
+        crate::domain::GlobalHotkeyBackendKind::X11 => "x11",
+        crate::domain::GlobalHotkeyBackendKind::WaylandPortal => "wayland_portal",
+    }
+    .to_owned();
+    let state = match status.state {
+        crate::domain::GlobalHotkeyState::Disabled => "disabled",
+        crate::domain::GlobalHotkeyState::PendingAuthorization => "pending_authorization",
+        crate::domain::GlobalHotkeyState::Active => "active",
+        crate::domain::GlobalHotkeyState::PermissionDenied => "permission_denied",
+        crate::domain::GlobalHotkeyState::Unsupported => "unsupported",
+        crate::domain::GlobalHotkeyState::Failed => "failed",
+    }
+    .to_owned();
+    McpGlobalHotkeyStatus {
+        backend: backend_kind,
+        state,
+        active_trigger: status.active_trigger.clone(),
+        detail: status.detail.as_deref().map(|d| backend.redact_log_text(d)),
+    }
+}
+
+fn broadcast_app_settings(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    summary: &str,
+) {
+    let response = crate::ui::UiResponse::Profile {
+        request: AppCommand::GetApplicationSettings,
+        result: Ok(crate::domain::AppCommandResult {
+            output: AppCommandOutput::ApplicationSettings(Box::new(backend.settings_snapshot())),
+            summary: summary.to_owned(),
+        }),
+    };
+    tray::send_response(server, response);
 }
 
 fn external_controller_summary(
@@ -8987,11 +9145,20 @@ fn build_app_settings_output(
     snapshot: crate::domain::ApplicationSettingsSnapshot,
     helper_status: McpHelperStatus,
     external_controller: McpExternalControllerSummary,
+    desktop_capabilities: Option<McpDesktopCapabilities>,
+    global_hotkey_status: Option<McpGlobalHotkeyStatus>,
 ) -> McpAppSettingsOutput {
     McpAppSettingsOutput {
         theme: format_theme(snapshot.settings.theme),
+        accent_color: snapshot.settings.accent_color.map(|c| c.to_hex()),
         language: snapshot.settings.language,
         log_limit: snapshot.settings.log_limit,
+        update_channel: format_update_channel(snapshot.settings.update_channel).to_owned(),
+        auto_update_checks: McpAutomaticChecks {
+            app: snapshot.settings.auto_update_checks.app,
+            mihomo: snapshot.settings.auto_update_checks.mihomo,
+            tap: snapshot.settings.auto_update_checks.tap,
+        },
         launch_at_login: snapshot.settings.launch_at_login,
         global_hotkey: snapshot.settings.global_hotkey,
         tailremote_targets: snapshot
@@ -9008,19 +9175,26 @@ fn build_app_settings_output(
         data_directory: snapshot.data_directory,
         helper_status,
         external_controller,
+        desktop_capabilities,
+        global_hotkey_status,
     }
 }
 
 fn handle_update_app_settings(
     backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
     tray_state: &mut tray::TrayState,
     auth: &AuthContext,
     input: McpUpdateAppSettingsInput,
 ) -> Result<McpUpdateAppSettingsOutput, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
     let any_field = input.theme.is_some()
+        || input.accent_color.is_some()
+        || input.clear_accent_color.is_some()
         || input.language.is_some()
         || input.log_limit.is_some()
+        || input.update_channel.is_some()
+        || input.auto_update_checks.is_some()
         || input.global_hotkey.is_some()
         || input.clear_global_hotkey.is_some()
         || input.tailremote_targets.is_some();
@@ -9028,6 +9202,17 @@ fn handle_update_app_settings(
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "Specify at least one app setting to update",
+        ));
+    }
+    if input.clear_accent_color == Some(true)
+        && input
+            .accent_color
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Cannot specify both non-empty 'accent_color' and 'clear_accent_color: true'",
         ));
     }
     if input.clear_global_hotkey == Some(true)
@@ -9048,11 +9233,35 @@ fn handle_update_app_settings(
     if let Some(theme) = input.theme {
         next.theme = parse_theme(&theme)?;
     }
+    if input.clear_accent_color == Some(true) {
+        next.accent_color = None;
+    } else if let Some(raw_accent) = input.accent_color {
+        let trimmed = raw_accent.trim();
+        if trimmed.is_empty() {
+            next.accent_color = None;
+        } else {
+            next.accent_color = Some(crate::domain::AccentColor::parse(trimmed)?);
+        }
+    }
     if let Some(language) = input.language {
         next.language = language.trim().to_owned();
     }
     if let Some(log_limit) = input.log_limit {
         next.log_limit = log_limit;
+    }
+    if let Some(channel) = input.update_channel {
+        next.update_channel = parse_update_channel(&channel)?;
+    }
+    if let Some(checks) = input.auto_update_checks {
+        if let Some(app) = checks.app {
+            next.auto_update_checks.app = app;
+        }
+        if let Some(mihomo) = checks.mihomo {
+            next.auto_update_checks.mihomo = mihomo;
+        }
+        if let Some(tap) = checks.tap {
+            next.auto_update_checks.tap = tap;
+        }
     }
     if input.clear_global_hotkey == Some(true) {
         next.global_hotkey = None;
@@ -9092,6 +9301,13 @@ fn handle_update_app_settings(
             format_theme(next.theme)
         ));
     }
+    if next.accent_color != previous.accent_color {
+        changes_summary.push(format!(
+            "accent_color: {:?} -> {:?}",
+            previous.accent_color.map(|c| c.to_hex()),
+            next.accent_color.map(|c| c.to_hex())
+        ));
+    }
     if next.language != previous.language {
         changes_summary.push(format!(
             "language: {} -> {}",
@@ -9102,6 +9318,21 @@ fn handle_update_app_settings(
         changes_summary.push(format!(
             "log_limit: {} -> {}",
             previous.log_limit, next.log_limit
+        ));
+    }
+    if next.update_channel != previous.update_channel {
+        changes_summary.push(format!(
+            "update_channel: {} -> {}",
+            format_update_channel(previous.update_channel),
+            format_update_channel(next.update_channel)
+        ));
+    }
+    if next.auto_update_checks != previous.auto_update_checks {
+        changes_summary.push(format!(
+            "auto_update_checks: app={}, mihomo={}, tap={}",
+            next.auto_update_checks.app,
+            next.auto_update_checks.mihomo,
+            next.auto_update_checks.tap
         ));
     }
     if next.global_hotkey != previous.global_hotkey {
@@ -9122,13 +9353,21 @@ fn handle_update_app_settings(
         let snapshot = backend.settings_snapshot();
         let core_network = backend.profiles.network_settings().ok();
         let external_controller = external_controller_summary(core_network.as_ref());
+        let desktop_capabilities = Some(format_desktop_capabilities(backend));
+        let global_hotkey_status = Some(format_global_hotkey_status(backend));
         let sensitive = backend.sensitive_values();
         let helper_status = format_helper_status(
             super::tun::helper_status_for_config(&backend.config),
             &backend.config.secret,
             &sensitive,
         );
-        build_app_settings_output(snapshot, helper_status, external_controller)
+        build_app_settings_output(
+            snapshot,
+            helper_status,
+            external_controller,
+            desktop_capabilities,
+            global_hotkey_status,
+        )
     };
 
     if changes_summary.is_empty() {
@@ -9154,13 +9393,17 @@ fn handle_update_app_settings(
         after_fingerprint,
         McpUndoPayload::AppSettings {
             previous_theme: previous.theme,
+            previous_accent_color: previous.accent_color,
             previous_language: previous.language,
             previous_log_limit: previous.log_limit,
+            previous_update_channel: previous.update_channel,
+            previous_auto_update_checks: previous.auto_update_checks,
             previous_global_hotkey: previous.global_hotkey,
             previous_tailremote_targets: previous.tailremote_targets,
         },
     );
     tray_state.invalidate();
+    broadcast_app_settings(backend, server, "Application settings updated via MCP");
     Ok(McpUpdateAppSettingsOutput {
         applied: true,
         summary: format!("Updated app settings: {}", changes_summary.join(", ")),

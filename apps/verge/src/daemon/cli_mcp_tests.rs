@@ -13856,3 +13856,247 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_v2_status_diagnostics_helper_and_app_settings() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-b6");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let socket = unique_sock("mcp-b6");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // Seed TUN failure alert (with controller secret embedded to test redaction),
+    // startup config quarantine notice, desktop capabilities, and global hotkey status.
+    let secret = backend.config.secret.clone();
+    backend.tun_failure_alert = Some(crate::domain::TunFailureAlert {
+        id: 7,
+        reason: crate::domain::TunFailureReason::RouteConflict,
+        initial_detail: format!("route conflict with secret={secret}"),
+        last_error: format!("failed token={secret}"),
+        attempts: 3,
+        backoff_seconds: vec![2, 5, 10],
+        occurred_at: 1_766_907_000,
+        diagnostics: format!("utun9 conflict ({secret})"),
+    });
+    backend.startup_config_quarantine = Some(crate::domain::StartupConfigQuarantineNotice {
+        backup_dir: dir.join("quarantine/2026-12-31").display().to_string(),
+        files: vec![dir.join("config/settings.json").display().to_string()],
+    });
+    backend.desktop_capabilities = crate::domain::DesktopCapabilities {
+        system_proxy_supported: true,
+        desktop_kind: crate::domain::DesktopEnvironmentKind::Gnome,
+        detected_desktop: Some("GNOME".into()),
+        global_hotkey_uses_portal: true,
+    };
+    backend.global_hotkey_status = crate::domain::GlobalHotkeyStatus {
+        backend: crate::domain::GlobalHotkeyBackendKind::WaylandPortal,
+        state: crate::domain::GlobalHotkeyState::Active,
+        active_trigger: Some("<Super><Shift>v".into()),
+        detail: Some(format!("portal ready ({secret})")),
+    };
+
+    // 1. verge_status exposes redacted tun_failure_alert, startup_config_quarantine, desktop_capabilities, global_hotkey_status.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::Status(tx),
+    );
+    let status = rx.blocking_recv().unwrap().unwrap();
+    let alert = status.tun_failure_alert.as_ref().unwrap();
+    assert_eq!(alert.reason, "route_conflict");
+    assert!(!alert.initial_detail.contains(&secret));
+    assert!(!alert.last_error.contains(&secret));
+    assert!(!alert.diagnostics.contains(&secret));
+    let q = status.startup_config_quarantine.as_ref().unwrap();
+    assert_eq!(q.backup_dir, "quarantine/2026-12-31");
+    assert_eq!(q.files, vec!["config/settings.json".to_owned()]);
+    let caps = status.desktop_capabilities.as_ref().unwrap();
+    assert_eq!(caps.desktop_kind, "gnome");
+    assert!(caps.global_hotkey_uses_portal);
+    let hk = status.global_hotkey_status.as_ref().unwrap();
+    assert_eq!(hk.backend, "wayland_portal");
+    assert_eq!(hk.state, "active");
+    assert!(!hk.detail.as_deref().unwrap_or("").contains(&secret));
+
+    // 2. verge_doctor exposes tun_failure_alert & startup_config_quarantine too.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::Doctor(tx),
+    );
+    let doctor = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(
+        doctor.tun_failure_alert.as_ref().unwrap().reason,
+        "route_conflict"
+    );
+    assert_eq!(
+        doctor.startup_config_quarantine.as_ref().unwrap().backup_dir,
+        "quarantine/2026-12-31"
+    );
+
+    // 3. HelperStatus::Incompatible preserves protocol_version and helper_version.
+    let helper_mcp = super::mcp::format_helper_status(
+        crate::domain::HelperStatus::Incompatible {
+            message: format!("mismatch secret={secret}"),
+            reason: Some(crate::domain::HelperIncompatibilityReason::ProtocolMismatch),
+            protocol_version: Some(2),
+            helper_version: Some("0.1.9".into()),
+        },
+        &secret,
+        &[],
+    );
+    match helper_mcp {
+        crate::mcp::backend::McpHelperStatus::Incompatible {
+            message,
+            reason,
+            protocol_version,
+            helper_version,
+        } => {
+            assert!(!message.contains(&secret));
+            assert_eq!(reason.as_deref(), Some("protocol_mismatch"));
+            assert_eq!(protocol_version, Some(2));
+            assert_eq!(helper_version.as_deref(), Some("0.1.9"));
+        }
+        other => panic!("expected Incompatible helper status, got {other:?}"),
+    }
+
+    // 4. App settings v2 fields: accent_color, update_channel, auto_update_checks + UndoRing v2!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateAppSettings {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateAppSettingsInput {
+                accent_color: Some("#336699".into()),
+                update_channel: Some("beta".into()),
+                auto_update_checks: Some(crate::mcp::backend::McpAutomaticChecksPatch {
+                    app: Some(false),
+                    mihomo: Some(true),
+                    tap: None,
+                }),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let updated = rx.blocking_recv().unwrap().unwrap();
+    assert!(updated.applied);
+    assert_eq!(updated.current.accent_color.as_deref(), Some("#336699"));
+    assert_eq!(updated.current.update_channel, "beta");
+    assert!(!updated.current.auto_update_checks.app);
+    assert!(updated.current.auto_update_checks.mihomo);
+    assert!(!updated.current.auto_update_checks.tap);
+    assert_eq!(
+        updated
+            .current
+            .desktop_capabilities
+            .as_ref()
+            .unwrap()
+            .desktop_kind,
+        "gnome"
+    );
+
+    // Invalid hex color and invalid update_channel are rejected.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateAppSettings {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateAppSettingsInput {
+                accent_color: Some("not-a-color".into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateAppSettings {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateAppSettingsInput {
+                update_channel: Some("nightly".into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // Undo restores accent_color=None, update_channel="stable", auto_update_checks.app=true, mihomo=false!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: updated.snapshot_id,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().reverted);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetAppSettings(tx),
+    );
+    let after_undo = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(after_undo.accent_color, None);
+    assert_eq!(after_undo.update_channel, "stable");
+    assert!(after_undo.auto_update_checks.app);
+    assert!(!after_undo.auto_update_checks.mihomo);
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
