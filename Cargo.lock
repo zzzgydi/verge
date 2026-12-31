@@ -8274,6 +8274,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "dispatch2",
  "dunce",
+ "embed-resource",
  "flate2",
  "form_urlencoded",
  "fs2",
@@ -8329,6 +8330,7 @@ name = "verge-helper"
 version = "0.1.1"
 dependencies = [
  "core-foundation 0.10.1",
+ "embed-resource",
  "hex",
  "libc",
  "serde",

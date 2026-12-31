@@ -12,6 +12,10 @@ Use a native MSVC Rust toolchain, Python 3 and Inno Setup 6.3 or newer with ISCC
 
 The ZIP and Setup contain the same binaries for the selected architecture. Setup defaults to `%LOCALAPPDATA%\Programs\Verge` and adds a Start menu shortcut. It does not install a privileged service or delete user data. The application requests authorization separately for the helper. Uninstall removes the Verge login command and its startup approval only if the command points to this installation.
 
+The Windows SDK resource compiler embeds VERSIONINFO in the desktop client and helper. Both files and Setup use the full Verge release version from `apps/verge/Cargo.toml` as ProductVersion. The fourth component of the numeric version uses 1000 + N for beta, 2000 + N for RC and 3000 for a stable release. The helper still reports its own service version at runtime. The packaging script checks product identity, file description, version and original filename before writing final checksums.
+
+Version resources do not sign a binary. Follow the [Code signing policy](../docs/code-signing.md). When introducing Authenticode, sign the app and helper before computing the helper digest and creating the archives. Sign Setup before generating distribution checksums and the update manifest. Preserve pinned upstream binaries.
+
 ## Linux
 
 Build on a native x86_64 or aarch64 host. On Ubuntu 24.04, run the dependency installer before building.

@@ -34,7 +34,12 @@ impl<'de> Deserialize<'de> for LocaleStrings {
     }
 }
 
+#[path = "../../packaging/windows/version.rs"]
+mod windows_version;
+
 fn main() {
+    println!("cargo:rerun-if-changed=../../packaging/windows/version.rs");
+    windows_version::embed("verge-gpui", "Verge Desktop Client");
     println!("cargo:rerun-if-env-changed=VERGE_BUILD_CHANNEL");
     let channel = std::env::var("VERGE_BUILD_CHANNEL").unwrap_or_else(|_| "stable".into());
     assert!(

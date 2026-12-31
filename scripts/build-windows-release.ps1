@@ -20,6 +20,19 @@ $ArchiveName = "$StageName.zip"
 $ArchivePath = Join-Path $DistDir $ArchiveName
 $SetupPath = Join-Path $DistDir "$StageName-setup.exe"
 $Version = (Select-String -Path "$RepoDir\apps\verge\Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+function Assert-VergeVersion([string]$Path, [string]$Description) {
+    $Info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    # Inno Setup pads its fixed-width string resources with trailing spaces.
+    if ($Info.ProductName.TrimEnd(' ') -cne 'Verge' -or $Info.ProductVersion.TrimEnd(' ') -cne $Version -or
+        $Info.CompanyName.TrimEnd(' ') -cne 'Verge contributors' -or $Info.FileDescription.TrimEnd(' ') -cne $Description -or
+        $Info.OriginalFilename.TrimEnd(' ') -cne (Split-Path $Path -Leaf) -or
+        $Info.FileVersion.TrimEnd(' ') -cne $NumericVersion -or
+        "$($Info.FileMajorPart).$($Info.FileMinorPart).$($Info.FileBuildPart).$($Info.FilePrivatePart)" -cne $NumericVersion -or
+        "$($Info.ProductMajorPart).$($Info.ProductMinorPart).$($Info.ProductBuildPart).$($Info.ProductPrivatePart)" -cne $NumericVersion) {
+        throw "Unexpected Windows version resource in $Path ($($Info.ProductName) $($Info.ProductVersion), file $($Info.FileVersion))"
+    }
+}
+
 $Compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $Compiler) {
     throw 'Inno Setup 6.3+ is required. Add its ISCC.exe directory to PATH.'
@@ -116,17 +129,23 @@ foreach ($Exe in Get-ChildItem -LiteralPath $StageDir -Recurse -File -Filter '*.
     }
 }
 
+$StagedApp = Join-Path $StageDir 'verge-gpui.exe'
+$NumericVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($StagedApp).FileVersion
+if ($NumericVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw 'Expected a four-part Windows version' }
+Assert-VergeVersion $StagedApp 'Verge Desktop Client'
+Assert-VergeVersion $StagedHelper 'Verge Privileged Helper'
 & $PythonCmd (Join-Path $RepoDir 'scripts\verify-payload.py') $StageDir $Target
 if ($LASTEXITCODE -ne 0) { throw "Invalid Windows payload for $Target" }
 Compress-Archive -Path $StageDir -DestinationPath $ArchivePath -Force
 
-& $Compiler.Source '/Qp' "/DVergeVersion=$Version" "/DVergeArch=$SetupArch" `
+& $Compiler.Source '/Qp' "/DVergeVersion=$Version" "/DVergeNumericVersion=$NumericVersion" "/DVergeArch=$SetupArch" `
     "/DVergeStage=$StageDir" "/DVergeDist=$DistDir" "/DVergeName=$StageName" `
     (Join-Path $RepoDir 'packaging\windows\verge.iss')
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
 }
 
+Assert-VergeVersion $SetupPath 'Verge Setup'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 foreach ($Asset in @($ArchivePath, $SetupPath)) {
     if ((Get-Item -LiteralPath $Asset).Length -eq 0) {
