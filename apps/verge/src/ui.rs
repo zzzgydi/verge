@@ -1913,6 +1913,12 @@ impl UiState {
                 self.runtime_settings = Some(settings);
             }
             AppCommandOutput::ApplicationSettings(settings) => {
+                let channel_changed = self.application_settings.as_ref().is_some_and(|prev| {
+                    prev.settings.update_channel != settings.settings.update_channel
+                });
+                if channel_changed {
+                    self.update_checks.remove(&UpdateTarget::App);
+                }
                 self.application_settings = Some(*settings);
             }
             AppCommandOutput::HelperStatus(status) => {

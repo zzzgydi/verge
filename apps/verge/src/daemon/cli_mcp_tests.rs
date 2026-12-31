@@ -13903,7 +13903,10 @@ fn mcp_v2_status_diagnostics_helper_and_app_settings() {
     });
     backend.startup_config_quarantine = Some(crate::domain::StartupConfigQuarantineNotice {
         backup_dir: dir.join("quarantine/2026-12-31").display().to_string(),
-        files: vec![dir.join("config/settings.json").display().to_string()],
+        files: vec![
+            "profiles/profiles.json".into(),
+            dir.join("config/settings.json").display().to_string(),
+        ],
     });
     backend.desktop_capabilities = crate::domain::DesktopCapabilities {
         system_proxy_supported: true,
@@ -13935,7 +13938,13 @@ fn mcp_v2_status_diagnostics_helper_and_app_settings() {
     assert!(!alert.diagnostics.contains(&secret));
     let q = status.startup_config_quarantine.as_ref().unwrap();
     assert_eq!(q.backup_dir, "quarantine/2026-12-31");
-    assert_eq!(q.files, vec!["config/settings.json".to_owned()]);
+    assert_eq!(
+        q.files,
+        vec![
+            "profiles/profiles.json".to_owned(),
+            "config/settings.json".to_owned(),
+        ]
+    );
     let caps = status.desktop_capabilities.as_ref().unwrap();
     assert_eq!(caps.desktop_kind, "gnome");
     assert!(caps.global_hotkey_uses_portal);
@@ -14096,6 +14105,55 @@ fn mcp_v2_status_diagnostics_helper_and_app_settings() {
     assert_eq!(after_undo.update_channel, "stable");
     assert!(after_undo.auto_update_checks.app);
     assert!(!after_undo.auto_update_checks.mihomo);
+
+    // 5. External GUI edits to accent_color / update_channel / auto_update_checks trigger UndoRing Conflict.
+    for drift_case in ["accent", "channel", "checks"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::UpdateAppSettings {
+                auth: auth.clone(),
+                input: crate::mcp::backend::McpUpdateAppSettingsInput {
+                    theme: Some("dark".into()),
+                    ..Default::default()
+                },
+                reply: tx,
+            },
+        );
+        let snap = rx.blocking_recv().unwrap().unwrap().snapshot_id;
+        let mut drifted = backend.settings.get().clone();
+        match drift_case {
+            "accent" => drifted.accent_color = Some(crate::domain::AccentColor::parse("#112233").unwrap()),
+            "channel" => drifted.update_channel = crate::application::signed_update::Channel::Beta,
+            "checks" => drifted.auto_update_checks.tap = true,
+            _ => unreachable!(),
+        }
+        backend.settings.update(drifted.clone()).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::RevertLastChange {
+                auth: auth.clone(),
+                snapshot_id: snap,
+                reply: tx,
+            },
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap().unwrap_err().code,
+            ErrorCode::Conflict,
+            "expected fingerprint drift Conflict for {drift_case}"
+        );
+        // Reset theme back to light so next loop iteration always produces a real change.
+        let mut reset = backend.settings.get().clone();
+        reset.theme = crate::domain::ThemePreference::Light;
+        backend.settings.update(reset).unwrap();
+    }
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);

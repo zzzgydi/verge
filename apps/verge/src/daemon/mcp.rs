@@ -7535,6 +7535,23 @@ fn format_tun_failure_alert(backend: &Backend) -> Option<McpTunFailureAlert> {
 
 fn sanitize_quarantine_rel_path(data_dir: &std::path::Path, raw: &str) -> String {
     let path = std::path::Path::new(raw);
+    if path.is_relative() {
+        let mut clean = std::path::PathBuf::new();
+        let mut has_parent_dir = false;
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Normal(seg) => clean.push(seg),
+                std::path::Component::CurDir => {}
+                _ => {
+                    has_parent_dir = true;
+                    break;
+                }
+            }
+        }
+        if !has_parent_dir && !clean.as_os_str().is_empty() {
+            return clean.display().to_string();
+        }
+    }
     if let Ok(rel) = path.strip_prefix(data_dir) {
         let rendered = rel.display().to_string();
         if !rendered.is_empty() {
