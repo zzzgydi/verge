@@ -2,17 +2,13 @@
 
 ## Supported Versions
 
-Security fixes are maintained for the current macOS release series:
-
-| Version | Platform | Supported |
-| --- | --- | --- |
-| `0.1.x` | macOS 15+ (Apple Silicon) | Yes |
+Security fixes target the `0.2.x` release series on macOS 15+ (Apple Silicon). The project also builds Windows and Linux packages for x86_64 and ARM64. Reports for those builds are welcome. Please include your Verge version, operating system, architecture and installation format.
 
 ## Reporting a Vulnerability
 
 Please **do not** report security vulnerabilities through public GitHub Issues, Discussions, or Pull Requests.
 
-Instead, report vulnerabilities privately through [GitHub Security Advisories](https://github.com/zzzgydi/verge/security/advisories/new). Include:
+Use [GitHub Security Advisories](https://github.com/zzzgydi/verge/security/advisories/new) to report privately. Remove credentials, real subscriptions and captured traffic from examples. Include the following details.
 
 - A description of the vulnerability and affected component (GUI, daemon IPC, privileged TUN helper, local MCP server, profile script sandbox, or updater).
 - Reproduction steps or a minimal proof of concept.
@@ -22,35 +18,39 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 
 ## Security Architecture & Boundaries
 
-Verge handles network traffic routing, system proxy/TUN configuration, and local AI automation. Its security model enforces strict privilege separation and credential redaction:
+### 1. Desktop IPC and privileged helper
 
-### 1. Privileged TUN Helper (`verge-helper`)
+The GUI and daemon run under your account. Desktop IPC uses protocol v13 over a private Unix socket on macOS and Linux, or loopback TCP with a 256-bit session token on Windows. Restart both processes after upgrading.
 
-- Verge never runs the GPUI interface or the Mihomo proxy core as `root`.
-- `verge-helper` communicates over a narrow, versioned local protocol (`crates/verge-helper-protocol`) and leases connection-bound `utun` descriptors (with per-lease identity binding) to an unprivileged Mihomo process.
-- Installing, repairing, or uninstalling `verge-helper` requires explicit user confirmation and macOS administrator authorization. During installation, the helper binary is staged in a root-owned private directory with stripped ACLs/extended attributes and SHA-256 verified before atomic publication.
-- Once installed, runtime TUN leasing and atomic system proxy updates do not prompt for administrator authorization on every toggle. Instead, `/var/run/verge-helper.sock` is restricted to mode `0600` owned by the installing user and enforces kernel peer-UID authentication (`getpeereid`) allowing only that UID (and `root`).
-- **Trust boundary:** `verge-helper` authenticates callers by account UID rather than per-process code signing or foreground user prompts. Other unprivileged, unsandboxed processes running under the same macOS user account can connect to `/var/run/verge-helper.sock` and invoke its exposed IPC operations (connection-bound TUN leases and validated `http://`/`https://` system proxy / PAC writes), while other local accounts are blocked by both socket permissions and `getpeereid`.
+The optional `verge-helper` uses a separate protocol (v3). Installing, upgrading or removing the helper requires administrator authorization. Its service version is independent of the desktop version.
+
+- **macOS and Linux** — The helper leases a TUN file descriptor to an unprivileged Mihomo process. The lease ends when the connection closes. The helper socket at `/var/run/verge-helper.sock` has mode `0600` and belongs to the installing user. The helper checks the peer UID using `getpeereid` on macOS or `SO_PEERCRED` on Linux and accepts the installing UID or root. The macOS helper also supports validated system proxy and PAC changes.
+- **Windows** — For TUN, the `VergeHelper` service runs an elevated copy of Mihomo under a local named-pipe lease. The pipe ACL grants access to the installing user, administrators and LocalSystem. The service verifies its protected copy of Mihomo against the install-time SHA-256 digest before launch and ties its lifetime to the lease through a Windows Job Object.
+
+The helper trusts the local account. Other processes running as the installing user can request the operations exposed by the helper without a new administrator prompt for each request.
 
 ### 2. Local Streamable HTTP + OAuth 2.1 MCP Server
 
-- Disabled by default; enabled explicitly in **Settings → MCP**.
+- Disabled by default. Enable it in **Settings → MCP**.
 - Binds strictly to loopback (`127.0.0.1:<port>`, default `31415`) and never listens on LAN interfaces.
 - Defaults to **Read-only** mode (`verge:read`). Write operations additionally require enabling **Read & Write** mode in Verge Settings and holding `verge:write` scope.
 - Authenticates via OAuth 2.1 (PKCE `S256`, Dynamic Client Registration, CIMD, refresh token rotation with replay protection) with **native Verge desktop approval** so background processes cannot silently authorize themselves, or via an optional revocable Static Bearer Token.
-- Destructive and connectivity-affecting tools require Agent-side soft confirmation (`confirmed: true`) after returning a structured impact preview.
-- High-risk host redlines are **never** exposed over MCP: MCP self-configuration/tokens/OAuth/audit, privileged helper installation/removal, app quit/restart, Mihomo or app binary updates, `external_controller` editing or secret reading, low-level TUN parameters, disk settings/diagnostics import/export, settings scope resets, and `launch_at_login` writes.
+- Certain destructive and connectivity-affecting operations return an impact preview and require the client to resubmit with `confirmed: true`. The client is responsible for obtaining user consent. See [CLI and MCP](docs/cli-and-mcp.md) for the per-tool rules.
+- MCP tools cannot manage MCP credentials, grants, audit logs or server settings, install or remove the helper, quit or restart Verge, install Verge or core updates, edit the external controller or read its secret, set low-level TUN parameters, import or export settings or diagnostics on disk, reset settings scopes or change `launch_at_login`.
 
 ### 3. Credential Storage & Redaction
 
-- On macOS, the optional external controller secret is stored in Keychain; runtime YAML files containing sensitive fields are written with owner-only permissions.
-- Diagnostic exports, rotated logs, MCP profile/config read & preview responses, and `tap_inspect_flow` automatically redact node passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, subscription URLs, sensitive HTTP query/header/JSON keys, and the user's home path. User-authored custom scripts, Merge YAML comments, and Whistle-style rule files (`tap_get_rules`) are returned as written and should not contain raw secrets.
+- macOS stores the external controller secret in Keychain. Windows and Linux use files under the user account for some credentials. Protect the data directory and backups, including profile YAML, capture data and the local CA private key. See [Desktop privacy](docs/desktop-privacy.md).
+- Logs, diagnostics and MCP inspection tools redact known sensitive values and fields. The MCP pipeline view omits YAML comments and masks inline JavaScript. Clients can still read user-authored script text and Tap rules through dedicated tools. Keep secrets out of scripts and rules, and inspect output before sharing it.
 
 ### 4. Sandboxed Profile Scripts
 
-- Profile and global JavaScript transforms run inside an isolated Boa 0.22 worker subprocess with no filesystem, network, process, timer, or module-loading host APIs, a fixed Unix-epoch clock, a 5-second timeout, and bounded script/input/output sizes.
+Profile, global and pipeline JavaScript transforms run inside an isolated Boa 0.22 worker subprocess with no filesystem, network, process, timer, or module-loading host APIs, a fixed Unix-epoch clock, a 5-second timeout, and bounded script/input/output sizes.
 
-### 5. Integrity & Updates
+### 5. Integrity and updates
 
-- Bundled Mihomo binaries and in-app updates are verified against pinned or sidecar SHA-256 digests.
-- In-app self-updates verify `codesign --verify --deep --strict` and enforce same-signer identity matching so an ad-hoc build cannot replace a Developer ID build (or vice versa).
+Verge 0.2.x uses the Ed25519 public key embedded at build time to verify a detached signature over the exact bytes of `stable.json` or `beta.json`. The updater checks the release version, channel, expected package name and GitHub download URL. It verifies the downloaded bytes against the signed size and SHA-256 digest. A missing key, invalid signature or missing package blocks the update. The separate `.sha256` files let users check manual downloads.
+
+- **macOS** — The updater also checks the bundle version, runs `codesign --verify --deep --strict` and compares the signing identity with the installed app. It rejects transitions between ad hoc and Developer ID signatures. Check the release notes for the build's Developer ID and Apple notarization status.
+- **Windows** — Verge executables and Setup currently ship without Authenticode signatures. The [code signing policy](docs/code-signing.md) explains how to check the publisher and downloads.
+- **Core updates** — Mihomo and Verge Tap use separate update paths. Mihomo verifies archive and executable digests against Verge's pinned manifest. Verge Tap checks its release archive against an accompanying checksum when available.
