@@ -2431,6 +2431,10 @@ impl Backend {
                     .find(|profile| &profile.id == id)
                     .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
                 let recipe = self.profiles.composed_recipe(id)?;
+                if command_context.actor == crate::domain::CommandActor::Agent {
+                    self.profiles
+                        .validate_agent_composed_profile_write(Some(id), &recipe)?;
+                }
                 return self.execute_compose_profile(
                     Some(id.clone()),
                     existing.name.clone(),

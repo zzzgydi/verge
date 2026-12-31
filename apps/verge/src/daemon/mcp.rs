@@ -28,7 +28,8 @@ use crate::{
     mcp::backend::{
         BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
         McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
-        McpCloseConnectionsOutput, McpComposeProfileOutput, McpConnectionEntry,
+        McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
+        McpConnectionEntry,
         McpConnectionsOutput, McpCreateLocalProfileOutput, McpDelayTestOutput,
         McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
         McpExternalControllerSummary, McpFailoverEventSummary, McpFailoverPolicy,
@@ -246,6 +247,17 @@ pub(super) enum DaemonMcpTask {
         profile_id: Option<String>,
         name: String,
         recipe: crate::domain::ComposedRecipe,
+        dry_run: bool,
+        reply: oneshot::Sender<Result<McpComposeProfileOutput, AppError>>,
+    },
+    GetComposition {
+        profile_id: Option<String>,
+        name: Option<String>,
+        reply: oneshot::Sender<Result<McpCompositionOutput, AppError>>,
+    },
+    RegenerateComposedProfile {
+        auth: AuthContext,
+        profile_id: String,
         dry_run: bool,
         reply: oneshot::Sender<Result<McpComposeProfileOutput, AppError>>,
     },
@@ -689,6 +701,15 @@ impl McpBackend for DaemonMcpBackend {
             recipe: crate::domain::ComposedRecipe,
             dry_run: bool,
         ) -> McpComposeProfileOutput => ComposeProfile;
+        get_composition(
+            profile_id: Option<String>,
+            name: Option<String>,
+        ) -> McpCompositionOutput => GetComposition;
+        regenerate_composed_profile(
+            auth: AuthContext,
+            profile_id: String,
+            dry_run: bool,
+        ) -> McpComposeProfileOutput => RegenerateComposedProfile;
         get_profile_detail(
             profile_id: Option<String>,
             name: Option<String>,
@@ -2300,6 +2321,108 @@ pub(super) fn handle_task(
                             revision: composed.revision,
                             summary: format!(
                                 "Saved composed profile '{}' ({}) ({node_count} nodes)",
+                                composed.name,
+                                composed.id.as_str()
+                            ),
+                        })
+                    }),
+                ))
+            })();
+            dispatch_profile_write(backend, server, tray_state, event_tx, auth, reply, result);
+        }
+        DaemonMcpTask::GetComposition {
+            profile_id,
+            name,
+            reply,
+        } => {
+            let result = handle_get_composition(backend, profile_id.as_deref(), name.as_deref());
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::RegenerateComposedProfile {
+            auth,
+            profile_id,
+            dry_run,
+            reply,
+        } => {
+            let result: Result<ProfileWrite<McpComposeProfileOutput>, AppError> = (|| {
+                if !dry_run {
+                    backend.mcp.shared_state().revalidate_write(&auth)?;
+                }
+                let pid = ProfileId::parse(&profile_id)?;
+                let existing = backend
+                    .profiles
+                    .list()
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .cloned()
+                    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+                let recipe = backend.profiles.composed_recipe(&pid)?;
+                backend
+                    .profiles
+                    .validate_agent_composed_profile_write(Some(&pid), &recipe)?;
+                if dry_run {
+                    let output = crate::config::compose_profile_yaml(
+                        &recipe,
+                        backend.profiles.nodes(),
+                        &backend.profiles,
+                    )?;
+                    let sensitive = backend.sensitive_values();
+                    let sensitive_refs = sensitive_refs(&sensitive);
+                    let (yaml, _, _, _) = crate::config::redact_yaml_str(
+                        &output.yaml,
+                        &backend.config.secret,
+                        &sensitive_refs,
+                        None,
+                        usize::MAX,
+                    )?;
+                    let revision = backend.profiles.nodes().revision();
+                    return Ok(ProfileWrite::Immediate(McpComposeProfileOutput {
+                        profile_id: Some(pid.as_str().to_owned()),
+                        name: existing.name.clone(),
+                        dry_run: true,
+                        saved: false,
+                        node_count: output.node_count,
+                        yaml,
+                        missing_node_ids: output.missing_node_ids,
+                        warnings: output.warnings,
+                        revision,
+                        summary: format!(
+                            "Previewed regenerated composed profile '{}' ({} nodes); not saved",
+                            existing.name, output.node_count
+                        ),
+                    }));
+                }
+                Ok(ProfileWrite::Apply(
+                    Box::new(AppCommand::RegenerateComposedProfile { id: pid }),
+                    Box::new(move |backend, res| {
+                        let AppCommandOutput::ComposedProfile(composed) = res.output else {
+                            return Err(AppError::new(
+                                ErrorCode::PlatformFailed,
+                                "unexpected response for composed profile regeneration",
+                            ));
+                        };
+                        let node_count = composed.node_count;
+                        let sensitive = backend.sensitive_values();
+                        let sensitive_refs = sensitive_refs(&sensitive);
+                        let (yaml, _, _, _) = crate::config::redact_yaml_str(
+                            &composed.yaml,
+                            &backend.config.secret,
+                            &sensitive_refs,
+                            None,
+                            usize::MAX,
+                        )?;
+                        Ok(McpComposeProfileOutput {
+                            profile_id: Some(composed.id.as_str().to_owned()),
+                            name: composed.name.clone(),
+                            dry_run: false,
+                            saved: true,
+                            node_count,
+                            yaml,
+                            missing_node_ids: composed.missing_node_ids,
+                            warnings: composed.warnings,
+                            revision: composed.revision,
+                            summary: format!(
+                                "Regenerated composed profile '{}' ({}) ({node_count} nodes)",
                                 composed.name,
                                 composed.id.as_str()
                             ),
@@ -10145,6 +10268,121 @@ fn handle_node_set_hidden(
     Ok(output)
 }
 
+fn redact_json_strings_with(value: &mut serde_json::Value, redact: &impl Fn(&str) -> String) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = redact(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_strings_with(item, redact);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                redact_json_strings_with(val, redact);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_composed_recipe_for_mcp(
+    backend: &Backend,
+    recipe: &crate::domain::ComposedRecipe,
+) -> Result<serde_json::Value, AppError> {
+    let mut json_val = serde_json::to_value(recipe).map_err(|err| {
+        AppError::new(
+            ErrorCode::StorageFailed,
+            format!("failed to serialize composed recipe: {err}"),
+        )
+    })?;
+    if let Some(obj) = json_val.as_object_mut() {
+        // Redact `verge-merge` at root level so top-level Clash/Mihomo keys (`dns`,
+        // `geox-url`, `proxy-providers`, `authentication`, `secret`, etc.) retain full context.
+        if let Some(merge_val) = obj.get_mut("verge-merge") {
+            let yaml_val = serde_yaml::to_value(&*merge_val).map_err(|err| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("failed to normalize verge-merge for redaction: {err}"),
+                )
+            })?;
+            let redacted_yaml = crate::config::redact_yaml_value(&yaml_val);
+            *merge_val = serde_json::to_value(&redacted_yaml).map_err(|err| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("failed to encode redacted verge-merge: {err}"),
+                )
+            })?;
+        }
+        // Redact `verge-groups` via redact_yaml_value so any group healthcheck `url` credentials/queries are scrubbed.
+        if let Some(groups_val) = obj.get_mut("verge-groups") {
+            let yaml_val = serde_yaml::to_value(&*groups_val).map_err(|err| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("failed to normalize verge-groups for redaction: {err}"),
+                )
+            })?;
+            let redacted_yaml = crate::config::redact_yaml_value(&yaml_val);
+            *groups_val = serde_json::to_value(&redacted_yaml).map_err(|err| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("failed to encode redacted verge-groups: {err}"),
+                )
+            })?;
+        }
+    }
+    let sensitive = backend.sensitive_values();
+    let refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &refs);
+    redact_json_strings_with(&mut json_val, &redact);
+    Ok(json_val)
+}
+
+fn handle_get_composition(
+    backend: &Backend,
+    profile_id: Option<&str>,
+    name: Option<&str>,
+) -> Result<McpCompositionOutput, AppError> {
+    let profile = resolve_profile_target(backend, profile_id, name, true)?;
+    let recipe = backend.profiles.composed_recipe(&profile.id)?;
+    let mut missing_node_ids: Vec<String> = Vec::new();
+    let nodes = backend.profiles.nodes();
+    for entry in &recipe.nodes {
+        if nodes.get(&entry.node_id).is_none() && !missing_node_ids.contains(&entry.node_id) {
+            missing_node_ids.push(entry.node_id.clone());
+        }
+    }
+    let has_previous_snapshot = backend
+        .profiles
+        .paths()
+        .profile_previous_file(profile.id.as_str())
+        .is_file();
+    let redacted_recipe = redact_composed_recipe_for_mcp(backend, &recipe)?;
+    Ok(McpCompositionOutput {
+        profile_id: profile.id.as_str().to_owned(),
+        profile_name: profile.name,
+        recipe: redacted_recipe,
+        has_previous_snapshot,
+        missing_node_ids,
+    })
+}
+
+fn find_composed_profiles_referencing_node(backend: &Backend, node_id: &str) -> Vec<String> {
+    let mut affected = Vec::new();
+    for profile in backend.profiles.list() {
+        if !profile.is_composed() {
+            continue;
+        }
+        if let Ok(recipe) = backend.profiles.composed_recipe(&profile.id)
+            && recipe.nodes.iter().any(|entry| entry.node_id == node_id)
+        {
+            affected.push(format!("{} ({})", profile.name, profile.id.as_str()));
+        }
+    }
+    affected
+}
+
 fn handle_node_delete(
     backend: &mut Backend,
     auth: &AuthContext,
@@ -10178,6 +10416,7 @@ fn handle_node_delete(
 
     let references =
         to_mcp_node_references(backend.profiles.find_detailed_node_references(node_id));
+    let affected_composed_profiles = find_composed_profiles_referencing_node(backend, node_id);
     if !references.is_empty() {
         let count = references.len();
         return Ok(McpNodeDeleteOutput {
@@ -10188,6 +10427,7 @@ fn handle_node_delete(
             effective_name: effective_name.clone(),
             revision,
             references,
+            affected_composed_profiles,
             suggested_action: Some(format!(
                 "Call verge_node_set_hidden with node_id='{node_id}' and hidden=true to hide this node without breaking pipeline references, or remove the {count} referencing pipeline step(s) first."
             )),
@@ -10200,6 +10440,14 @@ fn handle_node_delete(
     }
 
     if !confirmed {
+        let composed_hint = if affected_composed_profiles.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Note: referenced by composed profile recipe(s) [{}]; existing source.yaml snapshots keep their deep copy, but future regeneration will skip or fail on this missing node.",
+                affected_composed_profiles.join(", ")
+            )
+        };
         return Ok(McpNodeDeleteOutput {
             deleted: false,
             blocked_by_references: false,
@@ -10208,9 +10456,10 @@ fn handle_node_delete(
             effective_name: effective_name.clone(),
             revision,
             references: Vec::new(),
+            affected_composed_profiles,
             suggested_action: None,
             impact_warning: Some(format!(
-                "Will delete manual node '{effective_name}' ({node_id}) from profiles/nodes.json. Confirm with the user and re-call with confirmed: true (or use verge_node_set_hidden to hide it instead)."
+                "Will delete manual node '{effective_name}' ({node_id}) from profiles/nodes.json.{composed_hint} Confirm with the user and re-call with confirmed: true (or use verge_node_set_hidden to hide it instead)."
             )),
             undo_snapshot_id: None,
             summary: format!(
@@ -10244,6 +10493,7 @@ fn handle_node_delete(
         effective_name: effective_name.clone(),
         revision: new_revision,
         references: Vec::new(),
+        affected_composed_profiles,
         suggested_action: None,
         impact_warning: None,
         undo_snapshot_id,

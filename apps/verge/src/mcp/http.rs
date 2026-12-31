@@ -262,7 +262,10 @@ fn extract_write_tool_from_rpc(message: &Value) -> Option<String> {
     if !is_write_tool(name) {
         return None;
     }
-    if matches!(name, "verge_add_rule" | "verge_compose_profile")
+    if matches!(
+        name,
+        "verge_add_rule" | "verge_compose_profile" | "verge_regenerate_composed_profile"
+    )
         && params
             .get("arguments")
             .and_then(|args| args.get("dry_run"))

@@ -22,7 +22,8 @@ use super::{
     backend::{
         BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
         McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
-        McpCloseConnectionsOutput, McpComposeProfileOutput, McpConnectionEntry,
+        McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
+        McpConnectionEntry,
         McpConnectionsOutput, McpCreateLocalProfileOutput, McpDelayTestOutput,
         McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorFinding, McpDoctorOutput,
         McpExplainRuleOutput, McpExternalControllerSummary, McpFailoverPolicy,
@@ -944,6 +945,7 @@ impl McpBackend for MockBackend {
                 effective_name: "Mock Node".into(),
                 revision: 4,
                 references: Vec::new(),
+                affected_composed_profiles: Vec::new(),
                 suggested_action: None,
                 impact_warning: (!confirmed).then(|| "confirm delete".into()),
                 undo_snapshot_id: confirmed.then(|| "undo_mock_node_3".into()),
@@ -996,6 +998,51 @@ impl McpBackend for MockBackend {
                 warnings: Vec::new(),
                 revision: if saved { 2 } else { 0 },
                 summary: "Mock compose profile".into(),
+            })
+        })
+    }
+
+    fn get_composition(
+        &self,
+        profile_id: Option<String>,
+        _name: Option<String>,
+    ) -> BoxFutureResult<McpCompositionOutput> {
+        Box::pin(async move {
+            Ok(McpCompositionOutput {
+                profile_id: profile_id.unwrap_or_else(|| "composed_mock".into()),
+                profile_name: "Composed Mock".into(),
+                recipe: serde_json::json!({
+                    "version": 1,
+                    "verge-nodes": [],
+                    "verge-groups": [],
+                    "verge-routing": { "rules": [], "fallback": "DIRECT" }
+                }),
+                has_previous_snapshot: false,
+                missing_node_ids: Vec::new(),
+            })
+        })
+    }
+
+    fn regenerate_composed_profile(
+        &self,
+        _auth: AuthContext,
+        profile_id: String,
+        dry_run: bool,
+    ) -> BoxFutureResult<McpComposeProfileOutput> {
+        Box::pin(async move {
+            let saved = !dry_run;
+            Ok(McpComposeProfileOutput {
+                profile_id: Some(profile_id),
+                name: "Composed Mock".into(),
+                dry_run,
+                saved,
+                yaml: "mode: rule\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"
+                    .into(),
+                node_count: 1,
+                missing_node_ids: Vec::new(),
+                warnings: Vec::new(),
+                revision: if saved { 3 } else { 2 },
+                summary: "Mock regenerate composed profile".into(),
             })
         })
     }
@@ -2227,7 +2274,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 70);
+    assert_eq!(tools.len(), 72);
     for name in ["verge_merge_preview", "verge_merge_apply"] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         for description in [
@@ -2243,6 +2290,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_pipeline_get",
         "verge_pipeline_preview",
         "verge_nodes_list",
+        "verge_get_composition",
     ] {
         let found = tools
             .iter()
@@ -2266,6 +2314,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_node_delete",
         "verge_node_probe_ip",
         "verge_compose_profile",
+        "verge_regenerate_composed_profile",
     ] {
         let found = tools
             .iter()
@@ -2452,6 +2501,11 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         (109, "tap_inspect_flow", json!({ "id": 1 })),
         (110, "tap_get_rules", json!({})),
         (111, "tap_wait_events", json!({"flow_id":1,"timeout_ms":5})),
+        (
+            112,
+            "verge_get_composition",
+            json!({ "profile_id": "composed_mock" }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -2637,6 +2691,13 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
                 "expected_revision": "script_rev_mock_4"
             }),
         ),
+        (
+            142,
+            "verge_regenerate_composed_profile",
+            json!({
+                "profile_id": "composed_mock"
+            }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -2656,16 +2717,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "write tool {name} error: {body}"
         );
     }
-    // All read + write tool calls are broadcast in real time; 30 of them are successful writes.
+    // All read + write tool calls are broadcast in real time; 31 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 59);
+        assert_eq!(recorded.len(), 61);
         assert_eq!(
             recorded
                 .iter()
                 .filter(|entry| entry.write_action && entry.ok)
                 .count(),
-            30
+            31
         );
     }
 
@@ -2974,8 +3035,8 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             entry.summary
         );
     }
-    // 59 tools + 2 failed writes + 4 resources + 6 prompts + 7 MitM guard calls = 78 McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 78);
+    // 61 tools + 2 failed writes + 4 resources + 6 prompts + 7 MitM guard calls = 80 McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 80);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 
@@ -3240,6 +3301,11 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
             "verge_publish_script_draft",
             json!({ "scope": "global", "expected_revision": "rev1" }),
         ),
+        (
+            20,
+            "verge_regenerate_composed_profile",
+            json!({ "profile_id": "composed_mock" }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -3289,6 +3355,31 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
     let last_dry_audit = activities.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last_dry_audit.target, "verge_compose_profile");
     assert!(!last_dry_audit.write_action);
+
+    // In ReadOnly mode, verge_regenerate_composed_profile(dry_run: true) is also allowed and audited as read-only.
+    let dry_regen_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "verge_regenerate_composed_profile",
+                "arguments": {
+                    "profile_id": "composed_mock",
+                    "dry_run": true
+                }
+            }
+        }),
+    );
+    assert_eq!(dry_regen_resp.status(), 200);
+    let dry_regen_body = resp_json(dry_regen_resp);
+    assert_eq!(dry_regen_body["result"]["isError"], false);
+    let last_regen_audit = activities.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last_regen_audit.target, "verge_regenerate_composed_profile");
+    assert!(!last_regen_audit.write_action);
 
     // Switch to ReadWrite and verify soft-confirmation preview does NOT mark write_action=true.
     handle

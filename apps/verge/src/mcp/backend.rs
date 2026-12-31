@@ -636,6 +636,8 @@ pub struct McpNodeDeleteOutput {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<McpNodeReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_composed_profiles: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -707,6 +709,16 @@ pub struct McpComposeProfileOutput {
     pub warnings: Vec<String>,
     pub revision: u64,
     pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpCompositionOutput {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub recipe: serde_json::Value,
+    pub has_previous_snapshot: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_node_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1920,6 +1932,17 @@ pub trait McpBackend: Send + Sync + 'static {
         profile_id: Option<String>,
         name: String,
         recipe: crate::domain::ComposedRecipe,
+        dry_run: bool,
+    ) -> BoxFutureResult<McpComposeProfileOutput>;
+    fn get_composition(
+        &self,
+        profile_id: Option<String>,
+        name: Option<String>,
+    ) -> BoxFutureResult<McpCompositionOutput>;
+    fn regenerate_composed_profile(
+        &self,
+        auth: AuthContext,
+        profile_id: String,
         dry_run: bool,
     ) -> BoxFutureResult<McpComposeProfileOutput>;
     fn get_profile_detail(

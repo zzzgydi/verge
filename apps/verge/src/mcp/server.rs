@@ -27,7 +27,8 @@ use crate::{
 use super::{
     backend::{
         McpAddRuleOutput, McpAppSettingsOutput, McpAppUpdateStatusOutput, McpAutomationOutput,
-        McpBackend, McpCloseConnectionsOutput, McpComposeProfileOutput, McpConnectionsOutput,
+        McpBackend, McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
+        McpConnectionsOutput,
         McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
         McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpGlobalLayersOutput,
         McpGroupDelayOutput, McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput,
@@ -83,6 +84,7 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_node_delete"
             | "verge_node_probe_ip"
             | "verge_compose_profile"
+            | "verge_regenerate_composed_profile"
             | "verge_create_local_profile"
             | "verge_update_profile_yaml"
             | "verge_set_profile_script"
@@ -413,6 +415,24 @@ struct ProfileDetailArgs {
     section: Option<String>,
     /// Optional maximum character cap for returned redacted YAML (min 1024, default 65536, max 262144).
     max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetCompositionArgs {
+    /// Target composed profile ID. Omit to inspect the active profile (must be a composed profile).
+    profile_id: Option<String>,
+    /// Target composed profile display name (used when `profile_id` is omitted).
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RegenerateComposedProfileArgs {
+    /// Target composed profile ID to regenerate from its stored `composed.yaml` recipe.
+    profile_id: String,
+    /// When true, previews the regenerated redacted YAML without saving to disk or reloading Mihomo (works in ReadOnly mode).
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -856,6 +876,20 @@ fn build_tools() -> Vec<Tool> {
         .with_output_schema::<McpComposeProfileOutput>()
         .annotate(write_annotations("Compose Profile", false, false, false)),
         Tool::new(
+            "verge_get_composition",
+            "Inspect the stored `composed.yaml` recipe of a composed profile (active or inactive by `profile_id`/`name`), with `verge-merge` and group URLs recursively redacted, plus `has_previous_snapshot` and any `missing_node_ids` currently absent from the Node Pool.",
+            schema_for_type::<GetCompositionArgs>(),
+        )
+        .with_output_schema::<McpCompositionOutput>()
+        .annotate(read_annotations("Get Composed Recipe", false)),
+        Tool::new(
+            "verge_regenerate_composed_profile",
+            "Re-run composition from a composed profile's stored `composed.yaml` recipe against the current Node Pool and Rule Sets (enforcing MCP protected-key guards). Pass `dry_run: true` to preview the regenerated redacted YAML without writing to disk (allowed in ReadOnly mode); otherwise updates `source.yaml` (rotating `previous.yaml`) and reloads Mihomo when active. Not reverted by `verge_revert_last_change`.",
+            schema_for_type::<RegenerateComposedProfileArgs>(),
+        )
+        .with_output_schema::<McpComposeProfileOutput>()
+        .annotate(write_annotations("Regenerate Composed Profile", false, false, false)),
+        Tool::new(
             "verge_get_profile_detail",
             "Read any Verge profile (active or inactive): metadata, source kind (local/remote/composed), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
             schema_for_type::<ProfileDetailArgs>(),
@@ -1268,11 +1302,13 @@ impl ServerHandler for VergeMcpHandler {
         }
         let auth = self.auth_from_context(&context);
         let args = request.arguments.unwrap_or_default();
-        let dry_run_readonly = matches!(name.as_str(), "verge_add_rule" | "verge_compose_profile")
-            && args
-                .get("dry_run")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let dry_run_readonly = matches!(
+            name.as_str(),
+            "verge_add_rule" | "verge_compose_profile" | "verge_regenerate_composed_profile"
+        ) && args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let write_action = is_write_tool(&name) && !dry_run_readonly;
         if write_action && let Err(err) = self.state.revalidate_write(&auth) {
             self.state.record_audit(
@@ -2034,6 +2070,33 @@ impl VergeMcpHandler {
                         profile_id,
                         parsed.name,
                         parsed.recipe,
+                        parsed.dry_run.unwrap_or(false),
+                    )
+                    .await?;
+                with_summary!(out)
+            }
+            "verge_get_composition" => {
+                let parsed: GetCompositionArgs = parse_args(args)?;
+                let profile_id = trim_non_empty(parsed.profile_id);
+                let name_arg = trim_non_empty(parsed.name);
+                let out = self.backend.get_composition(profile_id, name_arg).await?;
+                let summary = format!("Loaded redacted composition recipe for {}", out.profile_name);
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_regenerate_composed_profile" => {
+                let parsed: RegenerateComposedProfileArgs = parse_args(args)?;
+                let profile_id = parsed.profile_id.trim().to_owned();
+                if profile_id.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "profile_id must not be empty",
+                    ));
+                }
+                let out = self
+                    .backend
+                    .regenerate_composed_profile(
+                        auth.clone(),
+                        profile_id,
                         parsed.dry_run.unwrap_or(false),
                     )
                     .await?;

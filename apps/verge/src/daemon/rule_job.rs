@@ -186,11 +186,11 @@ fn prepare(
                 .iter()
                 .find(|p| &p.id == id)
                 .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
-            (
-                id,
-                profile.name.clone(),
-                Box::new(profiles.composed_recipe(id)?),
-            )
+            let recipe = profiles.composed_recipe(id)?;
+            if context.actor == crate::domain::CommandActor::Agent {
+                profiles.validate_agent_composed_profile_write(Some(id), &recipe)?;
+            }
+            (id, profile.name.clone(), Box::new(recipe))
         }
         _ => unreachable!("only composed runtime changes require readiness checks"),
     };

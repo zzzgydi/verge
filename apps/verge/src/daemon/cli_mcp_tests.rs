@@ -12151,3 +12151,369 @@ rules:
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-b3");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let socket = unique_sock("mcp-b3");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // 1. Add two manual nodes to the Node Pool via MCP NodeUpsert.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: Some("Home-Exit".into()),
+                uri: Some(
+                    "ss://YWVzLTEyOC1nY206c3VwZXItc2VjcmV0LXBhc3M=@198.51.100.10:8388#Home-Exit"
+                        .into(),
+                ),
+                proxy: None,
+                yaml: None,
+                tags: None,
+                expected_revision: None,
+            },
+            reply: tx,
+        },
+    );
+    let n1_id = rx.blocking_recv().unwrap().unwrap().node_id;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: Some("Backup-Exit".into()),
+                uri: Some(
+                    "ss://YWVzLTEyOC1nY206YmFja3VwLXNlY3JldA==@198.51.100.11:8388#Backup-Exit"
+                        .into(),
+                ),
+                proxy: None,
+                yaml: None,
+                tags: None,
+                expected_revision: None,
+            },
+            reply: tx,
+        },
+    );
+    let n2_id = rx.blocking_recv().unwrap().unwrap().node_id;
+
+    // 2. Create a desktop-authored composed profile whose `verge-merge` has sensitive credentials
+    //    (private DoH URL, geox-url token, proxy-provider token) and a group healthcheck URL with token.
+    let mut verge_merge = serde_json::Map::new();
+    verge_merge.insert("tcp-concurrent".into(), serde_json::json!(true));
+    verge_merge.insert(
+        "dns".into(),
+        serde_json::json!({
+            "enable": true,
+            "nameserver": ["https://dns.private.example/secret-doh-path-b3"]
+        }),
+    );
+    verge_merge.insert(
+        "geox-url".into(),
+        serde_json::json!({
+            "geoip": "https://mirror.example.test/secret-geox-b3/geoip.dat"
+        }),
+    );
+    verge_merge.insert(
+        "proxy-providers".into(),
+        serde_json::json!({
+            "corp": {
+                "type": "http",
+                "url": "https://sub.example.test/feed?token=secret-prov-b3",
+                "header": { "Authorization": ["Bearer secret-bearer-b3"] }
+            }
+        }),
+    );
+    let recipe = crate::domain::ComposedRecipe {
+        version: 1,
+        nodes: vec![
+            crate::domain::ComposedNode {
+                node_id: n1_id.clone(),
+                alias: Some("Home".into()),
+                dialer: None,
+            },
+            crate::domain::ComposedNode {
+                node_id: n2_id.clone(),
+                alias: Some("Backup".into()),
+                dialer: None,
+            },
+        ],
+        groups: vec![crate::domain::ComposedGroupSpec {
+            name: "Proxy".into(),
+            group_type: "url-test".into(),
+            proxies: vec!["Home".into(), "Backup".into()],
+            url: Some("https://check.example.test/ping?secret=group-tok-b3".into()),
+            interval: Some(300),
+        }],
+        routing: crate::domain::ComposedRouting {
+            rules: Vec::new(),
+            fallback: "Proxy".into(),
+            download_proxy: None,
+        },
+        verge_merge: Some(verge_merge),
+    };
+    let created = backend
+        .execute_profile(AppCommand::ComposeProfile {
+            id: Some(ProfileId::parse("comp-b3").unwrap()),
+            name: "Composed B3".into(),
+            recipe: Box::new(recipe),
+        })
+        .unwrap();
+    let AppCommandOutput::ComposedProfile(created) = created.output else {
+        panic!("expected ComposedProfile output");
+    };
+    let comp_id = created.id.as_str().to_owned();
+    backend.refresh_sensitive_values();
+
+    // 3. verge_get_composition returns redacted recipe (zero secret leakage), has_previous_snapshot=false, missing_node_ids=[].
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetComposition {
+            profile_id: Some(comp_id.clone()),
+            name: None,
+            reply: tx,
+        },
+    );
+    let got = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(got.profile_id, comp_id);
+    assert!(!got.has_previous_snapshot);
+    assert!(got.missing_node_ids.is_empty());
+    let got_json = serde_json::to_string(&got).unwrap();
+    for secret in [
+        "secret-doh-path-b3",
+        "secret-geox-b3",
+        "secret-prov-b3",
+        "secret-bearer-b3",
+        "group-tok-b3",
+        "super-secret-pass",
+    ] {
+        assert!(
+            !got_json.contains(secret),
+            "verge_get_composition leaked secret '{secret}': {got_json}"
+        );
+    }
+
+    // 4. verge_node_delete(confirmed: false) surfaces `affected_composed_profiles` hint without blocking deletion.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeDelete {
+            auth: auth.clone(),
+            node_id: n2_id.clone(),
+            expected_revision: None,
+            confirmed: false,
+            reply: tx,
+        },
+    );
+    let del_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(del_preview.needs_confirmation);
+    assert!(!del_preview.blocked_by_references);
+    assert_eq!(
+        del_preview.affected_composed_profiles,
+        vec![format!("Composed B3 ({comp_id})")]
+    );
+    assert!(
+        del_preview
+            .impact_warning
+            .as_deref()
+            .is_some_and(|w| w.contains(&comp_id))
+    );
+
+    // Delete n2 with confirmed=true -> verge_get_composition now reports n2 in missing_node_ids.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeDelete {
+            auth: auth.clone(),
+            node_id: n2_id.clone(),
+            expected_revision: None,
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    let del_done = rx.blocking_recv().unwrap().unwrap();
+    assert!(del_done.deleted);
+    assert_eq!(
+        del_done.affected_composed_profiles,
+        vec![format!("Composed B3 ({comp_id})")]
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetComposition {
+            profile_id: Some(comp_id.clone()),
+            name: None,
+            reply: tx,
+        },
+    );
+    let got_missing = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(got_missing.missing_node_ids, vec![n2_id.clone()]);
+
+    // 5. verge_regenerate_composed_profile(dry_run: true) previews regenerated redacted YAML without rotating previous.yaml.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RegenerateComposedProfile {
+            auth: auth.clone(),
+            profile_id: comp_id.clone(),
+            dry_run: true,
+            reply: tx,
+        },
+    );
+    let regen_dry = rx.blocking_recv().unwrap().unwrap();
+    assert!(regen_dry.dry_run);
+    assert!(!regen_dry.saved);
+    assert_eq!(regen_dry.node_count, 1);
+    assert_eq!(regen_dry.missing_node_ids, vec![n2_id.clone()]);
+    assert!(!regen_dry.yaml.contains("super-secret-pass"));
+    assert!(
+        !backend
+            .profiles
+            .paths()
+            .profile_previous_file(&comp_id)
+            .exists()
+    );
+
+    // 6. With n2 still missing, MCP regenerate(dry_run: false) refuses unresolved warnings with Conflict.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RegenerateComposedProfile {
+            auth: auth.clone(),
+            profile_id: comp_id.clone(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    // Restore n2 via UndoRing, then regenerate(dry_run: false) succeeds & rotates previous.yaml.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: del_done.undo_snapshot_id.clone(),
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().reverted);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RegenerateComposedProfile {
+            auth: auth.clone(),
+            profile_id: comp_id.clone(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    let regen_saved = rx.blocking_recv().unwrap().unwrap();
+    assert!(!regen_saved.dry_run);
+    assert!(regen_saved.saved);
+    assert_eq!(regen_saved.node_count, 2);
+    assert!(
+        backend
+            .profiles
+            .paths()
+            .profile_previous_file(&comp_id)
+            .is_file()
+    );
+
+    // 7. If desktop edited source.yaml to add a protected key (`external-controller`) not in composed.yaml,
+    //    MCP regeneration is blocked with PermissionDenied.
+    let comp_pid = ProfileId::parse(&comp_id).unwrap();
+    let cur_source = backend.profiles.yaml(&comp_pid).unwrap();
+    fs::write(
+        backend.profiles.paths().profile_dir(&comp_id).join("source.yaml"),
+        format!("external-controller: 127.0.0.1:9099\n{cur_source}"),
+    )
+    .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RegenerateComposedProfile {
+            auth: auth.clone(),
+            profile_id: comp_id.clone(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
