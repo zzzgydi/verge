@@ -3451,10 +3451,33 @@ mod tests {
             started.elapsed()
         );
 
-        if let Ok(pid_text) = fs::read_to_string(&pid_file)
-            && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
-        {
-            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        let pid = fs::read_to_string(pid_file)
+            .expect("the script must record its background child")
+            .trim()
+            .parse::<libc::pid_t>()
+            .unwrap();
+        assert!(pid > 0);
+
+        // The shell exited first, so the test cannot reap its orphaned child.
+        // Linux can still report a PID after exit until the new parent reaps it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                break;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((_, fields)) = stat.rsplit_once(") ")
+                && fields.starts_with("Z ")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "probe descendant {pid} still running"
+            );
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
