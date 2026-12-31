@@ -47,7 +47,12 @@ pub fn window_drag_region(
         }))
         .on_mouse_down(
             MouseButton::Left,
-            window.listener_for(&state, |state, _, _, _| {
+            window.listener_for(&state, |state, _event: &MouseDownEvent, _window, _cx| {
+                #[cfg(target_os = "macos")]
+                if _event.click_count == 2 || crate::gui::start_window_drag(_window, _cx) {
+                    state.should_move = false;
+                    return;
+                }
                 state.should_move = true;
             }),
         )
@@ -57,11 +62,9 @@ pub fn window_drag_region(
                 state.should_move = false;
             }),
         )
-        .on_mouse_move(window.listener_for(&state, |state, _, window, _cx| {
+        .on_mouse_move(window.listener_for(&state, |state, _, window, _| {
             if state.should_move {
                 state.should_move = false;
-                #[cfg(target_os = "macos")]
-                crate::gui::track_window_drop(_cx);
                 window.start_window_move();
             }
         }))

@@ -49,6 +49,8 @@ struct MainWindowRef {
     view: WeakEntity<MainView>,
     #[cfg(target_os = "macos")]
     full_screen_host: Option<crate::platform::window_drag::FullScreenHost>,
+    #[cfg(target_os = "macos")]
+    drag: Option<crate::platform::window_drag::WindowDrag>,
 }
 
 impl Global for MainWindowRef {}
@@ -661,6 +663,16 @@ pub fn run() {
                     }
                 })
                 .detach();
+                #[cfg(target_os = "macos")]
+                cx.observe_window_bounds(window, |_, _, cx| {
+                    if cx.has_global::<MainWindowRef>() {
+                        let main = cx.global_mut::<MainWindowRef>();
+                        if let Some(drag) = &mut main.drag && drag.moved(&mut main.full_screen_host) {
+                            cx.activate(true);
+                        }
+                    }
+                })
+                .detach();
                 // 启动时先按系统外观设置一次主题。
                 view.sync_theme(window, cx);
             });
@@ -677,6 +689,8 @@ pub fn run() {
                         view: view_ref,
                         #[cfg(target_os = "macos")]
                         full_screen_host: None,
+                        #[cfg(target_os = "macos")]
+                        drag: None,
                     });
                     foreground_window(window, cx);
                 });
@@ -1203,27 +1217,52 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn track_window_drop(cx: &App) {
+pub(crate) fn start_window_drag(window: &mut Window, cx: &mut App) -> bool {
     use crate::platform::window_drag::WindowDrag;
+    if !cx.has_global::<MainWindowRef>() {
+        return false;
+    }
     let Some(drag) = WindowDrag::begin() else {
-        return;
+        return false;
     };
-    // AppKit hands movement to WindowServer and may never deliver mouseUp.
+    // GPUI forwards the current event. AppKit needs the original mouseDown.
+    let tracking = cx
+        .global_mut::<MainWindowRef>()
+        .drag
+        .replace(drag)
+        .is_some();
+    window.start_window_move();
+    if tracking {
+        return true;
+    }
+
+    // WindowServer can stop sending moves and consume mouseUp entirely.
     cx.spawn(async move |cx| {
-        while WindowDrag::left_button_down() {
+        loop {
             cx.background_executor()
                 .timer(Duration::from_millis(16))
                 .await;
-        }
-        cx.update(|cx| {
-            if cx.has_global::<MainWindowRef>()
-                && drag.finish(&mut cx.global_mut::<MainWindowRef>().full_screen_host)
-            {
-                cx.activate(true);
+            let held = WindowDrag::left_button_down();
+            cx.update(|cx| {
+                let main = cx.global_mut::<MainWindowRef>();
+                let activate = main
+                    .drag
+                    .as_mut()
+                    .is_some_and(|drag| drag.update(&mut main.full_screen_host, held));
+                if !held {
+                    main.drag = None;
+                }
+                if activate {
+                    cx.activate(true);
+                }
+            });
+            if !held {
+                break;
             }
-        });
+        }
     })
     .detach();
+    true
 }
 
 pub(crate) fn foreground_window(window: &mut Window, cx: &mut App) {
