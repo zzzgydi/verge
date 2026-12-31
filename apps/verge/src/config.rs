@@ -3612,11 +3612,30 @@ impl FileProfileStore {
         controller: SocketAddr,
         secret: &str,
     ) -> Result<CandidateConfig, AppError> {
-        self.require_profile(id)?;
+        let name = &self.manifest.profiles[self.profile_index(id)?].name;
+        self.prepare_runtime_candidate_with_name(id, name, yaml, controller, secret)
+    }
+
+    pub(crate) fn prepare_runtime_candidate_with_name(
+        &self,
+        id: &ProfileId,
+        name: &str,
+        yaml: &str,
+        controller: SocketAddr,
+        secret: &str,
+    ) -> Result<CandidateConfig, AppError> {
+        // Pin the current name's artifact for rollback before compiling the proposed name.
         self.protect_compilation(id)?;
         let profile_merge = self.profile_merge(id);
         let compiled = self
-            .compile(id, yaml, &self.merge, &profile_merge, CompileMode::Runtime)?
+            .compile_with_name(
+                id,
+                name,
+                yaml,
+                &self.merge,
+                &profile_merge,
+                CompileMode::Runtime,
+            )?
             .0;
         let runtime = self.render_compiled_runtime(compiled, controller, secret)?;
         self.stage_runtime_candidate(id, runtime.as_bytes())

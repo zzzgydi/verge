@@ -9413,7 +9413,7 @@ fn phase4_upsert_manual_node_tags_json_omitted_empty_and_non_empty_semantics() {
 #[test]
 fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reload_failure() {
     struct FakeCore {
-        fail_validate: bool,
+        validated: Option<Vec<u8>>,
         fail_first_apply: bool,
         fail_second_apply: bool,
         apply_calls: usize,
@@ -9421,19 +9421,19 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
     }
 
     impl crate::application::CoreControl for FakeCore {
-        fn validate_candidate(&mut self, _path: &std::path::Path) -> Result<(), AppError> {
-            if self.fail_validate {
-                Err(AppError::new(
-                    ErrorCode::ValidationFailed,
-                    "candidate validation failed",
-                ))
-            } else {
-                Ok(())
-            }
+        fn validate_candidate(&mut self, path: &std::path::Path) -> Result<(), AppError> {
+            let bytes = fs::read(path).unwrap();
+            let yaml: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
+            assert_eq!(yaml["script_name"], "Composed V2");
+            assert!(self.validated.replace(bytes).is_none(), "validated twice");
+            Ok(())
         }
 
-        fn apply_config(&mut self, _path: &std::path::Path) -> Result<(), AppError> {
+        fn apply_config(&mut self, path: &std::path::Path) -> Result<(), AppError> {
             self.apply_calls += 1;
+            if self.apply_calls == 1 {
+                assert_eq!(self.validated.as_ref().unwrap(), &fs::read(path).unwrap());
+            }
             if (self.apply_calls == 1 && self.fail_first_apply)
                 || (self.apply_calls >= 2 && self.fail_second_apply)
             {
@@ -9495,6 +9495,18 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
     };
     let id = composed.id.clone();
     backend.profiles.select(&id).unwrap();
+    let source = "function main(c, name) { c.script_name = name; return c; }";
+    backend
+        .profiles
+        .set_script(
+            Some(&id),
+            &crate::script::ProfileScript {
+                draft: source.into(),
+                active: Some(source.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let runtime_path = backend
         .profiles
         .materialize_runtime(&id, backend.config.controller, &backend.config.secret)
@@ -9526,7 +9538,7 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
     // 1) Reload failure after persist MUST restore source.yaml, lock.json, previous.yaml (deleted),
     //    runtime YAML, manifest profile metadata, AND re-apply the old runtime to core.
     let mut failing_core = FakeCore {
-        fail_validate: false,
+        validated: None,
         fail_first_apply: true,
         fail_second_apply: false,
         apply_calls: 0,
@@ -9536,9 +9548,9 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
         &mut backend.profiles,
         &mut failing_core,
         &id,
+        "Composed V2",
         &out_v2.yaml,
-        backend.config.controller,
-        &backend.config.secret,
+        &backend.config,
         |profiles| {
             profiles.persist_composed_profile(
                 id.clone(),
@@ -9572,7 +9584,7 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
 
     // 2) If core recovery itself fails, the error MUST explicitly report the recovery failure.
     let mut double_fail = FakeCore {
-        fail_validate: false,
+        validated: None,
         fail_first_apply: true,
         fail_second_apply: true,
         apply_calls: 0,
@@ -9582,9 +9594,9 @@ fn phase4_active_composed_transaction_rolls_back_disk_manifest_and_core_on_reloa
         &mut backend.profiles,
         &mut double_fail,
         &id,
+        "Composed V2",
         &out_v2.yaml,
-        backend.config.controller,
-        &backend.config.secret,
+        &backend.config,
         |profiles| {
             profiles.persist_composed_profile(
                 id.clone(),

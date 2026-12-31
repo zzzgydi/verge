@@ -791,7 +791,19 @@ impl FileProfileStore {
         profile_merge: &PipelineConfig,
         mode: CompileMode<'_>,
     ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
-        let profile = &self.manifest.profiles[self.profile_index(id)?];
+        let profile_name = &self.manifest.profiles[self.profile_index(id)?].name;
+        self.compile_with_name(id, profile_name, source, global_merge, profile_merge, mode)
+    }
+
+    pub(super) fn compile_with_name(
+        &self,
+        id: &ProfileId,
+        profile_name: &str,
+        source: &str,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
+        mode: CompileMode<'_>,
+    ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match mode {
@@ -808,7 +820,7 @@ impl FileProfileStore {
             let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
             let (value, pipeline_logs, _) = self.apply_global_and_profile_pipelines(
                 id,
-                &profile.name,
+                profile_name,
                 &parsed,
                 global_merge,
                 profile_merge,
@@ -821,7 +833,7 @@ impl FileProfileStore {
         let global_merge = resolve_script_files(global_merge, &paths.profiles_dir())?;
         let profile_merge = resolve_script_files(profile_merge, &paths.profile_dir(id.as_str()))?;
         let hash = self.script_compilation_cache_hash(
-            &profile.name,
+            profile_name,
             source,
             &global_merge,
             &profile_merge,
@@ -857,7 +869,7 @@ impl FileProfileStore {
                     serde_yaml::from_str(source).map_err(storage_error)?;
                 let (value, pipeline_logs, warnings) = self.apply_global_and_profile_pipelines(
                     id,
-                    &profile.name,
+                    profile_name,
                     &parsed,
                     &global_merge,
                     &profile_merge,
@@ -869,7 +881,7 @@ impl FileProfileStore {
                         Vec::new(),
                     )
                 } else {
-                    let result = crate::script::transform(id, &profile.name, &value, scripts)
+                    let result = crate::script::transform(id, profile_name, &value, scripts)
                         .map_err(|error| {
                             if matches!(mode, CompileMode::ScriptPreview(..)) {
                                 error

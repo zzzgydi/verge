@@ -197,7 +197,13 @@ fn prepare(
     match backend.prepare_composition(Some(id.clone()), &name, &recipe, context)? {
         Composition::Review(result) => Ok(Plan::Review(result)),
         Composition::Ready(_, output) => Ok(Plan::Apply {
-            runtime: compile(id, &output.yaml)?,
+            runtime: profiles.prepare_runtime_candidate_with_name(
+                id,
+                &name,
+                &output.yaml,
+                backend.config.controller,
+                &backend.config.secret,
+            )?,
             action: Action::Compose {
                 name,
                 recipe,
@@ -546,4 +552,75 @@ impl Pending {
             _ => tun::deferred_while_in_flight(event),
         }
     }
+}
+
+#[test]
+fn composed_rename_uses_pending_name_for_pipeline_scripts_and_cache() {
+    use crate::domain::{CommandActor, ComposedNode};
+
+    let (mut backend, dir) = super::tests::test_backend("composition-rename");
+    let profiles = &mut backend.profiles;
+    let node = crate::config::parse_proxy_uri("socks5://192.0.2.1:1080#Exit").unwrap();
+    let node = profiles.upsert_manual_node(node.into(), None, 100).unwrap();
+    let recipe = ComposedRecipe {
+        nodes: vec![ComposedNode {
+            node_id: node.node_id,
+            alias: None,
+            dialer: None,
+        }],
+        ..Default::default()
+    };
+    let id = ProfileId::parse("rename").unwrap();
+    profiles
+        .compose_profile(id.clone(), "Original".into(), recipe.clone(), 100)
+        .unwrap();
+    profiles.select(&id).unwrap();
+    profiles
+        .set_merge_yaml(
+            r#"version: 1
+steps:
+  - id: name
+    name: Record name
+    op: js
+    with:
+      code: 'function main(c, name) { c.pipeline_name = name; return c; }'
+"#,
+        )
+        .unwrap();
+    let script = "function main(c, name) { c.script_name = name; return c; }";
+    profiles
+        .set_script(
+            Some(&id),
+            &crate::script::ProfileScript {
+                draft: script.into(),
+                active: Some(script.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // The recipe and generated YAML stay identical. Only the name should invalidate the cache.
+    let original = profiles.effective_value(&id).unwrap();
+    assert_eq!(original["pipeline_name"], "Original");
+    for actor in [CommandActor::UserInterface, CommandActor::Agent] {
+        let command = AppCommand::ComposeProfile {
+            id: Some(id.clone()),
+            name: "Renamed".into(),
+            recipe: Box::new(recipe.clone()),
+        };
+        let context = CommandContext {
+            actor,
+            approval: None,
+        };
+        let Plan::Apply { runtime, .. } = prepare(&backend, &command, context).unwrap() else {
+            panic!("expected an active composition candidate");
+        };
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_slice(&fs::read(runtime.path()).unwrap()).unwrap();
+        assert_eq!(yaml["pipeline_name"], "Renamed");
+        assert_eq!(yaml["script_name"], "Renamed");
+        assert_eq!(backend.profiles.list()[0].name, "Original");
+        assert_eq!(backend.profiles.effective_value(&id).unwrap(), original);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

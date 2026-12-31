@@ -1758,9 +1758,9 @@ impl Backend {
         profiles: &mut FileProfileStore,
         core: &mut C,
         id: &ProfileId,
+        name: &str,
         candidate_yaml: &str,
-        controller: SocketAddr,
-        secret: &str,
+        config: &BackendConfig,
         persist: F,
     ) -> Result<T, AppError>
     where
@@ -1769,10 +1769,22 @@ impl Backend {
     {
         // Compile and validate candidate once through the exact pipeline/script/network stack
         // before mutating any persisted profile or runtime artifact on disk.
-        let candidate =
-            profiles.prepare_runtime_candidate(id, candidate_yaml, controller, secret)?;
+        let candidate = profiles.prepare_runtime_candidate_with_name(
+            id,
+            name,
+            candidate_yaml,
+            config.controller,
+            &config.secret,
+        )?;
         core.validate_candidate(candidate.path())?;
-        Self::commit_validated_composition(profiles, core, candidate, controller, secret, persist)
+        Self::commit_validated_composition(
+            profiles,
+            core,
+            candidate,
+            config.controller,
+            &config.secret,
+            persist,
+        )
     }
 
     fn commit_validated_composition<C, F, T>(
@@ -1945,11 +1957,11 @@ impl Backend {
                 &mut self.profiles,
                 &mut core,
                 &id,
+                &name,
                 &candidate_yaml,
-                self.config.controller,
-                &self.config.secret,
-                move |profiles| {
-                    profiles.persist_composed_profile(id_clone, name, recipe, output, now)
+                &self.config,
+                |profiles| {
+                    profiles.persist_composed_profile(id_clone, name.clone(), recipe, output, now)
                 },
             )?
         } else {
