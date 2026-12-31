@@ -233,6 +233,14 @@ jobs:
           if [[ "$CHANNEL" == beta ]]; then prerelease=true; fi
           notes_file="$RUNNER_TEMP/release-notes.md"
           {
+            if [[ "$TAG" == v0.2.* ]]; then
+              echo '## Upgrading from 0.1.x / 从 0.1.x 升级'
+              echo
+              echo '**0.2.x is incompatible with 0.1.x.** Profiles and settings will not migrate. Save your subscription URLs and original YAML files, then back up the data directory. Old settings exports cannot be imported. Before a manual upgrade, turn off the system proxy and TUN and quit Verge from the tray. Reimport profiles after upgrading and update the helper if you use TUN.'
+              echo
+              echo '**0.2.x 与 0.1.x 不兼容。** 配置和设置不会自动迁移，旧版导出的设置文件也无法导入。请先保存订阅地址和原始 YAML，并备份数据目录。手动升级前请关闭系统代理和 TUN，从托盘彻底退出 Verge。升级后请重新导入配置，使用 TUN 时请更新 Helper。'
+              echo
+            fi
             echo '## macOS (Apple Silicon, macOS 15+)'
             echo
             echo 'Drag Verge.app from the DMG to Applications. The ZIP is for in-app updates.'
