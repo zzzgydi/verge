@@ -1857,6 +1857,8 @@ impl Backend {
                 .rules
                 .into_iter()
                 .filter_map(|route| route.ruleset)
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
                 .collect::<std::collections::BTreeSet<_>>();
             for id in ids {
                 references.entry(id).or_default().push(profile.name.clone());

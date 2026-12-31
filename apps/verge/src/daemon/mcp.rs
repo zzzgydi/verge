@@ -10521,11 +10521,19 @@ fn redact_ruleset_for_mcp(backend: &Backend, rule: &crate::domain::RuleSet) -> M
 
 fn handle_rulesets_list(backend: &Backend) -> Result<McpRuleSetsListOutput, AppError> {
     let paths = backend.profiles.paths();
+    let sensitive = backend.sensitive_values();
+    let refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &refs);
     let rulesets = crate::config::rulesets::load(&paths)?
         .iter()
         .map(|rule| redact_ruleset_for_mcp(backend, rule))
         .collect();
-    let (references, unreadable) = backend.rule_set_references();
+    let (raw_references, raw_unreadable) = backend.rule_set_references();
+    let references = raw_references
+        .into_iter()
+        .map(|(k, names)| (k, names.into_iter().map(|n| redact(&n)).collect()))
+        .collect();
+    let unreadable = raw_unreadable.into_iter().map(|u| redact(&u)).collect();
     let templates = crate::config::rulesets::templates()
         .into_iter()
         .map(|(id, routing)| McpRoutingTemplate { id, routing })
@@ -10590,7 +10598,7 @@ fn handle_ruleset_upsert(
 
     let paths = backend.profiles.paths();
     let previous_custom = crate::config::rulesets::load_custom(&paths)?;
-    let trimmed_id = input.id.trim().to_ascii_lowercase();
+    let trimmed_id = input.id.trim().to_owned();
     if crate::config::rulesets::builtin_ids()?.contains(&trimmed_id) {
         return Err(AppError::new(
             ErrorCode::Conflict,
@@ -10609,7 +10617,7 @@ fn handle_ruleset_upsert(
     let created = existing.is_none();
 
     let candidate = crate::domain::RuleSet {
-        id: input.id,
+        id: trimmed_id.clone(),
         name: input.name,
         category: input.category.unwrap_or_else(|| "custom".into()),
         source,
@@ -10634,16 +10642,16 @@ fn handle_ruleset_upsert(
         })?;
     let after_fingerprint = compute_rulesets_fingerprint(backend)?;
     let action = if created { "Created" } else { "Updated" };
+    let item = redact_ruleset_for_mcp(backend, saved);
     let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
         "rulesets",
-        saved.id.clone(),
-        format!("{action} custom ruleset '{}' ({})", saved.name, saved.id),
+        item.id.clone(),
+        format!("{action} custom ruleset '{}' ({})", item.name, item.id),
         after_fingerprint,
         McpUndoPayload::RuleSets {
             previous_custom_rulesets: previous_custom,
         },
     );
-    let item = redact_ruleset_for_mcp(backend, saved);
     let summary = format!("{action} custom ruleset '{}' ({})", item.name, item.id);
     Ok(McpRuleSetUpsertOutput {
         created,
@@ -10660,8 +10668,8 @@ fn handle_ruleset_delete(
     confirmed: bool,
 ) -> Result<McpRuleSetDeleteOutput, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
-    let trimmed_id = id.trim().to_ascii_lowercase();
-    if crate::config::rulesets::builtin_ids()?.contains(&trimmed_id) {
+    let trimmed_id = id.trim();
+    if crate::config::rulesets::builtin_ids()?.contains(trimmed_id) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             format!("built-in ruleset '{trimmed_id}' cannot be deleted"),
@@ -10687,33 +10695,39 @@ fn handle_ruleset_delete(
             ),
         ));
     }
+    let sensitive = backend.sensitive_values();
+    let refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &refs);
+    let redacted_name = redact(&existing.name);
     let (references_map, unreadable) = backend.rule_set_references();
     if !unreadable.is_empty() {
+        let redacted_unreadable: Vec<String> = unreadable.iter().map(|u| redact(u)).collect();
         return Err(AppError::new(
             ErrorCode::Conflict,
             format!(
                 "Cannot verify rule set references: unreadable composed recipe(s): {}",
-                unreadable.join(", ")
+                redacted_unreadable.join(", ")
             ),
         ));
     }
-    if let Some(refs) = references_map.get(&existing.id)
-        && !refs.is_empty()
+    if let Some(raw_refs) = references_map.get(&existing.id)
+        && !raw_refs.is_empty()
     {
+        let redacted_refs: Vec<String> = raw_refs.iter().map(|r| redact(r)).collect();
         return Ok(McpRuleSetDeleteOutput {
             deleted: false,
             needs_confirmation: false,
             blocked_by_references: true,
             id: existing.id.clone(),
-            name: existing.name.clone(),
-            references: refs.clone(),
+            name: redacted_name.clone(),
+            references: redacted_refs.clone(),
             impact_warning: None,
             undo_snapshot_id: None,
             summary: format!(
                 "Blocked deletion of ruleset '{}' ({}): referenced by composed profile(s): {}",
-                existing.name,
+                redacted_name,
                 existing.id,
-                refs.join(", ")
+                redacted_refs.join(", ")
             ),
         });
     }
@@ -10723,16 +10737,16 @@ fn handle_ruleset_delete(
             needs_confirmation: true,
             blocked_by_references: false,
             id: existing.id.clone(),
-            name: existing.name.clone(),
+            name: redacted_name.clone(),
             references: Vec::new(),
             impact_warning: Some(format!(
                 "Will delete custom ruleset '{}' ({}) from config/rulesets.json. Confirm with the user and re-call with confirmed: true.",
-                existing.name, existing.id
+                redacted_name, existing.id
             )),
             undo_snapshot_id: None,
             summary: format!(
                 "Confirmation required before deleting ruleset '{}' ({})",
-                existing.name, existing.id
+                redacted_name, existing.id
             ),
         });
     }
@@ -10741,7 +10755,7 @@ fn handle_ruleset_delete(
     let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
         "rulesets",
         existing.id.clone(),
-        format!("Deleted custom ruleset '{}' ({})", existing.name, existing.id),
+        format!("Deleted custom ruleset '{}' ({})", redacted_name, existing.id),
         after_fingerprint,
         McpUndoPayload::RuleSets {
             previous_custom_rulesets: previous_custom,
@@ -10752,11 +10766,11 @@ fn handle_ruleset_delete(
         needs_confirmation: false,
         blocked_by_references: false,
         id: existing.id.clone(),
-        name: existing.name.clone(),
+        name: redacted_name.clone(),
         references: Vec::new(),
         impact_warning: None,
         undo_snapshot_id,
-        summary: format!("Deleted custom ruleset '{}' ({})", existing.name, existing.id),
+        summary: format!("Deleted custom ruleset '{}' ({})", redacted_name, existing.id),
     })
 }
 

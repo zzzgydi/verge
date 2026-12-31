@@ -12732,14 +12732,14 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         .authenticate_bearer(&token)
         .unwrap();
 
-    // 1. Seed a desktop file-backed ruleset and a desktop credentialed http ruleset.
+    // 1. Seed a mixed-case desktop file-backed ruleset (`DesktopFileRs`) and a desktop credentialed http ruleset.
     let local_file = dir.join("desktop-rules.yaml");
     fs::write(&local_file, "payload:\n  - '+.corp.example.com'\n").unwrap();
     let paths = backend.profiles.paths();
     crate::config::rulesets::upsert(
         &paths,
         crate::domain::RuleSet {
-            id: "desktop_file_rs".into(),
+            id: "DesktopFileRs".into(),
             name: "Desktop File RS".into(),
             category: "custom".into(),
             source: "file".into(),
@@ -12786,9 +12786,14 @@ fn mcp_rulesets_crud_security_references_and_undo() {
     let file_item = listed
         .rulesets
         .iter()
-        .find(|r| r.id == "desktop_file_rs")
+        .find(|r| r.id == "DesktopFileRs")
         .unwrap();
     assert!(file_item.has_managed_file);
+    let file_item_json = serde_json::to_string(file_item).unwrap();
+    assert!(
+        !file_item_json.contains("rulesets/") && !file_item_json.contains(".yaml"),
+        "managed file path must not be exposed on file-backed ruleset: {file_item_json}"
+    );
     let http_item = listed
         .rulesets
         .iter()
@@ -12836,7 +12841,7 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         super::mcp::DaemonMcpTask::RuleSetUpsert {
             auth: auth.clone(),
             input: crate::mcp::backend::McpRuleSetUpsertInput {
-                id: "desktop_file_rs".into(),
+                id: "DesktopFileRs".into(),
                 name: "Clobber".into(),
                 category: None,
                 source: "inline".into(),
@@ -12852,6 +12857,16 @@ fn mcp_rulesets_crud_security_references_and_undo() {
     assert_eq!(
         rx.blocking_recv().unwrap().unwrap_err().code,
         ErrorCode::PermissionDenied
+    );
+    // Verify the mixed-case desktop file ruleset was NOT overwritten on disk.
+    assert_eq!(
+        crate::config::rulesets::load(&paths)
+            .unwrap()
+            .iter()
+            .find(|r| r.id == "DesktopFileRs")
+            .unwrap()
+            .source,
+        "file"
     );
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -12915,7 +12930,37 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         );
     }
 
-    // 4. Create inline ruleset via MCP, reference it from a composed profile, verify delete & undo reference guards.
+    // 4. Create inline ruleset + public HTTP ruleset via MCP; reference inline ruleset with surrounding whitespace in composed profile.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpRuleSetUpsertInput {
+                id: "PublicHttpRs".into(),
+                name: "Public HTTP RS".into(),
+                category: Some("custom".into()),
+                source: "http".into(),
+                behavior: "domain".into(),
+                format: "yaml".into(),
+                url: Some("https://cdn.example.com/rules/public.yaml".into()),
+                payload: None,
+                interval: Some(86400),
+            },
+            reply: tx,
+        },
+    );
+    let created_http = rx.blocking_recv().unwrap().unwrap();
+    assert!(created_http.created);
+    assert_eq!(created_http.ruleset.id, "PublicHttpRs");
+    assert_eq!(
+        created_http.ruleset.url.as_deref(),
+        Some("https://cdn.example.com/rules/public.yaml")
+    );
+
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -12942,7 +12987,7 @@ fn mcp_rulesets_crud_security_references_and_undo() {
     assert!(created_rs.created);
     assert!(created_rs.undo_snapshot_id.is_some());
 
-    // Create a node + composed profile referencing `mcp_custom_ai`.
+    // Create a node + composed profile referencing `  mcp_custom_ai  ` (whitespace-padded).
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -12980,7 +13025,7 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         }],
         routing: crate::domain::ComposedRouting {
             rules: vec![crate::domain::ComposedRoute {
-                ruleset: Some("mcp_custom_ai".into()),
+                ruleset: Some("  mcp_custom_ai  ".into()),
                 rule: None,
                 target: "Proxy".into(),
                 download_proxy: None,
@@ -13063,7 +13108,7 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         &event_tx,
         super::mcp::DaemonMcpTask::RuleSetDelete {
             auth: auth.clone(),
-            id: "desktop_file_rs".into(),
+            id: "DesktopFileRs".into(),
             confirmed: true,
             reply: tx,
         },
@@ -13073,7 +13118,30 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         ErrorCode::PermissionDenied
     );
 
-    // 6. Remove composed profile, then test soft confirmation -> delete -> UndoRing restore!
+    // Unreadable composed recipe blocks delete with Conflict.
+    let comp_file = backend.profiles.paths().profile_composed_file(comp_pid.as_str());
+    let orig_comp_bytes = fs::read(&comp_file).unwrap();
+    fs::write(&comp_file, "version: 999\ninvalid: [[\n").unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetDelete {
+            auth: auth.clone(),
+            id: "PublicHttpRs".into(),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    fs::write(&comp_file, orig_comp_bytes).unwrap();
+
+    // 6. Remove composed profile, then test soft confirmation -> delete -> UndoRing restore + drift Conflict!
     backend
         .execute_profile(AppCommand::DeleteProfile { id: comp_pid })
         .unwrap();
@@ -13130,6 +13198,56 @@ fn mcp_rulesets_crud_security_references_and_undo() {
             .unwrap()
             .iter()
             .any(|r| r.id == "mcp_custom_ai")
+    );
+
+    // External desktop edit causes UndoRing fingerprint drift Conflict.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RuleSetDelete {
+            auth: auth.clone(),
+            id: "PublicHttpRs".into(),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    let del_http = rx.blocking_recv().unwrap().unwrap();
+    assert!(del_http.deleted);
+    crate::config::rulesets::upsert(
+        &paths,
+        crate::domain::RuleSet {
+            id: "desktop_drift_rs".into(),
+            name: "Desktop Drift".into(),
+            category: "custom".into(),
+            source: "inline".into(),
+            behavior: "domain".into(),
+            format: "yaml".into(),
+            url: None,
+            path: None,
+            payload: vec!["+.drift.example.com".into()],
+            interval: None,
+            builtin: false,
+        },
+    )
+    .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: del_http.undo_snapshot_id,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
     );
 
     backend.shutdown();

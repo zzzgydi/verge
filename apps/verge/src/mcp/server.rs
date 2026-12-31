@@ -1366,7 +1366,11 @@ impl ServerHandler for VergeMcpHandler {
                 let awaiting_confirmation = payload
                     .get("needs_confirmation")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || payload
+                        .get("blocked_by_references")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 self.state.record_audit(
                     &auth,
                     McpCallKind::Tool,

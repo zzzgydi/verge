@@ -771,7 +771,7 @@ pub struct McpRuleSetUpsertInput {
     pub source: String,
     /// Mihomo rule-provider behavior: `"domain"`, `"ipcidr"`, or `"classical"`.
     pub behavior: String,
-    /// Ruleset format: `"yaml"`, `"text"`, or `"mrs"` (`"inline"` requires `"yaml"` or `"text"`).
+    /// Ruleset format: `"yaml"`, `"text"`, or `"mrs"` (`"inline"` requires `"yaml"`).
     pub format: String,
     /// Public HTTP(S) URL (required when `source == "http"`; blocks loopback/private/local/credentialed URLs).
     pub url: Option<String>,
