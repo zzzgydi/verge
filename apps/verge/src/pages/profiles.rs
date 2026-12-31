@@ -1440,20 +1440,85 @@ fn render_profile_overview(
     let is_active = view.state.selected_profile.as_ref() == Some(&id);
     let remote = matches!(profile.source, ProfileSource::Remote { .. });
     let is_composed = profile.is_composed();
-    let source_badge = tr(
-        lang,
-        if is_composed {
-            "profiles.composed_badge"
-        } else if remote {
-            "profiles.source.remote_sub"
-        } else {
-            "profiles.source.local_cfg"
-        },
-    );
     let mono = cx.theme().mono_font_family.clone();
     let can_up = profile_index > 0;
     let can_down = profile_index + 1 < view.state.profiles.len();
     let write_pending = view.is_pending(&["profile_write"]);
+
+    let name_tip = profile.name.clone();
+    let select_id = id.clone();
+    let apply = tr(lang, "profiles.action.apply_changes");
+    let select = if is_active {
+        Button::new("apply-profile-changes")
+            .debug_selector(|| "apply-profile-changes".into())
+            .icon(IconName::Play)
+            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .ghost()
+            .accessibility_label(apply)
+            .tooltip(apply)
+    } else {
+        Button::new(format!("select-profile-{}", id.as_str()))
+            .debug_selector(|| "select-profile-current".into())
+            .label(tr(lang, "profiles.set_current"))
+            .primary()
+    }
+    .small()
+    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+    .loading(write_pending)
+    .when(!write_pending, |b| b.cursor_pointer())
+    .on_click(cx.listener(move |this, _, _, cx| {
+        this.dispatch(UiAction::SelectProfile(select_id.clone()), cx);
+    }));
+
+    let entity = cx.entity().downgrade();
+    let menu_id = id.clone();
+    let more = Button::new(format!("profile-order-{}", id.as_str()))
+        .debug_selector(|| "profile-order-menu".into())
+        .icon(IconName::Ellipsis)
+        .small()
+        .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .ghost()
+        .cursor_pointer()
+        .accessibility_label(tr(lang, "common.more"))
+        .tooltip(tr(lang, "common.more"))
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let edit_entity = entity.clone();
+            let edit_id = menu_id.clone();
+            let mut menu = menu.item(
+                PopupMenuItem::new(tr(lang, "profiles.edit_details")).on_click(
+                    move |_, window, cx| {
+                        let _ = edit_entity.update(cx, |this, cx| {
+                            if let Some(profile) =
+                                this.state.profiles.iter().find(|p| p.id == edit_id)
+                            {
+                                this.open_profile_details(profile.clone(), window, cx);
+                            }
+                        });
+                    },
+                ),
+            );
+            if can_up || can_down {
+                menu = menu.separator();
+            }
+            for (enabled, up, label) in [
+                (can_up, true, "profiles.move_up"),
+                (can_down, false, "profiles.move_down"),
+            ] {
+                if enabled {
+                    let entity = entity.clone();
+                    let id = menu_id.clone();
+                    menu = menu.item(PopupMenuItem::new(tr(lang, label)).on_click(
+                        move |_, _, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.dispatch(UiAction::MoveProfile { id: id.clone(), up }, cx);
+                            });
+                        },
+                    ));
+                }
+            }
+            menu
+        });
 
     let nameplate = v_flex()
         .debug_selector(|| "profiles-overview-nameplate".into())
@@ -1468,199 +1533,21 @@ fn render_profile_overview(
         .child(
             h_flex()
                 .w_full()
-                .gap_4()
                 .items_center()
-                .justify_between()
-                .flex_wrap()
+                .gap_2()
                 .child(
-                    h_flex()
+                    div()
+                        .id("profile-overview-name")
                         .flex_1()
-                        .min_w(px(200.))
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_semibold()
-                                .truncate()
-                                .child(profile.name.clone()),
-                        )
-                        .child(tag_pill(source_badge, is_active, cx)),
+                        .min_w_0()
+                        .text_lg()
+                        .font_semibold()
+                        .truncate()
+                        .tooltip(move |window, cx| Tooltip::new(name_tip.clone()).build(window, cx))
+                        .child(profile.name.clone()),
                 )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .when(is_active, |row| {
-                            let apply_id = id.clone();
-                            row.child(
-                                Button::new("apply-profile-changes")
-                                    .debug_selector(|| "apply-profile-changes".into())
-                                    .label(tr(lang, "profiles.action.apply_changes"))
-                                    .small()
-                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .outline()
-                                    .loading(write_pending)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::SelectProfile(apply_id.clone()),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .when(!is_active, |row| {
-                            let select_id = id.clone();
-                            row.child(
-                                Button::new(format!("select-profile-{}", id.as_str()))
-                                    .debug_selector(|| "select-profile-current".into())
-                                    .label(tr(lang, "profiles.set_current"))
-                                    .small()
-                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .primary()
-                                    .loading(write_pending)
-                                    .when(!write_pending, |b| b.cursor_pointer())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::SelectProfile(select_id.clone()),
-                                            cx,
-                                        )
-                                    })),
-                            )
-                        })
-                        .when(remote, |row| {
-                            let update_id = id.clone();
-                            row.child(
-                                Button::new(format!("update-profile-{}", id.as_str()))
-                                    .debug_selector(|| "update-profile-now".into())
-                                    .label(tr(lang, "profiles.action.update"))
-                                    .small()
-                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .outline()
-                                    .loading(write_pending)
-                                    .when(!write_pending, |b| b.cursor_pointer())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::UpdateRemoteProfile(update_id.clone()),
-                                            cx,
-                                        )
-                                    })),
-                            )
-                        })
-                        .when(is_composed, |row| {
-                            let regen_id = id.clone();
-                            let edit_id = id.clone();
-                            row.child(
-                                Button::new("edit-composition")
-                                    .debug_selector(|| "edit-composition".into())
-                                    .label(tr(lang, "profiles.action.edit_composition"))
-                                    .small()
-                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .outline()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::EditComposition(edit_id.clone()),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("regenerate-profile-{}", id.as_str()))
-                                    .debug_selector(|| "regenerate-profile-now".into())
-                                    .label(tr(lang, "profiles.action.regenerate"))
-                                    .small()
-                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .outline()
-                                    .loading(write_pending)
-                                    .when(!write_pending, |b| b.cursor_pointer())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::RegenerateComposedProfile {
-                                                id: regen_id.clone(),
-                                            },
-                                            cx,
-                                        )
-                                    })),
-                            )
-                        })
-                        .child({
-                            let details_profile = profile.clone();
-                            Button::new("edit-profile-details")
-                                .debug_selector(|| "edit-profile-details".into())
-                                .label(tr(lang, "profiles.action.edit"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_profile_details(details_profile.clone(), window, cx);
-                                }))
-                        })
-                        .when(can_up || can_down, |row| {
-                            let entity = cx.entity().downgrade();
-                            let move_id = id.clone();
-                            row.child(
-                                Button::new(format!("profile-order-{}", id.as_str()))
-                                    .debug_selector(|| "profile-order-menu".into())
-                                    .icon(IconName::Ellipsis)
-                                    .small()
-                                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .outline()
-                                    .cursor_pointer()
-                                    .accessibility_label(tr(lang, "common.more"))
-                                    .tooltip(tr(lang, "common.more"))
-                                    .dropdown_menu(move |menu, _, _| {
-                                        let up_entity = entity.clone();
-                                        let up_id = move_id.clone();
-                                        let down_entity = entity.clone();
-                                        let down_id = move_id.clone();
-                                        menu.when(can_up, |menu| {
-                                            menu.item(
-                                                PopupMenuItem::new(tr(lang, "profiles.move_up"))
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = up_entity.update(cx, |this, cx| {
-                                                            this.dispatch(
-                                                                UiAction::MoveProfile {
-                                                                    id: up_id.clone(),
-                                                                    up: true,
-                                                                },
-                                                                cx,
-                                                            )
-                                                        });
-                                                    }),
-                                            )
-                                        })
-                                        .when(
-                                            can_down,
-                                            |menu| {
-                                                menu.item(
-                                                    PopupMenuItem::new(tr(
-                                                        lang,
-                                                        "profiles.move_down",
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ =
-                                                            down_entity.update(cx, |this, cx| {
-                                                                this.dispatch(
-                                                                    UiAction::MoveProfile {
-                                                                        id: down_id.clone(),
-                                                                        up: false,
-                                                                    },
-                                                                    cx,
-                                                                )
-                                                            });
-                                                    }),
-                                                )
-                                            },
-                                        )
-                                    }),
-                            )
-                        }),
-                ),
+                .child(select)
+                .child(more),
         )
         .when(
             profile.consecutive_failures > 0 || profile.last_error.is_some(),
@@ -1821,6 +1708,18 @@ fn render_profile_overview(
             .into_any_element()
     };
 
+    let source_button = |key: &'static str, icon: IconName, label: &'static str| {
+        Button::new(key)
+            .debug_selector(move || key.into())
+            .icon(icon)
+            .small()
+            .w(px(metrics::COMPACT_CONTROL))
+            .h(px(metrics::COMPACT_CONTROL))
+            .ghost()
+            .cursor_pointer()
+            .accessibility_label(label)
+            .tooltip(label)
+    };
     let (source_element, source_action) = match &profile.source {
         ProfileSource::Remote { url } => {
             let source_display = match &profile.user_agent {
@@ -1844,22 +1743,37 @@ fn render_profile_overview(
                 .tooltip(move |window, cx| Tooltip::new(source_tip.clone()).build(window, cx))
                 .child(source_display)
                 .into_any_element();
-            let copy_button = Button::new(format!("copy-profile-source-{}", id.as_str()))
-                .debug_selector(|| "copy-profile-source".into())
-                .icon(IconName::Copy)
-                .small()
-                .w(px(metrics::COMPACT_CONTROL))
-                .h(px(metrics::COMPACT_CONTROL))
-                .outline()
-                .cursor_pointer()
-                .accessibility_label(tr(lang, "common.copy"))
-                .tooltip(tr(lang, "common.copy"))
-                .on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                    window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
-                })
-                .into_any_element();
-            (value, Some(copy_button))
+            let copy_button = source_button(
+                "copy-profile-source",
+                IconName::Copy,
+                tr(lang, "common.copy"),
+            )
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
+            })
+            .into_any_element();
+            let update_id = id.clone();
+            let update = source_button(
+                "update-profile-now",
+                IconName::RefreshCw,
+                tr(lang, "common.update_now"),
+            )
+            .loading(write_pending)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.dispatch(UiAction::UpdateRemoteProfile(update_id.clone()), cx);
+            }));
+            (
+                value,
+                Some(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(copy_button)
+                        .child(update)
+                        .into_any_element(),
+                ),
+            )
         }
         ProfileSource::Local | ProfileSource::Composed => (
             div()
@@ -1878,7 +1792,40 @@ fn render_profile_overview(
                     },
                 ))
                 .into_any_element(),
-            None,
+            is_composed.then(|| {
+                let edit_id = id.clone();
+                let regen_id = id.clone();
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(
+                        source_button(
+                            "edit-composition",
+                            IconName::Settings2,
+                            tr(lang, "profiles.action.edit_composition"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch(UiAction::EditComposition(edit_id.clone()), cx);
+                        })),
+                    )
+                    .child(
+                        source_button(
+                            "regenerate-profile-now",
+                            IconName::RefreshCw,
+                            tr(lang, "profiles.action.regenerate"),
+                        )
+                        .loading(write_pending)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch(
+                                UiAction::RegenerateComposedProfile {
+                                    id: regen_id.clone(),
+                                },
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element()
+            }),
         ),
     };
     let updated_value = format::updated_at(lang, profile.updated_at);
@@ -2186,8 +2133,8 @@ fn property_row(
     h_flex()
         .debug_selector(move || selector.into())
         .w_full()
-        .min_h(px(44.))
-        .py(px(12.))
+        .h(px(48.))
+        .flex_shrink_0()
         .gap_4()
         .items_center()
         .justify_between()

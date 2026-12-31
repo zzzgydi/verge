@@ -2501,7 +2501,7 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
         interval_row,
         scale_row,
     ] {
-        assert!(row.size.height >= gpui_kit::px(47.5));
+        assert_eq!(row.size.height, gpui_kit::px(48.));
     }
 
     // Remote source URL is compactly capped and paired with a right-aligned 28px copy icon button.
@@ -2511,7 +2511,15 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
     assert!((copy_btn.size.width - gpui_kit::px(28.)).abs() <= gpui_kit::px(1.));
     assert!((copy_btn.size.height - gpui_kit::px(28.)).abs() <= gpui_kit::px(1.));
     assert!(source_val.right() <= copy_btn.left());
-    assert!((source_row.right() - copy_btn.right()).abs() <= gpui_kit::px(2.));
+    let update_btn = cx.debug_bounds("update-profile-now").unwrap();
+    assert!(copy_btn.right() <= update_btn.left());
+    assert_eq!(
+        update_btn.center().y,
+        source_row.center().y - gpui_kit::px(0.5)
+    );
+    assert!((source_row.right() - update_btn.right()).abs() <= gpui_kit::px(2.));
+    assert!(cx.debug_bounds("apply-profile-changes").is_some());
+    assert!(cx.debug_bounds("edit-profile-details").is_none());
 
     cx.simulate_click(copy_btn.center(), Default::default());
     cx.run_until_parked();
@@ -2540,8 +2548,73 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
         });
     });
     cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("profile-prop-source").unwrap(), source_row);
+    assert_eq!(
+        cx.debug_bounds("profile-prop-updated").unwrap(),
+        updated_row
+    );
+    assert!(cx.debug_bounds("update-profile-now").is_none());
+    assert!(cx.debug_bounds("select-profile-current").is_some());
     assert!(cx.debug_bounds("copy-profile-source").is_none());
     assert!(cx.debug_bounds("profile-prop-next-update").is_none());
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.profiles[1].source = ProfileSource::Composed;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("profile-prop-source").unwrap(), source_row);
+    assert_eq!(
+        cx.debug_bounds("profile-prop-updated").unwrap(),
+        updated_row
+    );
+    for key in ["edit-composition", "regenerate-profile-now"] {
+        let button = cx.debug_bounds(key).unwrap();
+        assert!(button.top() >= source_row.top() && button.bottom() <= source_row.bottom());
+    }
+}
+
+#[gpui_kit::test]
+fn profile_overview_keeps_edit_in_menu_for_a_single_profile(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    let id = ProfileId::parse("remote").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(994.), gpui_kit::px(640.)));
+    cx.update(|_, cx| {
+        cx.set_reduce_motion(true);
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    id.clone(),
+                    "Remote profile with a very long name that needs truncation",
+                    ProfileSource::Remote {
+                        url: "https://example.invalid/sub".into(),
+                    },
+                    UpdatePolicy::Manual,
+                    1,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    let apply = cx.debug_bounds("apply-profile-changes").unwrap();
+    let more = cx.debug_bounds("profile-order-menu").unwrap();
+    assert_eq!(apply.top(), more.top());
+    let update = cx.debug_bounds("update-profile-now").unwrap();
+    cx.simulate_click(update.center(), Default::default());
+    cx.run_until_parked();
+    assert!(
+        matches!(rx.try_recv().unwrap().request, UiRequest::Profile(AppCommand::UpdateRemoteProfile { id: target }) if target == id)
+    );
+    choose_menu_item(cx, "profile-order-menu", 1);
+    assert!(cx.debug_bounds("profile-details-name").is_some());
 }
 
 #[test]
@@ -3591,7 +3664,7 @@ fn profiles_topbar_subtab_switcher_and_nodepool_navigation(cx: &mut TestAppConte
     cx.run_until_parked();
     while rx.try_recv().is_ok() {}
 
-    // Default tab is Config: topbar renders [ 配置 | 节点池 ] and keeps master/detail + 7-stage pipeline.
+    // Default tab is Config: topbar renders [ 列表 | 节点池 ] and keeps master/detail + 7-stage pipeline.
     let topbar = cx.debug_bounds("profiles-topbar").unwrap();
     let cfg_tab = cx.debug_bounds("profiles-subtab-config").unwrap();
     let pool_tab = cx.debug_bounds("profiles-subtab-nodepool").unwrap();
@@ -3648,7 +3721,7 @@ fn profiles_topbar_subtab_switcher_and_nodepool_navigation(cx: &mut TestAppConte
     assert!(cx.debug_bounds("profiles-nodepool-view").is_none());
 }
 
-fn choose_pool_item(cx: &mut VisualTestContext, button: &'static str, steps: i32) {
+fn choose_menu_item(cx: &mut VisualTestContext, button: &'static str, steps: i32) {
     let trigger = cx.debug_bounds(button).unwrap();
     cx.simulate_click(trigger.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
@@ -3712,9 +3785,9 @@ fn nodepool_column_menu_persists_across_reopen_and_reset(cx: &mut TestAppContext
             .clone()
     };
 
-    choose_pool_item(cx, "nodepool-columns", 1);
+    choose_menu_item(cx, "nodepool-columns", 1);
     assert!(save_and_reopen().node_pool_columns.id);
-    choose_pool_item(cx, "nodepool-columns", 5);
+    choose_menu_item(cx, "nodepool-columns", 5);
     let saved = save_and_reopen();
     assert_eq!(
         saved.node_pool_columns,
@@ -3734,7 +3807,7 @@ fn nodepool_column_menu_persists_across_reopen_and_reset(cx: &mut TestAppContext
         "loading preferences must not save them again"
     );
 
-    choose_pool_item(cx, "nodepool-columns", -1);
+    choose_menu_item(cx, "nodepool-columns", -1);
     let reset = save_and_reopen();
     assert_eq!(reset, initial);
     load(cx, reset);
@@ -3876,7 +3949,7 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     assert!(cx.debug_bounds("nodepool-stale-2").is_some());
 
     // The last enabled action on an unreferenced manual node is Delete.
-    choose_pool_item(cx, "nodepool-more-1", -1);
+    choose_menu_item(cx, "nodepool-more-1", -1);
     assert!(
         matches!(
             rx.try_recv().expect("DeleteManualNode dispatched").request,
@@ -3932,7 +4005,7 @@ fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     assert!(cx.debug_bounds("nodepool-row-4").is_some());
 
     // Delete is disabled for referenced nodes, so Up skips it and selects Hide.
-    choose_pool_item(cx, "nodepool-more-0", -1);
+    choose_menu_item(cx, "nodepool-more-0", -1);
     assert!(matches!(
         rx.try_recv().unwrap().request,
         UiRequest::Profile(AppCommand::SetNodeHidden { hidden: true, .. })
@@ -4100,7 +4173,7 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     while rx.try_recv().is_ok() {}
 
     assert!(cx.debug_bounds("nodepool-id-0").is_none());
-    choose_pool_item(cx, "nodepool-columns", 1);
+    choose_menu_item(cx, "nodepool-columns", 1);
     // Row metadata renders recognizable IDs and specific subscription/provider sources.
     assert!(cx.debug_bounds("nodepool-id-0").is_some());
     assert!(cx.debug_bounds("nodepool-id-1").is_some());
@@ -4179,7 +4252,7 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
 
     // The row menu opens the same read-only provider details.
-    choose_pool_item(cx, "nodepool-more-2", 1);
+    choose_menu_item(cx, "nodepool-more-2", 1);
     assert!(cx.debug_bounds("nodepool-detail-dialog").is_some());
     assert!(cx.debug_bounds("nodepool-detail-provider-notice").is_some());
     assert!(cx.debug_bounds("nodepool-detail-yaml").is_none());
@@ -4190,7 +4263,7 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
 
     // Editing directly from the action menu must target the subscription, not the row index.
-    choose_pool_item(cx, "nodepool-more-1", 2);
+    choose_menu_item(cx, "nodepool-more-1", 2);
     assert!(matches!(
         rx.try_recv().unwrap().request,
         UiRequest::Profile(AppCommand::GetNodeYaml { ref node_ref, .. })
@@ -4743,8 +4816,8 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
         }
         let toolbar = cx.debug_bounds("nodepool-filter-toolbar").unwrap();
         assert!(toolbar.size.height <= gpui_kit::px(46.), "{toolbar:?}");
-        choose_pool_item(cx, "nodepool-columns", 1);
-        choose_pool_item(cx, "nodepool-columns", 4);
+        choose_menu_item(cx, "nodepool-columns", 1);
+        choose_menu_item(cx, "nodepool-columns", 4);
         let h_id = cx
             .debug_bounds("nodepool-col-header-id")
             .expect("ID column header must render");
@@ -4918,7 +4991,7 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
                 "row {idx} source pill must stay inside Source column"
             );
         }
-        choose_pool_item(cx, "nodepool-columns", -1);
+        choose_menu_item(cx, "nodepool-columns", -1);
         assert!(cx.debug_bounds("nodepool-id-cell-0").is_none());
         assert!(cx.debug_bounds("nodepool-refs-cell-0").is_none());
     }
@@ -5176,7 +5249,7 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
             if node_refs == &["sub:airport:a1b2c3d4"]
     ));
 
-    choose_pool_item(cx, "nodepool-columns", 5);
+    choose_menu_item(cx, "nodepool-columns", 5);
     assert!(cx.debug_bounds("nodepool-delay-0").is_none());
     let sub_delay = cx
         .debug_bounds("nodepool-test-row-0")
@@ -5274,7 +5347,7 @@ fn nodepool_hidden_preference_hidden_count_and_loading_probe_error_states(cx: &m
     while rx.try_recv().is_ok() {}
 
     // Clicking Hide on row 0 while nodes_include_hidden=false must follow up with ListNodes(include_hidden=false).
-    choose_pool_item(cx, "nodepool-more-0", -2);
+    choose_menu_item(cx, "nodepool-more-0", -2);
     let hide_req = rx.try_recv().expect("SetNodeHidden dispatched");
     assert!(matches!(
         hide_req.request,
