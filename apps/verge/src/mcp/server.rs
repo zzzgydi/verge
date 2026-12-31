@@ -1841,7 +1841,7 @@ impl VergeMcpHandler {
                 let parsed: PipelineUpsertStepArgs = parse_args(args)?;
                 let (scope, profile_id) =
                     normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
-                let expected_revision = trim_non_empty(parsed.expected_revision);
+                let expected_revision = normalize_optional_cas_revision(parsed.expected_revision)?;
                 let out = self
                     .backend
                     .pipeline_upsert_step(
@@ -1866,7 +1866,7 @@ impl VergeMcpHandler {
                         "step_id must not be empty",
                     ));
                 }
-                let expected_revision = trim_non_empty(parsed.expected_revision);
+                let expected_revision = normalize_optional_cas_revision(parsed.expected_revision)?;
                 let out = self
                     .backend
                     .pipeline_remove_step(
@@ -1883,7 +1883,7 @@ impl VergeMcpHandler {
                 let parsed: PipelineReorderArgs = parse_args(args)?;
                 let (scope, profile_id) =
                     normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
-                let expected_revision = trim_non_empty(parsed.expected_revision);
+                let expected_revision = normalize_optional_cas_revision(parsed.expected_revision)?;
                 let out = self
                     .backend
                     .pipeline_reorder(
@@ -1900,7 +1900,7 @@ impl VergeMcpHandler {
                 let parsed: PipelineSetEnabledArgs = parse_args(args)?;
                 let (scope, profile_id) =
                     normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
-                let expected_revision = trim_non_empty(parsed.expected_revision);
+                let expected_revision = normalize_optional_cas_revision(parsed.expected_revision)?;
                 let out = self
                     .backend
                     .pipeline_set_enabled(
@@ -2491,6 +2491,23 @@ impl VergeMcpHandler {
 
 fn trim_non_empty(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn normalize_optional_cas_revision(value: Option<String>) -> Result<Option<String>, AppError> {
+    match value {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "expected_revision must not be empty when provided",
+                ))
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+    }
 }
 
 fn validate_tap_limit(limit: Option<usize>) -> Result<usize, AppError> {

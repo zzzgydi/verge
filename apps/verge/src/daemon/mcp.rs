@@ -2355,7 +2355,7 @@ pub(super) fn handle_task(
                     total_yaml_chars,
                     script_enabled: script.active.is_some(),
                     script_active: script.active.as_deref().map(&redact),
-                    script_published: script.published.as_deref().map(&redact),
+                    script_has_published: script.published.is_some(),
                     script_draft: redact(&script.draft),
                     script_has_draft: script.has_draft,
                     script_revision: script.revision,
@@ -2388,7 +2388,7 @@ pub(super) fn handle_task(
                     merge_rule_count,
                     global_script_enabled: global_script.active.is_some(),
                     global_script_active: global_script.active.as_deref().map(&redact),
-                    global_script_published: global_script.published.as_deref().map(&redact),
+                    global_script_has_published: global_script.published.is_some(),
                     global_script_draft: redact(&global_script.draft),
                     global_script_has_draft: global_script.has_draft,
                     global_script_revision: global_script.revision,
@@ -5072,6 +5072,70 @@ fn handle_set_script_enabled(
     })
 }
 
+fn normalize_path_for_match(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    let mut normalized = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn ensure_draft_not_referenced_by_pipeline_js_file(
+    backend: &Backend,
+    scope: Option<&ProfileId>,
+) -> Result<(), AppError> {
+    let paths = backend.profiles.paths();
+    let draft_path = match scope {
+        Some(id) => paths.profile_script_draft_file(id.as_str()),
+        None => paths.global_script_draft_file(),
+    };
+    let target = normalize_path_for_match(&draft_path);
+    let mut pipelines: Vec<(std::path::PathBuf, crate::config::pipeline::PipelineConfig)> = vec![(
+        paths.profiles_dir(),
+        backend.profiles.global_pipeline_draft().clone(),
+    )];
+    for profile in backend.profiles.list() {
+        pipelines.push((
+            paths.profile_dir(profile.id.as_str()),
+            backend.profiles.profile_merge_draft(&profile.id),
+        ));
+    }
+    for (root, cfg) in pipelines {
+        for step in &cfg.steps {
+            let crate::config::pipeline::PipelineOp::Js(js) = &step.op else {
+                continue;
+            };
+            let Some(rel) = js.file.as_deref() else {
+                continue;
+            };
+            if normalize_path_for_match(&root.join(rel)) == target {
+                return Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "Cannot overwrite script draft via MCP while pipeline step '{}' references it via js.file",
+                        step.id
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_save_script_draft(
     backend: &mut Backend,
     server: &Arc<crate::ipc::IpcServer>,
@@ -5084,6 +5148,7 @@ fn handle_save_script_draft(
     backend.mcp.shared_state().revalidate_write(auth)?;
     let (scope_label, profile) = resolve_pipeline_scope(backend, scope_name, profile_id)?;
     let scope = profile.as_ref().map(|p| &p.id);
+    ensure_draft_not_referenced_by_pipeline_js_file(backend, scope)?;
     let previous = backend.profiles.load_script_state(scope)?;
     let previous_enabled = backend.profiles.script_enabled(scope)?;
     let previous_enabled_override = backend.profiles.script_enabled_override(scope);
@@ -5755,11 +5820,27 @@ fn handle_revert_last_change(
             previous_merge_yaml,
             previous_merge_enabled_override,
         } => {
-            backend
-                .profiles
-                .validate_agent_merge_update(previous_merge_yaml)?;
-            backend
-                .execute_mcp_merge_write(previous_merge_yaml, *previous_merge_enabled_override)?;
+            if *previous_merge_enabled_override == Some(false) {
+                backend.profiles.validate_agent_global_pipeline_toggle(
+                    &PipelineConfig::default(),
+                    "agent global merge undo",
+                )?;
+            } else {
+                backend
+                    .profiles
+                    .validate_agent_merge_update(previous_merge_yaml)?;
+            }
+            let current_yaml = backend.profiles.merge_yaml()?;
+            if current_yaml == *previous_merge_yaml
+                && let Some(enabled) = *previous_merge_enabled_override
+            {
+                backend.execute_mcp_merge_enabled(enabled)?;
+            } else {
+                backend.execute_mcp_merge_write(
+                    previous_merge_yaml,
+                    *previous_merge_enabled_override,
+                )?;
+            }
             "Reverted global pipeline configuration".into()
         }
         McpUndoPayload::ProfileMergeConfig {
@@ -5767,16 +5848,31 @@ fn handle_revert_last_change(
             previous_merge_yaml,
             previous_merge_enabled_override,
         } => {
-            backend.profiles.validate_agent_profile_merge_update(
-                profile_id,
-                previous_merge_yaml,
-                "agent profile merge undo",
-            )?;
-            backend.execute_mcp_profile_merge_write(
-                profile_id,
-                previous_merge_yaml,
-                *previous_merge_enabled_override,
-            )?;
+            if *previous_merge_enabled_override == Some(false) {
+                backend.profiles.validate_agent_profile_pipeline_toggle(
+                    profile_id,
+                    &PipelineConfig::default(),
+                    "agent profile merge undo",
+                )?;
+            } else {
+                backend.profiles.validate_agent_profile_merge_update(
+                    profile_id,
+                    previous_merge_yaml,
+                    "agent profile merge undo",
+                )?;
+            }
+            let current_yaml = backend.profiles.profile_merge_yaml(profile_id)?;
+            if current_yaml == *previous_merge_yaml
+                && let Some(enabled) = *previous_merge_enabled_override
+            {
+                backend.execute_mcp_profile_merge_enabled(profile_id, enabled)?;
+            } else {
+                backend.execute_mcp_profile_merge_write(
+                    profile_id,
+                    previous_merge_yaml,
+                    *previous_merge_enabled_override,
+                )?;
+            }
             format!(
                 "Reverted profile merge configuration for '{}'",
                 profile_id.as_str()
@@ -8971,21 +9067,21 @@ fn compute_pipeline_warnings(
     let sensitive = backend.sensitive_values();
     let refs = sensitive_refs(&sensitive);
     let redact = text_redactor(backend, &refs);
-    match backend.profiles.preview_pipeline_diff_ephemeral(
-        scope,
-        &target_id,
-        draft,
-        &backend.config.secret,
-        &refs,
-    ) {
-        Ok((_, _, raw_warnings)) => raw_warnings
+    match backend
+        .profiles
+        .pipeline_warnings_for_scope_ephemeral(scope, &target_id, draft)
+    {
+        Ok(raw_warnings) => raw_warnings
             .into_iter()
             .map(|w| McpPipelineWarning {
                 step_id: w.step_id,
                 message: redact(&w.message),
             })
             .collect(),
-        Err(_) => Vec::new(),
+        Err(err) => vec![McpPipelineWarning {
+            step_id: String::new(),
+            message: format!("warning check failed: {}", redact(&err.message)),
+        }],
     }
 }
 
@@ -9403,19 +9499,6 @@ fn handle_pipeline_set_enabled(
     } else {
         PipelineConfig::default()
     };
-    if enabled && profile.is_none() && backend.profiles.list().is_empty() {
-        let enabled_only = PipelineConfig {
-            version: current_draft.version,
-            steps: current_draft
-                .steps
-                .iter()
-                .filter(|step| step.enabled)
-                .cloned()
-                .collect(),
-        };
-        let empty = PipelineConfig::default();
-        validate_agent_pipeline_js_steps(backend, None, &empty, &enabled_only, &action_label)?;
-    }
     let redact_err = |err: AppError| AppError::new(err.code, backend.redact_log_text(&err.message));
     match profile {
         None => {
@@ -9426,7 +9509,7 @@ fn handle_pipeline_set_enabled(
             backend.mcp.shared_state().revalidate_write(auth)?;
             let previous_merge_yaml = backend.profiles.merge_yaml()?;
             let previous_merge_enabled_override = backend.profiles.global_merge_enabled_override();
-            let res = backend.execute_mcp_merge_write(&previous_merge_yaml, Some(enabled))?;
+            let res = backend.execute_mcp_merge_enabled(enabled)?;
             let after_fingerprint = compute_merge_config_fingerprint(backend)?;
             let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
                 "pipeline_config",
@@ -9466,11 +9549,7 @@ fn handle_pipeline_set_enabled(
             let previous_merge_yaml = backend.profiles.profile_merge_yaml(&profile.id)?;
             let previous_merge_enabled_override =
                 backend.profiles.profile_merge_enabled_override(&profile.id);
-            let res = backend.execute_mcp_profile_merge_write(
-                &profile.id,
-                &previous_merge_yaml,
-                Some(enabled),
-            )?;
+            let res = backend.execute_mcp_profile_merge_enabled(&profile.id, enabled)?;
             let after_fingerprint = compute_profile_merge_config_fingerprint(backend, &profile.id)?;
             let pid_str = profile.id.as_str().to_owned();
             let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(

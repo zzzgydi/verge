@@ -1032,7 +1032,7 @@ impl McpBackend for MockBackend {
                 total_yaml_chars: 64,
                 script_enabled: false,
                 script_active: None,
-                script_published: None,
+                script_has_published: false,
                 script_draft: String::new(),
                 script_has_draft: false,
                 script_revision: "script_rev_mock_1".into(),
@@ -1049,7 +1049,7 @@ impl McpBackend for MockBackend {
                 merge_rule_count: 0,
                 global_script_enabled: false,
                 global_script_active: None,
-                global_script_published: None,
+                global_script_has_published: false,
                 global_script_draft: String::new(),
                 global_script_has_draft: false,
                 global_script_revision: "global_script_rev_mock_1".into(),
@@ -2684,6 +2684,24 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     let close_all_json = resp_json(close_all_err);
     assert_eq!(close_all_json["result"]["isError"], true);
 
+    // Safety guard: explicit empty expected_revision must be rejected (never silently bypass CAS).
+    let empty_cas_err = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 29,
+            "method": "tools/call",
+            "params": {
+                "name": "verge_pipeline_set_enabled",
+                "arguments": { "scope": "global", "enabled": false, "expected_revision": "   " }
+            }
+        }),
+    );
+    let empty_cas_json = resp_json(empty_cas_err);
+    assert_eq!(empty_cas_json["result"]["isError"], true);
+
     // 5. Resources list & read
     let res_list = resp_json(post_mcp(
         &client,
@@ -2956,8 +2974,8 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             entry.summary
         );
     }
-    // 59 tools + 1 failed write + 4 resources + 6 prompts + 7 MitM guard calls = 77 McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 77);
+    // 59 tools + 2 failed writes + 4 resources + 6 prompts + 7 MitM guard calls = 78 McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 78);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 

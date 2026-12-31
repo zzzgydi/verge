@@ -11821,7 +11821,7 @@ rules:
     );
     let detail = rx.blocking_recv().unwrap().unwrap();
     assert!(!detail.script_enabled);
-    assert!(detail.script_published.is_none());
+    assert!(!detail.script_has_published);
     assert!(detail.script_has_draft);
     assert_eq!(detail.script_revision, saved.revision);
 
@@ -11963,7 +11963,7 @@ rules:
     );
     let detail_after_disable = rx.blocking_recv().unwrap().unwrap();
     assert!(!detail_after_disable.script_enabled);
-    assert!(detail_after_disable.script_published.is_some());
+    assert!(detail_after_disable.script_has_published);
     assert!(!detail_after_disable.script_has_draft);
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -12008,8 +12008,145 @@ rules:
     );
     let gl = rx.blocking_recv().unwrap().unwrap();
     assert!(!gl.global_script_enabled);
+    assert!(!gl.global_script_has_published);
     assert!(gl.global_script_has_draft);
     assert_eq!(gl.global_script_revision, g_saved.revision);
+
+    // 8. Scope-isolated pipeline warnings: global pipeline_get must NOT include profile pipeline warnings,
+    //    and a broken global pipeline surfaces a redacted compile-failure warning instead of [].
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineGet {
+            scope: "global".into(),
+            profile_id: None,
+            reply: tx,
+        },
+    );
+    let global_got = rx.blocking_recv().unwrap().unwrap();
+    assert!(
+        !global_got
+            .warnings
+            .iter()
+            .any(|w| w.step_id == "missing-node-step"),
+        "global verge_pipeline_get must not leak profile warnings: {:?}",
+        global_got.warnings
+    );
+
+    // 9. Toggling pipeline enabled uses MergeChange::Enabled without overwriting pipeline.yaml on disk.
+    let profile_pipeline_path = backend.profiles.paths().profile_pipeline_file(pid.as_str());
+    let comment_marker = "# external-user-comment-preserved\n";
+    let existing_disk = fs::read_to_string(&profile_pipeline_path).unwrap();
+    fs::write(&profile_pipeline_path, format!("{comment_marker}{existing_disk}")).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineSetEnabled {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            enabled: false,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    assert!(!rx.blocking_recv().unwrap().unwrap().enabled);
+    let after_toggle_disk = fs::read_to_string(&profile_pipeline_path).unwrap();
+    assert!(
+        after_toggle_disk.starts_with(comment_marker),
+        "verge_pipeline_set_enabled must not clobber disk pipeline.yaml"
+    );
+
+    // 10. Saving a script draft is blocked if any pipeline js.file step references that draft file.
+    backend
+        .profiles
+        .set_profile_merge_yaml(
+            &pid,
+            "version: 1\nsteps:\n  - id: draft-ref-js\n    name: Draft Ref JS\n    enabled: true\n    op: js\n    with:\n      file: script.draft.js\n",
+        )
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SaveScriptDraft {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(pid.as_str().into()),
+            script: "function main(c){ c.dns = { enable: true }; return c; }".into(),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 11. Zero-profile global pipeline toggle still blocks desktop raw-yaml `dns:` mutation.
+    let (mut empty_backend, empty_dir) = super::tests::test_backend("mcp-b1-empty");
+    empty_backend.config.binary = super::tests::test_validator_binary(&empty_dir, true);
+    let empty_sock = unique_sock("mcp-b1-empty");
+    let (empty_server, _empty_incoming) = IpcServer::bind(&empty_sock).unwrap();
+    let mut empty_tray = tray::TrayState::new();
+    let (empty_ev_tx, _empty_ev_rx) = mpsc::channel();
+    empty_backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            empty_ev_tx.clone(),
+        )));
+    let empty_port = pick_free_port();
+    empty_backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: empty_port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let empty_tok = empty_backend.mcp.snapshot().static_token.unwrap();
+    let empty_auth = empty_backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&empty_tok)
+        .unwrap();
+    empty_backend
+        .profiles
+        .set_merge_yaml(
+            "version: 1\nsteps:\n  - id: desktop-dns-0\n    name: Desktop DNS 0\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        dns:\n          enable: true\n          nameserver:\n            - 1.1.1.1\n",
+        )
+        .unwrap();
+    empty_backend.execute_mcp_merge_enabled(false).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut empty_backend,
+        &empty_server,
+        &mut empty_tray,
+        &empty_ev_tx,
+        super::mcp::DaemonMcpTask::PipelineSetEnabled {
+            auth: empty_auth,
+            scope: "global".into(),
+            profile_id: None,
+            enabled: true,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    empty_backend.shutdown();
+    let _ = fs::remove_dir_all(&empty_dir);
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);

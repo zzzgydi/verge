@@ -748,8 +748,8 @@ pub struct McpProfileDetailOutput {
     pub script_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_active: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub script_published: Option<String>,
+    #[serde(default)]
+    pub script_has_published: bool,
     pub script_draft: String,
     #[serde(default)]
     pub script_has_draft: bool,
@@ -765,8 +765,8 @@ pub struct McpGlobalLayersOutput {
     pub global_script_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_script_active: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global_script_published: Option<String>,
+    #[serde(default)]
+    pub global_script_has_published: bool,
     pub global_script_draft: String,
     #[serde(default)]
     pub global_script_has_draft: bool,

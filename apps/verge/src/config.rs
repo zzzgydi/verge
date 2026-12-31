@@ -2816,6 +2816,46 @@ impl FileProfileStore {
         effective_next: &PipelineConfig,
         action: &str,
     ) -> Result<(), AppError> {
+        if self.list().is_empty() {
+            let synthetic_id = ProfileId::parse("global-validation")?;
+            let baseline = parse_yaml_mapping(
+                "mode: rule\nmixed-port: 7890\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+            )?;
+            let global_root = self.paths().profiles_dir();
+            let (current_raw, _, _) = self.apply_pipeline_with_boa(
+                &synthetic_id,
+                "global-validation",
+                &baseline,
+                &self.merge,
+                Some(&global_root),
+                false,
+                None,
+            )?;
+            let (next_raw, _, _) = self.apply_pipeline_with_boa(
+                &synthetic_id,
+                "global-validation",
+                &baseline,
+                effective_next,
+                Some(&global_root),
+                false,
+                None,
+            )?;
+            let current_value = self.apply_network(current_raw)?;
+            let next_value = self.apply_network(next_raw)?;
+            pipeline::ensure_no_dangerous_inbound_keys_mutated(
+                &current_value,
+                &next_value,
+                action,
+                "global-validation",
+            )?;
+            pipeline::ensure_protected_network_keys_unchanged(
+                &current_value,
+                &next_value,
+                action,
+                "global-validation",
+            )?;
+            return Ok(());
+        }
         for profile in self.list() {
             let current_value = self.effective_value_ephemeral(&profile.id)?;
             let profile_merge = self.profile_merge(&profile.id);
@@ -2882,6 +2922,70 @@ impl FileProfileStore {
             &profile.name,
         )?;
         Ok(())
+    }
+
+    /// Zero-write ephemeral warning inspection scoped strictly to the requested pipeline
+    /// (`scope == None` inspects only the global pipeline stage; `scope == Some(id)` inspects
+    /// only that profile's pipeline stage after the current global stage). Runs JS with
+    /// redacted input so read-only inspection cannot exfiltrate credentials.
+    pub(crate) fn pipeline_warnings_for_scope_ephemeral(
+        &self,
+        scope: Option<&ProfileId>,
+        target_id: &ProfileId,
+        candidate: &PipelineConfig,
+    ) -> Result<Vec<pipeline::PipelineWarning>, AppError> {
+        let profile = self
+            .manifest
+            .profiles
+            .iter()
+            .find(|p| &p.id == target_id)
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+        let source = parse_yaml_mapping(&self.yaml(target_id)?)?;
+        let paths = self.paths();
+        let global_root = paths.profiles_dir();
+        let mut registry = pipeline::ManagedProxyRegistry::default();
+        match scope {
+            None => {
+                let (_, _, warnings) = self.apply_pipeline_with_boa(
+                    target_id,
+                    &profile.name,
+                    &source,
+                    candidate,
+                    Some(&global_root),
+                    true,
+                    Some(&mut registry),
+                )?;
+                Ok(warnings)
+            }
+            Some(scoped_id) => {
+                if scoped_id != target_id {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Warning target must match the scoped profile",
+                    ));
+                }
+                let (after_global, _, _) = self.apply_pipeline_with_boa(
+                    target_id,
+                    &profile.name,
+                    &source,
+                    &self.merge,
+                    Some(&global_root),
+                    true,
+                    Some(&mut registry),
+                )?;
+                let profile_root = paths.profile_dir(target_id.as_str());
+                let (_, _, profile_warnings) = self.apply_pipeline_with_boa(
+                    target_id,
+                    &profile.name,
+                    &after_global,
+                    candidate,
+                    Some(&profile_root),
+                    true,
+                    Some(&mut registry),
+                )?;
+                Ok(profile_warnings)
+            }
+        }
     }
 
     /// Zero-write ephemeral preview of a candidate Global or Profile `PipelineConfig`,

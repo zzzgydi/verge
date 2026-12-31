@@ -3441,7 +3441,14 @@ impl Backend {
         yaml: &str,
         enabled_override: Option<bool>,
     ) -> Result<AppCommandResult, AppError> {
-        self.execute_mcp_merge_change(MergeTarget::Global, yaml, enabled_override)
+        self.execute_mcp_merge_change(MergeTarget::Global, MergeChange::Yaml(yaml, enabled_override))
+    }
+
+    pub(super) fn execute_mcp_merge_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Result<AppCommandResult, AppError> {
+        self.execute_mcp_merge_change(MergeTarget::Global, MergeChange::Enabled(enabled))
     }
 
     pub(super) fn execute_mcp_profile_merge_write(
@@ -3450,23 +3457,44 @@ impl Backend {
         yaml: &str,
         enabled_override: Option<bool>,
     ) -> Result<AppCommandResult, AppError> {
-        self.execute_mcp_merge_change(MergeTarget::Profile(id), yaml, enabled_override)
+        self.execute_mcp_merge_change(
+            MergeTarget::Profile(id),
+            MergeChange::Yaml(yaml, enabled_override),
+        )
+    }
+
+    pub(super) fn execute_mcp_profile_merge_enabled(
+        &mut self,
+        id: &ProfileId,
+        enabled: bool,
+    ) -> Result<AppCommandResult, AppError> {
+        self.execute_mcp_merge_change(MergeTarget::Profile(id), MergeChange::Enabled(enabled))
     }
 
     fn execute_mcp_merge_change(
         &mut self,
         target: MergeTarget<'_>,
-        yaml: &str,
-        enabled_override: Option<bool>,
+        change: MergeChange<'_>,
     ) -> Result<AppCommandResult, AppError> {
-        let command = match target {
-            MergeTarget::Global => AppCommand::UpdateMergeConfig {
-                yaml: yaml.to_owned(),
+        let command = match (target, &change) {
+            (MergeTarget::Global, MergeChange::Yaml(yaml, _)) => AppCommand::UpdateMergeConfig {
+                yaml: (*yaml).to_owned(),
             },
-            MergeTarget::Profile(id) => AppCommand::UpdateProfileMergeConfig {
-                id: id.clone(),
-                yaml: yaml.to_owned(),
-            },
+            (MergeTarget::Global, MergeChange::Enabled(enabled)) => {
+                AppCommand::SetMergeEnabled { enabled: *enabled }
+            }
+            (MergeTarget::Profile(id), MergeChange::Yaml(yaml, _)) => {
+                AppCommand::UpdateProfileMergeConfig {
+                    id: id.clone(),
+                    yaml: (*yaml).to_owned(),
+                }
+            }
+            (MergeTarget::Profile(id), MergeChange::Enabled(enabled)) => {
+                AppCommand::SetProfileMergeEnabled {
+                    id: id.clone(),
+                    enabled: *enabled,
+                }
+            }
         };
         self.check_dev_request(&UiRequest::Profile(command))?;
         if self.optimization.verifying() {
@@ -3474,7 +3502,7 @@ impl Backend {
         }
         self.optimization.invalidate();
         let now = unix_timestamp()?;
-        self.apply_merge_change(target, MergeChange::Yaml(yaml, enabled_override), now)?;
+        self.apply_merge_change(target, change, now)?;
         let (summary, label, sync_proxy) = match target {
             MergeTarget::Global => ("Global merge config saved", "全局覆写", true),
             MergeTarget::Profile(id) => {
