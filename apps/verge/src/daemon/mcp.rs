@@ -30,16 +30,21 @@ use crate::{
         McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
         McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
         McpConnectionEntry,
-        McpConnectionsOutput, McpCreateLocalProfileOutput, McpDelayTestOutput,
+        McpConnectionsOutput, McpCreateLocalProfileOutput, McpCustomIpFieldMapping,
+        McpCustomIpProviderSummary, McpDelayTestOutput,
         McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
         McpExternalControllerSummary, McpFailoverEventSummary, McpFailoverPolicy,
         McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus,
-        McpIpFamilyObservation, McpLogItem, McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange,
-        McpMergePreviewOutput, McpMergedProfilePreviewOutput, McpNetworkScene,
-        McpNetworkSceneAction, McpNetworkSceneMatcher, McpNetworkSceneStatus,
-        McpNetworkSettingsSummary, McpNodeDeleteOutput, McpNodeMetricsSummary, McpNodePoolEntry,
+        McpIpFamilyObservation, McpIpProviderPresetInfo, McpIpProviderSettingsSummary, McpLogItem,
+        McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
+        McpMergedProfilePreviewOutput, McpNetworkScene, McpNetworkSceneAction,
+        McpNetworkSceneMatcher, McpNetworkSceneStatus, McpNetworkSettingsSummary,
+        McpNetworkTestConfigOutput, McpNetworkTestSite, McpNodeCompareRoutesInput,
+        McpNodeCompareRoutesOutput, McpNodeDelayResultItem, McpNodeDelayTestInput,
+        McpNodeDelayTestOutput, McpNodeDeleteOutput, McpNodeMetricsSummary, McpNodePoolEntry,
         McpNodeProbeIpInput, McpNodeProbeIpOutput, McpNodeProbeResultItem, McpNodeReference,
-        McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput,
+        McpNodeRouteCompareItem, McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput,
+        McpNodesListOutput,
         McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
         McpPipelineWarning, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary,
         McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary,
@@ -57,7 +62,8 @@ use crate::{
         McpTapUpdateRulesOutput, McpTapUpdateScopeInput, McpTapUpdateScopeOutput,
         McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
         McpUpdateAutomationOutput, McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput,
-        McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
+        McpUpdateNetworkSettingsOutput, McpUpdateNetworkTestConfigInput,
+        McpUpdateNetworkTestConfigOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
         McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput,
         McpUpdateTailscaleSettingsInput, McpUpdateTailscaleSettingsOutput, build_rules_summary,
         sanitize_tap_flow_inspection, sanitize_tap_flow_summary, summarize_report_for_mcp,
@@ -243,6 +249,22 @@ pub(super) enum DaemonMcpTask {
         auth: AuthContext,
         input: McpNodeProbeIpInput,
         reply: oneshot::Sender<Result<McpNodeProbeIpOutput, AppError>>,
+    },
+    NodeDelayTest {
+        auth: AuthContext,
+        input: McpNodeDelayTestInput,
+        reply: oneshot::Sender<Result<McpNodeDelayTestOutput, AppError>>,
+    },
+    NodeCompareRoutes {
+        auth: AuthContext,
+        input: McpNodeCompareRoutesInput,
+        reply: oneshot::Sender<Result<McpNodeCompareRoutesOutput, AppError>>,
+    },
+    GetNetworkTestConfig(oneshot::Sender<Result<McpNetworkTestConfigOutput, AppError>>),
+    UpdateNetworkTestConfig {
+        auth: AuthContext,
+        input: McpUpdateNetworkTestConfigInput,
+        reply: oneshot::Sender<Result<McpUpdateNetworkTestConfigOutput, AppError>>,
     },
     ComposeProfile {
         auth: AuthContext,
@@ -507,6 +529,28 @@ pub(super) enum DaemonMcpCommit {
         items: Vec<CompletedNodeProbeItem>,
         reply: oneshot::Sender<Result<McpNodeProbeIpOutput, AppError>>,
     },
+    RecordNodeDelayMetrics {
+        auth: AuthContext,
+        url: String,
+        timeout_ms: u32,
+        items: Vec<crate::domain::NodeDelayCompletedItem>,
+        metrics: Vec<(bool, String, crate::config::NodeMetricsEntry)>,
+        reply: oneshot::Sender<Result<McpNodeDelayTestOutput, AppError>>,
+    },
+    RecordNodeRouteComparisonMetrics {
+        auth: AuthContext,
+        node_id: String,
+        is_manual: bool,
+        provider: String,
+        routes: Vec<CompletedRouteCompareItem>,
+        reply: oneshot::Sender<Result<McpNodeCompareRoutesOutput, AppError>>,
+    },
+}
+
+pub(super) struct CompletedRouteCompareItem {
+    pub(super) entry: crate::config::NodeMetricsEntry,
+    pub(super) delay_error: Option<String>,
+    pub(super) ip_error: Option<String>,
 }
 
 pub(super) struct CompletedNodeProbeItem {
@@ -583,6 +627,7 @@ impl McpBackend for DaemonMcpBackend {
         run_diagnostics() -> McpDiagnosticsReportOutput => RunDiagnostics;
         get_global_layers() -> McpGlobalLayersOutput => GetGlobalLayers;
         rulesets_list() -> McpRuleSetsListOutput => RuleSetsList;
+        get_network_test_config() -> McpNetworkTestConfigOutput => GetNetworkTestConfig;
         get_system_proxy() -> McpSystemProxyOutput => GetSystemProxy;
         get_automation() -> McpAutomationOutput => GetAutomation;
         get_app_settings() -> McpAppSettingsOutput => GetAppSettings;
@@ -709,6 +754,18 @@ impl McpBackend for DaemonMcpBackend {
             auth: AuthContext,
             input: McpNodeProbeIpInput,
         ) -> McpNodeProbeIpOutput => NodeProbeIp;
+        node_delay_test(
+            auth: AuthContext,
+            input: McpNodeDelayTestInput,
+        ) -> McpNodeDelayTestOutput => NodeDelayTest;
+        node_compare_routes(
+            auth: AuthContext,
+            input: McpNodeCompareRoutesInput,
+        ) -> McpNodeCompareRoutesOutput => NodeCompareRoutes;
+        update_network_test_config(
+            auth: AuthContext,
+            input: McpUpdateNetworkTestConfigInput,
+        ) -> McpUpdateNetworkTestConfigOutput => UpdateNetworkTestConfig;
         compose_profile(
             auth: AuthContext,
             profile_id: Option<String>,
@@ -2245,6 +2302,328 @@ pub(super) fn handle_task(
                     }
                 }
             });
+        }
+        DaemonMcpTask::NodeDelayTest { auth, input, reply } => {
+            if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            let raw_url = input
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://www.gstatic.com/generate_204");
+            let validated_url = match crate::mcp::security::validate_mcp_public_http_url(
+                raw_url,
+                false,
+                "delay test URL",
+            ) {
+                Ok(parsed) => parsed.to_string(),
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let timeout_ms = input.timeout_ms.unwrap_or(5000);
+            let prepared = match prepare_node_delay_batch(
+                &backend.profiles,
+                &input.node_refs,
+                &validated_url,
+                timeout_ms,
+                backend.engine.is_some(),
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            if prepared.ephemeral_targets.is_empty() && prepared.provider_targets.is_empty() {
+                let out = commit_node_delay_metrics(
+                    backend,
+                    &auth,
+                    prepared.url,
+                    prepared.timeout_ms,
+                    prepared.immediate_errors,
+                    Vec::new(),
+                    server,
+                );
+                let _ = reply.send(out);
+                return;
+            }
+            let job_guard = match super::try_acquire_node_delay_slot(&backend.active_node_delay_jobs)
+            {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let worker = backend.probes.worker.clone();
+            let binary = backend.config.binary.clone();
+            let compiled_dir = backend.config.paths().compiled_dir();
+            let config = backend.config.clone();
+            let probed_at = current_unix_timestamp();
+            let commit_tx = event_tx.clone();
+            thread::spawn(move || {
+                let _guard = job_guard;
+                let mut all_items = prepared.immediate_errors;
+                let mut all_metrics: Vec<(bool, String, crate::config::NodeMetricsEntry)> =
+                    Vec::new();
+                if !prepared.provider_targets.is_empty() {
+                    let provider_items = crate::mihomo::probe::run_bounded_with_state(
+                        &prepared.provider_targets,
+                        crate::mihomo::probe::MAX_CONCURRENT_PROBE_REQUESTS,
+                        || config.build_runtime(),
+                        |runtime, target| {
+                            let delay = runtime.as_mut().map_err(|error| error.clone()).and_then(
+                                |runtime| {
+                                    crate::application::RuntimeControl::provider_proxy_delay(
+                                        runtime,
+                                        &target.provider,
+                                        &target.proxy,
+                                        &prepared.url,
+                                        prepared.timeout_ms,
+                                    )
+                                },
+                            );
+                            super::node_delay_item(&target.node_ref, delay)
+                        },
+                    );
+                    all_items.extend(provider_items);
+                }
+                if !prepared.ephemeral_targets.is_empty() {
+                    let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> = prepared
+                        .ephemeral_targets
+                        .iter()
+                        .map(|t| t.spec.clone())
+                        .collect();
+                    let test_url = prepared.url.clone();
+                    let test_timeout = prepared.timeout_ms;
+                    match crate::mihomo::probe::run_probe_batch_with_concurrency(
+                        &worker,
+                        &binary,
+                        &compiled_dir,
+                        &specs,
+                        crate::mihomo::probe::MAX_CONCURRENT_DELAY_REQUESTS,
+                        |endpoint| {
+                            crate::network_test::probe_delay_via_proxy(
+                                &endpoint.proxy_url,
+                                &test_url,
+                                test_timeout,
+                            )
+                        },
+                    ) {
+                        Ok(results) => {
+                            for (target, res) in
+                                prepared.ephemeral_targets.into_iter().zip(results)
+                            {
+                                let item = super::node_delay_item(&target.node_ref, res);
+                                if let Some(delay_ms) = item.delay_ms.filter(|&d| d > 0) {
+                                    all_metrics.push((
+                                        target.node_ref.starts_with("manual:"),
+                                        target.node_ref,
+                                        crate::config::NodeMetricsEntry {
+                                            node_id: target.node_id,
+                                            dialers: target.dialers,
+                                            revision: target.node_revision,
+                                            ipv4: None,
+                                            ipv6: None,
+                                            delay_ms: Some(delay_ms),
+                                            probed_at,
+                                        },
+                                    ));
+                                }
+                                all_items.push(item);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    }
+                }
+                let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
+                    DaemonMcpCommit::RecordNodeDelayMetrics {
+                        auth,
+                        url: prepared.url,
+                        timeout_ms: prepared.timeout_ms,
+                        items: all_items,
+                        metrics: all_metrics,
+                        reply,
+                    },
+                )));
+            });
+        }
+        DaemonMcpTask::NodeCompareRoutes { auth, input, reply } => {
+            if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            let node_id = input.node_id.trim().to_owned();
+            if node_id.is_empty() {
+                let _ = reply.send(Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "node_id must not be empty",
+                )));
+                return;
+            }
+            let mut relays = Vec::with_capacity(input.relays.len());
+            let mut seen = BTreeSet::new();
+            for raw in &input.relays {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    let _ = reply.send(Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "relay node ID must not be empty",
+                    )));
+                    return;
+                }
+                if trimmed == node_id {
+                    let _ = reply.send(Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Select 1–23 relays distinct from the exit node",
+                    )));
+                    return;
+                }
+                if !seen.insert(trimmed.to_owned()) {
+                    let _ = reply.send(Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!("duplicate relay node ID '{trimmed}'"),
+                    )));
+                    return;
+                }
+                relays.push(trimmed.to_owned());
+            }
+            if relays.is_empty() || relays.len() >= 24 {
+                let _ = reply.send(Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Select 1–23 relays distinct from the exit node",
+                )));
+                return;
+            }
+            let is_manual = backend.profiles.nodes().get(&node_id).is_some();
+            let pool = match backend.profiles.pool_proxies() {
+                Ok(pool) => pool,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let probed_at = current_unix_timestamp();
+            let mut dns_resolver = ProbeDnsResolver::new(&backend.profiles);
+            let mut entries = Vec::with_capacity(relays.len() + 1);
+            let mut specs = Vec::with_capacity(relays.len() + 1);
+            for dialers in
+                std::iter::once(Vec::new()).chain(relays.iter().map(|relay| vec![relay.clone()]))
+            {
+                let mut target =
+                    match prepare_route_from_pool(&pool, &node_id, node_id.clone(), &dialers) {
+                        Ok(target) => target,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                target.spec.dns = dns_resolver.resolve_route_dns(None, &node_id, &dialers, None);
+                specs.push(target.spec);
+                entries.push(crate::config::NodeMetricsEntry {
+                    node_id: node_id.clone(),
+                    dialers,
+                    revision: target.node_revision,
+                    probed_at,
+                    ipv4: None,
+                    ipv6: None,
+                    delay_ms: None,
+                });
+            }
+            let job_guard = match super::try_acquire_node_delay_slot(&backend.active_node_delay_jobs)
+            {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let worker = backend.probes.worker.clone();
+            let binary = backend.config.binary.clone();
+            let compiled_dir = backend.config.paths().compiled_dir();
+            let provider_settings = backend.ip_provider_settings.clone();
+            let provider_label = ip_provider_kind_label(provider_settings.active).to_owned();
+            let commit_tx = event_tx.clone();
+            thread::spawn(move || {
+                let _guard = job_guard;
+                match crate::mihomo::probe::run_probe_batch_with_concurrency(
+                    &worker,
+                    &binary,
+                    &compiled_dir,
+                    &specs,
+                    super::ip_probe_concurrency(&provider_settings),
+                    |endpoint| {
+                        crate::network_test::probe_route_delay_and_ip_via_proxy(
+                            &endpoint.proxy_url,
+                            &provider_settings,
+                        )
+                    },
+                ) {
+                    Ok(samples) => {
+                        let routes: Vec<CompletedRouteCompareItem> = entries
+                            .into_iter()
+                            .zip(samples)
+                            .map(|(mut entry, (delay_res, ip_res))| {
+                                let delay_error = match delay_res {
+                                    Ok(ms) => {
+                                        entry.delay_ms = Some(ms);
+                                        None
+                                    }
+                                    Err(err) => Some(err.message),
+                                };
+                                let ip_error = match ip_res {
+                                    Ok(ip) => {
+                                        entry.ipv4 = ip.ipv4;
+                                        entry.ipv6 = ip.ipv6;
+                                        if entry.ipv4.is_none() && entry.ipv6.is_none() {
+                                            ip.ipv4_error.or(ip.ipv6_error)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(err) => Some(err.message),
+                                };
+                                CompletedRouteCompareItem {
+                                    entry,
+                                    delay_error,
+                                    ip_error,
+                                }
+                            })
+                            .collect();
+                        let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
+                            DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
+                                auth,
+                                node_id,
+                                is_manual,
+                                provider: provider_label,
+                                routes,
+                                reply,
+                            },
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            });
+        }
+        DaemonMcpTask::GetNetworkTestConfig(reply) => {
+            let _ = reply.send(Ok(build_network_test_config_output(backend)));
+        }
+        DaemonMcpTask::UpdateNetworkTestConfig { auth, input, reply } => {
+            let result = handle_update_network_test_config(backend, &auth, input);
+            if matches!(&result, Ok(out) if out.applied) {
+                tray_state.invalidate();
+            }
+            let _ = reply.send(result);
         }
         DaemonMcpTask::ComposeProfile {
             auth,
@@ -4717,6 +5096,32 @@ pub(super) fn handle_commit(
             }
             let _ = reply.send(outcome);
         }
+        DaemonMcpCommit::RecordNodeDelayMetrics {
+            auth,
+            url,
+            timeout_ms,
+            items,
+            metrics,
+            reply,
+        } => {
+            let outcome = commit_node_delay_metrics(
+                backend, &auth, url, timeout_ms, items, metrics, server,
+            );
+            let _ = reply.send(outcome);
+        }
+        DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
+            auth,
+            node_id,
+            is_manual,
+            provider,
+            routes,
+            reply,
+        } => {
+            let outcome = commit_node_route_comparison_metrics(
+                backend, &auth, node_id, is_manual, provider, routes, server,
+            );
+            let _ = reply.send(outcome);
+        }
     }
 }
 
@@ -6168,6 +6573,17 @@ fn handle_revert_last_change(
             crate::config::rulesets::replace_custom(&paths, previous_custom_rulesets)?;
             "Reverted custom rule sets to previous snapshot".into()
         }
+        McpUndoPayload::NetworkTestConfig {
+            previous_sites,
+            previous_ip_provider,
+        } => {
+            apply_network_test_config_transactional(
+                backend,
+                previous_sites,
+                previous_ip_provider,
+            )?;
+            "Reverted network test configuration to previous snapshot".into()
+        }
     };
 
     tray_state.invalidate();
@@ -6494,6 +6910,9 @@ fn compute_current_undo_target_fingerprint(
         McpUndoPayload::TapRuleset { .. } => Ok(None),
         McpUndoPayload::NodePool { .. } => Ok(Some(compute_node_pool_fingerprint(backend))),
         McpUndoPayload::RuleSets { .. } => compute_rulesets_fingerprint(backend).map(Some),
+        McpUndoPayload::NetworkTestConfig { .. } => {
+            compute_network_test_config_fingerprint(backend).map(Some)
+        }
     }
 }
 
@@ -10480,6 +10899,541 @@ fn find_composed_profiles_referencing_node(backend: &Backend, node_id: &str) -> 
         }
     }
     affected
+}
+
+fn compute_network_test_config_fingerprint(backend: &Backend) -> Result<String, AppError> {
+    sha256_json(
+        "network_test_config:v1",
+        &(&backend.network_test_sites, &backend.ip_provider_settings),
+    )
+}
+
+fn redact_custom_provider_url_for_mcp(raw: &str, redact: &impl Fn(&str) -> String) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+        let has_non_root_path = !matches!(parsed.path(), "" | "/");
+        let has_query_or_frag = parsed.query().is_some() || parsed.fragment().is_some();
+        if has_userinfo || has_non_root_path || has_query_or_frag {
+            if let Some(host) = parsed.host_str() {
+                let port_part = parsed.port().map_or(String::new(), |p| format!(":{p}"));
+                return format!("{}://{host}{port_part}/[REDACTED]", parsed.scheme());
+            }
+            return "[REDACTED_URL]".to_owned();
+        }
+    }
+    let scrubbed = redact(trimmed);
+    if scrubbed != trimmed {
+        "[REDACTED_URL]".to_owned()
+    } else {
+        scrubbed
+    }
+}
+
+fn redact_test_site_url_for_mcp(raw: &str, redact: &impl Fn(&str) -> String) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('@') || trimmed.contains('?') {
+        return "[REDACTED_URL]".to_owned();
+    }
+    let scrubbed = redact(trimmed);
+    if scrubbed != trimmed {
+        "[REDACTED_URL]".to_owned()
+    } else {
+        scrubbed
+    }
+}
+
+fn build_network_test_config_output(backend: &Backend) -> McpNetworkTestConfigOutput {
+    let sensitive = backend.sensitive_values();
+    let refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &refs);
+    let custom_sites = backend
+        .network_test_sites
+        .iter()
+        .map(|s| McpNetworkTestSite {
+            id: s.id.clone(),
+            name: redact(&s.name),
+            url: redact_test_site_url_for_mcp(&s.url, &redact),
+            custom: s.custom,
+        })
+        .collect();
+    let custom = &backend.ip_provider_settings.custom;
+    let format = match custom.format {
+        crate::domain::CustomIpResponseFormat::PlainText => "plain_text",
+        crate::domain::CustomIpResponseFormat::Json => "json",
+    }
+    .to_owned();
+    let ip_provider = McpIpProviderSettingsSummary {
+        active: ip_provider_kind_label(backend.ip_provider_settings.active).to_owned(),
+        custom: McpCustomIpProviderSummary {
+            name: redact(&custom.name),
+            ipv4_url: redact_custom_provider_url_for_mcp(&custom.ipv4_url, &redact),
+            ipv6_url: redact_custom_provider_url_for_mcp(&custom.ipv6_url, &redact),
+            format,
+            mapping: McpCustomIpFieldMapping {
+                ip_path: custom.mapping.ip_path.clone(),
+                country_path: custom.mapping.country_path.clone(),
+                region_path: custom.mapping.region_path.clone(),
+                city_path: custom.mapping.city_path.clone(),
+                org_path: custom.mapping.org_path.clone(),
+                asn_path: custom.mapping.asn_path.clone(),
+                ip_type_path: custom.mapping.ip_type_path.clone(),
+            },
+        },
+    };
+    let presets = [
+        crate::domain::IpProviderKind::Auto,
+        crate::domain::IpProviderKind::Cloudflare,
+        crate::domain::IpProviderKind::IpSb,
+        crate::domain::IpProviderKind::IpInfo,
+        crate::domain::IpProviderKind::IpApiCo,
+        crate::domain::IpProviderKind::Ipify,
+        crate::domain::IpProviderKind::Custom,
+    ]
+    .into_iter()
+    .map(|kind| {
+        let info = crate::domain::ip_provider_preset_info(kind);
+        McpIpProviderPresetInfo {
+            id: ip_provider_kind_label(info.kind).to_owned(),
+            label: info.label.to_owned(),
+            ipv4_url: info.ipv4_url.map(str::to_owned),
+            ipv6_url: info.ipv6_url.map(str::to_owned),
+            format: info.format.to_owned(),
+        }
+    })
+    .collect();
+    McpNetworkTestConfigOutput {
+        custom_sites,
+        ip_provider,
+        presets,
+    }
+}
+
+fn parse_ip_provider_kind(raw: &str) -> Result<crate::domain::IpProviderKind, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(crate::domain::IpProviderKind::Auto),
+        "cloudflare" => Ok(crate::domain::IpProviderKind::Cloudflare),
+        "ipsb" | "ip_sb" => Ok(crate::domain::IpProviderKind::IpSb),
+        "ipinfo" | "ip_info" => Ok(crate::domain::IpProviderKind::IpInfo),
+        "ipapi_co" | "ip_api_co" => Ok(crate::domain::IpProviderKind::IpApiCo),
+        "ipify" => Ok(crate::domain::IpProviderKind::Ipify),
+        "custom" => Ok(crate::domain::IpProviderKind::Custom),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "unsupported ip_provider_active '{other}'; expected one of auto, cloudflare, ipsb, ipinfo, ipapi_co, ipify, custom"
+            ),
+        )),
+    }
+}
+
+fn apply_network_test_config_transactional(
+    backend: &mut Backend,
+    target_sites: &[crate::domain::NetworkTestSite],
+    target_ip_provider: &crate::domain::IpProviderSettings,
+) -> Result<(), AppError> {
+    let paths = backend.config.paths();
+    let prev_sites = backend.network_test_sites.clone();
+    let prev_provider = backend.ip_provider_settings.clone();
+    let sites_changed = prev_sites != target_sites;
+    let provider_changed = &prev_provider != target_ip_provider;
+
+    if sites_changed {
+        crate::config::network_test::save_custom_sites_to(
+            &paths.network_test_sites_file(),
+            target_sites,
+        )?;
+        backend.network_test_sites = target_sites.to_vec();
+    }
+    if provider_changed {
+        match crate::config::network_test::save_ip_provider_settings_to(
+            &paths.ip_provider_file(),
+            target_ip_provider,
+        ) {
+            Ok(saved) => {
+                backend.ip_provider_settings = saved;
+            }
+            Err(err) => {
+                if sites_changed {
+                    let _ = crate::config::network_test::save_custom_sites_to(
+                        &paths.network_test_sites_file(),
+                        &prev_sites,
+                    );
+                    backend.network_test_sites = prev_sites;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_update_network_test_config(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    input: McpUpdateNetworkTestConfigInput,
+) -> Result<McpUpdateNetworkTestConfigOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    if input.add_custom_site.is_none()
+        && input.remove_custom_site_id.is_none()
+        && input.ip_provider_active.is_none()
+        && input.custom_ip_provider.is_none()
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "at least one of add_custom_site, remove_custom_site_id, ip_provider_active, or custom_ip_provider must be provided",
+        ));
+    }
+
+    let sensitive = backend.sensitive_values();
+    let refs = sensitive_refs(&sensitive);
+    let redact = text_redactor(backend, &refs);
+    let previous_sites = backend.network_test_sites.clone();
+    let previous_ip_provider = backend.ip_provider_settings.clone();
+    let mut next_sites = previous_sites.clone();
+    let mut next_provider = previous_ip_provider.clone();
+    let mut changes_summary = Vec::new();
+    let mut high_risk = false;
+
+    if let Some(ref remove_id) = input.remove_custom_site_id {
+        let trimmed = remove_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "remove_custom_site_id must not be empty",
+            ));
+        }
+        let before_len = next_sites.len();
+        next_sites.retain(|site| site.id != trimmed);
+        if next_sites.len() == before_len {
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                format!("custom test site '{trimmed}' not found"),
+            ));
+        }
+        changes_summary.push(format!("remove custom test site '{}'", redact(trimmed)));
+    }
+
+    if let Some(ref site_in) = input.add_custom_site {
+        let trimmed_url = site_in.url.trim();
+        if trimmed_url.contains("[REDACTED") {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "custom site URL contains a redaction placeholder",
+            ));
+        }
+        let parsed = crate::mcp::security::validate_mcp_public_http_url(
+            trimmed_url,
+            false,
+            "custom site URL",
+        )?;
+        let (clean_name, clean_url) =
+            crate::domain::validate_custom_site_input(&site_in.name, parsed.as_str())?;
+        if next_sites
+            .iter()
+            .any(|s| s.url.eq_ignore_ascii_case(&clean_url))
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "a custom test site with this URL already exists",
+            ));
+        }
+        let site_id = crate::domain::next_custom_site_id(&next_sites);
+        next_sites.push(crate::domain::NetworkTestSite {
+            id: site_id,
+            name: clean_name.clone(),
+            url: clean_url,
+            custom: true,
+        });
+        next_sites = crate::domain::validate_custom_sites(&next_sites)?;
+        changes_summary.push(format!("add custom test site '{}'", redact(&clean_name)));
+    }
+
+    if let Some(ref active_raw) = input.ip_provider_active {
+        let parsed_kind = parse_ip_provider_kind(active_raw)?;
+        if parsed_kind == crate::domain::IpProviderKind::Custom
+            && previous_ip_provider.active != crate::domain::IpProviderKind::Custom
+        {
+            high_risk = true;
+        }
+        next_provider.active = parsed_kind;
+        changes_summary.push(format!(
+            "set ip_provider.active = '{}'",
+            ip_provider_kind_label(parsed_kind)
+        ));
+    }
+
+    if let Some(ref custom_in) = input.custom_ip_provider {
+        high_risk = true;
+        let v4_raw = custom_in.ipv4_url.trim();
+        let v6_raw = custom_in.ipv6_url.trim();
+        if v4_raw.contains("[REDACTED") || v6_raw.contains("[REDACTED") {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "custom IP provider URL contains a redaction placeholder; supply the real HTTPS endpoint URL",
+            ));
+        }
+        let v4_parsed = crate::mcp::security::validate_mcp_public_http_url(
+            v4_raw,
+            true,
+            "custom IP provider ipv4_url",
+        )?;
+        let v6_url = if v6_raw.is_empty() {
+            String::new()
+        } else {
+            crate::mcp::security::validate_mcp_public_http_url(
+                v6_raw,
+                true,
+                "custom IP provider ipv6_url",
+            )?
+            .to_string()
+        };
+        let format = match custom_in
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("plain_text")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "plain_text" => crate::domain::CustomIpResponseFormat::PlainText,
+            "json" => crate::domain::CustomIpResponseFormat::Json,
+            other => {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("unsupported custom IP provider format '{other}'; expected 'plain_text' or 'json'"),
+                ));
+            }
+        };
+        let mapping = custom_in.mapping.as_ref().map_or_else(
+            crate::domain::CustomIpFieldMapping::default,
+            |m| crate::domain::CustomIpFieldMapping {
+                ip_path: m.ip_path.clone(),
+                country_path: m.country_path.clone(),
+                region_path: m.region_path.clone(),
+                city_path: m.city_path.clone(),
+                org_path: m.org_path.clone(),
+                asn_path: m.asn_path.clone(),
+                ip_type_path: m.ip_type_path.clone(),
+            },
+        );
+        next_provider.custom = crate::domain::CustomIpProviderConfig {
+            name: custom_in.name.trim().to_owned(),
+            ipv4_url: v4_parsed.to_string(),
+            ipv6_url: v6_url,
+            format,
+            mapping,
+        };
+        changes_summary.push(format!(
+            "update custom IP provider '{}'",
+            redact(&next_provider.custom.name)
+        ));
+    }
+
+    next_provider = crate::domain::normalize_ip_provider_settings(&next_provider)?;
+
+    let confirmed = input.confirmed.unwrap_or(false);
+    if high_risk && !confirmed {
+        let current = build_network_test_config_output(backend);
+        return Ok(McpUpdateNetworkTestConfigOutput {
+            applied: false,
+            needs_confirmation: true,
+            risk: "high".into(),
+            impact_warning: Some(
+                "Configuring or enabling a custom IP/ASN probe provider routes exit-IP probes to the configured third-party HTTPS endpoint. Confirm with the user and re-call with confirmed: true.".into(),
+            ),
+            changes_summary,
+            current,
+            snapshot_id: None,
+            summary: "Confirmation required before changing custom IP provider settings".into(),
+        });
+    }
+
+    drop(redact);
+    drop(refs);
+    drop(sensitive);
+    apply_network_test_config_transactional(backend, &next_sites, &next_provider)?;
+    let after_fingerprint = compute_network_test_config_fingerprint(backend)?;
+    let summary = format!(
+        "Updated network test config ({})",
+        changes_summary.join(", ")
+    );
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "network_test_config",
+        "network_test",
+        summary.clone(),
+        after_fingerprint,
+        McpUndoPayload::NetworkTestConfig {
+            previous_sites,
+            previous_ip_provider,
+        },
+    );
+    let current = build_network_test_config_output(backend);
+    Ok(McpUpdateNetworkTestConfigOutput {
+        applied: true,
+        needs_confirmation: false,
+        risk: if high_risk { "high" } else { "low" }.into(),
+        impact_warning: None,
+        changes_summary,
+        current,
+        snapshot_id,
+        summary,
+    })
+}
+
+fn commit_node_delay_metrics(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    url: String,
+    timeout_ms: u32,
+    items: Vec<crate::domain::NodeDelayCompletedItem>,
+    metrics: Vec<(bool, String, crate::config::NodeMetricsEntry)>,
+    server: &Arc<crate::ipc::IpcServer>,
+) -> Result<McpNodeDelayTestOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let mut pending_refs = Vec::new();
+    let mut observations = Vec::new();
+    for (is_manual, node_ref, entry) in metrics {
+        if !is_manual || backend.profiles.nodes().get(&entry.node_id).is_some() {
+            pending_refs.push(node_ref);
+            observations.push(entry);
+        }
+    }
+    let mut saved_refs = std::collections::HashSet::new();
+    if !observations.is_empty() {
+        match backend.profiles.record_node_metrics_batch(observations) {
+            Ok(flags) => {
+                for (node_ref, saved) in pending_refs.into_iter().zip(flags) {
+                    if saved {
+                        saved_refs.insert(node_ref);
+                    }
+                }
+            }
+            Err(error) => {
+                backend.log_app("error", format!("保存节点延迟指标失败: {}", error.message));
+            }
+        }
+    }
+
+    let realtime_items = items.clone();
+    let mut reachable_count = 0usize;
+    let results: Vec<McpNodeDelayResultItem> = items
+        .into_iter()
+        .map(|item| {
+            let reachable = item.delay_ms.is_some_and(|ms| ms > 0) && item.error.is_none();
+            if reachable {
+                reachable_count += 1;
+            }
+            let saved_for_item = reachable && saved_refs.contains(&item.node_ref);
+            McpNodeDelayResultItem {
+                node_ref: item.node_ref,
+                delay_ms: item.delay_ms,
+                reachable,
+                error: item.error.map(|e| backend.redact_log_text(&e.message)),
+                metrics_saved: saved_for_item,
+            }
+        })
+        .collect();
+
+    server.broadcast_gui_realtime(crate::domain::RealtimeEvent::NodeDelayCompleted {
+        items: realtime_items,
+    });
+    let tested_count = results.len();
+    let summary = format!(
+        "Tested delay for {tested_count} node pool target(s) ({reachable_count} reachable)"
+    );
+    Ok(McpNodeDelayTestOutput {
+        url,
+        timeout_ms,
+        tested_count,
+        reachable_count,
+        results,
+        summary,
+    })
+}
+
+fn commit_node_route_comparison_metrics(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    node_id: String,
+    is_manual: bool,
+    provider: String,
+    routes: Vec<CompletedRouteCompareItem>,
+    server: &Arc<crate::ipc::IpcServer>,
+) -> Result<McpNodeCompareRoutesOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let node_still_exists = !is_manual || backend.profiles.nodes().get(&node_id).is_some();
+    let mut obs_indices = Vec::new();
+    let mut observations = Vec::new();
+    if node_still_exists {
+        for (idx, r) in routes.iter().enumerate() {
+            if r.entry.delay_ms.is_some() || r.entry.ipv4.is_some() || r.entry.ipv6.is_some() {
+                obs_indices.push(idx);
+                observations.push(r.entry.clone());
+            }
+        }
+    }
+    let mut saved_route_indices = std::collections::HashSet::new();
+    if !observations.is_empty() {
+        match backend.profiles.record_node_metrics_batch(observations) {
+            Ok(flags) => {
+                for (idx, saved) in obs_indices.into_iter().zip(flags) {
+                    if saved {
+                        saved_route_indices.insert(idx);
+                    }
+                }
+            }
+            Err(error) => {
+                backend.log_app("error", format!("保存路由对比指标失败: {}", error.message));
+            }
+        }
+    }
+    let realtime_rows: Vec<crate::config::NodeMetricsEntry> =
+        routes.iter().map(|r| r.entry.clone()).collect();
+    server.broadcast_gui_realtime(crate::domain::RealtimeEvent::NodeRoutesCompared(Ok(
+        realtime_rows,
+    )));
+
+    let mut succeeded_count = 0usize;
+    let items: Vec<McpNodeRouteCompareItem> = routes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let has_data =
+                r.entry.delay_ms.is_some() || r.entry.ipv4.is_some() || r.entry.ipv6.is_some();
+            if has_data {
+                succeeded_count += 1;
+            }
+            McpNodeRouteCompareItem {
+                node_id: r.entry.node_id,
+                dialers: r.entry.dialers,
+                revision: r.entry.revision,
+                delay_ms: r.entry.delay_ms,
+                ipv4: r.entry.ipv4.as_ref().map(to_mcp_ip_observation),
+                ipv6: r.entry.ipv6.as_ref().map(to_mcp_ip_observation),
+                delay_error: r.delay_error.map(|e| backend.redact_log_text(&e)),
+                ip_error: r.ip_error.map(|e| backend.redact_log_text(&e)),
+                probed_at: r.entry.probed_at,
+                metrics_saved: saved_route_indices.contains(&idx),
+            }
+        })
+        .collect();
+    let route_count = items.len();
+    let summary = format!(
+        "Compared {route_count} route(s) for node '{node_id}' ({succeeded_count} succeeded, provider={provider})"
+    );
+    Ok(McpNodeCompareRoutesOutput {
+        node_id,
+        provider,
+        route_count,
+        succeeded_count,
+        routes: items,
+        summary,
+    })
 }
 
 fn compute_rulesets_fingerprint(backend: &Backend) -> Result<String, AppError> {

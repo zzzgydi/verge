@@ -13253,3 +13253,457 @@ fn mcp_rulesets_crud_security_references_and_undo() {
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_node_delay_route_compare_and_network_test_config() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-b4-b5");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let socket = unique_sock("mcp-b4-b5");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // Seed two manual nodes.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: Some("Exit-B4".into()),
+                uri: Some("ss://YWVzLTEyOC1nY206cGFzc2I0@198.51.100.40:8388#Exit-B4".into()),
+                proxy: None,
+                yaml: None,
+                tags: None,
+                expected_revision: None,
+            },
+            reply: tx,
+        },
+    );
+    let exit_id = rx.blocking_recv().unwrap().unwrap().node_id;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: Some("Relay-B4".into()),
+                uri: Some("ss://YWVzLTEyOC1nY206cmVsYXliNA==@198.51.100.41:8388#Relay-B4".into()),
+                proxy: None,
+                yaml: None,
+                tags: None,
+                expected_revision: None,
+            },
+            reply: tx,
+        },
+    );
+    let relay_id = rx.blocking_recv().unwrap().unwrap().node_id;
+
+    // 1. verge_node_delay_test URL guard rejects private/loopback/credentialed URLs.
+    for bad_url in [
+        "http://127.0.0.1:9090/204",
+        "http://10.0.0.1/204",
+        "https://user:pass@example.com/204",
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::NodeDelayTest {
+                auth: auth.clone(),
+                input: crate::mcp::backend::McpNodeDelayTestInput {
+                    node_refs: vec![format!("manual:{exit_id}")],
+                    url: Some(bad_url.into()),
+                    timeout_ms: Some(3000),
+                },
+                reply: tx,
+            },
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap().unwrap_err().code,
+            ErrorCode::InvalidInput,
+            "expected delay test to reject URL {bad_url}"
+        );
+    }
+
+    // 2. verge_node_delay_test immediate-error path (missing manual node) returns structured result cleanly offline.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeDelayTest {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeDelayTestInput {
+                node_refs: vec!["manual:deadbeef".into()],
+                url: None,
+                timeout_ms: Some(2000),
+            },
+            reply: tx,
+        },
+    );
+    let missing_delay = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(missing_delay.tested_count, 1);
+    assert_eq!(missing_delay.reachable_count, 0);
+    assert!(!missing_delay.results[0].reachable);
+    assert!(missing_delay.results[0].error.is_some());
+
+    // 3. DaemonMcpCommit::RecordNodeDelayMetrics persists metrics to node-metrics.json and sets metrics_saved.
+    let exit_ref = format!("manual:{exit_id}");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::RecordNodeDelayMetrics {
+            auth: auth.clone(),
+            url: "https://www.gstatic.com/generate_204".into(),
+            timeout_ms: 5000,
+            items: vec![crate::domain::NodeDelayCompletedItem {
+                node_ref: exit_ref.clone(),
+                delay_ms: Some(42),
+                error: None,
+            }],
+            metrics: vec![(
+                true,
+                exit_ref.clone(),
+                crate::config::NodeMetricsEntry {
+                    node_id: exit_id.clone(),
+                    dialers: Vec::new(),
+                    revision: "rev-b4".into(),
+                    ipv4: None,
+                    ipv6: None,
+                    delay_ms: Some(42),
+                    probed_at: 1_766_906_000,
+                },
+            )],
+            reply: tx,
+        },
+    );
+    let delay_committed = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(delay_committed.reachable_count, 1);
+    assert!(delay_committed.results[0].metrics_saved);
+    assert_eq!(
+        backend
+            .profiles
+            .node_metrics()
+            .get(&exit_id, &[])
+            .and_then(|m| m.delay_ms),
+        Some(42)
+    );
+
+    // 4. verge_node_compare_routes validation: rejects empty, self-relay, duplicate relays, and concurrency exhaustion.
+    for bad_relays in [
+        vec![],
+        vec![exit_id.clone()],
+        vec![relay_id.clone(), relay_id.clone()],
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::NodeCompareRoutes {
+                auth: auth.clone(),
+                input: crate::mcp::backend::McpNodeCompareRoutesInput {
+                    node_id: exit_id.clone(),
+                    relays: bad_relays,
+                },
+                reply: tx,
+            },
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+    }
+
+    // Saturate shared concurrency guard -> both delay test and route compare reject with Conflict.
+    let mut guards = Vec::new();
+    while let Ok(g) = super::try_acquire_node_delay_slot(&backend.active_node_delay_jobs) {
+        guards.push(g);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeCompareRoutes {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeCompareRoutesInput {
+                node_id: exit_id.clone(),
+                relays: vec![relay_id.clone()],
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    drop(guards);
+
+    // 5. DaemonMcpCommit::RecordNodeRouteComparisonMetrics persists direct + relay metrics keyed by dialers.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
+            auth: auth.clone(),
+            node_id: exit_id.clone(),
+            is_manual: true,
+            provider: "auto".into(),
+            routes: vec![
+                super::mcp::CompletedRouteCompareItem {
+                    entry: crate::config::NodeMetricsEntry {
+                        node_id: exit_id.clone(),
+                        dialers: Vec::new(),
+                        revision: "rev-b4".into(),
+                        ipv4: None,
+                        ipv6: None,
+                        delay_ms: Some(95),
+                        probed_at: 1_766_906_100,
+                    },
+                    delay_error: None,
+                    ip_error: None,
+                },
+                super::mcp::CompletedRouteCompareItem {
+                    entry: crate::config::NodeMetricsEntry {
+                        node_id: exit_id.clone(),
+                        dialers: vec![relay_id.clone()],
+                        revision: "rev-b4".into(),
+                        ipv4: None,
+                        ipv6: None,
+                        delay_ms: Some(38),
+                        probed_at: 1_766_906_100,
+                    },
+                    delay_error: None,
+                    ip_error: None,
+                },
+            ],
+            reply: tx,
+        },
+    );
+    let route_out = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(route_out.route_count, 2);
+    assert_eq!(route_out.succeeded_count, 2);
+    assert_eq!(
+        backend
+            .profiles
+            .node_metrics()
+            .get(&exit_id, std::slice::from_ref(&relay_id))
+            .and_then(|m| m.delay_ms),
+        Some(38)
+    );
+
+    // 6. Network Test Config: read presets, add/remove custom site, switch preset, confirm-gated custom HTTPS provider, redaction, and undo!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetNetworkTestConfig(tx),
+    );
+    let nt_init = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(nt_init.presets.len(), 7);
+    assert_eq!(nt_init.ip_provider.active, "auto");
+
+    // Reject private custom site URL & HTTP (non-HTTPS) custom IP provider URL.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkTestConfig {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkTestConfigInput {
+                add_custom_site: Some(crate::mcp::backend::McpAddCustomSiteInput {
+                    name: "Local".into(),
+                    url: "http://127.0.0.1:8080/health".into(),
+                }),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkTestConfig {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkTestConfigInput {
+                custom_ip_provider: Some(crate::mcp::backend::McpCustomIpProviderInput {
+                    name: "Insecure HTTP".into(),
+                    ipv4_url: "http://ip.example.com/ip".into(),
+                    ipv6_url: String::new(),
+                    format: Some("plain_text".into()),
+                    mapping: None,
+                }),
+                confirmed: Some(true),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // Add valid public custom site + switch preset to cloudflare (low risk, no confirmation needed).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkTestConfig {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkTestConfigInput {
+                add_custom_site: Some(crate::mcp::backend::McpAddCustomSiteInput {
+                    name: "Example".into(),
+                    url: "https://example.com/".into(),
+                }),
+                ip_provider_active: Some("cloudflare".into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let nt_updated = rx.blocking_recv().unwrap().unwrap();
+    assert!(nt_updated.applied);
+    assert!(!nt_updated.needs_confirmation);
+    assert_eq!(nt_updated.current.custom_sites.len(), 1);
+    assert_eq!(nt_updated.current.ip_provider.active, "cloudflare");
+
+    // Configuring custom HTTPS IP provider with private path requires confirmation first.
+    let custom_input = crate::mcp::backend::McpUpdateNetworkTestConfigInput {
+        ip_provider_active: Some("custom".into()),
+        custom_ip_provider: Some(crate::mcp::backend::McpCustomIpProviderInput {
+            name: "Private IP".into(),
+            ipv4_url: "https://ip.example.com/secret-token-path/v4".into(),
+            ipv6_url: String::new(),
+            format: Some("plain_text".into()),
+            mapping: None,
+        }),
+        confirmed: Some(false),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkTestConfig {
+            auth: auth.clone(),
+            input: custom_input.clone(),
+            reply: tx,
+        },
+    );
+    let custom_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(!custom_preview.applied);
+    assert!(custom_preview.needs_confirmation);
+    assert_eq!(custom_preview.risk, "high");
+
+    // Re-call with confirmed: true -> applies, redacts secret path on read, and UndoRing reverts cleanly!
+    let mut custom_confirmed = custom_input;
+    custom_confirmed.confirmed = Some(true);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkTestConfig {
+            auth: auth.clone(),
+            input: custom_confirmed,
+            reply: tx,
+        },
+    );
+    let custom_applied = rx.blocking_recv().unwrap().unwrap();
+    assert!(custom_applied.applied);
+    assert_eq!(custom_applied.current.ip_provider.active, "custom");
+    assert_eq!(
+        custom_applied.current.ip_provider.custom.ipv4_url,
+        "https://ip.example.com/[REDACTED]"
+    );
+    assert!(!serde_json::to_string(&custom_applied).unwrap().contains("secret-token-path"));
+
+    // Undo reverts active provider back to cloudflare!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: custom_applied.snapshot_id,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().reverted);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetNetworkTestConfig(tx),
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap().ip_provider.active,
+        "cloudflare"
+    );
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

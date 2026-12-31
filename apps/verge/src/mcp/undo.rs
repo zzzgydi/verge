@@ -81,6 +81,10 @@ pub enum McpUndoPayload {
     RuleSets {
         previous_custom_rulesets: Vec<crate::domain::RuleSet>,
     },
+    NetworkTestConfig {
+        previous_sites: Vec<crate::domain::NetworkTestSite>,
+        previous_ip_provider: crate::domain::IpProviderSettings,
+    },
 }
 
 impl McpUndoPayload {
@@ -237,6 +241,27 @@ impl McpUndoPayload {
                     })
                     .sum();
                 bytes + 128
+            }
+            Self::NetworkTestConfig {
+                previous_sites,
+                previous_ip_provider,
+            } => {
+                let sites_bytes: usize = previous_sites
+                    .iter()
+                    .map(|s| s.id.len() + s.name.len() + s.url.len() + 32)
+                    .sum();
+                let custom = &previous_ip_provider.custom;
+                let provider_bytes = custom.name.len()
+                    + custom.ipv4_url.len()
+                    + custom.ipv6_url.len()
+                    + custom.mapping.ip_path.len()
+                    + custom.mapping.country_path.len()
+                    + custom.mapping.region_path.len()
+                    + custom.mapping.city_path.len()
+                    + custom.mapping.org_path.len()
+                    + custom.mapping.asn_path.len()
+                    + custom.mapping.ip_type_path.as_ref().map_or(0, String::len);
+                sites_bytes + provider_bytes + 128
             }
         }
     }

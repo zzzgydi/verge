@@ -694,6 +694,196 @@ pub struct McpNodeProbeIpOutput {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "NodeDelayTestArgs")]
+pub struct McpNodeDelayTestInput {
+    /// Node references to test (1..=24 per call): `manual:<id>`, `sub:<profile_id>:<id>`, or `provider:<profile_id>:<provider>:<name>`.
+    pub node_refs: Vec<String>,
+    /// Optional public HTTP(S) delay test URL (default `https://www.gstatic.com/generate_204`; blocks loopback/private/local/credentialed URLs).
+    pub url: Option<String>,
+    /// Optional timeout per node in milliseconds (1..=60000, default 5000).
+    pub timeout_ms: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeDelayResultItem {
+    pub node_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u32>,
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub metrics_saved: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeDelayTestOutput {
+    pub url: String,
+    pub timeout_ms: u32,
+    pub tested_count: usize,
+    pub reachable_count: usize,
+    pub results: Vec<McpNodeDelayResultItem>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "NodeCompareRoutesArgs")]
+pub struct McpNodeCompareRoutesInput {
+    /// Exit pool node ID (8-char hex ID from `verge_nodes_list`) to test direct and through each relay.
+    pub node_id: String,
+    /// 1..=23 distinct relay pool node IDs (each distinct from `node_id`) to compare against direct.
+    pub relays: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeRouteCompareItem {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialers: Vec<String>,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<McpIpFamilyObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<McpIpFamilyObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_error: Option<String>,
+    pub probed_at: i64,
+    pub metrics_saved: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeCompareRoutesOutput {
+    pub node_id: String,
+    pub provider: String,
+    pub route_count: usize,
+    pub succeeded_count: usize,
+    pub routes: Vec<McpNodeRouteCompareItem>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNetworkTestSite {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub custom: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpAddCustomSiteInput {
+    /// Display name for the custom connectivity test site (max 48 chars).
+    pub name: String,
+    /// Public HTTP(S) URL for the custom test site.
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpCustomIpFieldMapping {
+    /// Dot-separated JSON field path for IP address (required when `format == "json"`).
+    pub ip_path: String,
+    #[serde(default)]
+    pub country_path: String,
+    #[serde(default)]
+    pub region_path: String,
+    #[serde(default)]
+    pub city_path: String,
+    #[serde(default)]
+    pub org_path: String,
+    #[serde(default)]
+    pub asn_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_type_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpCustomIpProviderInput {
+    /// Display name for the custom IP provider.
+    pub name: String,
+    /// Public HTTPS URL for IPv4 exit IP probing (no credentials or local/private hosts).
+    pub ipv4_url: String,
+    /// Optional public HTTPS URL for IPv6 exit IP probing.
+    #[serde(default)]
+    pub ipv6_url: String,
+    /// Response format: `"plain_text"` (default) or `"json"`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// JSON field mapping (required when `format == "json"`).
+    #[serde(default)]
+    pub mapping: Option<McpCustomIpFieldMapping>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpCustomIpProviderSummary {
+    pub name: String,
+    pub ipv4_url: String,
+    pub ipv6_url: String,
+    pub format: String,
+    pub mapping: McpCustomIpFieldMapping,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpIpProviderSettingsSummary {
+    pub active: String,
+    pub custom: McpCustomIpProviderSummary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpIpProviderPresetInfo {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_url: Option<String>,
+    pub format: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNetworkTestConfigOutput {
+    pub custom_sites: Vec<McpNetworkTestSite>,
+    pub ip_provider: McpIpProviderSettingsSummary,
+    pub presets: Vec<McpIpProviderPresetInfo>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "UpdateNetworkTestConfigArgs")]
+pub struct McpUpdateNetworkTestConfigInput {
+    /// Add a custom public HTTP(S) test site to `network-test-sites.json`.
+    pub add_custom_site: Option<McpAddCustomSiteInput>,
+    /// Remove an existing custom test site by its ID.
+    pub remove_custom_site_id: Option<String>,
+    /// Switch active IP/ASN probe provider: `"auto"`, `"cloudflare"`, `"ipsb"`, `"ipinfo"`, `"ipapi_co"`, `"ipify"`, or `"custom"`.
+    pub ip_provider_active: Option<String>,
+    /// Update the custom HTTPS IP provider configuration (requires `confirmed: true`).
+    pub custom_ip_provider: Option<McpCustomIpProviderInput>,
+    /// Must be true when setting/changing `custom_ip_provider` endpoints or switching active provider to `"custom"`.
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateNetworkTestConfigOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub current: McpNetworkTestConfigOutput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpComposeProfileOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2011,6 +2201,22 @@ pub trait McpBackend: Send + Sync + 'static {
         auth: AuthContext,
         input: McpNodeProbeIpInput,
     ) -> BoxFutureResult<McpNodeProbeIpOutput>;
+    fn node_delay_test(
+        &self,
+        auth: AuthContext,
+        input: McpNodeDelayTestInput,
+    ) -> BoxFutureResult<McpNodeDelayTestOutput>;
+    fn node_compare_routes(
+        &self,
+        auth: AuthContext,
+        input: McpNodeCompareRoutesInput,
+    ) -> BoxFutureResult<McpNodeCompareRoutesOutput>;
+    fn get_network_test_config(&self) -> BoxFutureResult<McpNetworkTestConfigOutput>;
+    fn update_network_test_config(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateNetworkTestConfigInput,
+    ) -> BoxFutureResult<McpUpdateNetworkTestConfigOutput>;
     fn compose_profile(
         &self,
         auth: AuthContext,

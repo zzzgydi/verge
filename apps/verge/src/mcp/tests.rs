@@ -24,13 +24,17 @@ use super::{
         McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
         McpCloseConnectionsOutput, McpComposeProfileOutput, McpCompositionOutput,
         McpConnectionEntry,
-        McpConnectionsOutput, McpCreateLocalProfileOutput, McpDelayTestOutput,
+        McpConnectionsOutput, McpCreateLocalProfileOutput, McpCustomIpFieldMapping,
+        McpCustomIpProviderSummary, McpDelayTestOutput,
         McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorFinding, McpDoctorOutput,
         McpExplainRuleOutput, McpExternalControllerSummary, McpFailoverPolicy,
-        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus, McpLogItem,
+        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus,
+        McpIpProviderSettingsSummary, McpLogItem,
         McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
         McpMergedProfilePreviewOutput, McpNetworkSceneStatus, McpNetworkSettingsSummary,
-        McpNodeDeleteOutput, McpNodeProbeIpInput, McpNodeProbeIpOutput, McpNodeSetHiddenOutput,
+        McpNetworkTestConfigOutput, McpNodeCompareRoutesInput, McpNodeCompareRoutesOutput,
+        McpNodeDelayTestInput, McpNodeDelayTestOutput, McpNodeDeleteOutput, McpNodeProbeIpInput,
+        McpNodeProbeIpOutput, McpNodeSetHiddenOutput,
         McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput,
         McpPipelineMutationOutput, McpPipelinePreviewOutput, McpPreviewScriptOutput,
         McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
@@ -48,6 +52,7 @@ use super::{
         McpTapUpdateScopeInput, McpTapUpdateScopeOutput, McpUpdateAppSettingsInput,
         McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
         McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
+        McpUpdateNetworkTestConfigInput, McpUpdateNetworkTestConfigOutput,
         McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
         McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
         McpUpdateTailscaleSettingsOutput,
@@ -969,6 +974,93 @@ impl McpBackend for MockBackend {
                 provider: "auto".into(),
                 results: Vec::new(),
                 summary: "Mock node probe".into(),
+            })
+        })
+    }
+
+    fn node_delay_test(
+        &self,
+        _auth: AuthContext,
+        input: McpNodeDelayTestInput,
+    ) -> BoxFutureResult<McpNodeDelayTestOutput> {
+        Box::pin(async move {
+            Ok(McpNodeDelayTestOutput {
+                url: input
+                    .url
+                    .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into()),
+                timeout_ms: input.timeout_ms.unwrap_or(5000),
+                tested_count: 0,
+                reachable_count: 0,
+                results: Vec::new(),
+                summary: "Mock node delay test".into(),
+            })
+        })
+    }
+
+    fn node_compare_routes(
+        &self,
+        _auth: AuthContext,
+        input: McpNodeCompareRoutesInput,
+    ) -> BoxFutureResult<McpNodeCompareRoutesOutput> {
+        Box::pin(async move {
+            Ok(McpNodeCompareRoutesOutput {
+                node_id: input.node_id,
+                provider: "auto".into(),
+                route_count: 0,
+                succeeded_count: 0,
+                routes: Vec::new(),
+                summary: "Mock route compare".into(),
+            })
+        })
+    }
+
+    fn get_network_test_config(&self) -> BoxFutureResult<McpNetworkTestConfigOutput> {
+        Box::pin(async move {
+            Ok(McpNetworkTestConfigOutput {
+                custom_sites: Vec::new(),
+                ip_provider: McpIpProviderSettingsSummary {
+                    active: "auto".into(),
+                    custom: McpCustomIpProviderSummary {
+                        name: String::new(),
+                        ipv4_url: String::new(),
+                        ipv6_url: String::new(),
+                        format: "plain_text".into(),
+                        mapping: McpCustomIpFieldMapping::default(),
+                    },
+                },
+                presets: Vec::new(),
+            })
+        })
+    }
+
+    fn update_network_test_config(
+        &self,
+        _auth: AuthContext,
+        input: McpUpdateNetworkTestConfigInput,
+    ) -> BoxFutureResult<McpUpdateNetworkTestConfigOutput> {
+        let high_risk = input.custom_ip_provider.is_some()
+            || input
+                .ip_provider_active
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("custom"));
+        let confirmed = input.confirmed.unwrap_or(false);
+        let needs_confirmation = high_risk && !confirmed;
+        let current_fut = self.get_network_test_config();
+        Box::pin(async move {
+            let current = current_fut.await?;
+            Ok(McpUpdateNetworkTestConfigOutput {
+                applied: !needs_confirmation,
+                needs_confirmation,
+                risk: if high_risk { "high" } else { "low" }.into(),
+                impact_warning: high_risk.then(|| "Custom IP provider warning".into()),
+                changes_summary: vec!["network test config updated".into()],
+                current,
+                snapshot_id: (!needs_confirmation).then(|| "undo_nt".into()),
+                summary: if needs_confirmation {
+                    "Confirmation required".into()
+                } else {
+                    "Network test config updated".into()
+                },
             })
         })
     }
@@ -2347,7 +2439,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 75);
+    assert_eq!(tools.len(), 79);
     for name in ["verge_merge_preview", "verge_merge_apply"] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         for description in [
@@ -2365,6 +2457,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_nodes_list",
         "verge_get_composition",
         "verge_rulesets_list",
+        "verge_get_network_test_config",
     ] {
         let found = tools
             .iter()
@@ -2387,6 +2480,9 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_node_set_hidden",
         "verge_node_delete",
         "verge_node_probe_ip",
+        "verge_node_delay_test",
+        "verge_node_compare_routes",
+        "verge_update_network_test_config",
         "verge_compose_profile",
         "verge_regenerate_composed_profile",
         "verge_ruleset_upsert",
@@ -2584,6 +2680,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             json!({ "profile_id": "composed_mock" }),
         ),
         (113, "verge_rulesets_list", json!({})),
+        (114, "verge_get_network_test_config", json!({})),
     ] {
         let resp = post_mcp(
             &client,
@@ -2796,6 +2893,28 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
                 "confirmed": true
             }),
         ),
+        (
+            145,
+            "verge_node_delay_test",
+            json!({
+                "node_refs": ["manual:a1b2c3d4"]
+            }),
+        ),
+        (
+            146,
+            "verge_node_compare_routes",
+            json!({
+                "node_id": "a1b2c3d4",
+                "relays": ["e5f6a7b8"]
+            }),
+        ),
+        (
+            147,
+            "verge_update_network_test_config",
+            json!({
+                "ip_provider_active": "cloudflare"
+            }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -2815,16 +2934,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "write tool {name} error: {body}"
         );
     }
-    // All read + write tool calls are broadcast in real time; 33 of them are successful writes.
+    // All read + write tool calls are broadcast in real time; 36 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 64);
+        assert_eq!(recorded.len(), 68);
         assert_eq!(
             recorded
                 .iter()
                 .filter(|entry| entry.write_action && entry.ok)
                 .count(),
-            33
+            36
         );
     }
 
@@ -3133,8 +3252,8 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             entry.summary
         );
     }
-    // 64 tools + 2 failed writes + 4 resources + 6 prompts + 7 MitM guard calls = 83 McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 83);
+    // 68 tools + 2 failed writes + 4 resources + 6 prompts + 7 MitM guard calls = 87 McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 87);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 
@@ -3420,6 +3539,21 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
             22,
             "verge_ruleset_delete",
             json!({ "id": "ro_rs", "confirmed": true }),
+        ),
+        (
+            23,
+            "verge_node_delay_test",
+            json!({ "node_refs": ["manual:a1b2c3d4"] }),
+        ),
+        (
+            24,
+            "verge_node_compare_routes",
+            json!({ "node_id": "a1b2c3d4", "relays": ["e5f6a7b8"] }),
+        ),
+        (
+            25,
+            "verge_update_network_test_config",
+            json!({ "ip_provider_active": "cloudflare" }),
         ),
     ] {
         let resp = post_mcp(

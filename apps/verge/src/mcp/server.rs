@@ -32,9 +32,10 @@ use super::{
         McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
         McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpGlobalLayersOutput,
         McpGroupDelayOutput, McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput,
-        McpMergedProfilePreviewOutput, McpNodeDeleteOutput, McpNodeProbeIpInput,
-        McpNodeProbeIpOutput, McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput,
-        McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
+        McpMergedProfilePreviewOutput, McpNetworkTestConfigOutput, McpNodeCompareRoutesInput,
+        McpNodeCompareRoutesOutput, McpNodeDelayTestInput, McpNodeDelayTestOutput,
+        McpNodeDeleteOutput, McpNodeProbeIpInput, McpNodeProbeIpOutput, McpNodeSetHiddenOutput,
+        McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
         McpPipelinePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
         McpProfilesOutput, McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput,
         McpRuleSetDeleteOutput, McpRuleSetUpsertInput, McpRuleSetUpsertOutput,
@@ -46,6 +47,7 @@ use super::{
         McpTapUpdateScopeInput, McpTapUpdateScopeOutput, McpUpdateAppSettingsInput,
         McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
         McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
+        McpUpdateNetworkTestConfigInput, McpUpdateNetworkTestConfigOutput,
         McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
         McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
         McpUpdateTailscaleSettingsOutput, TapControlArgs,
@@ -84,6 +86,9 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_node_set_hidden"
             | "verge_node_delete"
             | "verge_node_probe_ip"
+            | "verge_node_delay_test"
+            | "verge_node_compare_routes"
+            | "verge_update_network_test_config"
             | "verge_compose_profile"
             | "verge_regenerate_composed_profile"
             | "verge_ruleset_upsert"
@@ -880,6 +885,34 @@ fn build_tools() -> Vec<Tool> {
         )
         .with_output_schema::<McpNodeProbeIpOutput>()
         .annotate(write_annotations("Probe Node Exit IP", false, true, true)),
+        Tool::new(
+            "verge_node_delay_test",
+            "On-demand isolated latency test for Node Pool targets (up to 24 `manual:<id>`, `sub:<profile_id>:<id>`, or active-profile `provider:<profile_id>:<provider>:<name>` refs). Uses isolated ephemeral `verge-mihomo` for manual/subscription nodes (works even offline with no active profile) and Mihomo native healthcheck for active provider nodes, sharing the daemon concurrency guard. Persists delay metrics to `profiles/node-metrics.json` and broadcasts updates to GUI.",
+            schema_for_type::<McpNodeDelayTestInput>(),
+        )
+        .with_output_schema::<McpNodeDelayTestOutput>()
+        .annotate(write_annotations("Test Node Pool Delay", false, true, true)),
+        Tool::new(
+            "verge_node_compare_routes",
+            "Compare direct vs 1..=23 relay routes for a Node Pool exit node (`node_id` + `relays` pool node IDs) via isolated ephemeral `verge-mihomo`, measuring both delay and exit IPv4/IPv6/ASN per route. Shares the daemon delay/route concurrency guard, persists metrics keyed by `(node_id, dialers)` to `profiles/node-metrics.json`, and broadcasts results to GUI.",
+            schema_for_type::<McpNodeCompareRoutesInput>(),
+        )
+        .with_output_schema::<McpNodeCompareRoutesOutput>()
+        .annotate(write_annotations("Compare Node Routes", false, true, true)),
+        Tool::new(
+            "verge_get_network_test_config",
+            "Read Network Test custom connectivity sites, active IP/ASN provider settings (with custom endpoint paths/queries redacted), and all built-in IP provider presets.",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpNetworkTestConfigOutput>()
+        .annotate(read_annotations("Get Network Test Config", false)),
+        Tool::new(
+            "verge_update_network_test_config",
+            "Add/remove custom connectivity test sites (`network-test-sites.json`) or switch/configure the IP/ASN probe provider (`ip-provider.json`). Validates public HTTP(S) URLs for custom sites and public HTTPS URLs for custom IP providers; requires `confirmed: true` when setting custom IP provider endpoints or switching active provider to `custom`. Records an UndoRing v2 snapshot.",
+            schema_for_type::<McpUpdateNetworkTestConfigInput>(),
+        )
+        .with_output_schema::<McpUpdateNetworkTestConfigOutput>()
+        .annotate(write_annotations("Update Network Test Config", false, true, false)),
         Tool::new(
             "verge_compose_profile",
             "Generate a composed profile from a version 1 recipe in composed.yaml. Select explicit Node Pool IDs via verge-nodes. Each alias identifies a route, dialer references another alias. Define verge-groups with named members, verge-routing with ordered rules and a fallback, and optional verge-merge for extra top-level Clash/Mihomo keys (rejects reserved composer keys proxies/proxy-groups/rules/rule-providers and YAML merge keys `<<`; enforces the `AGENT_ALLOWED_PIPELINE_KEYS` allowlist — `mode`, `log-level`, `tcp-concurrent`, `unified-delay`, `find-process-mode`, `keep-alive-interval`, `keep-alive-idle`, `proxy-providers` — blocking `tunnels`, `dns`, `tun`, `listeners`, `external-controller`, `secret`, ports, etc., and protects existing desktop-configured protected keys on overwrite). Pass `dry_run: true` to preview without saving; otherwise creates or overwrites the full profile + recipe (`profiles/<id>/source.yaml`, rotating `previous.yaml`) and reloads Mihomo when active. Because it writes a complete profile and recipe, it is not reverted by `verge_revert_last_change`.",
@@ -2095,6 +2128,38 @@ impl VergeMcpHandler {
                 let mut input: McpNodeProbeIpInput = parse_args(args)?;
                 input.profile_id = trim_non_empty(input.profile_id);
                 let out = self.backend.node_probe_ip(auth.clone(), input).await?;
+                with_summary!(out)
+            }
+            "verge_node_delay_test" => {
+                let mut input: McpNodeDelayTestInput = parse_args(args)?;
+                input.url = trim_non_empty(input.url);
+                let out = self.backend.node_delay_test(auth.clone(), input).await?;
+                with_summary!(out)
+            }
+            "verge_node_compare_routes" => {
+                let input: McpNodeCompareRoutesInput = parse_args(args)?;
+                let out = self
+                    .backend
+                    .node_compare_routes(auth.clone(), input)
+                    .await?;
+                with_summary!(out)
+            }
+            "verge_get_network_test_config" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.get_network_test_config().await?;
+                let summary = format!(
+                    "Loaded network test config ({} custom sites, ip_provider={})",
+                    out.custom_sites.len(),
+                    out.ip_provider.active
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_network_test_config" => {
+                let input: McpUpdateNetworkTestConfigInput = parse_args(args)?;
+                let out = self
+                    .backend
+                    .update_network_test_config(auth.clone(), input)
+                    .await?;
                 with_summary!(out)
             }
             "verge_compose_profile" => {
