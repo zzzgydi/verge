@@ -268,8 +268,10 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     ];
 
     let mut raw_agent = IpcStream::connect(&socket).unwrap();
+    // The welcome snapshot queries system settings, including macOS login items.
+    // Match DaemonClient's 15s budget here, then restore the command deadline.
     raw_agent
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     frame::write_message(
         &mut raw_agent,
@@ -284,7 +286,11 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
         },
     )
     .unwrap();
-    let _: ClientMessage = frame::read_message(&mut raw_agent).unwrap();
+    let welcome: ClientMessage = frame::read_message(&mut raw_agent).unwrap();
+    assert!(matches!(welcome, ClientMessage::Welcome { .. }));
+    raw_agent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
 
     for (idx, req) in forbidden_requests.into_iter().enumerate() {
         frame::write_message(
