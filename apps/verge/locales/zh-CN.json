@@ -973,7 +973,7 @@
   "profiles.in_use": "使用中",
   "profiles.set_current": "设为当前",
   "profiles.source.local_cfg": "本地配置",
-  "profiles.section.list": "全部",
+  "profiles.section.list": "我的配置",
   "profiles.section.global": "全局配置",
   "profiles.global_merge": "全局覆写",
   "profiles.readonly": "只读",

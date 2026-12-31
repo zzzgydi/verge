@@ -973,7 +973,7 @@
   "profiles.in_use": "In Use",
   "profiles.set_current": "Set as Active",
   "profiles.source.local_cfg": "Local Profile",
-  "profiles.section.list": "All",
+  "profiles.section.list": "My Profiles",
   "profiles.section.global": "Global Config",
   "profiles.global_merge": "Global Merge",
   "profiles.readonly": "Read-only",
