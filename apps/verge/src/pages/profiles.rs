@@ -679,6 +679,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         }
         ProfilesSubTab::NodePool => {
             let loading = view.state.nodes_loading;
+            let progress = view.profiles_page.node_pool.delay_progress();
             full_bleed_topbar("profiles-topbar", hairline).child(
                 header
                     .child(crate::kubai_icons::attach_kubai_button_icon(
@@ -720,8 +721,15 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                             .px(px(10.))
                             .text_size(px(12.))
                             .outline()
-                            .cursor_pointer()
-                            .label(tr(lang, "profiles.nodepool.batch_delay"))
+                            .disabled(progress.is_some())
+                            .when(progress.is_none(), |b| b.cursor_pointer())
+                            .font_features(appearance::tabular_nums())
+                            .label(match progress {
+                                Some((done, total)) => {
+                                    format!("{} {done}/{total}", tr(lang, "proxies.testing"))
+                                }
+                                None => tr(lang, "profiles.nodepool.batch_delay").to_owned(),
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 nodepool::trigger_batch_delay_test(this, window, cx);
                             })),

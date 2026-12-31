@@ -35,7 +35,7 @@ pub(crate) const DELAY_COL_WIDTH: f32 = 66.;
 pub(crate) const ID_COL_WIDTH: f32 = 80.;
 pub(crate) const SOURCE_COL_WIDTH: f32 = 144.;
 const ACTIONS_COL_WIDTH: f32 = 84.;
-const BATCH_DELAY_MAX_TARGETS: usize = 24;
+const ROUTE_COMPARISON_MAX_TARGETS: usize = 24;
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TEST_TIMEOUT_MS: u32 = 5_000;
 const PROBE_DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -170,6 +170,7 @@ impl NodeSourceFilter {
 #[derive(Default)]
 pub struct NodePoolState {
     local_columns: NodePoolColumnVisibility,
+    delay_batch: Option<DelayBatch>,
     pub source_filter: NodeSourceFilter,
     /// Selected non-provider `node_ref` entries.
     pub selected_refs: HashSet<String>,
@@ -1265,6 +1266,61 @@ pub(crate) fn node_delay_ref(node: &McpNodePoolEntry) -> String {
     node.node_ref.clone()
 }
 
+// Snapshot the targets on click. A request acknowledgement only means "started";
+// the daemon streams results in smaller groups, including per-node failures.
+struct DelayBatch {
+    total: usize,
+    queued: std::vec::IntoIter<String>,
+    current: Vec<String>,
+}
+
+impl NodePoolState {
+    pub(super) fn delay_progress(&self) -> Option<(usize, usize)> {
+        self.delay_batch.as_ref().map(|batch| {
+            (
+                batch.total - batch.queued.len() - batch.current.len(),
+                batch.total,
+            )
+        })
+    }
+
+    pub(crate) fn clear_delay_batch(&mut self) {
+        self.delay_batch = None;
+    }
+}
+
+impl MainView {
+    pub(crate) fn pump_node_delay_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self.profiles_page.node_pool.delay_batch.as_mut() else {
+            return;
+        };
+        batch
+            .current
+            .retain(|key| self.state.node_delay_pending.contains(key));
+        if !batch.current.is_empty() {
+            return;
+        }
+        batch.current.extend(
+            batch
+                .queued
+                .by_ref()
+                .take(crate::domain::MAX_NODE_DELAY_BATCH),
+        );
+        if batch.current.is_empty() {
+            self.profiles_page.node_pool.clear_delay_batch();
+            return;
+        }
+        let action = UiAction::TestNodeDelay {
+            node_refs: batch.current.clone(),
+            url: DELAY_TEST_URL.into(),
+            timeout_ms: DELAY_TEST_TIMEOUT_MS,
+        };
+        if self.dispatch_sheet_request(action, cx).is_none() {
+            self.profiles_page.node_pool.clear_delay_batch();
+        }
+    }
+}
+
 pub(crate) fn trigger_batch_delay_test(
     view: &mut MainView,
     window: &mut Window,
@@ -1272,27 +1328,39 @@ pub(crate) fn trigger_batch_delay_test(
 ) {
     let lang = view.lang();
     let core_online = view.state.core_status != CoreStatus::Offline;
-    let filter = view.profiles_page.node_pool.source_filter;
+    let pool = &view.profiles_page.node_pool;
+    if pool.delay_batch.is_some() {
+        return;
+    }
+    let filter = pool.source_filter;
     let include_hidden = view.state.nodes_include_hidden;
-    let selected_refs = &view.profiles_page.node_pool.selected_refs;
+    let selected_refs = &pool.selected_refs;
+    let filtered = pool.filtered.borrow();
+    let query = filtered
+        .as_ref()
+        .and_then(|rows| rows.query.as_deref())
+        .unwrap_or_default();
 
     let mut targets: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut skipped_offline_provider = false;
 
-    let use_selection = !selected_refs.is_empty();
+    let use_selection = selected_refs.iter().any(|key| {
+        filtered
+            .as_ref()
+            .is_some_and(|rows| rows.selectable.contains_key(key.as_str()))
+    });
     for node in &view.state.nodes {
-        if use_selection {
-            if !selected_refs.contains(&node.node_ref) {
-                continue;
-            }
+        if !include_hidden && node.hidden {
+            continue;
+        }
+        let included = if use_selection {
+            selected_refs.contains(&node.node_ref)
         } else {
-            if !include_hidden && node.hidden {
-                continue;
-            }
-            if !matches_source_filter(&node.origin, filter) {
-                continue;
-            }
+            matches_source_filter(&node.origin, filter) && matches_normalized_search(node, query)
+        };
+        if !included {
+            continue;
         }
         if is_provider_readonly(node) && !core_online {
             skipped_offline_provider = true;
@@ -1301,14 +1369,12 @@ pub(crate) fn trigger_batch_delay_test(
         let delay_ref = node_delay_ref(node);
         if !delay_ref.trim().is_empty() && seen.insert(delay_ref.clone()) {
             targets.push(delay_ref);
-            if targets.len() >= BATCH_DELAY_MAX_TARGETS {
-                break;
-            }
         }
     }
 
+    drop(filtered);
     if targets.is_empty() {
-        let notice = if skipped_offline_provider && !core_online {
+        let notice = if skipped_offline_provider {
             Notification::warning(tr(lang, "profiles.nodepool.core_offline_notice"))
         } else {
             Notification::info(tr(lang, "profiles.nodepool.batch_delay_empty"))
@@ -1317,23 +1383,12 @@ pub(crate) fn trigger_batch_delay_test(
         return;
     }
 
-    let count = targets.len();
-    view.dispatch(
-        UiAction::TestNodeDelay {
-            node_refs: targets,
-            url: DELAY_TEST_URL.into(),
-            timeout_ms: DELAY_TEST_TIMEOUT_MS,
-        },
-        cx,
-    );
-    window.push_notification(
-        Notification::info(i18n::fmt(
-            lang,
-            "profiles.nodepool.batch_delay_started",
-            &[("count", &count.to_string())],
-        )),
-        cx,
-    );
+    view.profiles_page.node_pool.delay_batch = Some(DelayBatch {
+        total: targets.len(),
+        queued: targets.into_iter(),
+        current: Vec::new(),
+    });
+    view.pump_node_delay_batch(cx);
 }
 
 fn is_provider_readonly(node: &McpNodePoolEntry) -> bool {
@@ -2298,7 +2353,7 @@ fn open_route_comparison(view: &mut MainView, window: &mut Window, cx: &mut Cont
         })
         .filter_map(|node| Some((node.node_id.clone()?, effective_node_name(node).to_owned())))
         .collect();
-    if choices.len() > BATCH_DELAY_MAX_TARGETS {
+    if choices.len() > ROUTE_COMPARISON_MAX_TARGETS {
         window.push_notification(Notification::warning(tr(lang, "profiles.routes.limit")), cx);
         return;
     }

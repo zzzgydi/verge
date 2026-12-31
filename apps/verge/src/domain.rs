@@ -1738,6 +1738,9 @@ pub struct NodeDelayCompletedItem {
     pub error: Option<AppError>,
 }
 
+/// Maximum number of distinct node references in one delay test request.
+pub(crate) const MAX_NODE_DELAY_BATCH: usize = 24;
+
 /// Parsed target reference for independent node-pool delay testing.
 ///
 /// Static subscriptions temporarily use `sub:<profile_id>:<name>` for precise

@@ -13239,7 +13239,7 @@ fn commit_node_probe_metrics(
     })
 }
 
-pub(super) const MAX_NODE_DELAY_BATCH: usize = MAX_NODE_PROBE_BATCH;
+pub(super) use crate::domain::MAX_NODE_DELAY_BATCH;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedProviderDelayTarget {

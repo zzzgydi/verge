@@ -989,6 +989,7 @@ impl MainView {
             }
         });
         self.script_disconnected(cx);
+        self.profiles_page.node_pool.clear_delay_batch();
         self.details_request.update(cx, |request, cx| {
             *request = None;
             cx.notify();
@@ -1099,6 +1100,7 @@ impl MainView {
         let mut pending_mcp_auths = Vec::new();
         let mut refresh_tap_status = false;
         let mut node_probe_completed = false;
+        let mut node_delay_completed = false;
         let mut network_changed = false;
         let lang = self.lang();
         for event in events {
@@ -1229,7 +1231,10 @@ impl MainView {
                     }
                     true
                 }
-                crate::domain::RealtimeEvent::NodeDelayCompleted { .. } => true,
+                crate::domain::RealtimeEvent::NodeDelayCompleted { .. } => {
+                    node_delay_completed = true;
+                    true
+                }
                 crate::domain::RealtimeEvent::NetworkChanged => {
                     network_changed = true;
                     false
@@ -1278,6 +1283,9 @@ impl MainView {
         }
         if refresh_tap_status {
             self.dispatch(UiAction::RefreshTapStatus, cx);
+        }
+        if node_delay_completed {
+            self.pump_node_delay_batch(cx);
         }
         if node_probe_completed {
             self.dispatch(

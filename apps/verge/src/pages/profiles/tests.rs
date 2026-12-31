@@ -5273,6 +5273,26 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
         );
     });
 
+    let batch = cx.debug_bounds("nodepool-batch-delay").unwrap();
+    cx.simulate_click(batch.center(), Default::default());
+    cx.run_until_parked();
+    let request = rx.try_recv().unwrap();
+    assert!(matches!(&request.request,
+        UiRequest::Profile(AppCommand::TestNodeDelay {node_refs, ..}) if node_refs == &["sub:airport:a1b2c3d4"]));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(&request, Err(AppError::new(ErrorCode::Conflict, "busy"))),
+                window,
+                cx,
+            );
+            v.pump_node_delay_batch(cx);
+            assert!(v.profiles_page.node_pool.delay_progress().is_none());
+        });
+    });
+    cx.run_until_parked();
+
     let sub_probe = cx
         .debug_bounds("nodepool-probe-row-0")
         .expect("subscription node must expose Exit Profile Probe IP button");
@@ -6124,6 +6144,24 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
     let spinner = cx.debug_bounds("nodepool-delay-loading-0").unwrap();
     let heading = cx.debug_bounds("nodepool-delay-heading").unwrap();
     assert!((spinner.right() - heading.right()).abs() <= gpui_kit::px(0.5));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_realtime_batch(
+                vec![crate::domain::RealtimeEvent::NodeDelayCompleted {
+                    items: ["manual:nd_hk", "sub:p1:1234abcd"]
+                        .map(|node_ref| crate::domain::NodeDelayCompletedItem {
+                            node_ref: node_ref.into(),
+                            delay_ms: Some(50),
+                            error: None,
+                        })
+                        .into(),
+                }],
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
 
     // 2) Offline batch delay dispatches ONE TestNodeDelay with manual + sub (skipping offline provider).
     let batch_btn = cx.debug_bounds("nodepool-batch-delay").unwrap();
@@ -6142,10 +6180,10 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
 
     // 3) Realtime results keyed strictly by node_ref never bleed across identical display names
     //    or into the Proxies page `delays` cache.
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.state
-                .apply_realtime(crate::domain::RealtimeEvent::NodeDelayCompleted {
+            v.apply_realtime_batch(
+                vec![crate::domain::RealtimeEvent::NodeDelayCompleted {
                     items: vec![
                         crate::domain::NodeDelayCompletedItem {
                             node_ref: "manual:nd_hk".into(),
@@ -6161,7 +6199,10 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
                             )),
                         },
                     ],
-                });
+                }],
+                window,
+                cx,
+            );
             assert_eq!(v.state.node_delays.get("manual:nd_hk"), Some(&38));
             assert!(!v.state.node_delays.contains_key("sub:p1:1234abcd"));
             assert!(v.state.node_delay_errors.contains_key("sub:p1:1234abcd"));
@@ -6173,14 +6214,6 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
         });
     });
     cx.run_until_parked();
-    // Dismiss the step 2 batch-started toast (and flush its 200 ms exit transition)
-    // so the top-right notification overlay does not occlude toolbar clicks when
-    // the desktop title bar shifts the topbar down (e.g. Windows).
-    cx.update(|window, cx| window.clear_notifications(cx));
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(250));
-    cx.run_until_parked();
-    while rx.try_recv().is_ok() {}
 
     // 4) Online batch delay includes all three distinct node_refs (no display-name deduplication).
     let batch_btn = cx.debug_bounds("nodepool-batch-delay").unwrap();
@@ -6192,6 +6225,108 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
         UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
             if node_refs == &["manual:nd_hk", "sub:p1:1234abcd", "provider:p1:hk:HK-01"]
     ));
+}
+
+#[gpui_kit::test]
+fn nodepool_batch_runs_all_filtered_targets_in_bounded_requests(cx: &mut TestAppContext) {
+    use crate::domain::{NodeDelayCompletedItem, RealtimeEvent};
+    let (view, rx, cx) = setup(cx);
+    let refs: Vec<_> = (0..53).map(|i| format!("manual:{i:08}")).collect();
+    cx.update(|_, cx| {
+        cx.set_reduce_motion(true);
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            let nodes = &mut v.state.nodes;
+            nodes.push(sample_node_entry(
+                "manual",
+                None,
+                "manual:other",
+                "Other",
+                "ss",
+            ));
+            nodes.extend(
+                refs.iter()
+                    .map(|key| sample_node_entry("manual", None, key, "Match", "ss")),
+            );
+            nodes.push(nodes[1].clone());
+            let mut hidden = sample_node_entry("manual", None, "manual:hidden", "Match", "ss");
+            hidden.hidden = true;
+            nodes.push(hidden);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let search = cx.debug_bounds("nodepool-search").unwrap();
+    cx.simulate_click(search.center(), Default::default());
+    cx.simulate_input("Match");
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    for _ in 0..2 {
+        let button = cx.debug_bounds("nodepool-batch-delay").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    }
+    let mut done = 0;
+    for expected in refs.chunks(24) {
+        let request = rx.try_recv().unwrap();
+        assert!(
+            matches!(&request.request, UiRequest::Profile(AppCommand::TestNodeDelay { node_refs, .. }) if node_refs == expected)
+        );
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                deliver(
+                    v,
+                    response(
+                        &request,
+                        Ok(AppCommandOutput::NodeDelayStarted {
+                            requested: expected.len(),
+                            summary: String::new(),
+                        }),
+                    ),
+                    window,
+                    cx,
+                );
+                v.pump_node_delay_batch(cx);
+                assert_eq!(
+                    v.profiles_page.node_pool.delay_progress(),
+                    Some((done, refs.len()))
+                );
+                for part in expected.chunks(7) {
+                    assert!(
+                        rx.try_recv().is_err(),
+                        "wait for all results before advancing"
+                    );
+                    let items = part
+                        .iter()
+                        .map(|key| NodeDelayCompletedItem {
+                            node_ref: key.clone(),
+                            delay_ms: (key != &refs[0]).then_some(32),
+                            error: (key == &refs[0])
+                                .then(|| AppError::new(ErrorCode::RequestTimeout, "timeout")),
+                        })
+                        .collect();
+                    v.apply_realtime_batch(
+                        vec![RealtimeEvent::NodeDelayCompleted { items }],
+                        window,
+                        cx,
+                    );
+                    done += part.len();
+                    assert_eq!(
+                        v.profiles_page.node_pool.delay_progress(),
+                        (done < refs.len()).then_some((done, refs.len()))
+                    );
+                }
+            });
+        });
+    }
+    assert!(rx.try_recv().is_err());
+    cx.update(|_, cx| {
+        let state = &view.read(cx).state;
+        assert!(state.node_delay_pending.is_empty());
+        assert_eq!(state.node_delays.len(), 52);
+        assert!(state.node_delay_errors.contains_key(&refs[0]));
+    });
 }
 
 #[test]

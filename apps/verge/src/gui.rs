@@ -924,6 +924,8 @@ pub fn run() {
                                             mitm.toggle_pause(paused, cx);
                                         });
                                     }
+                                    // A rejected delay request has no realtime completion.
+                                    view.pump_node_delay_batch(cx);
                                     view.pump_close_connections_after_response(
                                         response_request_id,
                                         cx,
