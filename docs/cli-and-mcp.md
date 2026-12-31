@@ -1,7 +1,7 @@
 # Verge Local CLI & MCP Server
 
 Verge exposes:
-- Local CLI subcommands (`verge-gpui cli ...`) backed by the running Verge daemon over local IPC (`daemon.sock`: a `0600` Unix domain socket on macOS/Linux, or a loopback TCP endpoint authenticated by a per-session token stored in `daemon.sock` on Windows).
+- Local CLI subcommands (`verge-gpui cli ...`) backed by the running Verge daemon over local IPC (`runtime/daemon.sock`: a `0600` Unix domain socket on macOS/Linux, or a loopback TCP endpoint authenticated by a per-session token stored in the same file on Windows).
 - A built-in local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`, default port `31415`) managed in **Settings → MCP** with OAuth 2.1 (PKCE S256 + DCR + CIMD + native Verge GUI approval) and optional Static Bearer Token authentication.
 
 Both interfaces enforce strict least-privilege security boundaries:
@@ -13,7 +13,7 @@ Both interfaces enforce strict least-privilege security boundaries:
 
 ## CLI Socket Resolution
 
-By default, the CLI resolves `daemon.sock` from the active Verge data directory (or `VERGE_DATA_DIR`). You can override the socket explicitly with:
+By default, the CLI resolves `runtime/daemon.sock` from the active Verge data directory (or `VERGE_DATA_DIR`). You can override the socket explicitly with:
 - `--socket /path/to/daemon.sock`
 - `VERGE_DAEMON_SOCKET=/path/to/daemon.sock`
 
@@ -41,13 +41,10 @@ verge-gpui cli merge preview --file ./merge.yaml
 verge-gpui cli merge apply --file ./merge.yaml
 ```
 
-Example `merge.yaml`:
+A minimal `merge.yaml` can use a plain Mihomo override. Preview it before applying, as the apply command replaces the global pipeline.
 
 ```yaml
-rules:
-  - key: tcp-concurrent
-    op: override
-    value: true
+tcp-concurrent: true
 ```
 
 ## Streamable HTTP MCP Server Setup

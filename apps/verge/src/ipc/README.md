@@ -1,19 +1,14 @@
 # IPC compatibility
 
-`PROTOCOL_VERSION` identifies an incompatible wire generation, not an application
-release or feature revision. Generation **12** requires a confirmed version for application and core installs.
-Update checks are separate read-only commands. Restart the GUI and daemon together.
-Log entries optionally include `source` (`mihomo`, `app`, or `tap`). Readers
-default untagged entries to the legacy Mihomo stream. Older readers ignore
-the new field. Tap snapshots still use their separate request.
-Generation 11 adds Tailscale settings and the GUI-only
-connection probe. Older clients reject unknown fields in `CoreNetworkSettings`.
-Restart both the daemon and GUI after updating. Existing network settings load
-with Tailscale disabled. Generation 10 removed the legacy built-in AI commands; external AI assistants now
-integrate through the local Streamable HTTP + OAuth 2.1 MCP server (see
-`docs/cli-and-mcp.md`). Generation 7 removed encrypted-backup commands and
-responses. Old GUI and daemon binaries must not mix: fully restart Verge after
-upgrading. Do not accept older generations.
+`PROTOCOL_VERSION` identifies a wire generation. Verge 0.2.x uses generation
+**13** for the `config/`, `profiles/` and `runtime/` layout, version 1 pipelines
+and version 3 settings exports. Profile pipelines, their switches and offline
+capture rules are part of the baseline protocol. Update checks are read-only.
+Installing an app or core update requires a confirmed version.
+
+The desktop endpoint is `runtime/daemon.sock`. The privileged helper uses a
+[separate protocol](../../../../crates/verge-helper-protocol/src/lib.rs).
+Restart the GUI and daemon together after an upgrade.
 
 The GUI and daemon run separately. A window can reconnect to a daemon left running
 by an earlier build. A changed wire generation fails the handshake so requests

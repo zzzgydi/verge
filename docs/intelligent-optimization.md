@@ -109,10 +109,11 @@ assistant to inspect diagnostic reports or assist with troubleshooting, connect 
 through Verge's local Streamable HTTP + OAuth 2.1 MCP server
 ([Local CLI & MCP Server](cli-and-mcp.md)).
 
-`optimization.json` stores settings, budgets and up to 50 anonymized reports for
-seven days in the existing app data directory. An unfinished
-`optimization-intent.json` raises an uncertainty warning on restart. **Clear local
-reports** clears report history and acknowledges that warning, not daily budgets.
+Verge stores automation settings in `config/automation.json` and daily budgets
+and up to 50 anonymized reports in `runtime/doctor-history.json`. Reports expire
+after seven days. An unfinished `runtime/optimization-intent.json` raises a
+warning on restart. **Clear local reports** removes report history and
+acknowledges the warning. Daily budgets remain in effect.
 
 ## Verification and follow-up
 
