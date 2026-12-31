@@ -409,7 +409,8 @@ pub(super) enum DaemonMcpCommit {
         auth: AuthContext,
         profile_id: ProfileId,
         profile_name: String,
-        yaml: String,
+        expected_instance_meta: Option<(u64, i64)>,
+        result: Result<String, AppError>,
         reply: oneshot::Sender<Result<McpUpdateProfileOutput, AppError>>,
     },
     ApplyGeoData {
@@ -1370,26 +1371,31 @@ pub(super) fn handle_task(
         }
         DaemonMcpTask::MergePreview { yaml, reply } => {
             let result = (|| {
-                crate::config::parse_merge_yaml(&yaml)?;
+                let mut candidate = crate::config::parse_merge_yaml(&yaml)?;
+                let current_draft = backend.profiles.global_pipeline_draft().clone();
+                crate::config::pipeline::restore_pipeline_placeholders(
+                    &current_draft,
+                    &mut candidate,
+                )?;
                 let profile_id = backend.profiles.selected().cloned().ok_or_else(|| {
                     AppError::new(
                         ErrorCode::Conflict,
                         "no active profile is selected; select a profile before previewing merge YAML",
                     )
                 })?;
-                let res = backend.execute_profile_with_context(
-                    AppCommand::PreviewMergeDiff {
-                        id: profile_id,
-                        yaml,
-                    },
-                    mcp_command_context(CommandRisk::ReadOnly),
-                )?;
-                let AppCommandOutput::MergePreviewDiff(diff) = res.output else {
-                    return Err(AppError::new(
-                        ErrorCode::PlatformFailed,
-                        "unexpected output from merge preview",
-                    ));
-                };
+                let sensitive = backend.sensitive_values();
+                let refs = sensitive_refs(&sensitive);
+                let redact = text_redactor(backend, &refs);
+                let (diff, _, _) = backend
+                    .profiles
+                    .preview_pipeline_diff_ephemeral(
+                        None,
+                        &profile_id,
+                        &candidate,
+                        &backend.config.secret,
+                        &refs,
+                    )
+                    .map_err(|err| AppError::new(err.code, redact(&err.message)))?;
                 Ok(McpMergePreviewOutput {
                     profile_id: diff.profile_id.as_str().to_owned(),
                     changed_keys: diff.changed_keys,
@@ -1681,46 +1687,41 @@ pub(super) fn handle_task(
                     }
                 },
             };
-            let Some(profile) = backend
+            let job = match backend
+                .update_scheduler
+                .claim_manual(&backend.profiles, &target_id)
+            {
+                Ok(job) => job,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let profile_name = backend
                 .profiles
                 .list()
                 .iter()
-                .find(|p| p.id == target_id)
-                .cloned()
-            else {
-                let _ = reply.send(Err(AppError::new(ErrorCode::NotFound, "Profile not found")));
-                return;
-            };
-            let ProfileSource::Remote { url } = profile.source else {
-                let _ = reply.send(Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "Only remote subscription profiles can be refreshed",
-                )));
-                return;
-            };
+                .find(|p| p.id == job.id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| job.id.as_str().to_owned());
+            let expected_instance_meta = backend.profiles.profile_instance_meta(&job.id);
             let commit_tx = event_tx.clone();
             thread::spawn(move || {
                 let fetched = crate::application::ReqwestProfileFetcher::new(
                     Duration::from_secs(20),
                     8 * 1024 * 1024,
                 )
-                .and_then(|mut fetcher| fetcher.fetch(&url, profile.user_agent.as_deref()));
-                match fetched {
-                    Ok(yaml) => {
-                        let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
-                            DaemonMcpCommit::UpdateProfileYaml {
-                                auth,
-                                profile_id: profile.id,
-                                profile_name: profile.name,
-                                yaml,
-                                reply,
-                            },
-                        )));
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
+                .and_then(|mut fetcher| fetcher.fetch(&job.url, job.user_agent.as_deref()));
+                let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
+                    DaemonMcpCommit::UpdateProfileYaml {
+                        auth,
+                        profile_id: job.id,
+                        profile_name,
+                        expected_instance_meta,
+                        result: fetched,
+                        reply,
+                    },
+                )));
             });
         }
         DaemonMcpTask::AddRule {
@@ -1833,6 +1834,7 @@ pub(super) fn handle_task(
                         previous_merge_enabled_override,
                     },
                 );
+                tray_state.invalidate();
                 Ok(McpAddRuleOutput {
                     rule: applied_rule,
                     dry_run: false,
@@ -1848,17 +1850,13 @@ pub(super) fn handle_task(
             let result = (|| {
                 backend.mcp.shared_state().revalidate_write(&auth)?;
                 let mut parsed = crate::config::parse_merge_yaml(&yaml)?;
+                let before_restore = parsed.clone();
                 let current_draft = backend.profiles.global_pipeline_draft().clone();
-                let has_placeholder = yaml.contains("[REDACTED]")
-                    || yaml.contains("[REDACTED_URL]")
-                    || yaml.contains("[REDACTED_SECRET]")
-                    || yaml.contains("[REDACTED TAILSCALE CREDENTIAL]")
-                    || yaml.contains("[REDACTED JS:");
-                let effective_yaml = if has_placeholder {
-                    crate::config::pipeline::restore_and_validate_pipeline_for_agent(
-                        &current_draft,
-                        &mut parsed,
-                    )?;
+                crate::config::pipeline::restore_and_validate_pipeline_for_agent(
+                    &current_draft,
+                    &mut parsed,
+                )?;
+                let effective_yaml = if parsed != before_restore {
                     crate::config::pipeline::serialize_pipeline_yaml(&parsed)?
                 } else {
                     yaml
@@ -1899,6 +1897,7 @@ pub(super) fn handle_task(
                         previous_merge_enabled_override,
                     },
                 );
+                tray_state.invalidate();
                 Ok(McpMergeApplyOutput {
                     applied: true,
                     summary: res.summary,
@@ -1932,6 +1931,9 @@ pub(super) fn handle_task(
                 position,
                 expected_revision.as_deref(),
             );
+            if result.is_ok() {
+                tray_state.invalidate();
+            }
             let _ = reply.send(result);
         }
         DaemonMcpTask::PipelineRemoveStep {
@@ -1950,6 +1952,9 @@ pub(super) fn handle_task(
                 &step_id,
                 expected_revision.as_deref(),
             );
+            if result.is_ok() {
+                tray_state.invalidate();
+            }
             let _ = reply.send(result);
         }
         DaemonMcpTask::PipelineReorder {
@@ -1968,6 +1973,9 @@ pub(super) fn handle_task(
                 &step_ids,
                 expected_revision.as_deref(),
             );
+            if result.is_ok() {
+                tray_state.invalidate();
+            }
             let _ = reply.send(result);
         }
         DaemonMcpTask::PipelinePreview {
@@ -2064,11 +2072,12 @@ pub(super) fn handle_task(
                 let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
                     targets.iter().map(|target| target.spec.clone()).collect();
                 let provider_fallback = provider_label.clone();
-                let batch_result = crate::mihomo::probe::run_probe_batch(
+                let batch_result = crate::mihomo::probe::run_probe_batch_with_concurrency(
                     &worker,
                     &binary,
                     &compiled_dir,
                     &specs,
+                    super::ip_probe_concurrency(&provider_settings),
                     |endpoint| match crate::network_test::probe_exit_ip_via_proxy(
                         &endpoint.proxy_url,
                         &provider_settings,
@@ -2124,7 +2133,9 @@ pub(super) fn handle_task(
             reply,
         } => {
             let result = (|| {
-                backend.mcp.shared_state().revalidate_write(&auth)?;
+                if !dry_run {
+                    backend.mcp.shared_state().revalidate_write(&auth)?;
+                }
                 let trimmed_name = name.trim().to_owned();
                 if trimmed_name.is_empty() {
                     return Err(AppError::new(
@@ -2276,7 +2287,7 @@ pub(super) fn handle_task(
             let result = (|| {
                 let raw_merge = backend.profiles.merge_yaml()?;
                 let global_merge_enabled = backend.profiles.global_merge_enabled();
-                let merge_rule_count = backend.profiles.merge().steps.len();
+                let merge_rule_count = backend.profiles.global_pipeline_draft().steps.len();
                 let sensitive = backend.sensitive_values();
                 let sensitive_refs = sensitive_refs(&sensitive);
                 let merge_yaml = crate::config::redact_merge_yaml_str(
@@ -2589,11 +2600,17 @@ pub(super) fn handle_task(
                                 previous_yaml,
                             },
                         );
-                        let impact_warning = matches!(profile.source, ProfileSource::Remote { .. })
-                            .then(|| {
+                        let impact_warning = match &profile.source {
+                            ProfileSource::Remote { .. } => Some(
                                 "已直接覆写远程订阅 YAML；下次远程订阅刷新时可能会覆盖此次修改。"
-                                    .into()
-                            });
+                                    .into(),
+                            ),
+                            ProfileSource::Composed => Some(
+                                "已直接覆写组合配置的 source.yaml（不会修改 composed.yaml 配方）；下次重新生成该组合配置时会覆盖此次手工修改并轮转保留 previous.yaml。"
+                                    .into(),
+                            ),
+                            ProfileSource::Local => None,
+                        };
                         Ok(McpUpdateProfileYamlOutput {
                             applied: true,
                             needs_confirmation: false,
@@ -3094,9 +3111,10 @@ pub(super) fn handle_task(
                 let _ = reply.send(Err(backend.runtime_unavailable()));
                 return;
             }
+            let paths = backend.config.paths();
             let (asset, _) = match crate::application::geodata::geo_asset(
                 geo_kind,
-                &backend.config.data_dir.join("mihomo"),
+                &paths.mihomo_work_dir(),
             ) {
                 Ok(res) => res,
                 Err(err) => {
@@ -3105,20 +3123,11 @@ pub(super) fn handle_task(
                 }
             };
             backend.geo_job_running = true;
-            let staging = backend.config.data_dir.join("updates/geodata");
+            let staging = paths.updates_dir().join("geodata");
+            let local_proxy = backend.local_proxy_url();
             let commit_tx = event_tx.clone();
             thread::spawn(move || {
-                let result = super::ReqwestArtifactFetcher::new(
-                    Duration::from_secs(60),
-                    64 * 1024 * 1024,
-                    [
-                        "github.com",
-                        "release-assets.githubusercontent.com",
-                        "objects.githubusercontent.com",
-                    ]
-                    .map(str::to_owned),
-                )
-                .and_then(|mut fetcher| {
+                let result = super::geo_download_fetcher(local_proxy).and_then(|mut fetcher| {
                     crate::application::geodata::download_geo_candidate(
                         &mut fetcher,
                         asset,
@@ -3314,6 +3323,15 @@ pub(super) fn handle_task(
 
             if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
                 let _ = reply.send(Err(err));
+                return;
+            }
+            if let Some(ref values) = input.values
+                && values.values().any(|v| v.trim() == "[REDACTED]")
+            {
+                let _ = reply.send(Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "tap_update_rules rejected '[REDACTED]' placeholder in values; omit 'values' to keep existing variables or supply real values",
+                )));
                 return;
             }
             let rules = backend.tap_rules_handle();
@@ -4155,11 +4173,20 @@ pub(super) fn handle_commit(
             auth,
             profile_id,
             profile_name,
-            yaml,
+            expected_instance_meta,
+            result: fetched,
             reply,
         } => {
+            backend.update_scheduler.finish(&profile_id);
             let result = (|| {
+                let yaml = fetched?;
                 backend.mcp.shared_state().revalidate_write(&auth)?;
+                if backend.profiles.profile_instance_meta(&profile_id) != expected_instance_meta {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Profile was deleted or replaced while refreshing; retry",
+                    ));
+                }
                 backend
                     .profiles
                     .validate_agent_profile_yaml_update(&profile_id, &yaml)?;
@@ -4985,6 +5012,7 @@ fn handle_update_network_settings(
         next_core.dns_override = dns_override;
     }
     if let Some(dns_yaml) = input.dns_yaml {
+        reject_unresolved_dns_placeholders(&dns_yaml)?;
         next_core.dns_yaml = dns_yaml;
     }
     next_core.validate()?;
@@ -5492,17 +5520,23 @@ fn compute_create_local_profile_fingerprint(
     };
     let instance_meta = backend.profiles.profile_instance_meta(id);
     let yaml = backend.profiles.yaml(id)?;
-    let script = backend.profiles.script(Some(id))?;
+    let script_state = backend.profiles.load_script_state(Some(id))?;
+    let script_enabled = backend.profiles.script_enabled(Some(id))?;
+    let script_enabled_override = backend.profiles.script_enabled_override(Some(id));
+    let pipeline_revision = backend.profiles.profile_pipeline_revision(id)?;
     sha256_json(
-        "create_local_profile:v1",
+        "create_local_profile:v2",
         &(
             id.as_str(),
             instance_meta,
             &profile.name,
             &profile.source,
             yaml,
-            &script.active,
-            &script.draft,
+            &script_state.published,
+            &script_state.draft,
+            script_enabled,
+            script_enabled_override,
+            pipeline_revision,
         ),
     )
     .map(Some)
@@ -5573,12 +5607,19 @@ fn compute_profile_merge_config_fingerprint(
     backend: &Backend,
     profile_id: &ProfileId,
 ) -> Result<String, AppError> {
+    let instance_meta = backend.profiles.profile_instance_meta(profile_id);
     let merge_yaml = backend.profiles.profile_merge_yaml(profile_id)?;
     let enabled = backend.profiles.profile_merge_enabled(profile_id);
     let enabled_override = backend.profiles.profile_merge_enabled_override(profile_id);
     sha256_json(
-        "profile_merge_config:v2",
-        &(profile_id.as_str(), merge_yaml, enabled, enabled_override),
+        "profile_merge_config:v3",
+        &(
+            profile_id.as_str(),
+            instance_meta,
+            merge_yaml,
+            enabled,
+            enabled_override,
+        ),
     )
 }
 
@@ -5955,15 +5996,11 @@ fn validate_delay_inputs(
             "proxy or group name must be non-empty",
         ));
     }
-    let url = url.unwrap_or(DEFAULT_DELAY_URL).trim();
-    if !(url.starts_with("http://") || url.starts_with("https://"))
-        || url.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "delay-test URL must be a valid http:// or https:// URL",
-        ));
-    }
+    let url = crate::mcp::security::validate_mcp_public_http_url(
+        url.unwrap_or(DEFAULT_DELAY_URL),
+        false,
+        "delay-test URL",
+    )?;
     let timeout_ms = timeout_ms.unwrap_or(DEFAULT_DELAY_TIMEOUT_MS);
     if !(MIN_DELAY_TIMEOUT_MS..=MAX_DELAY_TIMEOUT_MS).contains(&timeout_ms) {
         return Err(AppError::new(
@@ -5971,7 +6008,44 @@ fn validate_delay_inputs(
             format!("timeout_ms must be between {MIN_DELAY_TIMEOUT_MS} and {MAX_DELAY_TIMEOUT_MS}"),
         ));
     }
-    Ok((target.to_owned(), url.to_owned(), timeout_ms))
+    Ok((target.to_owned(), url, timeout_ms))
+}
+
+fn contains_redaction_placeholder(text: &str) -> bool {
+    text.contains("[REDACTED]")
+        || text.contains("[REDACTED_URL]")
+        || text.contains("[REDACTED_SECRET]")
+        || text.contains("[REDACTED TAILSCALE CREDENTIAL]")
+        || text.contains("[REDACTED JS:")
+}
+
+fn yaml_contains_redaction_placeholder(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::String(s) => contains_redaction_placeholder(s),
+        serde_yaml::Value::Sequence(items) => items.iter().any(yaml_contains_redaction_placeholder),
+        serde_yaml::Value::Mapping(map) => map.iter().any(|(k, v)| {
+            yaml_contains_redaction_placeholder(k) || yaml_contains_redaction_placeholder(v)
+        }),
+        _ => false,
+    }
+}
+
+fn reject_unresolved_dns_placeholders(dns_yaml: &str) -> Result<(), AppError> {
+    if contains_redaction_placeholder(dns_yaml) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "dns_yaml contains unresolved '[REDACTED]' placeholder; supply real resolver endpoints instead of echoing redacted output",
+        ));
+    }
+    if let Ok(parsed) = serde_yaml::from_str::<serde_yaml::Value>(dns_yaml)
+        && yaml_contains_redaction_placeholder(&parsed)
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "dns_yaml contains unresolved '[REDACTED]' placeholder; supply real resolver endpoints instead of echoing redacted output",
+        ));
+    }
+    Ok(())
 }
 
 fn probe_group_members(

@@ -767,7 +767,7 @@ fn build_tools() -> Vec<Tool> {
             schema_for_type::<McpNodeUpsertInput>(),
         )
         .with_output_schema::<McpNodeUpsertOutput>()
-        .annotate(write_annotations("Upsert Manual Node", false, true, false)),
+        .annotate(write_annotations("Upsert Manual Node", false, false, false)),
         Tool::new(
             "verge_node_set_hidden",
             "Toggle the `hidden` visibility flag on any node pool entry: a manual node (`node_id`) or a read-only subscription/provider node (`node_ref`: `sub:<profile_id>:<node_id>` or `provider:<profile_id>:<provider>:<name>`). Records an UndoRing v2 snapshot.",
@@ -784,7 +784,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("Delete Manual Node", true, false, false)),
         Tool::new(
             "verge_node_probe_ip",
-            "On-demand isolated exit IPv4/IPv6, ASN, and IP-type probe for `manual` and `subscription` nodes (up to 24 targets per call, <= 8 targets per ephemeral `verge-mihomo` process, <= 3 concurrent nodes, at most three HTTP requests per node, zero TUN/OS-proxy/controller side effects). Supports optional ordered `dialers` pool node IDs to explicitly override the target's dialer chain (`[]` for direct); omit `dialers` to respect existing composed or native chains. Rejects read-only `provider:...` refs. Persists node metrics permanently (updated by strictly newer probes, max 1,000 entries) in `profiles/node-metrics.json` keyed by `(node_id, dialers)` with a rename-invariant `revision`.",
+            "On-demand isolated exit IPv4/IPv6, ASN, and IP-type probe for `manual` and `subscription` nodes (up to 24 targets per call, <= 32 targets per ephemeral `verge-mihomo` process, up to 6 concurrent standard / 4 custom IP requests, zero TUN/OS-proxy/controller side effects). Supports optional ordered `dialers` pool node IDs to explicitly override the target's dialer chain (`[]` for direct); omit `dialers` to respect existing composed or native chains. Rejects read-only `provider:...` refs. Persists node metrics permanently (updated by strictly newer probes, max 1,000 entries) in `profiles/node-metrics.json` keyed by `(node_id, dialers)` with a rename-invariant `revision`.",
             schema_for_type::<McpNodeProbeIpInput>(),
         )
         .with_output_schema::<McpNodeProbeIpOutput>()
@@ -1188,12 +1188,12 @@ impl ServerHandler for VergeMcpHandler {
         }
         let auth = self.auth_from_context(&context);
         let args = request.arguments.unwrap_or_default();
-        let dry_run_add_rule = name == "verge_add_rule"
+        let dry_run_readonly = matches!(name.as_str(), "verge_add_rule" | "verge_compose_profile")
             && args
                 .get("dry_run")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        let write_action = is_write_tool(&name) && !dry_run_add_rule;
+        let write_action = is_write_tool(&name) && !dry_run_readonly;
         if write_action && let Err(err) = self.state.revalidate_write(&auth) {
             self.state.record_audit(
                 &auth,

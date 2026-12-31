@@ -322,6 +322,93 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+pub fn validate_mcp_public_http_url(
+    raw: &str,
+    require_https: bool,
+    label: &str,
+) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{label} must be a valid single-line URL without whitespace or control characters"),
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{label} must be a valid URL"),
+        )
+    })?;
+    let scheme_ok = if require_https {
+        parsed.scheme() == "https"
+    } else {
+        matches!(parsed.scheme(), "http" | "https")
+    };
+    if !scheme_ok {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            if require_https {
+                format!("{label} must use https://")
+            } else {
+                format!("{label} must use http:// or https://")
+            },
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{label} must not embed username or password credentials"),
+        ));
+    }
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".home.arpa")
+                || !lower.contains('.')
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{label} host must be a public domain name or public IP"),
+                ));
+            }
+        }
+        Some(Host::Ipv4(v4)) => {
+            if !is_public_ipv4(v4) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{label} must not target loopback, private, or reserved IP addresses"),
+                ));
+            }
+        }
+        Some(Host::Ipv6(v6)) => {
+            if !is_public_ipv6(v6) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{label} must not target loopback, private, or reserved IP addresses"),
+                ));
+            }
+        }
+        None => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("{label} must include a host"),
+            ));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;

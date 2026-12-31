@@ -3115,25 +3115,8 @@ impl FileProfileStore {
         extra_sensitive: &[&str],
     ) -> Result<crate::domain::MergePreviewDiff, AppError> {
         let next_merge = parse_merge_yaml(yaml)?;
-        let current_value = self.effective_value(id)?;
-        let profile_merge = self.profile_merge(id);
-        let compiled = self
-            .compile(
-                id,
-                &self.yaml(id)?,
-                &next_merge,
-                &profile_merge,
-                CompileMode::MergePreview,
-            )?
-            .0;
-        let next_value = self.apply_network(compiled)?;
-        Ok(build_redacted_merge_diff(
-            id,
-            &current_value,
-            &next_value,
-            secret,
-            extra_sensitive,
-        ))
+        self.preview_pipeline_diff_ephemeral(None, id, &next_merge, secret, extra_sensitive)
+            .map(|(diff, _, _)| diff)
     }
 
     pub fn preview_profile_merge_diff(
@@ -3144,24 +3127,14 @@ impl FileProfileStore {
         extra_sensitive: &[&str],
     ) -> Result<crate::domain::MergePreviewDiff, AppError> {
         let next_profile_merge = parse_merge_yaml(yaml)?;
-        let current_value = self.effective_value(id)?;
-        let compiled = self
-            .compile(
-                id,
-                &self.yaml(id)?,
-                &self.merge,
-                &next_profile_merge,
-                CompileMode::MergePreview,
-            )?
-            .0;
-        let next_value = self.apply_network(compiled)?;
-        Ok(build_redacted_merge_diff(
+        self.preview_pipeline_diff_ephemeral(
+            Some(id),
             id,
-            &current_value,
-            &next_value,
+            &next_profile_merge,
             secret,
             extra_sensitive,
-        ))
+        )
+        .map(|(diff, _, _)| diff)
     }
 
     /// Preserve the proxy-group order declared by the selected source and Merge config.

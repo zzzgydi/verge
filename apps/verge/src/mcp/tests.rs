@@ -3053,6 +3053,19 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
         ),
         (13, "verge_update_app_settings", json!({ "theme": "dark" })),
         (14, "verge_update_geodata", json!({ "kind": "geoip" })),
+        (
+            15,
+            "verge_compose_profile",
+            json!({
+                "name": "RO Blocked",
+                "recipe": {
+                    "version": 1,
+                    "verge-nodes": [{ "node-id": "a1b2c3d4" }],
+                    "verge-groups": [],
+                    "verge-routing": { "rules": [], "fallback": "Proxy" }
+                }
+            }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -3071,6 +3084,37 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
             "ReadOnly mode must block write tool {name}"
         );
     }
+
+    // In ReadOnly mode, verge_compose_profile(dry_run: true) is allowed and audited as read-only.
+    let dry_compose_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "verge_compose_profile",
+                "arguments": {
+                    "name": "RO Dry Preview",
+                    "dry_run": true,
+                    "recipe": {
+                        "version": 1,
+                        "verge-nodes": [{ "node-id": "a1b2c3d4" }],
+                        "verge-groups": [],
+                        "verge-routing": { "rules": [], "fallback": "Proxy" }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(dry_compose_resp.status(), 200);
+    let dry_compose_body = resp_json(dry_compose_resp);
+    assert_eq!(dry_compose_body["result"]["isError"], false);
+    let last_dry_audit = activities.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last_dry_audit.target, "verge_compose_profile");
+    assert!(!last_dry_audit.write_action);
 
     // Switch to ReadWrite and verify soft-confirmation preview does NOT mark write_action=true.
     handle

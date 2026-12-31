@@ -1225,34 +1225,12 @@ impl Drop for ProbeLease<'_> {
 
 /// Runs `probe_fn` across `targets` in chunks of at most
 /// [`MAX_TARGETS_PER_EPHEMERAL_CORE`] targets per ephemeral `verge-mihomo`
-/// process and at most [`MAX_CONCURRENT_PROBE_REQUESTS`] concurrent worker
-/// threads per chunk.
+/// process and at most `max_concurrency` concurrent worker threads per chunk.
 ///
 /// Results are returned in exact `targets` order. Each chunk's
 /// [`EphemeralProbeCore`] is dropped immediately after its chunk completes so
 /// RAM and temporary credential files are reclaimed before the next chunk
 /// starts.
-pub(crate) fn run_probe_batch<T, F>(
-    worker: &ProbeWorker,
-    binary: &Path,
-    compiled_dir: &Path,
-    targets: &[ProbeTargetSpec],
-    probe_fn: F,
-) -> Result<Vec<T>, AppError>
-where
-    T: Send,
-    F: Fn(&ProbeEndpoint) -> T + Sync,
-{
-    run_probe_batch_with_concurrency(
-        worker,
-        binary,
-        compiled_dir,
-        targets,
-        MAX_CONCURRENT_PROBE_REQUESTS,
-        probe_fn,
-    )
-}
-
 pub(crate) fn run_probe_batch_with_concurrency<T, F>(
     worker: &ProbeWorker,
     binary: &Path,

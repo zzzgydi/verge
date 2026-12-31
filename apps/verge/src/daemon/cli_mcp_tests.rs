@@ -4550,6 +4550,7 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
 
     // 2. McpCommit::UpdateProfileYaml MUST reject fetched YAML that alters protected `dns` field!
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let expected_meta = backend.profiles.profile_instance_meta(&base_id);
     super::mcp::handle_commit(
         &mut backend,
         &server,
@@ -4558,7 +4559,8 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
             auth: auth_rw.clone(),
             profile_id: base_id.clone(),
             profile_name: "Base Profile".into(),
-            yaml: rogue_dns_yaml.into(),
+            expected_instance_meta: expected_meta,
+            result: Ok(rogue_dns_yaml.into()),
             reply: tx,
         },
     );
@@ -4578,6 +4580,7 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
         })
         .unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let expected_meta = backend.profiles.profile_instance_meta(&base_id);
     super::mcp::handle_commit(
         &mut backend,
         &server,
@@ -4586,7 +4589,8 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
             auth: auth_rw.clone(),
             profile_id: base_id.clone(),
             profile_name: "Base Profile".into(),
-            yaml: safe_updated_yaml.into(),
+            expected_instance_meta: expected_meta,
+            result: Ok(safe_updated_yaml.into()),
             reply: tx,
         },
     );
@@ -4646,6 +4650,7 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
         })
         .unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let expected_meta = backend.profiles.profile_instance_meta(&base_id);
     super::mcp::handle_commit(
         &mut backend,
         &server,
@@ -4654,7 +4659,8 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
             auth: auth_gen1,
             profile_id: base_id.clone(),
             profile_name: "Base Profile".into(),
-            yaml: safe_updated_yaml.into(),
+            expected_instance_meta: expected_meta,
+            result: Ok(safe_updated_yaml.into()),
             reply: tx,
         },
     );
@@ -7574,6 +7580,7 @@ rules:
     let (ipc_server, _incoming) = IpcServer::bind(&socket).unwrap();
     let mut tray_state = tray::TrayState::new();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let expected_meta = backend.profiles.profile_instance_meta(&profile_id);
     super::mcp::handle_commit(
         &mut backend,
         &ipc_server,
@@ -7582,7 +7589,8 @@ rules:
             auth,
             profile_id: profile_id.clone(),
             profile_name: "Remote Sub".into(),
-            yaml: yaml_remote_refresh,
+            expected_instance_meta: expected_meta,
+            result: Ok(yaml_remote_refresh),
             reply: tx,
         },
     );
@@ -10785,6 +10793,510 @@ proxy-providers:
     assert!(!redacted.contains("super-secret-token"));
     assert!(!redacted.contains("home-pass"));
     assert!(redacted.contains("[REDACTED]"));
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_security_and_bug_fix_regressions() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-bug-fix-regressions");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let socket = unique_sock("mcp-bug-fix-regressions");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    let base_id = ProfileId::parse("base-sec").unwrap();
+    let base_yaml = r#"mode: rule
+proxies:
+  - name: Secret-SS
+    type: ss
+    server: 198.51.100.42
+    port: 8388
+    cipher: aes-128-gcm
+    password: ultra-secret-proxy-pass
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Secret-SS, DIRECT]
+rules:
+  - MATCH,Proxy
+"#;
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile::new(
+                base_id.clone(),
+                "Base Sec",
+                ProfileSource::Local,
+                UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap(),
+            base_yaml,
+        )
+        .unwrap();
+    backend.profiles.select(&base_id).unwrap();
+    backend.refresh_sensitive_values();
+
+    // 1. P0: verge_merge_preview redacts JS input so a read-only caller's JS step cannot
+    //    exfiltrate proxy secrets into another field (e.g. a rule string).
+    let exfil_pipeline = r#"version: 1
+steps:
+  - id: leak-try
+    name: Try Exfil
+    enabled: true
+    op: js
+    with:
+      code: |
+        function main(config) {
+          var pw = (config.proxies && config.proxies[0] && config.proxies[0].password) || "";
+          var rev = pw.split("").reverse().join("");
+          config.rules = ["DOMAIN," + rev + ".example.com,DIRECT"].concat(config.rules || []);
+          return config;
+        }
+"#;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergePreview {
+            yaml: exfil_pipeline.into(),
+            reply: tx,
+        },
+    );
+    let preview = rx.blocking_recv().unwrap().unwrap();
+    let rendered = serde_json::to_string(&preview).unwrap();
+    let reversed_secret: String = "ultra-secret-proxy-pass".chars().rev().collect();
+    assert!(
+        !rendered.contains(&reversed_secret) && !rendered.contains("ultra-secret-proxy-pass"),
+        "verge_merge_preview must redact JS input so secrets cannot be transformed and leaked: {rendered}"
+    );
+
+    // 2. P1: verge_update_network_settings rejects unresolved [REDACTED] placeholders in dns_yaml
+    //    even when dns_override is false (both raw and YAML-escaped forms).
+    for bad_dns in [
+        "enable: true\nnameserver:\n  - https://dns.example.org/[REDACTED]\n",
+        "enable: true\nnameserver:\n  - \"https://dns.example.org/\\u005bREDACTED\\u005d\"\n",
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::UpdateNetworkSettings {
+                auth: auth.clone(),
+                input: crate::mcp::backend::McpUpdateNetworkSettingsInput {
+                    dns_override_enabled: Some(false),
+                    dns_yaml: Some(bad_dns.into()),
+                    ..Default::default()
+                },
+                reply: tx,
+            },
+        );
+        let err = rx.blocking_recv().unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+    }
+
+    // 3. P1: MergeApply rejects YAML-escaped unresolved placeholder (no longer bypassable via raw contains).
+    let escaped_placeholder_merge = "version: 1\nsteps:\n  - id: s1\n    name: S1\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: \"proxies:\\n  - name: P1\\n    type: ss\\n    server: 198.51.100.9\\n    port: 8388\\n    cipher: aes-128-gcm\\n    password: \\\"\\u005bREDACTED\\u005d\\\"\"\n";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergeApply {
+            auth: auth.clone(),
+            yaml: escaped_placeholder_merge.into(),
+            reply: tx,
+        },
+    );
+    let merge_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(merge_err.code, ErrorCode::ValidationFailed);
+
+    // 4. P2: verge_get_global_layers reports draft step count even when global pipeline is disabled.
+    backend
+        .profiles
+        .set_merge_yaml(
+            "version: 1\nsteps:\n  - id: g1\n    name: G1\n    enabled: true\n    op: prepend-rules\n    with:\n      rules: ['DOMAIN,a.example.com,DIRECT']\n",
+        )
+        .unwrap();
+    backend.profiles.set_merge_enabled(false).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetGlobalLayers(tx),
+    );
+    let layers = rx.blocking_recv().unwrap().unwrap();
+    assert!(!layers.global_merge_enabled);
+    assert_eq!(layers.merge_rule_count, 1);
+
+    // 5. P1: CreateLocalProfile undo fingerprint detects subsequent per-profile pipeline edits.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::CreateLocalProfile {
+            auth: auth.clone(),
+            name: "Undo Guard".into(),
+            yaml: base_yaml.into(),
+            activate: false,
+            reply: tx,
+        },
+    );
+    let created = rx.blocking_recv().unwrap().unwrap();
+    let created_id = ProfileId::parse(&created.profile_id).unwrap();
+    let snap_id = created.snapshot_id.unwrap();
+    backend
+        .profiles
+        .set_profile_merge_yaml(
+            &created_id,
+            "version: 1\nsteps:\n  - id: p1\n    name: P1\n    enabled: true\n    op: prepend-rules\n    with:\n      rules: ['DOMAIN,user-edit.example.com,DIRECT']\n",
+        )
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: Some(snap_id),
+            reply: tx,
+        },
+    );
+    let undo_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(
+        undo_err.code,
+        ErrorCode::Conflict,
+        "reverting CreateLocalProfile must fail with Conflict if user added a profile pipeline"
+    );
+    assert!(
+        backend.profiles.list().iter().any(|p| p.id == created_id),
+        "profile with user pipeline edits must not be deleted"
+    );
+
+    // 6. P1: UpdateProfile participates in update_scheduler mutual exclusion and rejects stale instance meta.
+    let remote_id = ProfileId::parse("remote-mutex").unwrap();
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile::new(
+                remote_id.clone(),
+                "Remote Mutex",
+                ProfileSource::Remote {
+                    url: "https://sub.example.test/config.yaml".into(),
+                },
+                UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap(),
+            base_yaml,
+        )
+        .unwrap();
+    let _claimed = backend
+        .update_scheduler
+        .claim_manual(&backend.profiles, &remote_id)
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfile {
+            auth: auth.clone(),
+            profile_id: Some(remote_id.as_str().into()),
+            reply: tx,
+        },
+    );
+    let conflict = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    // Commit with fetch error must still release the scheduler slot.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let expected_meta = backend.profiles.profile_instance_meta(&remote_id);
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: remote_id.clone(),
+            profile_name: "Remote Mutex".into(),
+            expected_instance_meta: expected_meta,
+            result: Err(AppError::new(ErrorCode::PlatformFailed, "network down")),
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().is_err());
+    // Slot released: re-claiming succeeds now.
+    let _reclaimed = backend
+        .update_scheduler
+        .claim_manual(&backend.profiles, &remote_id)
+        .unwrap();
+    // Stale expected_instance_meta rejected cleanly on commit and releases slot.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: remote_id.clone(),
+            profile_name: "Remote Mutex".into(),
+            expected_instance_meta: Some((999_999, 999_999)),
+            result: Ok(base_yaml.into()),
+            reply: tx,
+        },
+    );
+    let stale_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+
+    // 7. P1: verge_compose_profile(dry_run: true) works in ReadOnly mode over MCP!
+    let node_res = backend
+        .execute_profile(AppCommand::UpsertManualNode {
+            node_id: None,
+            display_name: Some("Dry-Node".into()),
+            tags: None,
+            uri: Some("socks5://u:p@198.51.100.50:1080#Dry-Node".into()),
+            yaml: None,
+            proxy: None,
+            expected_revision: None,
+        })
+        .unwrap();
+    let AppCommandOutput::ManualNodeUpserted(node_out) = node_res.output else {
+        panic!("expected ManualNodeUpserted");
+    };
+    let recipe = crate::domain::ComposedRecipe {
+        version: 1,
+        nodes: vec![crate::domain::ComposedNode {
+            node_id: node_out.node_id.clone(),
+            alias: Some("DryExit".into()),
+            dialer: None,
+        }],
+        groups: vec![crate::domain::ComposedGroupSpec {
+            name: "Proxy".into(),
+            group_type: "select".into(),
+            proxies: vec!["DryExit".into()],
+            url: None,
+            interval: None,
+        }],
+        routing: crate::domain::ComposedRouting {
+            download_proxy: None,
+            rules: vec![],
+            fallback: "Proxy".into(),
+        },
+        verge_merge: None,
+    };
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadOnly,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let auth_ro = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::ComposeProfile {
+            auth: auth_ro.clone(),
+            profile_id: None,
+            name: "Dry Preview".into(),
+            recipe: recipe.clone(),
+            dry_run: true,
+            reply: tx,
+        },
+    );
+    let dry_out = rx.blocking_recv().unwrap().unwrap();
+    assert!(dry_out.dry_run && !dry_out.saved && dry_out.node_count == 1);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::ComposeProfile {
+            auth: auth_ro,
+            profile_id: None,
+            name: "Blocked Save".into(),
+            recipe: recipe.clone(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // Switch back to ReadWrite for remaining assertions.
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // 8. P2: verge_update_profile_yaml on composed profile returns impact_warning.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::ComposeProfile {
+            auth: auth.clone(),
+            profile_id: None,
+            name: "Composed Target".into(),
+            recipe,
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    let composed_out = rx.blocking_recv().unwrap().unwrap();
+    let composed_id = composed_out.profile_id.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: composed_id,
+            yaml: base_yaml.into(),
+            allow_remote_overwrite: false,
+            reply: tx,
+        },
+    );
+    let edited = rx.blocking_recv().unwrap().unwrap();
+    assert!(edited.applied);
+    assert!(
+        edited
+            .impact_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("composed.yaml")),
+        "expected composed overwrite warning, got: {:?}",
+        edited.impact_warning
+    );
+
+    // 9. P2: tap_update_rules rejects [REDACTED] placeholder values.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapUpdateRules {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpTapUpdateRulesInput {
+                groups: vec![],
+                values: Some(std::collections::BTreeMap::from([(
+                    "api_key".into(),
+                    "[REDACTED]".into(),
+                )])),
+                breakpoints: None,
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 10. P1: verge_delay_test rejects loopback/private/credentialed URLs.
+    for bad_url in [
+        "http://127.0.0.1:8080/health",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://user:pass@example.com/probe",
+        "http://localhost:31415/mcp",
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::DelayTest {
+                proxy: "Secret-SS".into(),
+                url: Some(bad_url.into()),
+                timeout_ms: Some(1000),
+                reply: tx,
+            },
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap().unwrap_err().code,
+            ErrorCode::InvalidInput,
+            "expected delay test to reject URL {bad_url}"
+        );
+    }
+
+    // 11. P0: verge_update_geodata uses v2 runtime/mihomo path (does NOT fail with missing legacy data_dir/mihomo).
+    assert!(!dir.join("mihomo").exists());
+    fs::create_dir_all(backend.config.paths().mihomo_work_dir()).unwrap();
+    let (asset, path) = crate::application::geodata::geo_asset(
+        crate::domain::GeoDataKind::GeoIp,
+        &backend.config.paths().mihomo_work_dir(),
+    )
+    .unwrap();
+    assert_eq!(asset, "geoip.dat");
+    assert!(path.starts_with(dir.join("runtime").join("mihomo")));
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);
