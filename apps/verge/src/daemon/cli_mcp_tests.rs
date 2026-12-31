@@ -13426,11 +13426,13 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
         Some(42)
     );
 
-    // 4. verge_node_compare_routes validation: rejects empty, self-relay, duplicate relays, and concurrency exhaustion.
+    // 4. verge_node_compare_routes validation: rejects empty, self-relay, duplicate relays (including manual:<id> form), and concurrency exhaustion.
     for bad_relays in [
         vec![],
         vec![exit_id.clone()],
+        vec![format!("manual:{exit_id}")],
         vec![relay_id.clone(), relay_id.clone()],
+        vec![relay_id.clone(), format!("manual:{relay_id}")],
     ] {
         let (tx, rx) = tokio::sync::oneshot::channel();
         super::mcp::handle_task(
@@ -13453,11 +13455,31 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
         );
     }
 
-    // Saturate shared concurrency guard -> both delay test and route compare reject with Conflict.
+    // Saturate shared concurrency guard -> BOTH delay test and route compare reject with Conflict.
     let mut guards = Vec::new();
     while let Ok(g) = super::try_acquire_node_delay_slot(&backend.active_node_delay_jobs) {
         guards.push(g);
     }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeDelayTest {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeDelayTestInput {
+                node_refs: vec![format!("manual:{exit_id}")],
+                url: None,
+                timeout_ms: Some(3000),
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -13479,7 +13501,11 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
     );
     drop(guards);
 
-    // 5. DaemonMcpCommit::RecordNodeRouteComparisonMetrics persists direct + relay metrics keyed by dialers.
+    // 5. DaemonMcpCommit::RecordNodeRouteComparisonMetrics uses replace semantics (clears stale metrics on failed re-probe)
+    //    and drops routes whose manual relay was deleted mid-flight.
+    let mut manual_set = std::collections::HashSet::new();
+    manual_set.insert(exit_id.clone());
+    manual_set.insert(relay_id.clone());
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_commit(
         &mut backend,
@@ -13488,7 +13514,7 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
         super::mcp::DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
             auth: auth.clone(),
             node_id: exit_id.clone(),
-            is_manual: true,
+            manual_node_ids: manual_set.clone(),
             provider: "auto".into(),
             routes: vec![
                 super::mcp::CompletedRouteCompareItem {
@@ -13531,6 +13557,82 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
             .get(&exit_id, std::slice::from_ref(&relay_id))
             .and_then(|m| m.delay_ms),
         Some(38)
+    );
+
+    // Re-probe with failed delay replaces (clears) prior delay_ms instead of inheriting stale value!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
+            auth: auth.clone(),
+            node_id: exit_id.clone(),
+            manual_node_ids: manual_set.clone(),
+            provider: "auto".into(),
+            routes: vec![super::mcp::CompletedRouteCompareItem {
+                entry: crate::config::NodeMetricsEntry {
+                    node_id: exit_id.clone(),
+                    dialers: vec![relay_id.clone()],
+                    revision: "rev-b4".into(),
+                    ipv4: None,
+                    ipv6: None,
+                    delay_ms: None,
+                    probed_at: 1_766_906_200,
+                },
+                delay_error: Some("timeout".into()),
+                ip_error: Some("timeout".into()),
+            }],
+            reply: tx,
+        },
+    );
+    let failed_reprobe = rx.blocking_recv().unwrap().unwrap();
+    assert!(failed_reprobe.routes[0].metrics_saved);
+    assert_eq!(
+        backend
+            .profiles
+            .node_metrics()
+            .get(&exit_id, std::slice::from_ref(&relay_id))
+            .and_then(|m| m.delay_ms),
+        None
+    );
+
+    // If a manual relay was deleted mid-flight, its route metric is NOT resurrected.
+    manual_set.insert("dead1234".into());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
+            auth: auth.clone(),
+            node_id: exit_id.clone(),
+            manual_node_ids: manual_set,
+            provider: "auto".into(),
+            routes: vec![super::mcp::CompletedRouteCompareItem {
+                entry: crate::config::NodeMetricsEntry {
+                    node_id: exit_id.clone(),
+                    dialers: vec!["dead1234".into()],
+                    revision: "rev-b4".into(),
+                    ipv4: None,
+                    ipv6: None,
+                    delay_ms: Some(25),
+                    probed_at: 1_766_906_300,
+                },
+                delay_error: None,
+                ip_error: None,
+            }],
+            reply: tx,
+        },
+    );
+    let deleted_relay_out = rx.blocking_recv().unwrap().unwrap();
+    assert!(!deleted_relay_out.routes[0].metrics_saved);
+    assert!(
+        backend
+            .profiles
+            .node_metrics()
+            .get(&exit_id, &["dead1234".to_owned()])
+            .is_none()
     );
 
     // 6. Network Test Config: read presets, add/remove custom site, switch preset, confirm-gated custom HTTPS provider, redaction, and undo!
@@ -13703,6 +13805,53 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
         rx.blocking_recv().unwrap().unwrap().ip_provider.active,
         "cloudflare"
     );
+
+    // 7. Enabling an already-saved insecure GUI custom provider via ip_provider_active="custom" is rejected!
+    backend.ip_provider_settings.custom.ipv4_url = "http://127.0.0.1:9000/ip".into();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkTestConfig {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkTestConfigInput {
+                ip_provider_active: Some("custom".into()),
+                confirmed: Some(true),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // 8. Custom test site URL with `#token=secret` fragment is redacted on read!
+    backend.network_test_sites.push(crate::domain::NetworkTestSite {
+        id: "frag-site".into(),
+        name: "Frag".into(),
+        url: "https://probe.example.com/check#token=frag-secret-b5".into(),
+        custom: true,
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetNetworkTestConfig(tx),
+    );
+    let frag_out = rx.blocking_recv().unwrap().unwrap();
+    let frag_site = frag_out
+        .custom_sites
+        .iter()
+        .find(|s| s.id == "frag-site")
+        .unwrap();
+    assert_eq!(frag_site.url, "[REDACTED_URL]");
+    assert!(!serde_json::to_string(&frag_out).unwrap().contains("frag-secret-b5"));
 
     backend.shutdown();
     let _ = fs::remove_dir_all(&dir);

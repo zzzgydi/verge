@@ -887,7 +887,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("Probe Node Exit IP", false, true, true)),
         Tool::new(
             "verge_node_delay_test",
-            "On-demand isolated latency test for Node Pool targets (up to 24 `manual:<id>`, `sub:<profile_id>:<id>`, or active-profile `provider:<profile_id>:<provider>:<name>` refs). Uses isolated ephemeral `verge-mihomo` for manual/subscription nodes (works even offline with no active profile) and Mihomo native healthcheck for active provider nodes, sharing the daemon concurrency guard. Persists delay metrics to `profiles/node-metrics.json` and broadcasts updates to GUI.",
+            "On-demand isolated latency test for Node Pool targets (up to 24 `manual:<id>`, `sub:<profile_id>:<id>`, or active-profile `provider:<profile_id>:<provider>:<name>` refs). Uses isolated ephemeral `verge-mihomo` for manual/subscription nodes (works even offline with no active profile) and Mihomo native healthcheck for active provider nodes, sharing the daemon concurrency guard. Persists delay metrics to `profiles/node-metrics.json`.",
             schema_for_type::<McpNodeDelayTestInput>(),
         )
         .with_output_schema::<McpNodeDelayTestOutput>()

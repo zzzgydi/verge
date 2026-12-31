@@ -540,7 +540,7 @@ pub(super) enum DaemonMcpCommit {
     RecordNodeRouteComparisonMetrics {
         auth: AuthContext,
         node_id: String,
-        is_manual: bool,
+        manual_node_ids: std::collections::HashSet<String>,
         provider: String,
         routes: Vec<CompletedRouteCompareItem>,
         reply: oneshot::Sender<Result<McpNodeCompareRoutesOutput, AppError>>,
@@ -2347,7 +2347,6 @@ pub(super) fn handle_task(
                     prepared.timeout_ms,
                     prepared.immediate_errors,
                     Vec::new(),
-                    server,
                 );
                 let _ = reply.send(out);
                 return;
@@ -2461,40 +2460,38 @@ pub(super) fn handle_task(
                 let _ = reply.send(Err(err));
                 return;
             }
-            let node_id = input.node_id.trim().to_owned();
-            if node_id.is_empty() {
-                let _ = reply.send(Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "node_id must not be empty",
-                )));
-                return;
-            }
+            let node_id = match normalize_pool_node_id(&input.node_id, "node_id") {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
             let mut relays = Vec::with_capacity(input.relays.len());
             let mut seen = BTreeSet::new();
             for raw in &input.relays {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    let _ = reply.send(Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "relay node ID must not be empty",
-                    )));
-                    return;
-                }
-                if trimmed == node_id {
+                let normalized = match normalize_pool_node_id(raw, "relays") {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                if normalized == node_id {
                     let _ = reply.send(Err(AppError::new(
                         ErrorCode::InvalidInput,
                         "Select 1–23 relays distinct from the exit node",
                     )));
                     return;
                 }
-                if !seen.insert(trimmed.to_owned()) {
+                if !seen.insert(normalized.clone()) {
                     let _ = reply.send(Err(AppError::new(
                         ErrorCode::InvalidInput,
-                        format!("duplicate relay node ID '{trimmed}'"),
+                        format!("duplicate relay node ID '{normalized}'"),
                     )));
                     return;
                 }
-                relays.push(trimmed.to_owned());
+                relays.push(normalized);
             }
             if relays.is_empty() || relays.len() >= 24 {
                 let _ = reply.send(Err(AppError::new(
@@ -2503,7 +2500,15 @@ pub(super) fn handle_task(
                 )));
                 return;
             }
-            let is_manual = backend.profiles.nodes().get(&node_id).is_some();
+            let mut manual_node_ids = std::collections::HashSet::new();
+            if backend.profiles.nodes().get(&node_id).is_some() {
+                manual_node_ids.insert(node_id.clone());
+            }
+            for relay in &relays {
+                if backend.profiles.nodes().get(relay).is_some() {
+                    manual_node_ids.insert(relay.clone());
+                }
+            }
             let pool = match backend.profiles.pool_proxies() {
                 Ok(pool) => pool,
                 Err(err) => {
@@ -2602,7 +2607,7 @@ pub(super) fn handle_task(
                             DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
                                 auth,
                                 node_id,
-                                is_manual,
+                                manual_node_ids,
                                 provider: provider_label,
                                 routes,
                                 reply,
@@ -2622,6 +2627,7 @@ pub(super) fn handle_task(
             let result = handle_update_network_test_config(backend, &auth, input);
             if matches!(&result, Ok(out) if out.applied) {
                 tray_state.invalidate();
+                broadcast_network_test_state(backend, server);
             }
             let _ = reply.send(result);
         }
@@ -5104,21 +5110,25 @@ pub(super) fn handle_commit(
             metrics,
             reply,
         } => {
-            let outcome = commit_node_delay_metrics(
-                backend, &auth, url, timeout_ms, items, metrics, server,
-            );
+            let outcome = commit_node_delay_metrics(backend, &auth, url, timeout_ms, items, metrics);
             let _ = reply.send(outcome);
         }
         DaemonMcpCommit::RecordNodeRouteComparisonMetrics {
             auth,
             node_id,
-            is_manual,
+            manual_node_ids,
             provider,
             routes,
             reply,
         } => {
             let outcome = commit_node_route_comparison_metrics(
-                backend, &auth, node_id, is_manual, provider, routes, server,
+                backend,
+                &auth,
+                node_id,
+                &manual_node_ids,
+                provider,
+                routes,
+                server,
             );
             let _ = reply.send(outcome);
         }
@@ -6582,6 +6592,7 @@ fn handle_revert_last_change(
                 previous_sites,
                 previous_ip_provider,
             )?;
+            broadcast_network_test_state(backend, server);
             "Reverted network test configuration to previous snapshot".into()
         }
     };
@@ -10933,9 +10944,24 @@ fn redact_custom_provider_url_for_mcp(raw: &str, redact: &impl Fn(&str) -> Strin
     }
 }
 
+fn broadcast_network_test_state(backend: &Backend, server: &Arc<crate::ipc::IpcServer>) {
+    tray::send_response(
+        server,
+        crate::ui::UiResponse::NetworkTest {
+            request: crate::domain::NetworkTestCommand::GetState,
+            result: Ok(crate::domain::NetworkTestCommandOutput::State(
+                crate::domain::NetworkTestConfigSnapshot {
+                    custom_sites: backend.network_test_sites.clone(),
+                    ip_provider: backend.ip_provider_settings.clone(),
+                },
+            )),
+        },
+    );
+}
+
 fn redact_test_site_url_for_mcp(raw: &str, redact: &impl Fn(&str) -> String) -> String {
     let trimmed = raw.trim();
-    if trimmed.contains('@') || trimmed.contains('?') {
+    if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
         return "[REDACTED_URL]".to_owned();
     }
     let scrubbed = redact(trimmed);
@@ -11056,13 +11082,22 @@ fn apply_network_test_config_transactional(
             Ok(saved) => {
                 backend.ip_provider_settings = saved;
             }
-            Err(err) => {
+            Err(mut err) => {
                 if sites_changed {
-                    let _ = crate::config::network_test::save_custom_sites_to(
+                    match crate::config::network_test::save_custom_sites_to(
                         &paths.network_test_sites_file(),
                         &prev_sites,
-                    );
-                    backend.network_test_sites = prev_sites;
+                    ) {
+                        Ok(()) => {
+                            backend.network_test_sites = prev_sites;
+                        }
+                        Err(rollback_err) => {
+                            err.message.push_str(&format!(
+                                "; rollback of network-test-sites.json also failed: {}",
+                                rollback_err.message
+                            ));
+                        }
+                    }
                 }
                 return Err(err);
             }
@@ -11235,6 +11270,20 @@ fn handle_update_network_test_config(
     }
 
     next_provider = crate::domain::normalize_ip_provider_settings(&next_provider)?;
+    if next_provider.active == crate::domain::IpProviderKind::Custom {
+        crate::mcp::security::validate_mcp_public_http_url(
+            &next_provider.custom.ipv4_url,
+            true,
+            "custom IP provider ipv4_url",
+        )?;
+        if !next_provider.custom.ipv6_url.trim().is_empty() {
+            crate::mcp::security::validate_mcp_public_http_url(
+                &next_provider.custom.ipv6_url,
+                true,
+                "custom IP provider ipv6_url",
+            )?;
+        }
+    }
 
     let confirmed = input.confirmed.unwrap_or(false);
     if high_risk && !confirmed {
@@ -11292,7 +11341,6 @@ fn commit_node_delay_metrics(
     timeout_ms: u32,
     items: Vec<crate::domain::NodeDelayCompletedItem>,
     metrics: Vec<(bool, String, crate::config::NodeMetricsEntry)>,
-    server: &Arc<crate::ipc::IpcServer>,
 ) -> Result<McpNodeDelayTestOutput, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
     let mut pending_refs = Vec::new();
@@ -11319,7 +11367,6 @@ fn commit_node_delay_metrics(
         }
     }
 
-    let realtime_items = items.clone();
     let mut reachable_count = 0usize;
     let results: Vec<McpNodeDelayResultItem> = items
         .into_iter()
@@ -11339,9 +11386,6 @@ fn commit_node_delay_metrics(
         })
         .collect();
 
-    server.broadcast_gui_realtime(crate::domain::RealtimeEvent::NodeDelayCompleted {
-        items: realtime_items,
-    });
     let tested_count = results.len();
     let summary = format!(
         "Tested delay for {tested_count} node pool target(s) ({reachable_count} reachable)"
@@ -11360,43 +11404,42 @@ fn commit_node_route_comparison_metrics(
     backend: &mut Backend,
     auth: &AuthContext,
     node_id: String,
-    is_manual: bool,
+    manual_node_ids: &std::collections::HashSet<String>,
     provider: String,
     routes: Vec<CompletedRouteCompareItem>,
     server: &Arc<crate::ipc::IpcServer>,
 ) -> Result<McpNodeCompareRoutesOutput, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
-    let node_still_exists = !is_manual || backend.profiles.nodes().get(&node_id).is_some();
-    let mut obs_indices = Vec::new();
-    let mut observations = Vec::new();
-    if node_still_exists {
+    let manual_survives = |id: &str| {
+        !manual_node_ids.contains(id) || backend.profiles.nodes().get(id).is_some()
+    };
+    let exit_survives = manual_survives(&node_id);
+    let mut surviving_indices = std::collections::HashSet::new();
+    let mut rows_to_save = Vec::new();
+    if exit_survives {
         for (idx, r) in routes.iter().enumerate() {
-            if r.entry.delay_ms.is_some() || r.entry.ipv4.is_some() || r.entry.ipv6.is_some() {
-                obs_indices.push(idx);
-                observations.push(r.entry.clone());
+            if r.entry.dialers.iter().all(|d| manual_survives(d)) {
+                surviving_indices.insert(idx);
+                rows_to_save.push(r.entry.clone());
             }
         }
     }
-    let mut saved_route_indices = std::collections::HashSet::new();
-    if !observations.is_empty() {
-        match backend.profiles.record_node_metrics_batch(observations) {
-            Ok(flags) => {
-                for (idx, saved) in obs_indices.into_iter().zip(flags) {
-                    if saved {
-                        saved_route_indices.insert(idx);
-                    }
-                }
-            }
+    let save_ok = if rows_to_save.is_empty() {
+        false
+    } else {
+        match backend.profiles.save_route_comparison(rows_to_save.clone()) {
+            Ok(()) => true,
             Err(error) => {
                 backend.log_app("error", format!("保存路由对比指标失败: {}", error.message));
+                false
             }
         }
+    };
+    if !rows_to_save.is_empty() {
+        server.broadcast_gui_realtime(crate::domain::RealtimeEvent::NodeRoutesCompared(Ok(
+            rows_to_save,
+        )));
     }
-    let realtime_rows: Vec<crate::config::NodeMetricsEntry> =
-        routes.iter().map(|r| r.entry.clone()).collect();
-    server.broadcast_gui_realtime(crate::domain::RealtimeEvent::NodeRoutesCompared(Ok(
-        realtime_rows,
-    )));
 
     let mut succeeded_count = 0usize;
     let items: Vec<McpNodeRouteCompareItem> = routes
@@ -11418,7 +11461,7 @@ fn commit_node_route_comparison_metrics(
                 delay_error: r.delay_error.map(|e| backend.redact_log_text(&e)),
                 ip_error: r.ip_error.map(|e| backend.redact_log_text(&e)),
                 probed_at: r.entry.probed_at,
-                metrics_saved: saved_route_indices.contains(&idx),
+                metrics_saved: save_ok && surviving_indices.contains(&idx),
             }
         })
         .collect();
