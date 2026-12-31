@@ -40,6 +40,13 @@ The system packages install under `/opt/Verge`. The desktop entry and `/usr/bin/
 
 ## Release configuration
 
-Set the repository variable `VERGE_UPDATE_PUBLIC_KEY` before building. Store the matching `VERGE_UPDATE_PRIVATE_KEY` only in the protected `release` environment. Both use standard Base64 of 32 raw bytes, with the private value representing an Ed25519 seed.
+The [Release workflow](../.github/workflows/release.yml) reads the app version from `apps/verge/Cargo.toml`. Set the repository variable `VERGE_UPDATE_PUBLIC_KEY` before building so each app embeds the verification key. Store the matching `VERGE_UPDATE_PRIVATE_KEY` only as a secret in the protected `release` environment. Both use standard Base64 of 32 raw bytes. The private value is an Ed25519 seed. The signer rejects missing or mismatched keys.
 
-Manual release runs build artifacts only. A matching tag push creates an unpublished draft after all eight required downloads pass verification. Each optional Linux package is downloaded, verified and uploaded separately. Failed pairs are excluded from signing and reported in the workflow summary. The signing step covers only the uploaded packages. A required upload or signing failure triggers cleanup of the current draft. Stable tags use `stable.json`. Tags ending in `-beta.N` or `-rc.N` use `beta.json` and create a prerelease draft. Publish the corresponding detached `.json.sig` with the manifest.
+Manual runs build artifacts only. For a tag push, the tag must match the app version exactly, including the leading `v` on the tag. The workflow checks eight required downloads and their SHA-256 files before creating an unpublished draft.
+
+| Tag | Draft type | Update metadata |
+| --- | --- | --- |
+| `vX.Y.Z` | Stable | `stable.json` and `stable.json.sig` |
+| `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N` | Prerelease | `beta.json` and `beta.json.sig` |
+
+The workflow verifies and uploads each optional Linux package separately. It reports failures in the workflow summary and signs a manifest covering only successfully uploaded packages. A required upload or signing failure triggers cleanup of the current draft. Before publishing, review the draft assets and keep the manifest and detached signature together. Editing the JSON, even its final newline, invalidates the signature.
