@@ -3,16 +3,17 @@ import { ArrowRight, ArrowUpRight, Download } from 'lucide-react'
 const { zh, docs } = Astro.props
 const releases = 'https://github.com/zzzgydi/verge/releases'
 const packages = [
-  ['macOS 15+', 'Apple Silicon', 'DMG', 'Verge-macos-arm64.dmg'],
-  ['Windows x64', 'Intel / AMD', 'ZIP', 'Verge-windows-x86_64.zip'],
-  ['Windows ARM64', 'Windows on ARM', 'ZIP', 'Verge-windows-arm64.zip'],
-  ['Linux x64', 'glibc 2.43+', 'TAR.GZ', 'Verge-linux-x86_64.tar.gz'],
+  { platform: 'macOS 15+', target: 'Apple Silicon', files: { DMG: 'Verge-macos-arm64.dmg' } },
+  { platform: 'Windows x64', target: 'Intel / AMD', files: { Setup: 'Verge-windows-x86_64-setup.exe', ZIP: 'Verge-windows-x86_64.zip' } },
+  { platform: 'Windows ARM64', target: 'Windows on ARM', files: { Setup: 'Verge-windows-arm64-setup.exe', ZIP: 'Verge-windows-arm64.zip' } },
+  { platform: 'Linux x64', target: 'glibc 2.39+', files: { 'TAR.GZ': 'Verge-linux-x86_64.tar.gz' } },
+  { platform: 'Linux ARM64', target: 'glibc 2.39+', files: { 'TAR.GZ': 'Verge-linux-arm64.tar.gz' } },
 ]
 ---
 <section id="get" class="split" aria-labelledby="get-title">
   <div>
     <h2 id="get-title">{zh ? '获取 Verge' : 'Get Verge'}</h2>
-    <p>{zh ? '按系统和处理器下载最新正式版。发布页提供更新说明和 SHA-256 校验文件。' : 'Download the latest stable build for your system and CPU. See the releases page for notes and SHA-256 checksums.'}</p>
+    <p>{zh ? 'Windows 可用 Setup 安装，或选 ZIP 便携版。Linux 构建基于 Ubuntu 24.04。发布页提供 SHA-256 校验文件和其他可用的 Linux 包。' : 'On Windows, use Setup or choose the portable ZIP. Linux builds target Ubuntu 24.04. See the release page for SHA-256 checksums and other available Linux packages.'}</p>
     <div class="links">
       <a href={releases} class="inline-link">{zh ? '查看发布版本' : 'View releases'} <ArrowUpRight size={16} /></a>
       <a href={docs + 'build/'} class="inline-link">{zh ? '构建指南' : 'Build guide'} <ArrowRight size={16} /></a>
@@ -23,14 +24,17 @@ const packages = [
     </p>
   </div>
   <div class="platforms">
-    {packages.map(([platform, target, format, file]) => (
-      <a href={releases + '/latest/download/' + file}
-         data-download={file}
-         aria-label={`${zh ? '下载' : 'Download'} Verge — ${platform} (${target}, ${format})`}>
+    {packages.map(({ platform, target, files }) => (
+      <div>
         <span>{platform}<small>{target}</small></span>
-        <small>{format}</small>
-        <Download size={18} aria-hidden="true" />
-      </a>
+        {Object.entries(files).map(([format, file]) => (
+          <a href={releases + '/latest/download/' + file}
+             data-download={file}
+             aria-label={`${zh ? '下载' : 'Download'} Verge — ${platform} (${target}, ${format})`}>
+            {format}<Download size={16} aria-hidden="true" />
+          </a>
+        ))}
+      </div>
     ))}
   </div>
 </section>

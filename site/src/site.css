@@ -163,8 +163,9 @@ summary::-webkit-details-marker { display: none }
 summary:hover { color: var(--accent) }
 details[open] summary svg { transform: rotate(180deg) }
 .platforms { min-width: 0 }
-.platforms a { display: flex; align-items: center; gap: 14px; padding: 14px 0; font-weight: 550 }
-.platforms a + a { border-top: 1px solid var(--line) }
+.platforms > div { display: flex; align-items: center; gap: 16px; padding: 6px 0; font-weight: 550 }
+.platforms > div + div { border-top: 1px solid var(--line) }
+.platforms a { display: flex; align-items: center; gap: 5px; min-height: 44px; font-size: 13px }
 .platforms a:hover, .platforms a:focus-visible { color: var(--accent) }
 .platforms span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; margin-right: auto }
 .platforms small { font-size: 13px; color: var(--muted); font-weight: 400 }
@@ -207,6 +208,7 @@ footer a:last-child { display: flex; padding: 6px }
 }
 @media (max-width: 540px) {
   .mast, .below, footer { width: calc(100% - 36px) }
+  .platforms > div { gap: 10px }
   .showcase { width: calc(100% - 24px) }
   .brand { font-size: 21px; gap: 4px }
   .brand span { width: 29px; height: 29px }
