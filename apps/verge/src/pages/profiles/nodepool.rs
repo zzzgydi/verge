@@ -24,6 +24,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     scroll::ScrollableElement as _,
+    spinner::Spinner,
     switch::Switch,
     tooltip::Tooltip,
     v_flex,
@@ -41,6 +42,8 @@ const PROBE_DEFAULT_TIMEOUT_SECS: u64 = 15;
 
 enum NodeColumn {
     Id,
+    Name,
+    Protocol,
     Source,
     Exit,
     References,
@@ -51,6 +54,8 @@ enum NodeColumn {
 struct TableLayout {
     compact: bool,
     id: Option<f32>,
+    name: bool,
+    protocol: Option<f32>,
     source: Option<f32>,
     exit: Option<f32>,
     refs: Option<f32>,
@@ -87,30 +92,34 @@ impl MainView {
 impl NodePoolColumnVisibility {
     fn table_layout(&self, width: f32) -> TableLayout {
         let compact = width < 960.;
-        let dense = compact && self.id && self.references;
+        let dense = compact && self.id && self.protocol && self.source && self.exit;
         TableLayout {
             compact,
-            id: self.id.then_some(if compact { 70. } else { ID_COL_WIDTH }),
+            id: self.id.then_some(if compact { 66. } else { ID_COL_WIDTH }),
+            name: self.name,
+            protocol: self.protocol.then_some(if compact { 76. } else { 92. }),
             source: self.source.then_some(if dense {
-                92.
+                84.
             } else if compact {
                 112.
             } else {
                 SOURCE_COL_WIDTH
             }),
             exit: self.exit.then_some(if dense {
-                150.
+                140.
             } else if compact {
                 176.
+            } else if self.references {
+                184.
             } else {
                 220.
             }),
-            refs: self.references.then_some(if compact { 68. } else { 96. }),
+            refs: self.references.then_some(if compact { 60. } else { 80. }),
             delay: self.delay,
-            gap: if dense {
-                6.
+            gap: if dense && self.references {
+                4.
             } else if compact {
-                8.
+                6.
             } else {
                 10.
             },
@@ -2062,20 +2071,26 @@ fn render_filter_toolbar(
     let entity = cx.entity().downgrade();
     let current = view.node_pool_columns();
     let is_default = current == NodePoolColumnVisibility::default();
-    let columns = Button::new("nodepool-columns")
-        .debug_selector(|| "nodepool-columns".into())
-        .small()
-        .ghost()
-        .cursor_pointer()
+    let tool_button = |id: &'static str| {
+        Button::new(id)
+            .debug_selector(move || id.into())
+            .small()
+            .ghost()
+            .cursor_pointer()
+            .h(control_height)
+            .text_size(px(12.))
+            .when(layout.compact, |b| b.w(control_height))
+    };
+    let columns = tool_button("nodepool-columns")
         .w(control_height)
-        .h(control_height)
         .icon(gpui_kit::assets::IconName::Table2)
         .tooltip(tr(lang, "profiles.nodepool.columns"))
         .accessibility_label(tr(lang, "profiles.nodepool.columns"))
-        .when(!is_default, |b| b.text_color(cx.theme().primary))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
             for (column, key) in [
                 (NodeColumn::Id, "profiles.nodepool.col.id"),
+                (NodeColumn::Name, "profiles.nodepool.col.name"),
+                (NodeColumn::Protocol, "profiles.nodepool.col.protocol"),
                 (NodeColumn::Source, "profiles.nodepool.col.source"),
                 (NodeColumn::Exit, "profiles.nodepool.col.exit"),
                 (NodeColumn::References, "profiles.nodepool.col.references"),
@@ -2084,6 +2099,8 @@ fn render_filter_toolbar(
                 let mut next = current;
                 let field = match column {
                     NodeColumn::Id => &mut next.id,
+                    NodeColumn::Name => &mut next.name,
+                    NodeColumn::Protocol => &mut next.protocol,
                     NodeColumn::Source => &mut next.source,
                     NodeColumn::Exit => &mut next.exit,
                     NodeColumn::References => &mut next.references,
@@ -2190,39 +2207,25 @@ fn render_filter_toolbar(
                 })),
         );
 
-    let compose_btn = Button::new("nodepool-open-compose")
-        .debug_selector(|| "nodepool-open-compose".into())
-        .small()
-        .h(control_height)
+    let compose_btn = tool_button("nodepool-open-compose")
         .when(!layout.compact, |b| b.px(px(10.)))
-        .text_size(px(12.))
-        .outline()
-        .cursor_pointer()
         .icon(IconName::FileText)
         .when(!layout.compact, |b| {
             b.label(tr(lang, "profiles.nodepool.compose.button"))
         })
         .when(layout.compact, |b| {
-            b.w(control_height)
-                .tooltip(tr(lang, "profiles.nodepool.compose.button"))
+            b.tooltip(tr(lang, "profiles.nodepool.compose.button"))
                 .accessibility_label(tr(lang, "profiles.nodepool.compose.button"))
         })
         .on_click(cx.listener(|this, _, window, cx| {
             open_compose_profile_dialog(this, window, cx);
         }));
 
-    let ip_provider_pill = Button::new("nodepool-ip-provider-indicator")
-        .debug_selector(|| "nodepool-ip-provider-indicator".into())
-        .small()
-        .h(control_height)
-        .when(!layout.compact, |b| b.px(px(9.)))
-        .text_size(px(12.))
-        .ghost()
-        .cursor_pointer()
+    let ip_provider_pill = tool_button("nodepool-ip-provider-indicator")
+        .when(!layout.compact, |b| b.px(px(10.)))
         .icon(IconName::Globe)
         .tooltip(format!("{provider_name} — {provider_tip}"))
         .accessibility_label(provider_tip)
-        .when(layout.compact, |b| b.w(control_height))
         .when(!layout.compact, |b| b.label(provider_name).max_w(px(112.)))
         .on_click(cx.listener(|this, _, _, cx| {
             this.navigate(Page::Test, cx);
@@ -2687,16 +2690,26 @@ fn render_table_header(
                     .child(tr(lang, "profiles.nodepool.col.id")),
             )
         })
-        .child(
-            div()
-                .debug_selector(|| "nodepool-col-header-name".into())
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .truncate()
-                .whitespace_nowrap()
-                .child(tr(lang, "profiles.nodepool.col.name")),
-        )
+        .when(layout.name, |row| {
+            row.child(
+                div()
+                    .debug_selector(|| "nodepool-col-header-name".into())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(tr(lang, "profiles.nodepool.col.name")),
+            )
+        })
+        .when_some(layout.protocol, |row, width| {
+            row.child(
+                div()
+                    .debug_selector(|| "nodepool-col-header-protocol".into())
+                    .w(px(width))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(tr(lang, "profiles.nodepool.col.protocol")),
+            )
+        })
         .when_some(layout.source, |row, width| {
             row.child(
                 div()
@@ -2733,6 +2746,7 @@ fn render_table_header(
                     .child(tr(lang, "profiles.nodepool.col.references")),
             )
         })
+        .when(!layout.name, |row| row.child(div().flex_1()))
         .when(layout.delay, |row| {
             row.child(
                 h_flex()
@@ -2950,7 +2964,30 @@ fn render_node_row(
         .when_some(layout.id, |row, width| {
             row.child(render_id_column(idx, node, width, &mono, cx))
         })
-        .child(render_name_column(idx, node, &mono, lang, cx))
+        .when(layout.name, |row| {
+            row.child(render_name_column(idx, node, lang, cx))
+        })
+        .when_some(layout.protocol, |row, width| {
+            let protocol = node.protocol.trim().to_ascii_uppercase();
+            let label = if protocol.is_empty() {
+                "—".to_owned()
+            } else {
+                protocol
+            };
+            row.child(
+                div()
+                    .id(("nodepool-protocol", idx))
+                    .debug_selector(move || format!("nodepool-protocol-{idx}"))
+                    .w(px(width))
+                    .flex_shrink_0()
+                    .truncate()
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label.clone())
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+            )
+        })
         .when_some(layout.source, |row, width| {
             row.child(render_source_column(idx, node, width, lang, cx))
         })
@@ -2966,6 +3003,7 @@ fn render_node_row(
                 cx,
             ))
         })
+        .when(!layout.name, |row| row.child(div().flex_1()))
         .when(layout.delay, |row| {
             row.child(
                 div()
@@ -3033,18 +3071,9 @@ fn render_id_column(
         .into_any_element()
 }
 
-fn render_name_column(
-    idx: usize,
-    node: &McpNodePoolEntry,
-    mono: &SharedString,
-    lang: Lang,
-    cx: &App,
-) -> AnyElement {
+fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App) -> AnyElement {
     let dark = cx.theme().is_dark();
     let name = effective_node_name(node).to_owned();
-    let protocol = node.protocol.trim().to_ascii_uppercase();
-    let protocol_opt = (!protocol.is_empty()).then_some(protocol);
-
     v_flex()
         .debug_selector(move || format!("nodepool-name-cell-{idx}"))
         .flex_1()
@@ -3082,51 +3111,38 @@ fn render_name_column(
                     ))
                 }),
         )
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .items_center()
-                .gap_1p5()
-                .when_some(protocol_opt, |row, protocol| {
-                    row.child(
+        .when(!node.tags.is_empty(), |column| {
+            column.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .gap_1p5()
+                    .children(node.tags.iter().take(2).enumerate().map(|(tag_idx, tag)| {
+                        let tag_tip = tag.clone();
                         div()
-                            .debug_selector(move || format!("nodepool-protocol-{idx}"))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(5.))
+                            .id(SharedString::from(format!("nodepool-tag-{idx}-{tag_idx}")))
+                            .debug_selector(move || format!("nodepool-tag-{idx}-{tag_idx}"))
+                            .min_w_0()
+                            .truncate()
+                            .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(cx.theme().muted.opacity(0.8))
-                            .font_family(mono.clone())
+                            .rounded(px(5.))
                             .text_size(px(10.5))
                             .line_height(px(14.))
+                            .font_medium()
+                            .border_1()
+                            .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
+                            .border_color(cx.theme().border.opacity(0.6))
                             .text_color(cx.theme().muted_foreground)
-                            .child(protocol),
-                    )
-                })
-                .children(node.tags.iter().take(2).enumerate().map(|(tag_idx, tag)| {
-                    let tag_tip = tag.clone();
-                    div()
-                        .id(SharedString::from(format!("nodepool-tag-{idx}-{tag_idx}")))
-                        .debug_selector(move || format!("nodepool-tag-{idx}-{tag_idx}"))
-                        .min_w_0()
-                        .truncate()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(5.))
-                        .text_size(px(10.5))
-                        .line_height(px(14.))
-                        .font_medium()
-                        .border_1()
-                        .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
-                        .border_color(cx.theme().border.opacity(0.6))
-                        .text_color(cx.theme().muted_foreground)
-                        .tooltip(move |window, cx| Tooltip::new(tag_tip.clone()).build(window, cx))
-                        .child(tag.clone())
-                })),
-        )
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tag_tip.clone()).build(window, cx)
+                            })
+                            .child(tag.clone())
+                    })),
+            )
+        })
         .into_any_element()
 }
 
@@ -3574,6 +3590,16 @@ fn render_delay_column(
                 .items_center()
                 .justify_end()
                 .gap(px(3.))
+                .when(pending, |row| {
+                    row.child(
+                        div()
+                            .debug_selector(move || format!("nodepool-delay-loading-{idx}"))
+                            .size(px(12.))
+                            .child(
+                                Spinner::new().with_size(gpui_kit::component::Size::Size(px(12.))),
+                            ),
+                    )
+                })
                 .when(is_error && !pending, |row| {
                     row.child(
                         Icon::new(IconName::TriangleAlert)
@@ -3606,7 +3632,14 @@ fn delay_button(
     let delay_ref = node_delay_ref(node);
     let pending = view.state.node_delay_pending.contains(&delay_ref);
     let offline = is_provider_readonly(node) && view.state.core_status == CoreStatus::Offline;
-    let label = tr(view.lang(), "proxies.test_delay");
+    let label = tr(
+        view.lang(),
+        if pending {
+            "proxies.testing"
+        } else {
+            "proxies.test_delay"
+        },
+    );
     button
         .accessibility_label(label)
         .tooltip(if offline {
@@ -3615,7 +3648,8 @@ fn delay_button(
             label
         })
         .disabled(pending || offline)
-        .loading(pending)
+        // When the value column is hidden, the gauge is the only feedback.
+        .loading(pending && !view.node_pool_columns().delay)
         .when(!pending && !offline, |b| b.cursor_pointer())
         .on_click(cx.listener(move |this, _, _, cx| {
             this.dispatch(

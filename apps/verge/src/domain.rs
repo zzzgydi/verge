@@ -940,6 +940,8 @@ pub struct ApplicationSettings {
 #[serde(default)]
 pub struct NodePoolColumnVisibility {
     pub id: bool,
+    pub name: bool,
+    pub protocol: bool,
     pub source: bool,
     pub exit: bool,
     pub references: bool,
@@ -949,7 +951,9 @@ pub struct NodePoolColumnVisibility {
 impl Default for NodePoolColumnVisibility {
     fn default() -> Self {
         Self {
-            id: false,
+            id: true,
+            name: true,
+            protocol: true,
             source: true,
             exit: true,
             references: false,

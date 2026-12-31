@@ -3785,14 +3785,24 @@ fn nodepool_column_menu_persists_across_reopen_and_reset(cx: &mut TestAppContext
             .clone()
     };
 
+    assert!(cx.debug_bounds("nodepool-col-header-id").is_some());
+    assert!(cx.debug_bounds("nodepool-col-header-name").is_some());
+    assert!(cx.debug_bounds("nodepool-col-header-protocol").is_some());
     choose_menu_item(cx, "nodepool-columns", 1);
-    assert!(save_and_reopen().node_pool_columns.id);
-    choose_menu_item(cx, "nodepool-columns", 5);
+    assert!(!save_and_reopen().node_pool_columns.id);
+    choose_menu_item(cx, "nodepool-columns", 2);
+    assert!(!save_and_reopen().node_pool_columns.name);
+    assert!(cx.debug_bounds("nodepool-col-header-protocol").is_some());
+    choose_menu_item(cx, "nodepool-columns", 3);
+    assert!(!save_and_reopen().node_pool_columns.protocol);
+    choose_menu_item(cx, "nodepool-columns", 7);
     let saved = save_and_reopen();
     assert_eq!(
         saved.node_pool_columns,
         NodePoolColumnVisibility {
-            id: true,
+            id: false,
+            name: false,
+            protocol: false,
             delay: false,
             ..Default::default()
         }
@@ -3800,8 +3810,14 @@ fn nodepool_column_menu_persists_across_reopen_and_reset(cx: &mut TestAppContext
     assert_eq!(saved.mitm_ui_prefs, initial.mitm_ui_prefs);
 
     load(cx, saved);
-    assert!(cx.debug_bounds("nodepool-col-header-id").is_some());
-    assert!(cx.debug_bounds("nodepool-col-header-delay").is_none());
+    for col in [
+        "nodepool-col-header-id",
+        "nodepool-col-header-name",
+        "nodepool-col-header-protocol",
+        "nodepool-col-header-delay",
+    ] {
+        assert!(cx.debug_bounds(col).is_none());
+    }
     assert!(
         rx.try_recv().is_err(),
         "loading preferences must not save them again"
@@ -3811,8 +3827,14 @@ fn nodepool_column_menu_persists_across_reopen_and_reset(cx: &mut TestAppContext
     let reset = save_and_reopen();
     assert_eq!(reset, initial);
     load(cx, reset);
-    assert!(cx.debug_bounds("nodepool-col-header-id").is_none());
-    assert!(cx.debug_bounds("nodepool-col-header-delay").is_some());
+    for col in [
+        "nodepool-col-header-id",
+        "nodepool-col-header-name",
+        "nodepool-col-header-protocol",
+        "nodepool-col-header-delay",
+    ] {
+        assert!(cx.debug_bounds(col).is_some());
+    }
 }
 
 #[gpui_kit::test]
@@ -4172,8 +4194,6 @@ fn nodepool_detail_dialog_displays_metadata_redacted_yaml_and_reveals_secrets_on
     cx.run_until_parked();
     while rx.try_recv().is_ok() {}
 
-    assert!(cx.debug_bounds("nodepool-id-0").is_none());
-    choose_menu_item(cx, "nodepool-columns", 1);
     // Row metadata renders recognizable IDs and specific subscription/provider sources.
     assert!(cx.debug_bounds("nodepool-id-0").is_some());
     assert!(cx.debug_bounds("nodepool-id-1").is_some());
@@ -4790,20 +4810,30 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
         });
     });
 
-    for (width, height, is_wide) in [
-        (1280., 800., true),
-        (960., 640., false),
-        (994., 720., false),
+    use gpui_kit::component::theme::ThemeMode;
+    for (width, height, mode) in [
+        (1280., 800., ThemeMode::Light),
+        (1280., 800., ThemeMode::Dark),
+        (960., 640., ThemeMode::Light),
+        (960., 640., ThemeMode::Dark),
+        (994., 720., ThemeMode::Light),
     ] {
+        let is_wide = width >= 1280.;
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
-        cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+        cx.update(|_, cx| {
+            crate::appearance::apply(mode, cx);
+            view.update(cx, |_, cx| cx.notify());
+        });
         cx.run_until_parked();
         while rx.try_recv().is_ok() {}
 
         let pool_bounds = cx.debug_bounds("profiles-nodepool-view").unwrap();
-        assert!(cx.debug_bounds("nodepool-col-header-id").is_none());
+        assert!(cx.debug_bounds("nodepool-col-header-id").is_some());
         assert!(cx.debug_bounds("nodepool-col-header-references").is_none());
-        assert!(cx.debug_bounds("nodepool-name-cell-1").unwrap().size.width >= gpui_kit::px(190.));
+        assert!(
+            cx.debug_bounds("nodepool-name-cell-1").unwrap().size.width
+                >= gpui_kit::px(if is_wide { 190. } else { 128. })
+        );
         assert!(cx.debug_bounds("nodepool-ip-1").unwrap().size.width >= gpui_kit::px(96.));
         assert!(cx.debug_bounds("nodepool-probe-row-1").is_some());
         let heading = cx.debug_bounds("nodepool-delay-heading").unwrap();
@@ -4816,8 +4846,17 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
         }
         let toolbar = cx.debug_bounds("nodepool-filter-toolbar").unwrap();
         assert!(toolbar.size.height <= gpui_kit::px(46.), "{toolbar:?}");
-        choose_menu_item(cx, "nodepool-columns", 1);
-        choose_menu_item(cx, "nodepool-columns", 4);
+        let columns = cx.debug_bounds("nodepool-columns").unwrap();
+        for key in ["nodepool-open-compose", "nodepool-ip-provider-indicator"] {
+            let tool = cx.debug_bounds(key).unwrap();
+            assert_eq!(tool.top(), columns.top());
+            assert_eq!(tool.size.height, columns.size.height);
+            if !is_wide {
+                assert_eq!(tool.size.width, columns.size.width);
+            }
+        }
+        choose_menu_item(cx, "nodepool-columns", 6);
+        let h_protocol = cx.debug_bounds("nodepool-col-header-protocol").unwrap();
         let h_id = cx
             .debug_bounds("nodepool-col-header-id")
             .expect("ID column header must render");
@@ -4840,9 +4879,10 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
             .debug_bounds("nodepool-col-header-actions")
             .expect("Actions column header must render");
 
-        // Column order: ID -> Node -> Source -> Exit -> References -> Delay -> Actions.
+        // Column order: ID -> Node -> Protocol -> Source -> Exit -> References -> Delay -> Actions.
         assert!(h_id.right() <= h_name.left());
-        assert!(h_name.right() <= h_source.left());
+        assert!(h_name.right() <= h_protocol.left());
+        assert!(h_protocol.right() <= h_source.left());
         assert!(h_source.right() <= h_exit.left());
         assert!(h_exit.right() <= h_refs.left());
         assert!(h_refs.right() <= h_delay.left());
@@ -4937,6 +4977,7 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
             let col_pairs = [
                 ("id", sel.id_cell, h_id),
                 ("name", sel.name_cell, h_name),
+                ("protocol", sel.protocol, h_protocol),
                 ("source", sel.source_cell, h_source),
                 ("exit", sel.exit_cell, h_exit),
                 ("refs", sel.refs_cell, h_refs),
@@ -4970,16 +5011,13 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
                 "row {idx} ID badge must stay inside ID column"
             );
 
-            // Col 2: display name + protocol pill inside Node column.
+            // Name is independent of the protocol column.
             let name_cell = cx.debug_bounds(sel.name_cell).unwrap();
             let name_el = cx.debug_bounds(sel.name).unwrap();
-            let proto_el = cx.debug_bounds(sel.protocol).unwrap();
             assert!(
                 name_el.left() >= name_cell.left() - gpui_kit::px(0.5)
-                    && name_el.right() <= name_cell.right() + gpui_kit::px(0.5)
-                    && proto_el.left() >= name_cell.left() - gpui_kit::px(0.5)
-                    && proto_el.right() <= name_cell.right() + gpui_kit::px(0.5),
-                "row {idx} name and protocol pill must stay inside Name column"
+                    && name_el.right() <= name_cell.right() + gpui_kit::px(0.5),
+                "row {idx} name must stay inside Name column"
             );
 
             // Col 3: Manual / Subscription / Provider pill inside Source column.
@@ -4992,7 +5030,7 @@ fn nodepool_redesigned_columns_render_id_name_source_and_align_1to1_at_wide_and_
             );
         }
         choose_menu_item(cx, "nodepool-columns", -1);
-        assert!(cx.debug_bounds("nodepool-id-cell-0").is_none());
+        assert!(cx.debug_bounds("nodepool-id-cell-0").is_some());
         assert!(cx.debug_bounds("nodepool-refs-cell-0").is_none());
     }
 }
@@ -5249,7 +5287,7 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
             if node_refs == &["sub:airport:a1b2c3d4"]
     ));
 
-    choose_menu_item(cx, "nodepool-columns", 5);
+    choose_menu_item(cx, "nodepool-columns", 7);
     assert!(cx.debug_bounds("nodepool-delay-0").is_none());
     let sub_delay = cx
         .debug_bounds("nodepool-test-row-0")
@@ -6082,6 +6120,10 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
         rx.try_recv().is_err(),
         "provider delay button must be disabled while core is offline"
     );
+
+    let spinner = cx.debug_bounds("nodepool-delay-loading-0").unwrap();
+    let heading = cx.debug_bounds("nodepool-delay-heading").unwrap();
+    assert!((spinner.right() - heading.right()).abs() <= gpui_kit::px(0.5));
 
     // 2) Offline batch delay dispatches ONE TestNodeDelay with manual + sub (skipping offline provider).
     let batch_btn = cx.debug_bounds("nodepool-batch-delay").unwrap();

@@ -1987,6 +1987,7 @@
   "profiles.nodepool.col.exit": "Exit IP",
   "profiles.nodepool.col.id": "ID",
   "profiles.nodepool.col.name": "Node",
+  "profiles.nodepool.col.protocol": "Protocol",
   "profiles.nodepool.col.references": "References",
   "profiles.nodepool.col.source": "Source",
   "profiles.nodepool.compose.button": "Compose Profile",

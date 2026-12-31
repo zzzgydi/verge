@@ -1987,6 +1987,7 @@
   "profiles.nodepool.col.exit": "出口 IP",
   "profiles.nodepool.col.id": "ID",
   "profiles.nodepool.col.name": "节点名称",
+  "profiles.nodepool.col.protocol": "协议",
   "profiles.nodepool.col.references": "引用关系",
   "profiles.nodepool.col.source": "来源",
   "profiles.nodepool.compose.button": "生成组装配置",
