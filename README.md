@@ -13,7 +13,7 @@ Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Sim
 [Website](https://useverge.app/en/) · [Documentation](https://useverge.app/en/docs/) · [Releases](https://github.com/zzzgydi/verge/releases) · [Security](SECURITY.md) · [简体中文](README.zh-CN.md)
 
 [![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-black?logo=apple)](https://github.com/zzzgydi/verge/releases)
-[![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-Portable%20Builds-4b5563)](https://github.com/zzzgydi/verge/releases)
+[![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-x64%20%7C%20ARM64-4b5563)](https://github.com/zzzgydi/verge/releases)
 [![Core](https://img.shields.io/badge/Mihomo-1.19.36-6366f1)](assets/mihomo/manifest.json)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 
@@ -28,13 +28,14 @@ Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Sim
 
 ## Features
 
-- **Native Rust & GPUI** — Built without Electron or WebView. On macOS, a background menu bar daemon keeps your proxy running even after you close the window.
-- **Profiles & Layered Overrides** — Manage local YAML files and remote subscriptions with independently toggleable Global Merge, Profile Merge (native Clash/Mihomo YAML or structured rules), and sandboxed JS scripts, validated before applying with automatic rollback.
-- **System Proxy & TUN Mode** — Manage macOS HTTP/HTTPS/SOCKS/PAC/bypass rules with crash recovery and a proxy guard, or enable full-device TUN mode via a least-privilege helper (`verge-helper`).
+- **Native Rust & GPUI** — The window and daemon run separately. On macOS, you can close the window and manage the proxy from the menu bar.
+- **Profiles & Node Pool** — Import a local YAML file or a remote subscription, or use nodes from the pool to compose proxy groups, chains and routing rules.
+- **Pipelines & Scripts** — Apply YAML overrides, rules and sandboxed JavaScript in order. Global and per-profile pipelines have independent switches and survive subscription refreshes.
+- **System Proxy & TUN** — Manage system proxies, PAC and bypass rules. TUN mode uses a privileged helper that requires separate installation approval.
 - **Live Visibility & Network Test** — Track live traffic, proxy latencies, rules, connections, and logs, plus a dedicated Test page for Direct vs. Proxy IPv4/IPv6 checks, site probes, and Route Probe.
 - **MitM Capture & Rewrite** — Use the bundled [`verge-tapd`](https://github.com/zzzgydi/verge-tap) capture engine to inspect live HTTP/HTTPS, SSE, and WebSocket traffic, write Whistle-style rewrite/breakpoint rules, and install CA certificates on LAN devices via QR code.
 - **Tailscale & Automation** — Connect to your Tailscale network directly through Mihomo (MagicDNS, subnet routing, exit node, and TailRemote), alongside local Network Diagnostics, Smart Failover, and Wi-Fi scenes.
-- **Built-in Local MCP Server** — Loopback-only OAuth 2.1 server (55 tools across proxy management and MitM debugging) with setup presets for 10 AI clients. Disabled by default, Read-only until opted in, with automatic redaction of profile credentials and inspected HTTP flows plus undo for up to 5 recent reversible changes.
+- **Local MCP Server** — Let authorized AI clients inspect proxies, profiles and captured traffic. The server is off by default. When enabled, it listens on loopback, supports OAuth 2.1 and bearer tokens, and requires separate approval for write access.
 
 ---
 
@@ -59,9 +60,14 @@ xattr -cr /Applications/Verge.app
 
 </details>
 
-### Linux & Windows (Portable Builds)
+### Windows & Linux
 
-Choose `Verge-windows-arm64.zip` for Windows on ARM, `Verge-windows-x86_64.zip` for Intel or AMD PCs, or `Verge-linux-x86_64.tar.gz` for Linux x64. Extract the entire archive and keep the helper and core folders alongside `verge-gpui`. macOS 15+ (Apple Silicon) is the primary supported platform with full native tray, Keychain, System Proxy, and TUN helper integration.
+On [GitHub Releases](https://github.com/zzzgydi/verge/releases), choose `x86_64` for Intel or AMD PCs and `arm64` for ARM64 devices.
+
+- **Windows** — Run the matching `-setup.exe` for a per-user installation, or extract the ZIP and launch `verge-gpui.exe`.
+- **Linux** — Extract the `.tar.gz` and run `./verge-gpui`. Official 0.2.x archives target Ubuntu 24.04 (glibc 2.39). Distribution packages and AppImage may also be available on the release page.
+
+Keep the full directory together when using a portable archive. See [desktop packaging](packaging/README.md) for details.
 
 ---
 
@@ -72,7 +78,7 @@ Choose `Verge-windows-arm64.zip` for Windows on ARM, `Verge-windows-x86_64.zip` 
 | [User Guide](https://useverge.app/en/docs/) | Import a profile, choose a proxy, check routing rules, and troubleshoot connections |
 | [Architecture & Runtime](docs/architecture.md) | Dual-process model, 6-stage config pipeline, TUN helper, optional MitM engine, Tailscale details, shortcuts & data paths |
 | [Development & Building](docs/development.md) | Prerequisites, `make dev`, environment overrides, release packaging, signing & self-update verification, tests |
-| [Local CLI & MCP Server](docs/cli-and-mcp.md) | All 55 MCP tools, OAuth 2.1 / Bearer token setup for 10 AI clients, local CLI reference |
+| [Local CLI & MCP Server](docs/cli-and-mcp.md) | CLI commands, MCP tools and permissions, OAuth 2.1 and bearer token setup |
 | [Profile Scripts](docs/profile-scripts.md) | Sandboxed Boa JavaScript transforms, examples, and runtime limits |
 | [Intelligent Optimization](docs/intelligent-optimization.md) | Network Diagnostics (Doctor), confirmed failover, and Wi-Fi scenes |
 | [Design & UI](DESIGN.md) | Visual specification ([GPUI Kit](docs/gpui-kit.md) · [UI Guidelines](docs/ui-guidelines.md)) |

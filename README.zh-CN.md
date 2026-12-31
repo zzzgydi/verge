@@ -13,7 +13,7 @@
 [官网](https://useverge.app/) · [使用文档](https://useverge.app/docs/) · [下载发布版](https://github.com/zzzgydi/verge/releases) · [安全策略](SECURITY.md) · [English](README.md)
 
 [![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-black?logo=apple)](https://github.com/zzzgydi/verge/releases)
-[![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-Portable%20Builds-4b5563)](https://github.com/zzzgydi/verge/releases)
+[![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-x64%20%7C%20ARM64-4b5563)](https://github.com/zzzgydi/verge/releases)
 [![Core](https://img.shields.io/badge/Mihomo-1.19.36-6366f1)](assets/mihomo/manifest.json)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 
@@ -28,13 +28,14 @@
 
 ## 核心特性
 
-- **原生 Rust + GPUI** — 告别 Electron 与 WebView；在 macOS 上支持窗口与后台守护进程分离，关闭主窗口后仍可常驻菜单栏运行。
-- **配置管理与分层覆写** — 支持本地 YAML 与远程订阅，独立开关控制全局 Merge、单配置 Merge（原生支持 Clash / Mihomo YAML 及结构化规则）与沙箱 JS 脚本，校验通过再原子生效，失败自动回滚。
-- **系统代理与 TUN 模式** — 管理 macOS HTTP / HTTPS / SOCKS / PAC / Bypass（含异常恢复与代理守卫），也可通过最小权限 Helper（`verge-helper`）开启接管全局流量的 TUN 模式。
+- **原生 Rust + GPUI** — 窗口和守护进程分开运行。在 macOS 上关闭窗口后，代理仍可通过菜单栏管理。
+- **配置与节点池** — 导入本地 YAML 或远程订阅，也可以从节点池选择节点，组装代理组、链式代理和分流规则。
+- **处理链与脚本** — 独立启停全局和单配置处理链，按顺序应用 YAML 覆写、规则和沙箱 JavaScript。订阅刷新后保留自定义步骤。
+- **系统代理与 TUN** — 管理系统代理、PAC 和绕过规则。使用 TUN 接管流量时，Verge 会单独请求安装特权 Helper。
 - **实时观测与网络测试** — 内置实时流量概览、节点测速、规则检索、连接管理与分离日志，以及独立测试页，支持直连 / 代理 IPv4 & IPv6 检测、站点测速与路由探测。
 - **MitM 抓包与改写** — 内置按需启动的 [`verge-tapd`](https://github.com/zzzgydi/verge-tap) 抓包内核，实时查看 HTTP / HTTPS、SSE 与 WebSocket 流量，支持 Whistle 风格改写 / 断点规则与局域网扫码安装 CA 证书。
 - **Tailscale 与自动化** — 原生接入 Mihomo Tailscale 组网（MagicDNS、子网分流、出口节点、TailRemote），配套本地网络诊断、智能故障转移与 Wi-Fi 场景自动切换。
-- **内置本地 MCP Server** — 仅监听回环地址的 OAuth 2.1 服务（55 个工具，覆盖代理管理与 MitM 抓包调试），内置 10 款 AI 客户端配置预设；默认关闭、启用后默认只读，自动脱敏配置凭据与抓包流量，并支持撤销最近 5 次可回滚的配置变更。
+- **本地 MCP 服务** — 让授权的 AI 客户端检查代理、配置和抓包记录。服务默认关闭，启用后仅监听本机回环地址，默认只读。支持 OAuth 2.1 和 Bearer 令牌，写入需单独授权。
 
 ---
 
@@ -59,9 +60,14 @@ xattr -cr /Applications/Verge.app
 
 </details>
 
-### Linux 与 Windows（便携版）
+### Windows 和 Linux
 
-Windows ARM 设备选 `Verge-windows-arm64.zip`，Intel 或 AMD 设备选 `Verge-windows-x86_64.zip`，Linux x64 选 `Verge-linux-x86_64.tar.gz`。请完整解压，保留主程序旁的辅助程序与内核目录。当前主力支持平台为 macOS 15+（Apple Silicon），提供完整的原生托盘、Keychain、系统代理与特权 TUN Helper 集成。
+从 [GitHub Releases](https://github.com/zzzgydi/verge/releases) 选择适合处理器的版本。Intel 和 AMD 电脑选 `x86_64`，ARM64 设备选 `arm64`。
+
+- **Windows** — 运行对应的 `-setup.exe` 安装到当前用户，或完整解压 ZIP，运行 `verge-gpui.exe`。
+- **Linux** — 完整解压 `.tar.gz`，运行 `./verge-gpui`。0.2.x 的官方归档包以 Ubuntu 24.04（glibc 2.39）为构建基线。也可选择发布页提供的发行版安装包或 AppImage。
+
+便携版请保留解压后的完整目录。更多信息见[桌面端打包说明](packaging/README.md)。
 
 ---
 
@@ -72,7 +78,7 @@ Windows ARM 设备选 `Verge-windows-arm64.zip`，Intel 或 AMD 设备选 `Verge
 | [使用指南](https://useverge.app/docs/) | 导入配置、选择节点、检查分流规则和排查连接问题 |
 | [架构与运行时详解](docs/architecture.md) | 双进程模型、六段配置编译管线、TUN Helper、可选 MitM 内核、Tailscale 细节、快捷键与数据目录 |
 | [开发与构建指南](docs/development.md) | 开发环境要求、`make dev`、环境变量、多平台发布打包、签名与自更新校验、测试命令 |
-| [本地 CLI 与 MCP Server](docs/cli-and-mcp.md) | 55 个 MCP 工具说明、10 款 AI 客户端 OAuth / Bearer 接入方式与 CLI 用法 |
+| [本地 CLI 与 MCP Server](docs/cli-and-mcp.md) | CLI 命令、MCP 工具和权限、OAuth 2.1 与 Bearer 令牌接入方式 |
 | [Profile 处理脚本](docs/profile-scripts.md) | Boa 沙箱 JavaScript 配置改写语法、示例与安全限制 |
 | [智能优化与网络诊断](docs/intelligent-optimization.md) | Network Doctor、确认式故障转移与 Wi-Fi 自动化场景 |
 | [设计与界面规范](DESIGN.md) | 视觉规范与布局约定（[GPUI Kit](docs/gpui-kit.md) · [UI Guidelines](docs/ui-guidelines.md)） |
