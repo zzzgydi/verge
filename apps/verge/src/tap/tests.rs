@@ -289,7 +289,7 @@ fn resolve_tapd_binary_follows_precedence() {
 
     assert_eq!(
         resolve_tapd_binary(Some(env_bin.clone()), &data_dir, Some(&resources)),
-        Some(env_bin.clone())
+        Some(env_bin)
     );
     assert_eq!(
         resolve_tapd_binary(
@@ -315,7 +315,7 @@ fn resolve_tapd_binary_follows_precedence() {
     fs::remove_file(&bundled_sidecar).unwrap();
     assert_eq!(
         resolve_tapd_binary(None, &data_dir, Some(&resources)),
-        Some(bundled_flat.clone())
+        Some(bundled_flat)
     );
 
     let _ = fs::remove_dir_all(dir);
@@ -1363,12 +1363,11 @@ fn save_tap_rules_locked_dual_writes_on_live_success_and_preserves_config_on_rej
         }],
         ..TapRuleset::default()
     };
-    let expected_first_body = serde_json::to_string(&first_ruleset).unwrap();
+    let server_body = serde_json::to_string(&first_ruleset).unwrap();
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let api_addr = listener.local_addr().unwrap().to_string();
     let client = TapClient::new(api_addr, "dual-write-test-token-123456").unwrap();
-    let server_body = expected_first_body.clone();
 
     let server = thread::spawn(move || {
         for attempt in 0..2 {

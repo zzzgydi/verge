@@ -606,7 +606,7 @@ fn helper_fast_path_replaces_all_networksetup_writes_with_single_ipc_batch() {
 
     let mut fast_proxy = MacSystemProxy::new(
         SharedNetwork {
-            services: shared_services.clone(),
+            services: shared_services,
             writes: 0,
         },
         dir.0.join("fast-recovery.json"),

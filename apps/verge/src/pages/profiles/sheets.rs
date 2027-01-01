@@ -557,14 +557,11 @@ impl MainView {
             sheet
                 .title(i18n::fmt_titled(lang, "sheet.yaml.title", id.as_str()))
                 .size(rems(32.))
-                .on_close({
-                    let sheet_state = sheet_state.clone();
-                    move |_, _, cx| {
-                        sheet_state.update(cx, |state, cx| {
-                            *state = SheetState::default();
-                            cx.notify();
-                        })
-                    }
+                .on_close(move |_, _, cx| {
+                    sheet_state.update(cx, |state, cx| {
+                        *state = SheetState::default();
+                        cx.notify();
+                    })
                 })
                 .child(
                     div()
@@ -1409,14 +1406,11 @@ impl MainView {
             sheet
                 .title(tr(lang, "sheet.merge.title"))
                 .size(rems(32.))
-                .on_close({
-                    let sheet_state = sheet_state.clone();
-                    move |_, _, cx| {
-                        sheet_state.update(cx, |state, cx| {
-                            *state = SheetState::default();
-                            cx.notify();
-                        })
-                    }
+                .on_close(move |_, _, cx| {
+                    sheet_state.update(cx, |state, cx| {
+                        *state = SheetState::default();
+                        cx.notify();
+                    })
                 })
                 .child(
                     v_flex()
@@ -1480,13 +1474,10 @@ impl MainView {
                                 .primary()
                                 .disabled(loading)
                                 .when(!loading, |b| b.cursor_pointer())
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.confirm_save_merge(window, cx);
-                                        });
-                                    }
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.confirm_save_merge(window, cx);
+                                    });
                                 }),
                         ),
                 )
@@ -1811,14 +1802,11 @@ impl MainView {
             sheet
                 .title(i18n::fmt_titled(lang, "sheet.merged.title", id.as_str()))
                 .size(rems(32.))
-                .on_close({
-                    let sheet_state = sheet_state.clone();
-                    move |_, _, cx| {
-                        sheet_state.update(cx, |state, cx| {
-                            *state = SheetState::default();
-                            cx.notify();
-                        })
-                    }
+                .on_close(move |_, _, cx| {
+                    sheet_state.update(cx, |state, cx| {
+                        *state = SheetState::default();
+                        cx.notify();
+                    })
                 })
                 .child(
                     div()

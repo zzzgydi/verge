@@ -630,7 +630,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(7, [RealtimeTopic::Traffic].into_iter().collect());
-        let batch = broadcast_batch_for(&server, &[traffic.clone(), logs.clone()], 7);
+        let batch = broadcast_batch_for(&server, &[traffic.clone(), logs], 7);
         assert_eq!(batch, vec![traffic]);
         server.shutdown();
         let _ = std::fs::remove_file(&socket);

@@ -666,7 +666,7 @@ fn active_probe_consent_is_required_persisted_and_revocable() {
         .unwrap();
     assert!(restarted.snapshot().active_probes);
     restarted
-        .handle(Command::SetActiveProbes { enabled: false }, context.clone())
+        .handle(Command::SetActiveProbes { enabled: false }, context)
         .unwrap();
     assert!(!Service::new(directory.0.clone()).snapshot().active_probes);
     assert!(

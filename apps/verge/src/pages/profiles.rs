@@ -893,7 +893,7 @@ fn render_master_pane(
             rows = rows.child(
                 div()
                     .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
+                    .debug_selector(move || selector)
                     .relative()
                     .w_full()
                     .px(px(metrics::PAGE_INSET))
@@ -1305,7 +1305,7 @@ fn narrow_chip(
     let selector = id.clone();
     h_flex()
         .id(SharedString::from(id))
-        .debug_selector(move || selector.clone())
+        .debug_selector(move || selector)
         .flex_shrink_0()
         .h(px(28.))
         .px_2p5()

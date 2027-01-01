@@ -2021,7 +2021,7 @@ mod tests {
             },
             NetworkTestCacheFingerprint {
                 network_key: "Wi-Fi · Home".into(),
-                ..fp.clone()
+                ..fp
             },
             NetworkTestCacheFingerprint::build(
                 Some("daily"),

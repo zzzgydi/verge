@@ -3126,9 +3126,9 @@ pub fn collect_local_network_info() -> LocalNetworkSnapshot {
     use crate::platform::{MacNetworkContextProvider, NetworkContextProvider as _};
 
     let context = MacNetworkContextProvider.current();
-    let primary_interface = context.primary_interface.clone();
-    let fallback_service = context.primary_service.clone();
-    let wifi_ssid = context.wifi_ssid.clone();
+    let primary_interface = context.primary_interface;
+    let fallback_service = context.primary_service;
+    let wifi_ssid = context.wifi_ssid;
 
     #[cfg(target_os = "macos")]
     let (raw_interfaces, scutil_raw) = (detect_all_interfaces_macos(), read_scutil_dns_raw_macos());
@@ -3183,13 +3183,13 @@ pub fn collect_local_network_info() -> LocalNetworkSnapshot {
         let primary_dns = {
             let servers = parse_scutil_dns_nameservers(&scutil_raw, Some(&primary_name));
             if servers.is_empty() {
-                resolv_dns.clone()
+                resolv_dns
             } else {
                 servers
             }
         };
         #[cfg(not(target_os = "macos"))]
-        let primary_dns = resolv_dns.clone();
+        let primary_dns = resolv_dns;
 
         interfaces.insert(
             0,
@@ -3222,14 +3222,14 @@ pub fn collect_local_network_info() -> LocalNetworkSnapshot {
             {
                 let servers = parse_scutil_dns_nameservers(&scutil_raw, Some(&primary.name));
                 primary.dns_servers = if servers.is_empty() {
-                    resolv_dns.clone()
+                    resolv_dns
                 } else {
                     servers
                 };
             }
             #[cfg(not(target_os = "macos"))]
             {
-                primary.dns_servers = resolv_dns.clone();
+                primary.dns_servers = resolv_dns;
             }
         }
         interfaces.insert(0, primary);

@@ -132,11 +132,11 @@ fn runtime_network_overrides_and_independent_internal_controller() {
     let mut client = MihomoClient::new(
         TcpControllerTransport::unix(socket.clone(), Duration::from_secs(1)).unwrap(),
     )
-    .with_runtime_config_path(path.clone());
+    .with_runtime_config_path(path);
     assert!(client.version().is_ok());
     assert!(!client.network_settings().unwrap().dns_enabled);
     let mut subscription = RealtimeSubscription::spawn(
-        ControllerEndpoint::Unix(socket.clone()),
+        ControllerEndpoint::Unix(socket),
         "",
         RealtimeTopic::Traffic,
         RealtimeOptions::default(),

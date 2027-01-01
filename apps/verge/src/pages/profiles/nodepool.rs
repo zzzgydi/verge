@@ -400,7 +400,7 @@ pub(crate) fn open_import_node_dialog(
                                             .w_full()
                                             .child(
                                                 Textarea::new(&content)
-                                                    .font_family(mono.clone())
+                                                    .font_family(mono)
                                                     .h(px(140.)),
                                             ),
                                     ),
@@ -1077,7 +1077,7 @@ pub(crate) fn open_node_detail_dialog(
                                     .py(px(1.))
                                     .rounded(px(4.))
                                     .bg(cx.theme().muted.opacity(0.8))
-                                    .font_family(mono.clone())
+                                    .font_family(mono)
                                     .text_size(px(10.5))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(node.protocol.to_ascii_uppercase()),
@@ -2977,7 +2977,7 @@ fn render_node_row(
 
     h_flex()
         .id(SharedString::from(row_selector.clone()))
-        .debug_selector(move || row_selector.clone())
+        .debug_selector(move || row_selector)
         .relative()
         .w_full()
         .px(px(metrics::PAGE_INSET))
@@ -3929,7 +3929,7 @@ fn render_checkbox(
     let check_ink = appearance::contrasting_swatch_ink(cx.theme().primary);
     h_flex()
         .id(id.into())
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(move || debug_id)
         .size(px(16.))
         .flex_shrink_0()
         .items_center()

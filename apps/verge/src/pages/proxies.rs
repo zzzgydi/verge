@@ -997,9 +997,8 @@ impl Render for ProxyPage {
                 if width <= 1.0 || (width - current_content_width).abs() < 2.0 {
                     return;
                 }
-                let entity = entity_for_content.clone();
                 window.on_next_frame(move |_, cx| {
-                    let _ = entity.update(cx, |page, cx| {
+                    let _ = entity_for_content.update(cx, |page, cx| {
                         if (page.content_width - width).abs() >= 2.0 {
                             page.content_width = width;
                             cx.notify();
@@ -1024,9 +1023,8 @@ impl Render for ProxyPage {
                 if current_columns == columns {
                     return;
                 }
-                let entity = entity_for_matrix.clone();
                 window.on_next_frame(move |_, cx| {
-                    let _ = entity.update(cx, |page, cx| {
+                    let _ = entity_for_matrix.update(cx, |page, cx| {
                         if page.columns != columns {
                             page.columns = columns;
                             page.rebuild();

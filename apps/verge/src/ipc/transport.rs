@@ -337,8 +337,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("daemon.sock");
         let listener = bind_listener(&path).unwrap();
-        let client_path = path.clone();
-        let connector = std::thread::spawn(move || connect_stream(&client_path).unwrap());
+        let connector = std::thread::spawn(move || connect_stream(&path).unwrap());
         let pending = accept_pending(&listener).unwrap();
         let _server_stream = pending.authenticate().unwrap();
         let _client_stream = connector.join().unwrap();

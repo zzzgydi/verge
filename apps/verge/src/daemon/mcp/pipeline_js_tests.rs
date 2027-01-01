@@ -250,7 +250,7 @@ fn mcp_pipeline_js_crud_toggle_reorder_placeholder_guards_and_undo() {
     )
     .unwrap();
     assert_eq!(removed.step_count, 1);
-    let undo_id = removed.undo_snapshot_id.clone().unwrap();
+    let undo_id = removed.undo_snapshot_id.unwrap();
 
     let socket = super::super::tests::temp_socket_dir().join(format!(
         "vmcp-js-undo-{}-{}.sock",

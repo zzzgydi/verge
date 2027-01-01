@@ -7684,7 +7684,7 @@ proxies:
         let all_sub = reopened.subscription_nodes(None).unwrap();
         assert_eq!(all_sub.len(), 5);
         let mut seen_ids = HashSet::new();
-        assert!(seen_ids.insert(manual.node_id.clone()));
+        assert!(seen_ids.insert(manual.node_id));
         for entry in &all_sub {
             assert!(is_valid_node_id(&entry.node_id));
             assert!(seen_ids.insert(entry.node_id.clone()));

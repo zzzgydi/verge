@@ -2873,7 +2873,7 @@ mod tests {
             AppCommand::UpdateCoreNetworkSettings { settings },
             AppCommand::SelectProfile { id: id.clone() },
             AppCommand::UpdateProfileYaml {
-                id: id.clone(),
+                id,
                 yaml: "mode: global\n".into(),
             },
         ] {

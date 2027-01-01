@@ -944,7 +944,6 @@ impl MainView {
                 let take_over_instance_id = instance_id.clone();
                 let take_over_owner = owner.clone();
                 let stop_owner = owner.clone();
-                let stop_instance_id = instance_id.clone();
 
                 h_flex()
                     .debug_selector(|| "mcp-audit-tap-session".into())
@@ -1035,11 +1034,7 @@ impl MainView {
                                     .tooltip(tr(lang, "mcp.audit.stop_session_tooltip"))
                                     .on_click(move |_, window, cx| {
                                         stop_owner.update(cx, |this, cx| {
-                                            this.stop_mitm_for_instance(
-                                                &stop_instance_id,
-                                                window,
-                                                cx,
-                                            );
+                                            this.stop_mitm_for_instance(&instance_id, window, cx);
                                         });
                                     }),
                             ),
@@ -1172,7 +1167,7 @@ impl MainView {
                                                         },
                                                     );
                                                     div()
-                                                        .debug_selector(move || pill_debug.clone())
+                                                        .debug_selector(move || pill_debug)
                                                         .flex_shrink_0()
                                                         .px(px(6.))
                                                         .py(px(1.))
@@ -1185,7 +1180,7 @@ impl MainView {
                                                 }
                                             });
                                         h_flex()
-                                            .debug_selector(move || row_debug.clone())
+                                            .debug_selector(move || row_debug)
                                             .w_full()
                                             .items_center()
                                             .justify_between()
@@ -1217,9 +1212,7 @@ impl MainView {
                                                     .when_some(scope_text, |col, scope| {
                                                         col.child(
                                                             div()
-                                                                .debug_selector(move || {
-                                                                    scope_debug.clone()
-                                                                })
+                                                                .debug_selector(move || scope_debug)
                                                                 .text_size(px(11.))
                                                                 .line_height(px(16.))
                                                                 .text_color(cx.theme().primary)
@@ -1363,7 +1356,6 @@ pub(super) fn render(
 
     let settings_for_switch = snapshot.settings.clone();
     let endpoint_for_copy = endpoint_url.clone();
-    let mono_endpoint = mono.clone();
 
     let mut service_section =
         SettingsSection::new()
@@ -1439,7 +1431,7 @@ pub(super) fn render(
                                             "mcp-endpoint-url",
                                             endpoint_for_copy,
                                         )
-                                        .font_family(mono_endpoint)
+                                        .font_family(mono)
                                         .text_xs()
                                         .text_color(cx.theme().foreground),
                                     ),
@@ -1622,8 +1614,6 @@ pub(super) fn render(
     let snippet_row_desc = format!("{snippet_auth_desc} · {}", selected_client.config_hint());
     let oauth_copy_url = endpoint_url.clone();
     let client_picker_owner = cx.entity();
-    let copy_client_url = endpoint_url.clone();
-    let copy_client_token = active_token.clone();
 
     let connect_section = SettingsSection::new()
         .id("settings-mcp-connect")
@@ -1848,13 +1838,13 @@ pub(super) fn render(
                                     let kind = this.mcp_form.selected_client;
                                     let snippet = build_client_snippet(
                                         kind,
-                                        &copy_client_url,
-                                        copy_client_token.as_deref(),
+                                        &endpoint_url,
+                                        active_token.as_deref(),
                                     );
                                     cx.write_to_clipboard(ClipboardItem::new_string(snippet));
                                     let mode_label = tr(
                                         this.lang(),
-                                        if copy_client_token.is_some() {
+                                        if active_token.is_some() {
                                             "mcp.quick_copy.mode_token"
                                         } else {
                                             "mcp.quick_copy.mode_oauth"
@@ -2323,7 +2313,7 @@ mod tests {
 
     #[test]
     fn parse_tap_flow_audit_strictly_parses_only_successful_flow_tools() {
-        let get_ok = audit_entry("tap_get_flow", true, "MitM[a1b2c3d4] flow #42 metadata");
+        let mut get_ok = audit_entry("tap_get_flow", true, "MitM[a1b2c3d4] flow #42 metadata");
         assert_eq!(
             parse_tap_flow_audit(&get_ok),
             Some(AuditFlowLocator {
@@ -2365,9 +2355,8 @@ mod tests {
             )),
             None
         );
-        let mut resource_entry = get_ok.clone();
-        resource_entry.kind = McpCallKind::Resource;
-        assert_eq!(parse_tap_flow_audit(&resource_entry), None);
+        get_ok.kind = McpCallKind::Resource;
+        assert_eq!(parse_tap_flow_audit(&get_ok), None);
         assert_eq!(
             parse_tap_flow_audit(&audit_entry(
                 "tap_list_flows",

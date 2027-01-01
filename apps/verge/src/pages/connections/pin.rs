@@ -201,19 +201,19 @@ impl MainView {
                     PinMatchKind::DomainSuffix,
                     "pin-route-kind-domain_suffix",
                     "connections.pin_route.kind.domain_suffix",
-                    candidates.domain_suffix.clone(),
+                    candidates.domain_suffix,
                 ),
                 (
                     PinMatchKind::Domain,
                     "pin-route-kind-domain",
                     "connections.pin_route.kind.domain",
-                    candidates.domain.clone(),
+                    candidates.domain,
                 ),
                 (
                     PinMatchKind::IpCidr,
                     "pin-route-kind-ip_cidr",
                     "connections.pin_route.kind.ip_cidr",
-                    candidates.ip_cidr.clone(),
+                    candidates.ip_cidr,
                 ),
             ]
             .into_iter()
@@ -222,9 +222,6 @@ impl MainView {
 
             let scope_hint_key = "connections.pin_route.scope_profile";
             let scope_hint_selector = "pin-route-scope-profile";
-
-            let view_for_apply = view.clone();
-            let request_for_apply = request.clone();
 
             dialog
                 .title(tr(lang, "connections.pin_route.title"))
@@ -348,8 +345,7 @@ impl MainView {
                         ),
                 )
                 .footer({
-                    let view = view_for_apply.clone();
-                    let request = request_for_apply.clone();
+                    let view = view.clone();
                     h_flex()
                         .w_full()
                         .justify_end()

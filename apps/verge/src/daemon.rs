@@ -8678,7 +8678,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // 授权被拒绝后，使用相同快捷键再次保存会重新触发同步；修改其他无关设置不会误触发。
-        let configured = ApplicationSettings {
+        let mut configured = ApplicationSettings {
             global_hotkey: Some("CmdOrCtrl+Shift+V".into()),
             ..ApplicationSettings::default()
         };
@@ -8695,18 +8695,17 @@ mod tests {
             detail: None,
         };
         // Changing theme alone must not re-open the shortcut authorization prompt.
-        let mut theme_change = configured.clone();
-        theme_change.theme = crate::domain::ThemePreference::Dark;
+        configured.theme = crate::domain::ThemePreference::Dark;
         backend
             .execute_profile(AppCommand::UpdateApplicationSettings {
-                settings: theme_change.clone(),
+                settings: configured.clone(),
             })
             .unwrap();
         assert!(rx.try_recv().is_err());
         // Re-saving identical settings retries shortcut authorization.
         backend
             .execute_profile(AppCommand::UpdateApplicationSettings {
-                settings: theme_change,
+                settings: configured,
             })
             .unwrap();
         assert_eq!(rx.try_recv().unwrap(), Some("CmdOrCtrl+Shift+V".to_owned()));
@@ -8830,7 +8829,7 @@ mod tests {
         assert!(!text.to_lowercase().contains("keychain"));
 
         // 另一台机器带来的设置文件:主题/语言不同。
-        let incoming = crate::domain::ApplicationSettings {
+        let mut incoming = crate::domain::ApplicationSettings {
             theme: crate::domain::ThemePreference::Dark,
             language: "zh-CN".into(),
             log_limit: 500,
@@ -8889,10 +8888,9 @@ mod tests {
         assert_eq!(backend.settings.get(), &incoming);
 
         // scope 重置只动该作用域:外观重置后语言和主题回默认,log_limit 保持。
-        let mut custom = incoming.clone();
-        custom.log_limit = 1_000;
+        incoming.log_limit = 1_000;
         backend
-            .execute_profile(AppCommand::UpdateApplicationSettings { settings: custom })
+            .execute_profile(AppCommand::UpdateApplicationSettings { settings: incoming })
             .unwrap();
         let reset = backend
             .execute_profile(AppCommand::ResetApplicationSettingsScope {
@@ -10568,9 +10566,7 @@ mod tests {
         assert_eq!(reopened_snapshot.ip_provider_settings, next_provider);
 
         let removed_resp = reopened.execute(UiRequest::NetworkTest(
-            NetworkTestCommand::RemoveCustomSite {
-                site_id: added.id.clone(),
-            },
+            NetworkTestCommand::RemoveCustomSite { site_id: added.id },
         ));
         assert!(matches!(
             removed_resp,

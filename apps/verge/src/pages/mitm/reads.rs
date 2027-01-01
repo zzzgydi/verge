@@ -195,7 +195,7 @@ pub(super) fn render_flow_reads(
                                     .py(px(1.))
                                     .rounded(px(4.))
                                     .bg(cx.theme().muted)
-                                    .font_family(mono.clone())
+                                    .font_family(mono)
                                     .font_features(appearance::tabular_nums())
                                     .text_size(px(10.5))
                                     .text_color(muted_fg)

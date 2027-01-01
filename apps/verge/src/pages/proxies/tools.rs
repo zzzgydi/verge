@@ -354,7 +354,7 @@ pub(super) fn render(
                 .font_semibold()
                 .text_color(cx.theme().foreground)
                 .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
-                .child(name.clone()),
+                .child(name),
         )
         .child(super::rail::render_inline(
             group,

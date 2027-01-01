@@ -4107,7 +4107,7 @@ mod tests {
             linux_snapshot: None,
         };
         let mut proxy =
-            DesktopSystemProxy::new(FakeBackend::with_snapshot(original.clone()), &recovery_path)
+            DesktopSystemProxy::new(FakeBackend::with_snapshot(original), &recovery_path)
                 .with_owner_id("daemon-lock-1");
         proxy.configure(&services, &target).unwrap();
 

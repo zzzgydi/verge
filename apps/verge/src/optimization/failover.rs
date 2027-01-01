@@ -355,7 +355,7 @@ pub(crate) fn evaluate_failover_cycle<T: ControllerTransport>(
                 proposed: proposed.clone(),
                 expires_at: now_ts + 120,
             },
-            baseline: baseline.clone(),
+            baseline,
             created: Instant::now(),
         };
         let mut apply_report = Report::default();

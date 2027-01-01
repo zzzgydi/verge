@@ -2496,11 +2496,9 @@ fn render_local_network_card(
 
     let right_control: Option<AnyElement> = if interfaces.len() > 1 {
         let badge_text = iface_badge
-            .clone()
             .or_else(|| active_iface_name.clone())
             .unwrap_or_else(|| interfaces[0].name.clone());
         let menu_interfaces = interfaces;
-        let selected_name = active_iface_name.clone();
         let switch_label = tr(lang, "test.local_net.switch_interface");
         Some(
             Button::new("test-local-network-iface-selector")
@@ -2531,7 +2529,7 @@ fn render_local_network_card(
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                     menu = menu.min_w(px(164.)).max_w(px(260.));
                     for iface in &menu_interfaces {
-                        let is_selected = selected_name.as_deref() == Some(iface.name.as_str());
+                        let is_selected = active_iface_name.as_deref() == Some(iface.name.as_str());
                         let target = test_page.clone();
                         let iface_name = iface.name.clone();
                         let item_label = format_local_interface_menu_label(iface);
@@ -3244,7 +3242,7 @@ fn render_ipv4_row(
                     )
                     .child(
                         Button::new(copy_id)
-                            .debug_selector(move || copy_selector.clone())
+                            .debug_selector(move || copy_selector)
                             .xsmall()
                             .ghost()
                             .flex_shrink_0()
@@ -3495,7 +3493,7 @@ fn render_ipv6_row(
                     )
                     .child(
                         Button::new(copy_id)
-                            .debug_selector(move || copy_selector.clone())
+                            .debug_selector(move || copy_selector)
                             .xsmall()
                             .ghost()
                             .flex_shrink_0()
@@ -3538,7 +3536,7 @@ fn card_refresh_button(
     cx: &App,
 ) -> Button {
     Button::new(id)
-        .debug_selector(move || selector.clone())
+        .debug_selector(move || selector)
         .xsmall()
         .ghost()
         .h(px(20.))
@@ -4215,7 +4213,7 @@ fn render_site_cell(
             let del_id = SharedString::from(del_selector.clone());
             actions = actions.child(
                 Button::new(del_id)
-                    .debug_selector(move || del_selector.clone())
+                    .debug_selector(move || del_selector)
                     .xsmall()
                     .ghost()
                     .h(px(20.))
@@ -4290,7 +4288,7 @@ fn render_site_cell(
         if let Some((icon_path, icon_color, badge_bg)) = builtin_site_brand(&site.id, cx) {
             let icon_selector = format!("test-site-brand-icon-{}", site.id);
             div()
-                .debug_selector(move || icon_selector.clone())
+                .debug_selector(move || icon_selector)
                 .flex_shrink_0()
                 .size(px(22.))
                 .rounded(px(6.))
@@ -4317,7 +4315,7 @@ fn render_site_cell(
 
     v_flex()
         .id(cell_id)
-        .debug_selector(move || cell_selector.clone())
+        .debug_selector(move || cell_selector)
         .size_full()
         .min_w_0()
         .px(px(metrics::PAGE_INSET))

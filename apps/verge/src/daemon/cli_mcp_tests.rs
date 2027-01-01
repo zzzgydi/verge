@@ -769,7 +769,6 @@ fn daemon_mcp_commands_validate_ports_rotate_tokens_and_handle_port_conflicts() 
     assert!(conflict_snap.last_error.is_some());
     let first_token = conflict_snap
         .static_token
-        .clone()
         .expect("static token generated on enable");
     assert!(first_token.starts_with("vrg_"));
     assert!(
@@ -2027,7 +2026,6 @@ fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
     let stop_pump = Arc::new(AtomicBool::new(false));
     let pump_stop = stop_pump.clone();
     let pump_server = server.clone();
-    let pump_tx = event_tx.clone();
     let pump_thread = thread::spawn(move || {
         let mut tray_state = tray::TrayState::new();
         while !pump_stop.load(Ordering::Relaxed) {
@@ -2037,7 +2035,7 @@ fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
                         &mut backend,
                         &pump_server,
                         &mut tray_state,
-                        &pump_tx,
+                        &event_tx,
                         *task,
                     );
                 }
@@ -3403,10 +3401,9 @@ fn daemon_mcp_v2_blocks_dangerous_keys_and_revalidates_auth_after_slow_precheck(
     backend.config.binary = slow_validator;
 
     let shared_state = backend.mcp.shared_state();
-    let marker_for_thread = marker.clone();
     let revoker = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !marker_for_thread.exists() && std::time::Instant::now() < deadline {
+        while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let _ = shared_state.rotate_static_token();
@@ -4033,7 +4030,7 @@ function main(config, profileName, context) {
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::UpdateProfileMeta {
-            auth: auth.clone(),
+            auth,
             profile_id: inactive_remote_id.as_str().into(),
             name: Some("Renamed Sub".into()),
             auto_update_enabled: Some(true),
@@ -4113,7 +4110,7 @@ fn daemon_mcp_v2_destructive_confirmation_network_risk_and_bounded_five_undo() {
     let created = rx.blocking_recv().unwrap().unwrap();
     assert!(!created.activated);
     assert_eq!(created.snapshot_id.as_deref(), Some("undo_1"));
-    let secondary_id = created.profile_id.clone();
+    let secondary_id = created.profile_id;
 
     // 2. Delete protection: cannot delete active profile; inactive requires confirmed=true.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4624,7 +4621,7 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
         &server,
         &mut tray_state,
         super::mcp::DaemonMcpCommit::SelectFastest {
-            auth: auth_rw.clone(),
+            auth: auth_rw,
             group: "PROXY".into(),
             selected_proxy: "HK".into(),
             delay_ms: 42,
@@ -5253,8 +5250,8 @@ fn tap_rules_work_offline_for_gui_ipc_and_mcp_with_undo() {
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
-            auth: auth_rw.clone(),
-            snapshot_id: mcp_updated.snapshot_id.clone(),
+            auth: auth_rw,
+            snapshot_id: mcp_updated.snapshot_id,
             reply: tx,
         },
     );
@@ -5667,7 +5664,7 @@ steps:
     );
     assert!(got_json.contains("[REDACTED]"));
     assert!(got_json.contains("[REDACTED JS:"));
-    let rev1 = got.revision.clone();
+    let rev1 = got.revision;
 
     // 2. verge_pipeline_upsert_step enforces CAS expected_revision, 12-key allowlist,
     //    verge-pinned-routes op guard, and protected network fields.
@@ -5796,7 +5793,6 @@ steps:
         disk_after_upsert.contains("# SECRET_IN_COMMENT=ghp_never_leak_this_999"),
         "upserting another step must preserve # comments in untouched raw-yaml steps"
     );
-    let rev2 = upserted.revision.clone();
 
     // Moving a JS step is allowed and advances the revision.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -5810,13 +5806,12 @@ steps:
             scope: "profile".into(),
             profile_id: Some("daily".into()),
             step_ids: vec!["stp-rules".into(), "stp-raw".into(), "stp-user-js".into()],
-            expected_revision: Some(rev2.clone()),
+            expected_revision: Some(upserted.revision),
             reply: tx,
         },
     );
     let moved = rx.blocking_recv().unwrap().unwrap();
     assert_eq!(moved.pipeline["steps"][2]["id"], "stp-user-js");
-    let rev2 = moved.revision;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
@@ -5836,7 +5831,7 @@ steps:
                 "with": { "rules": ["DOMAIN,extra.example,DIRECT"] }
             }),
             position: None,
-            expected_revision: Some(rev2.clone()),
+            expected_revision: Some(moved.revision),
             reply: tx,
         },
     );
@@ -5867,7 +5862,6 @@ steps:
     assert_eq!(reordered.pipeline["steps"][1]["id"], "stp-user-js");
     assert_eq!(reordered.pipeline["steps"][2]["id"], "stp-rules-2");
     assert_eq!(reordered.pipeline["steps"][3]["id"], "stp-rules");
-    let rev3 = reordered.revision.clone();
 
     // 4. verge_pipeline_preview returns comment-stripped redacted diff & pipeline without touching disk!
     let disk_before_preview = fs::read_to_string(paths.profile_pipeline_file(id.as_str())).unwrap();
@@ -5917,7 +5911,7 @@ steps:
             scope: "profile".into(),
             profile_id: Some("daily".into()),
             step_id: "stp-rules".into(),
-            expected_revision: Some(rev3),
+            expected_revision: Some(reordered.revision),
             reply: tx,
         },
     );
@@ -5933,7 +5927,7 @@ steps:
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
-            auth: auth.clone(),
+            auth,
             snapshot_id: None,
             reply: tx,
         },
@@ -7261,7 +7255,7 @@ fn mcp_undo_node_pool_blocks_removing_referenced_node_across_enabled_and_disable
         },
     );
     let upsert_out = rx.blocking_recv().unwrap().unwrap();
-    let node_id = upsert_out.node_id.clone();
+    let node_id = upsert_out.node_id;
 
     // 2. Reference that node in a DISABLED profile pipeline step (even disabled steps must block!).
     let ref_pipeline = format!(
@@ -7445,9 +7439,7 @@ rules:
     let (event_tx, _event_rx) = mpsc::channel();
     backend
         .mcp
-        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
-            event_tx.clone(),
-        )));
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(event_tx)));
     backend
         .execute_profile(AppCommand::UpdateMcpSettings {
             settings: McpSettings {
@@ -7812,7 +7804,7 @@ fn phase4_node_pool_gui_commands_end_to_end() {
     assert!(summary.contains("Deleted manual node"));
 
     let missing = backend.execute_profile(AppCommand::DeleteManualNode {
-        node_id: node_id.clone(),
+        node_id,
         expected_revision: Some(3),
     });
     assert!(matches!(missing, Err(error) if error.code == ErrorCode::NotFound));
@@ -8717,11 +8709,11 @@ fn node_probe_ip_validation_metrics_enrichment_stale_revision_and_delete_cleanup
             timeout_secs: 15,
             provider: "ipinfo".into(),
             items: vec![super::mcp::CompletedNodeProbeItem {
-                node_ref: node_ref.clone(),
+                node_ref,
                 node_id: node_id.clone(),
                 name: "US Residential Renamed".into(),
                 dialers: Vec::new(),
-                revision: rev_v2.clone(),
+                revision: rev_v2,
                 probe: crate::network_test::NodeIpProbeResult {
                     ipv4: Some(v4_obs.clone()),
                     ipv6: None,
@@ -9012,7 +9004,7 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
     let injected = super::mcp::prepare_node_probe_batch(
         &backend.profiles,
         &crate::mcp::backend::McpNodeProbeIpInput {
-            node_ids: Some(vec![manual.node_id.clone()]),
+            node_ids: Some(vec![manual.node_id]),
             node_refs: Some(vec![format!(
                 "sub:{}:{}",
                 profile_id.as_str(),
@@ -9174,7 +9166,7 @@ fn prepare_route_disambiguates_aliases_isolates_multi_relay_metrics_and_detects_
             crate::config::NodeMetricsEntry {
                 node_id: landing.node_id.clone(),
                 dialers: vec![sub_a.node_id.clone()],
-                revision: relay_a_route.node_revision.clone(),
+                revision: relay_a_route.node_revision,
                 ipv4: Some(make_ip("203.0.113.10", 1001)),
                 ipv6: None,
                 delay_ms: Some(42),
@@ -9183,7 +9175,7 @@ fn prepare_route_disambiguates_aliases_isolates_multi_relay_metrics_and_detects_
             crate::config::NodeMetricsEntry {
                 node_id: landing.node_id.clone(),
                 dialers: vec![sub_b.node_id.clone()],
-                revision: relay_b_route.node_revision.clone(),
+                revision: relay_b_route.node_revision,
                 ipv4: Some(make_ip("203.0.113.11", 1002)),
                 ipv6: None,
                 delay_ms: Some(88),
@@ -9196,7 +9188,7 @@ fn prepare_route_disambiguates_aliases_isolates_multi_relay_metrics_and_detects_
         .record_node_metrics_batch(vec![crate::config::NodeMetricsEntry {
             node_id: landing.node_id.clone(),
             dialers: Vec::new(),
-            revision: direct_route.node_revision.clone(),
+            revision: direct_route.node_revision,
             ipv4: None,
             ipv6: None,
             delay_ms: Some(65),
@@ -9266,7 +9258,7 @@ fn prepare_route_disambiguates_aliases_isolates_multi_relay_metrics_and_detects_
     backend
         .profiles
         .record_node_metrics_batch(vec![crate::config::NodeMetricsEntry {
-            node_id: sub_a.node_id.clone(),
+            node_id: sub_a.node_id,
             dialers: Vec::new(),
             revision: sub_a_rev,
             ipv4: Some(make_ip("198.51.100.10", 1010)),
@@ -9971,7 +9963,7 @@ proxies:
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
-            auth: auth.clone(),
+            auth,
             snapshot_id: mcp_batch.undo_snapshot_id.clone(),
             reply: tx,
         },
@@ -10528,7 +10520,7 @@ rules:
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
-            auth: auth.clone(),
+            auth,
             snapshot_id: mcp_updated.undo_snapshot_id,
             reply: tx,
         },
@@ -10588,7 +10580,7 @@ fn composed_profile_verge_merge_enforces_agent_guard_and_redacts_output() {
 
     let base_recipe = crate::domain::ComposedRecipe {
         nodes: vec![crate::domain::ComposedNode {
-            node_id: manual.node_id.clone(),
+            node_id: manual.node_id,
             alias: Some("Home-Exit".into()),
             dialer: None,
         }],
@@ -11094,7 +11086,7 @@ steps:
         &server,
         &mut tray_state,
         super::mcp::DaemonMcpCommit::UpdateProfileYaml {
-            auth: auth.clone(),
+            auth,
             profile_id: remote_id.clone(),
             profile_name: "Remote Mutex".into(),
             expected_instance_meta: Some((999_999, 999_999)),
@@ -11468,7 +11460,7 @@ steps:
     fs::create_dir_all(mihomo_work.join("geoip.dat")).unwrap();
     let mihomo_cfg = crate::mihomo::MihomoConfig {
         binary: backend.config.binary.clone(),
-        working_dir: mihomo_work.clone(),
+        working_dir: mihomo_work,
         controller: backend.config.controller,
         secret: backend.config.secret.clone(),
         max_restarts: 1,
@@ -11503,7 +11495,7 @@ steps:
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::UpdateGeoData {
-            auth: auth.clone(),
+            auth,
             kind: "geoip".into(),
             confirmed: true,
             reply: geo_tx2,
@@ -11639,7 +11631,7 @@ rules:
                 "with": { "rules": ["DOMAIN,toggle-check.example.com,DIRECT"] }
             }),
             position: None,
-            expected_revision: Some(mut_out.revision.clone()),
+            expected_revision: Some(mut_out.revision),
             reply: tx,
         },
     );
@@ -11700,7 +11692,7 @@ rules:
             scope: "profile".into(),
             profile_id: Some(pid.as_str().into()),
             enabled: false,
-            expected_revision: Some(mut_out2.revision.clone()),
+            expected_revision: Some(mut_out2.revision),
             reply: tx,
         },
     );
@@ -11720,7 +11712,7 @@ rules:
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
             auth: auth.clone(),
-            snapshot_id: toggled_off.undo_snapshot_id.clone(),
+            snapshot_id: toggled_off.undo_snapshot_id,
             reply: tx,
         },
     );
@@ -11917,7 +11909,7 @@ rules:
             scope: "profile".into(),
             profile_id: Some(pid.as_str().into()),
             script: None,
-            expected_revision: saved.revision.clone(),
+            expected_revision: saved.revision,
             reply: tx,
         },
     );
@@ -11992,7 +11984,7 @@ rules:
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
             auth: auth.clone(),
-            snapshot_id: disabled_out.snapshot_id.clone(),
+            snapshot_id: disabled_out.snapshot_id,
             reply: tx,
         },
     );
@@ -12096,7 +12088,7 @@ rules:
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::SaveScriptDraft {
-            auth: auth.clone(),
+            auth,
             scope: "profile".into(),
             profile_id: Some(pid.as_str().into()),
             script: "function main(c){ c.dns = { enable: true }; return c; }".into(),
@@ -12293,7 +12285,7 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
         .profiles
         .import(
             crate::domain::Profile::new(
-                sub_pid.clone(),
+                sub_pid,
                 "Sub Pool B3",
                 ProfileSource::Local,
                 UpdatePolicy::Manual,
@@ -12320,7 +12312,7 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
         version: 1,
         nodes: vec![
             crate::domain::ComposedNode {
-                node_id: n1_id.clone(),
+                node_id: n1_id,
                 alias: Some("Home".into()),
                 dialer: None,
             },
@@ -12331,7 +12323,7 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
                 dialer: None,
             },
             crate::domain::ComposedNode {
-                node_id: sub_pool_node_id.clone(),
+                node_id: sub_pool_node_id,
                 alias: Some("SubNode".into()),
                 dialer: None,
             },
@@ -12480,7 +12472,7 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
     assert!(regen_dry.dry_run);
     assert!(!regen_dry.saved);
     assert_eq!(regen_dry.node_count, 2);
-    assert_eq!(regen_dry.missing_node_ids, vec![n2_id.clone()]);
+    assert_eq!(regen_dry.missing_node_ids, vec![n2_id]);
     assert!(!regen_dry.yaml.contains("super-secret-pass"));
     assert!(!regen_dry.yaml.contains("SECRET_TLS_KEY_MATERIAL_B3"));
     assert!(
@@ -12519,7 +12511,7 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
             auth: auth.clone(),
-            snapshot_id: del_done.undo_snapshot_id.clone(),
+            snapshot_id: del_done.undo_snapshot_id,
             reply: tx,
         },
     );
@@ -12690,8 +12682,8 @@ fn mcp_composed_get_regenerate_redaction_and_node_delete_composed_hints() {
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::RegenerateComposedProfile {
-            auth: auth.clone(),
-            profile_id: comp_id.clone(),
+            auth,
+            profile_id: comp_id,
             dry_run: false,
             reply: tx,
         },
@@ -13090,7 +13082,7 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
             auth: auth.clone(),
-            snapshot_id: created_rs.undo_snapshot_id.clone(),
+            snapshot_id: created_rs.undo_snapshot_id,
             reply: tx,
         },
     );
@@ -13206,7 +13198,7 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
             auth: auth.clone(),
-            snapshot_id: del_ok.undo_snapshot_id.clone(),
+            snapshot_id: del_ok.undo_snapshot_id,
             reply: tx,
         },
     );
@@ -13258,7 +13250,7 @@ fn mcp_rulesets_crud_security_references_and_undo() {
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::RevertLastChange {
-            auth: auth.clone(),
+            auth,
             snapshot_id: del_http.undo_snapshot_id,
             reply: tx,
         },
@@ -13418,7 +13410,7 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
             }],
             metrics: vec![(
                 true,
-                exit_ref.clone(),
+                exit_ref,
                 crate::config::NodeMetricsEntry {
                     node_id: exit_id.clone(),
                     dialers: Vec::new(),
@@ -13833,7 +13825,7 @@ fn mcp_node_delay_route_compare_and_network_test_config() {
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::UpdateNetworkTestConfig {
-            auth: auth.clone(),
+            auth,
             input: crate::mcp::backend::McpUpdateNetworkTestConfigInput {
                 ip_provider_active: Some("custom".into()),
                 confirmed: Some(true),
@@ -14151,7 +14143,7 @@ fn mcp_v2_status_diagnostics_helper_and_app_settings() {
             "checks" => drifted.auto_update_checks.tap = true,
             _ => unreachable!(),
         }
-        backend.settings.update(drifted.clone()).unwrap();
+        backend.settings.update(drifted).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         super::mcp::handle_task(
             &mut backend,

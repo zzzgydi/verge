@@ -4221,7 +4221,7 @@ dns:
             make_target("B0", Some(dns_b.clone())),
             make_target("Base0", None),
             make_target("A1", Some(dns_a.clone())),
-            make_target("B1", Some(dns_b.clone())),
+            make_target("B1", Some(dns_b)),
             make_target("A2", Some(dns_a)),
             make_target("Base1", Some(ProbeDnsConfig::default())),
         ];

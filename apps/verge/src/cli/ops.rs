@@ -582,7 +582,7 @@ pub fn run_merge_preview(
         )
     })?;
     let result = client.profile_read(AppCommand::PreviewMergeDiff {
-        id: profile_id.clone(),
+        id: profile_id,
         yaml: yaml.to_owned(),
     })?;
     let AppCommandOutput::MergePreviewDiff(diff) = result.output else {

@@ -2880,10 +2880,7 @@ fn pipeline_beam_respects_reduce_motion_inactive_window_page_switch_and_proxy_of
 
     let make_proxy_state = |enabled: bool| {
         let endpoint = ProxyEndpoint::new("127.0.0.1", 7897).unwrap();
-        let proto = ProxyProtocolState {
-            enabled,
-            endpoint: endpoint.clone(),
-        };
+        let proto = ProxyProtocolState { enabled, endpoint };
         SystemProxyState {
             services: vec![SystemProxyServiceState {
                 service: "Wi-Fi".into(),
