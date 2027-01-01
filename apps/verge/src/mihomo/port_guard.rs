@@ -9,7 +9,7 @@
 //!   returns exact owning PIDs across all sessions/elevation levels (including
 //!   helper-managed SYSTEM Mihomo), plus `QueryFullProcessImageNameW` for conflict
 //!   diagnostics.
-//! - macOS: `/usr/sbin/lsof -nP -iTCP:<port> -sTCP:LISTEN -F pcnt` verifies our
+//! - macOS: `/usr/sbin/lsof -bw -nP -iTCP:<port> -sTCP:LISTEN -F pcnt` verifies our
 //!   same-UID Mihomo (and `--core-watch` child PIDs via `proc_listchildpids`) plus
 //!   same-UID conflicting processes, with a non-destructive `TcpListener::bind`
 //!   probe when our Mihomo is not listening to catch root/other-UID occupants.
@@ -922,8 +922,11 @@ fn inspect_tcp_listeners(
 ) -> Result<Vec<TcpListenerEntry>, AppError> {
     use std::process::{Command, Stdio};
 
+    // Skip potentially blocking mount stats and suppress their warnings.
+    // Keep stderr for actual errors, including invalid lsof options.
     let output = Command::new("/usr/sbin/lsof")
         .args([
+            "-bw",
             "-nP",
             &format!("-iTCP:{port}"),
             "-sTCP:LISTEN",
