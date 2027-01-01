@@ -318,7 +318,7 @@ pub(crate) fn validate_config_file_with_timeout(
         if Instant::now() >= deadline {
             return Err(AppError::new(
                 ErrorCode::ConfigValidationTimeout,
-                "Mihomo configuration validation timed out. Check network access and any required Geo data downloads, then retry.",
+                AppError::CONFIG_VALIDATION_TIMEOUT,
             ));
         }
         Ok(())

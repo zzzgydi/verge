@@ -122,6 +122,20 @@ impl BackendConfig {
         DataPaths::new(&self.data_dir)
     }
 
+    // Check before opening stores: opening creates the profile directory and
+    // can quarantine a broken manifest, leaving an apparently empty library.
+    fn is_first_run(&self) -> bool {
+        let paths = self.paths();
+        [
+            paths.profiles_dir(),
+            paths.settings_file(),
+            paths.network_settings_file(),
+            paths.backups_dir(),
+        ]
+        .iter()
+        .all(|path| matches!(path.try_exists(), Ok(false)))
+    }
+
     fn internal_socket(&self) -> PathBuf {
         self.paths().mihomo_control_socket()
     }
@@ -695,6 +709,7 @@ impl Backend {
         self.profiles.select(id)?;
         if let Err(error) = self.start_selected_with_candidate(validated) {
             match previous {
+                Some(previous) if &previous == id => self.runtime_error = Some(error.clone()),
                 Some(previous) => self.profiles.select(&previous)?,
                 None => self.profiles.clear_selection()?,
             }
@@ -2561,7 +2576,9 @@ impl Backend {
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::RuntimeSettings(
                         self.runtime_settings_snapshot().ok_or_else(|| {
-                            AppError::new(ErrorCode::NotFound, "no active profile")
+                            self.runtime_error.clone().unwrap_or_else(|| {
+                                AppError::new(ErrorCode::NotFound, "no active profile")
+                            })
                         })?,
                     ),
                     summary: "Runtime settings loaded".into(),
@@ -4906,6 +4923,10 @@ impl Backend {
 
     /// 当前选中配置对应的运行时监听端点（无选中配置或无任何有效监听端口时为 None）。
     fn runtime_settings_snapshot(&self) -> Option<RuntimeSettings> {
+        // Never offer an unrelated listener as a working proxy after startup failed.
+        if self.engine.is_none() && self.runtime_error.is_some() {
+            return None;
+        }
         let selected = self.profiles.selected()?;
         let system_proxy = &self.settings.get().system_proxy;
         let ports = self
@@ -5363,6 +5384,7 @@ fn run_daemon_backend(
         mut network_watch,
         stderr_log,
     } = io;
+    let first_run = config.is_first_run();
     let startup_data_dir = config.data_dir.clone();
     let mut backend = match Backend::init(
         config,
@@ -5382,7 +5404,7 @@ fn run_daemon_backend(
             std::process::exit(1);
         }
     };
-    if let Err(error) = backend.start_first_run_profile() {
+    if first_run && let Err(error) = backend.start_first_run_profile() {
         backend.log_app("error", format!("默认直连配置启动失败: {}", error.message));
         backend.runtime_error = Some(error);
     }

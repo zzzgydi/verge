@@ -2190,6 +2190,8 @@ pub struct AppError {
 }
 
 impl AppError {
+    pub(crate) const CONFIG_VALIDATION_TIMEOUT: &str = "Mihomo configuration validation timed out. Check network access and any required Geo data downloads, then retry.";
+
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,

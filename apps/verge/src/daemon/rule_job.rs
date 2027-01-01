@@ -221,6 +221,12 @@ pub(super) fn start(
     origin: Origin,
 ) {
     let plan = prepare(backend, command, context);
+    if let (AppCommand::SelectProfile { id }, Err(error)) = (command, &plan)
+        && backend.engine.is_none()
+        && backend.profiles.selected() == Some(id)
+    {
+        backend.runtime_error = Some(error.clone());
+    }
     launch(backend, events, origin, plan, backend.config.binary.clone());
 }
 
@@ -449,6 +455,18 @@ pub(super) fn finish(
     };
     if cancelled.load(Ordering::Relaxed) {
         return;
+    }
+    if let (
+        Err(error),
+        Ok(Plan::Apply {
+            runtime,
+            action: Action::Select,
+        }),
+    ) = (&checked, &plan)
+        && backend.engine.is_none()
+        && backend.profiles.selected() == Some(runtime.id())
+    {
+        backend.runtime_error = Some(error.clone());
     }
     let result = checked.and_then(|()| {
         if let Origin::Mcp { auth, .. } = &origin {

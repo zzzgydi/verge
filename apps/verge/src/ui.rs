@@ -560,6 +560,17 @@ pub enum UiAction {
     },
 }
 
+fn subscribe_realtime() -> UiRequest {
+    UiRequest::Runtime(RuntimeCommand::StartRealtime {
+        topics: vec![
+            RealtimeTopic::Traffic,
+            RealtimeTopic::Memory,
+            RealtimeTopic::Connections,
+            RealtimeTopic::Logs,
+        ],
+    })
+}
+
 impl UiAction {
     pub fn requests(self) -> Vec<UiRequest> {
         match self {
@@ -578,14 +589,7 @@ impl UiAction {
                 UiRequest::Runtime(RuntimeCommand::GetNetworkSettings),
                 UiRequest::Runtime(RuntimeCommand::GetMode),
                 UiRequest::SystemProxy(SystemProxyCommand::GetState),
-                UiRequest::Runtime(RuntimeCommand::StartRealtime {
-                    topics: vec![
-                        RealtimeTopic::Traffic,
-                        RealtimeTopic::Memory,
-                        RealtimeTopic::Connections,
-                        RealtimeTopic::Logs,
-                    ],
-                }),
+                subscribe_realtime(),
             ],
             Self::RefreshProxies => vec![
                 UiRequest::Runtime(RuntimeCommand::ListProxyGroups),
@@ -612,6 +616,9 @@ impl UiAction {
             Self::UpdateCoreNetworkSettings(settings) => vec![
                 UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings { settings }),
                 UiRequest::Profile(AppCommand::GetRuntimeSettings),
+                // Saving a free port can bring up the core for the first time.
+                subscribe_realtime(),
+                UiRequest::Runtime(RuntimeCommand::GetMode),
                 UiRequest::Runtime(RuntimeCommand::GetNetworkSettings),
                 UiRequest::Runtime(RuntimeCommand::ListProxyGroups),
                 UiRequest::SystemProxy(SystemProxyCommand::GetState),
@@ -735,14 +742,7 @@ impl UiAction {
                 UiRequest::Profile(AppCommand::ListProfiles),
                 UiRequest::Profile(AppCommand::GetRuntimeSettings),
                 // The first activation must also establish the GUI's subscription.
-                UiRequest::Runtime(RuntimeCommand::StartRealtime {
-                    topics: vec![
-                        RealtimeTopic::Traffic,
-                        RealtimeTopic::Memory,
-                        RealtimeTopic::Connections,
-                        RealtimeTopic::Logs,
-                    ],
-                }),
+                subscribe_realtime(),
                 // 启用后主动确认 Mihomo 控制链路，并立即刷新运行模式和内核状态。
                 UiRequest::Runtime(RuntimeCommand::GetMode),
             ],
@@ -1670,11 +1670,14 @@ impl UiState {
                 return;
             }
         }
-        if matches!(request, UiRequest::Runtime(_))
-            && matches!(
+        if (matches!(request, UiRequest::Runtime(_)) && error.code == ErrorCode::CoreUnavailable)
+            || (matches!(
+                request,
+                UiRequest::Runtime(RuntimeCommand::GetMode | RuntimeCommand::GetNetworkSettings)
+            ) && matches!(
                 error.code,
-                ErrorCode::CoreUnavailable | ErrorCode::ConfigValidationTimeout
-            )
+                ErrorCode::ConfigValidationTimeout | ErrorCode::Conflict
+            ))
         {
             self.core_status = CoreStatus::Offline;
         }
@@ -3761,6 +3764,8 @@ mod tests {
         *with_exit.tailscale =
             crate::domain::TailscaleSettings::from_inputs("verge", "", "100.64.1.2").unwrap();
         let requests = UiAction::UpdateCoreNetworkSettings(with_exit.clone()).requests();
+        assert!(requests.contains(&subscribe_realtime()));
+        assert!(requests.contains(&UiRequest::Runtime(RuntimeCommand::GetMode)));
         assert!(requests.contains(&UiRequest::Runtime(RuntimeCommand::ListProxyGroups)));
 
         let mut snapshot = crate::domain::ProxySnapshot::default();

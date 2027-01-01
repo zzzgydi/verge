@@ -1953,12 +1953,17 @@ mod tests {
 
     #[test]
     fn validation_timeout_has_specific_recovery_instead_of_a_connection_error() {
-        let error = AppError::new(ErrorCode::ConfigValidationTimeout, "validation timed out");
+        let mut error = AppError::new(
+            ErrorCode::ConfigValidationTimeout,
+            AppError::CONFIG_VALIDATION_TIMEOUT,
+        );
         let zh = toast_error_message(Lang::ZhCn, &error);
         assert!(zh.contains("配置校验超时"));
         assert!(zh.contains("Geo"));
         assert!(!zh.contains("无法连接 Mihomo"));
         assert!(toast_error_message(Lang::En, &error).contains("Geo"));
+        error.message.push_str("; Geo recovery failed: disk full");
+        assert!(toast_error_message(Lang::ZhCn, &error).contains("disk full"));
     }
 
     #[test]

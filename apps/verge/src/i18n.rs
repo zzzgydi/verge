@@ -326,7 +326,10 @@ pub fn fmt_alert_title(lang: Lang, code_debug: &str) -> String {
 
 pub(crate) fn operation_error_message(lang: Lang, error: &crate::domain::AppError) -> &str {
     match error.code {
-        crate::domain::ErrorCode::ConfigValidationTimeout => {
+        // Keep the complete diagnostic if a failed rollback added details.
+        crate::domain::ErrorCode::ConfigValidationTimeout
+            if error.message == crate::domain::AppError::CONFIG_VALIDATION_TIMEOUT =>
+        {
             tr(lang, "hint.config_validation_timeout")
         }
         _ => &error.message,

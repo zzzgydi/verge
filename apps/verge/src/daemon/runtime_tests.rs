@@ -56,11 +56,23 @@ fn first_run_port_conflict_recovers_on_save_and_allows_switching_profiles() {
     assert!(error.message.contains(&port.to_string()));
     assert!(backend.engine.is_none());
     assert!(!backend.config.paths().runtime_config_yaml().exists());
-    backend.runtime_error = Some(error);
+    backend.runtime_error = Some(error.clone());
+    assert!(backend.initial_snapshot().runtime_settings.is_none());
+    assert_eq!(
+        backend
+            .execute_profile(AppCommand::GetRuntimeSettings)
+            .unwrap_err(),
+        error
+    );
+    assert_eq!(
+        backend.profiles.network_settings().unwrap().mixed_port,
+        port
+    );
 
     settings.mixed_port = available_controller().unwrap().port();
     backend.update_core_network(settings).unwrap();
     assert!(backend.runtime_error.is_none());
+    assert!(backend.initial_snapshot().runtime_settings.is_some());
     assert!(backend.engine.is_some());
     let id = ProfileId::parse("imported").unwrap();
     backend
@@ -1336,6 +1348,36 @@ fn slow_rule_download_keeps_old_runtime_and_ipc_available() {
 }
 
 #[test]
+fn first_run_excludes_saved_network_settings_and_previous_backups() {
+    let (_dir, config) = fixture();
+    let paths = config.paths();
+    paths.ensure_private_runtime_dir().unwrap();
+    assert!(config.is_first_run());
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    fs::write(
+        paths.network_settings_file(),
+        r#"{"settings":{"allow_lan":true}}"#,
+    )
+    .unwrap();
+    assert!(!config.is_first_run());
+    fs::remove_file(paths.network_settings_file()).unwrap();
+    fs::create_dir_all(paths.backups_dir()).unwrap();
+    assert!(!config.is_first_run());
+}
+
+#[test]
+fn failed_retry_of_current_profile_replaces_stale_startup_error() {
+    let (_dir, config) = fixture();
+    let mut backend = Backend::new(config).unwrap();
+    backend.start_first_run_profile().unwrap_err();
+    let id = backend.profiles.selected().unwrap().clone();
+    backend.runtime_error = Some(AppError::new(ErrorCode::Conflict, "old port conflict"));
+    let err = backend.select_and_start(&id, None).unwrap_err();
+    assert_eq!(backend.runtime_unavailable(), err);
+    assert_eq!(backend.profiles.selected(), Some(&id));
+}
+
+#[test]
 fn backend_init_quarantines_incompatible_profiles_manifest_without_touching_siblings_or_legacy() {
     let (_dir, config) = fixture();
     let paths = config.paths();
@@ -1368,6 +1410,10 @@ fn backend_init_quarantines_incompatible_profiles_manifest_without_touching_sibl
         r#"{"version":1,"selected":"alpha","profiles":[]}"#
     );
     assert!(!paths.profiles_manifest_file().exists());
+    assert!(!config.is_first_run());
+    let reopened = Backend::new(config.clone()).unwrap();
+    assert!(reopened.startup_config_quarantine.is_none());
+    assert!(!reopened.config.is_first_run());
     // Sibling profile source and non-conflicting legacy root files remain untouched.
     assert_eq!(
         fs::read_to_string(&sibling_source).unwrap(),
