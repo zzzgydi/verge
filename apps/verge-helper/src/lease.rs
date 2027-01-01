@@ -309,22 +309,6 @@ pub(crate) fn inspect_macos_prefix_ownership(
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn classify_macos_route_add_output(
     output: &CommandOutput,
-    device: &str,
-) -> RouteAddOutcome {
-    classify_macos_route_add_output_for_gateway(output, device)
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn classify_macos_scoped_route_add_output(
-    output: &CommandOutput,
-    gateway: &str,
-) -> RouteAddOutcome {
-    classify_macos_route_add_output_for_gateway(output, gateway)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn classify_macos_route_add_output_for_gateway(
-    output: &CommandOutput,
     expected_gateway: &str,
 ) -> RouteAddOutcome {
     let stdout_lower = output.stdout.to_ascii_lowercase();
@@ -493,15 +477,19 @@ fn scoped_half_routes(output: &str, ipv6: bool) -> Vec<MacScopedRoute> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn half_prefixes(ipv6: bool) -> [&'static str; 2] {
+    if ipv6 {
+        ["::/1", "8000::/1"]
+    } else {
+        ["0.0.0.0/1", "128.0.0.0/1"]
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn desired_scoped_routes(gateways: &[MacDefaultGateway]) -> Vec<MacScopedRoute> {
     let mut planned = Vec::new();
     for gw in gateways {
-        let prefixes = if gw.ipv6 {
-            ["::/1", "8000::/1"]
-        } else {
-            ["0.0.0.0/1", "128.0.0.0/1"]
-        };
-        for prefix in prefixes {
+        for prefix in half_prefixes(gw.ipv6) {
             planned.push(MacScopedRoute {
                 prefix,
                 gateway: gw.gateway.clone(),
@@ -679,7 +667,7 @@ fn add_scoped_route(
     deadline: Instant,
 ) -> Result<bool, HelperFailure> {
     let output = io.change("add", route, deadline)?;
-    let result = classify_macos_scoped_route_add_output(&output, &route.gateway);
+    let result = classify_macos_route_add_output(&output, &route.gateway);
     match result {
         RouteAddOutcome::VerifiedSuccess => Ok(true),
         // A concurrent creator owns EEXIST, even when the route is usable.
@@ -748,8 +736,16 @@ fn remove_stale_routes(
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, PartialEq)]
+enum RoutePhase {
+    Activate,
+    Refresh,
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn sync_scoped_routes(
     io: &mut impl RouteTable,
+    phase: RoutePhase,
     device: &str,
     ipv6: bool,
     owned: &mut Vec<MacScopedRoute>,
@@ -767,11 +763,25 @@ fn sync_scoped_routes(
         if let Some(conflict) = find_macos_half_prefix_conflict(&global, device) {
             return Err(conflict.to_helper_failure());
         }
+        if phase == RoutePhase::Refresh
+            && !half_prefixes(family).iter().all(|prefix| {
+                global
+                    .iter()
+                    .any(|entry| entry.interface == device && entry.prefix == *prefix)
+            })
+        {
+            return Err(HelperFailure::new(
+                "tun_configure_failed",
+                "TUN capture route missing after network change",
+            ));
+        }
         let gateways = parse_macos_default_gateways(&table, family, false, device);
         desired.extend(desired_scoped_routes(&gateways));
         existing.extend(scoped_half_routes(&table, family));
     }
-    if desired.is_empty() {
+    // A Wi-Fi handoff can briefly leave no gateway. Keep the active TUN
+    // lease and let the next network notification install the new uplink.
+    if phase == RoutePhase::Activate && desired.is_empty() {
         return Err(HelperFailure::new(
             "tun_configure_failed",
             "No usable default gateway for TUN",
@@ -799,6 +809,7 @@ pub(super) fn refresh_scoped_routes(
 ) -> Result<(), HelperFailure> {
     sync_scoped_routes(
         &mut SystemRoutes,
+        RoutePhase::Refresh,
         device,
         ipv6,
         owned,
@@ -818,6 +829,7 @@ pub(super) fn activate(
     // its scoped routes together, including errors during DNS setup.
     sync_scoped_routes(
         &mut SystemRoutes,
+        RoutePhase::Activate,
         device,
         ipv6,
         owned_scoped,
@@ -863,13 +875,17 @@ pub(super) fn deactivate(
     // Stop capture even when a client still has a descriptor. Device teardown
     // removes interface-owned routes after the daemon/core close their copies.
     let down = run_fixed("/sbin/ifconfig", &[device.into(), "down".into()]);
-    let cleanup = remove_stale_routes(
+    clear_scoped_routes(scoped_routes).and(down)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn clear_scoped_routes(routes: &mut Vec<MacScopedRoute>) -> Result<(), HelperFailure> {
+    remove_stale_routes(
         &mut SystemRoutes,
-        scoped_routes,
+        routes,
         &[],
         Instant::now() + OPERATION_DEADLINE,
-    );
-    cleanup.and(down)
+    )
 }
 #[cfg(target_os = "linux")]
 pub(super) fn activate(
@@ -1746,13 +1762,32 @@ default                                 ::                              UGc     
         rows: Vec<MacScopedRoute>,
         fail_add: Option<&'static str>,
         refuse_delete: bool,
+        global: &'static str,
         deletes: usize,
+    }
+
+    impl MockRoutes {
+        fn sync(
+            &mut self,
+            phase: RoutePhase,
+            owned: &mut Vec<MacScopedRoute>,
+        ) -> Result<(), HelperFailure> {
+            sync_scoped_routes(
+                self,
+                phase,
+                "utun7",
+                false,
+                owned,
+                Instant::now() + OPERATION_DEADLINE,
+            )
+        }
     }
 
     impl RouteTable for MockRoutes {
         fn read(&mut self, ipv6: bool, _: Instant) -> Result<String, HelperFailure> {
             assert!(!ipv6);
             let mut table = format!("default {} UGScg en0\n", self.gateway);
+            table.push_str(self.global);
             for row in &self.rows {
                 table.push_str(&format!(
                     "{} {} UGScI {}\n",
@@ -1818,20 +1853,20 @@ default                                 ::                              UGc     
         };
         let deadline = Instant::now() + OPERATION_DEADLINE;
         let mut owned = Vec::new();
-        assert!(sync_scoped_routes(&mut table, "utun7", false, &mut owned, deadline).is_err());
+        assert!(table.sync(RoutePhase::Activate, &mut owned).is_err());
         assert_eq!(owned.len(), 1);
         remove_stale_routes(&mut table, &mut owned, &[], deadline).unwrap();
         assert!(table.rows.is_empty());
 
         table.fail_add = Some("foreign");
-        assert!(sync_scoped_routes(&mut table, "utun7", false, &mut owned, deadline).is_err());
+        assert!(table.sync(RoutePhase::Activate, &mut owned).is_err());
         assert!(owned.is_empty());
         table.rows.clear();
         table.fail_add = Some("exists");
-        sync_scoped_routes(&mut table, "utun7", false, &mut owned, deadline).unwrap();
+        table.sync(RoutePhase::Activate, &mut owned).unwrap();
         assert!(owned.is_empty());
         table.fail_add = None;
-        sync_scoped_routes(&mut table, "utun7", false, &mut owned, deadline).unwrap();
+        table.sync(RoutePhase::Activate, &mut owned).unwrap();
         assert!(owned.is_empty());
         assert_eq!(table.rows.len(), 2);
     }
@@ -1844,9 +1879,10 @@ default                                 ::                              UGc     
         };
         let deadline = Instant::now() + OPERATION_DEADLINE;
         let mut owned = Vec::new();
-        sync_scoped_routes(&mut table, "utun7", false, &mut owned, deadline).unwrap();
+        table.sync(RoutePhase::Activate, &mut owned).unwrap();
         table.gateway = "192.0.2.2".into();
-        sync_scoped_routes(&mut table, "utun7", false, &mut owned, deadline).unwrap();
+        table.global = "0/1 link#7 USc utun7\n128.0/1 link#7 USc utun7\n";
+        table.sync(RoutePhase::Refresh, &mut owned).unwrap();
         assert_eq!(table.deletes, 2);
         assert_eq!(owned.len(), 2);
         assert!(owned.iter().all(|route| route.gateway == table.gateway));
@@ -1864,6 +1900,21 @@ default                                 ::                              UGc     
     }
 
     #[test]
+    fn handoff_keeps_capture_while_offline_and_detects_missing_global_routes() {
+        let mut table = MockRoutes::default();
+        let mut owned = Vec::new();
+        assert!(table.sync(RoutePhase::Activate, &mut owned).is_err());
+        table.global = "0/1 link#7 USc utun7\n128.0/1 link#7 USc utun7\n";
+        table.sync(RoutePhase::Refresh, &mut owned).unwrap();
+        assert!(owned.is_empty());
+        table.gateway = "192.0.2.1".into();
+        table.sync(RoutePhase::Refresh, &mut owned).unwrap();
+        assert_eq!(owned.len(), 2);
+        table.global = "0/1 link#7 USc utun7\n";
+        assert!(table.sync(RoutePhase::Refresh, &mut owned).is_err());
+    }
+
+    #[test]
     fn macos_scoped_route_add_classifier_and_arg_builder() {
         let ok_v4 = CommandOutput {
             success: true,
@@ -1873,11 +1924,11 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&ok_v4, "192.0.2.1"),
+            classify_macos_route_add_output(&ok_v4, "192.0.2.1"),
             RouteAddOutcome::VerifiedSuccess
         );
         assert_eq!(
-            classify_macos_scoped_route_add_output(&ok_v4, "198.51.100.1"),
+            classify_macos_route_add_output(&ok_v4, "198.51.100.1"),
             RouteAddOutcome::Ambiguous
         );
 
@@ -1889,7 +1940,7 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&ok_v6, "fe80::2%en1"),
+            classify_macos_route_add_output(&ok_v6, "fe80::2%en1"),
             RouteAddOutcome::VerifiedSuccess
         );
 
@@ -1901,7 +1952,7 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&eexist, "192.0.2.1"),
+            classify_macos_route_add_output(&eexist, "192.0.2.1"),
             RouteAddOutcome::FileExists
         );
 
@@ -1913,7 +1964,7 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&unreachable, "192.0.2.1"),
+            classify_macos_route_add_output(&unreachable, "192.0.2.1"),
             RouteAddOutcome::WriteError
         );
 
@@ -1925,7 +1976,7 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&not_in_table, "192.0.2.1"),
+            classify_macos_route_add_output(&not_in_table, "192.0.2.1"),
             RouteAddOutcome::WriteError
         );
 
@@ -1937,7 +1988,7 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&truncated, "192.0.2.1"),
+            classify_macos_route_add_output(&truncated, "192.0.2.1"),
             RouteAddOutcome::Ambiguous
         );
 

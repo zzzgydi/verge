@@ -673,13 +673,15 @@ fn validate_pac_hostname(host: &str) -> Result<(), String> {
 #[derive(Default)]
 pub struct MacTun {
     devices: HashMap<String, TunDevice>,
+    // Only one device can be active. Physical routes may outlive its fd
+    // when deletion fails, so retain ownership until cleanup is verified.
+    scoped_routes: Vec<lease::MacScopedRoute>,
 }
 
 struct TunDevice {
     lease_id: Option<u64>,
     fd: i32,
     routes: Vec<(String, bool)>,
-    scoped_routes: Vec<lease::MacScopedRoute>,
 }
 
 impl Drop for TunDevice {
@@ -701,6 +703,8 @@ impl MacTun {
                 "A Verge TUN device is already active",
             ));
         }
+        #[cfg(target_os = "macos")]
+        lease::clear_scoped_routes(&mut self.scoped_routes)?;
         let created = create_utun(config.unit)?;
         if self.devices.contains_key(&created.name) {
             return Err(HelperFailure::new(
@@ -726,24 +730,6 @@ impl MacTun {
         let state = self
             .devices
             .get(device)
-            .ok_or_else(|| HelperFailure::new("tun_not_managed", "Unknown lease"))?;
-        if state.lease_id != Some(lease_id) {
-            return Err(HelperFailure::new(
-                "tun_not_managed",
-                "Lease does not own this TUN device",
-            ));
-        }
-        Ok(state)
-    }
-
-    fn verify_lease_owner_mut(
-        &mut self,
-        lease_id: u64,
-        device: &str,
-    ) -> Result<&mut TunDevice, HelperFailure> {
-        let state = self
-            .devices
-            .get_mut(device)
             .ok_or_else(|| HelperFailure::new("tun_not_managed", "Unknown lease"))?;
         if state.lease_id != Some(lease_id) {
             return Err(HelperFailure::new(
@@ -854,8 +840,8 @@ impl TunBackend for MacTun {
         device: &str,
         ipv6: bool,
     ) -> Result<(), HelperFailure> {
-        let state = self.verify_lease_owner_mut(lease_id, device)?;
-        lease::activate(device, ipv6, &mut state.routes, &mut state.scoped_routes)
+        self.verify_lease_owner(lease_id, device)?;
+        self.activate(device, ipv6)
     }
 
     fn activate(&mut self, device: &str, ipv6: bool) -> Result<(), HelperFailure> {
@@ -863,7 +849,7 @@ impl TunBackend for MacTun {
             .devices
             .get_mut(device)
             .ok_or_else(|| HelperFailure::new("tun_not_managed", "Unknown lease"))?;
-        lease::activate(device, ipv6, &mut state.routes, &mut state.scoped_routes)
+        lease::activate(device, ipv6, &mut state.routes, &mut self.scoped_routes)
     }
 
     #[cfg(target_os = "macos")]
@@ -873,16 +859,16 @@ impl TunBackend for MacTun {
         device: &str,
         ipv6: bool,
     ) -> Result<(), HelperFailure> {
-        let state = self.verify_lease_owner_mut(lease_id, device)?;
-        lease::refresh_scoped_routes(device, ipv6, &mut state.scoped_routes)
+        self.verify_lease_owner(lease_id, device)?;
+        lease::refresh_scoped_routes(device, ipv6, &mut self.scoped_routes)
     }
 
     fn release_lease(&mut self, lease_id: u64, device: &str) -> Result<(), HelperFailure> {
         self.verify_lease_owner(lease_id, device)?;
-        let mut owned = self.devices.remove(device).ok_or_else(|| {
+        let owned = self.devices.remove(device).ok_or_else(|| {
             HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
         })?;
-        let result = lease::deactivate(device, &mut owned.scoped_routes);
+        let result = lease::deactivate(device, &mut self.scoped_routes);
         drop(owned);
         result
     }
@@ -899,13 +885,13 @@ impl TunBackend for MacTun {
                         "Active TUN lease is owned by its lease connection and cannot be disabled externally",
                     ));
                 }
-                let mut device = self.devices.remove(name).ok_or_else(|| {
+                let device = self.devices.remove(name).ok_or_else(|| {
                     HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
                 })?;
                 // Always close our descriptor, even if bringing the interface down fails.
                 // Interface routes disappear when its last descriptor closes. Never issue
                 // a destination-only delete which could remove another VPN's route.
-                let result = lease::deactivate(name, &mut device.scoped_routes);
+                let result = lease::deactivate(name, &mut self.scoped_routes);
                 drop(device);
                 result
             }
@@ -963,7 +949,6 @@ impl CreatedUtun {
             lease_id,
             fd: self.fd,
             routes: Vec::new(),
-            scoped_routes: Vec::new(),
         }
     }
 }
@@ -2101,7 +2086,6 @@ mod tests {
                 lease_id: Some(1),
                 fd: stream1.into_raw_fd(),
                 routes: Vec::new(),
-                scoped_routes: Vec::new(),
             },
         );
         // Simulate lease 1 being replaced by lease 2 on the same utun name.
@@ -2112,7 +2096,6 @@ mod tests {
                 lease_id: Some(2),
                 fd: stream2.into_raw_fd(),
                 routes: Vec::new(),
-                scoped_routes: Vec::new(),
             },
         );
 
@@ -2122,6 +2105,14 @@ mod tests {
         );
         assert_eq!(
             backend.activate_lease(1, "utun7", false).unwrap_err().code,
+            "tun_not_managed"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            backend
+                .refresh_lease_routes(1, "utun7", false)
+                .unwrap_err()
+                .code,
             "tun_not_managed"
         );
         assert_eq!(
@@ -2161,7 +2152,6 @@ mod tests {
                 lease_id: Some(42),
                 fd: stream.into_raw_fd(),
                 routes: Vec::new(),
-                scoped_routes: Vec::new(),
             },
         );
 
