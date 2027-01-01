@@ -1584,29 +1584,29 @@ default                                 fe80::2%utun5                   UGcIg   
 
 Internet:
 Destination        Gateway            Flags               Netif Expire
-default            192.168.100.1      UGScg                 en1
-default            10.0.0.1           UGScIg                en0
-default            192.168.100.254    UGScIg                en1
+default            192.0.2.1          UGScg               en1
+default            198.51.100.1       UGScIg              en0
+default            192.0.2.254        UGScIg              en1
 default            link#20            UCSIg               utun4
-default            127.0.0.1          UGSc                  lo0
-default            192.168.1.1        UGSc                  utun9
-default            192.168.1.2        GSc                   en2
-default            192.168.1.3        USc                   en3
-default            0.0.0.0            UGSc                  en4
-default            -invalid           UGSc                  en5
-default            192.168.1.4        UGSc                -bad
-default            192.168.1.5        UGSc                  en6";
+default            127.0.0.1          UGSc                lo0
+default            203.0.113.1        UGSc                utun9
+default            203.0.113.2        GSc                 en2
+default            203.0.113.3        USc                 en3
+default            0.0.0.0            UGSc                en4
+default            -invalid           UGSc                en5
+default            203.0.113.4        UGSc                -bad
+default            203.0.113.5        UGSc                en6";
         assert_eq!(
             parse_macos_default_gateways(v4_table, false, true, "utun9"),
             vec![
                 MacDefaultGateway {
                     interface: "en1".into(),
-                    gateway: "192.168.100.1".into(),
+                    gateway: "192.0.2.1".into(),
                     ipv6: false,
                 },
                 MacDefaultGateway {
                     interface: "en0".into(),
-                    gateway: "10.0.0.1".into(),
+                    gateway: "198.51.100.1".into(),
                     ipv6: false,
                 },
             ]
@@ -1620,17 +1620,17 @@ default            192.168.1.5        UGSc                  en6";
 
 Internet6:
 Destination                             Gateway                         Flags               Netif Expire
-default                                 fe80::ea9c:25ff:fec9:33d8%en1   UGcg                  en1
+default                                 fe80::2%en1                     UGcg                en1
 default                                 fe80::%utun0                    UGcIg               utun0
-default                                 fe80::1%en0                     UGcIg                 en0
-default                                 ::                              UGc                   en2
+default                                 fe80::1%en0                     UGcIg               en0
+default                                 ::                              UGc                 en2
 ";
         assert_eq!(
             parse_macos_default_gateways(v6_table, true, false, "utun5"),
             vec![
                 MacDefaultGateway {
                     interface: "en1".into(),
-                    gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+                    gateway: "fe80::2%en1".into(),
                     ipv6: true,
                 },
                 MacDefaultGateway {
@@ -1645,11 +1645,11 @@ default                                 ::                              UGc     
     #[test]
     fn macos_scoped_route_planner_expands_v4_v6_and_skips_existing_scoped_rows() {
         let v4_table = "Destination        Gateway            Flags               Netif Expire
-0/1                192.168.100.1      UGScI                 en1
+0/1                192.0.2.1          UGScI               en1
 128.0/1            link#25            USc                 utun5
 ";
         let v6_table = "Destination                             Gateway                         Flags               Netif Expire
-8000::/1                                fe80::ea9c:25ff:fec9:33d8%en1   UGcI                  en1
+8000::/1                                fe80::2%en1                     UGcI                en1
 ";
         let existing_v4 = parse_macos_existing_scoped_half_prefixes(v4_table, false, false);
         assert_eq!(existing_v4, vec![("0.0.0.0/1", "en1".into())]);
@@ -1659,7 +1659,7 @@ default                                 ::                              UGc     
         let v4_planned = plan_macos_scoped_routes(
             &[MacDefaultGateway {
                 interface: "en1".into(),
-                gateway: "192.168.100.1".into(),
+                gateway: "192.0.2.1".into(),
                 ipv6: false,
             }],
             &existing_v4,
@@ -1668,7 +1668,7 @@ default                                 ::                              UGc     
             v4_planned,
             vec![MacScopedRoute {
                 prefix: "128.0.0.0/1",
-                gateway: "192.168.100.1".into(),
+                gateway: "192.0.2.1".into(),
                 interface: "en1".into(),
                 ipv6: false,
             }]
@@ -1677,7 +1677,7 @@ default                                 ::                              UGc     
         let v6_planned = plan_macos_scoped_routes(
             &[MacDefaultGateway {
                 interface: "en1".into(),
-                gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+                gateway: "fe80::2%en1".into(),
                 ipv6: true,
             }],
             &existing_v6,
@@ -1686,7 +1686,7 @@ default                                 ::                              UGc     
             v6_planned,
             vec![MacScopedRoute {
                 prefix: "::/1",
-                gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+                gateway: "fe80::2%en1".into(),
                 interface: "en1".into(),
                 ipv6: true,
             }]
@@ -1697,29 +1697,29 @@ default                                 ::                              UGc     
     fn macos_scoped_route_add_classifier_and_arg_builder() {
         let ok_v4 = CommandOutput {
             success: true,
-            stdout: "add net 0.0.0.0: gateway 192.168.100.1\n".into(),
+            stdout: "add net 0.0.0.0: gateway 192.0.2.1\n".into(),
             stderr: String::new(),
             stdout_truncated: false,
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&ok_v4, "192.168.100.1"),
+            classify_macos_scoped_route_add_output(&ok_v4, "192.0.2.1"),
             RouteAddOutcome::VerifiedSuccess
         );
         assert_eq!(
-            classify_macos_scoped_route_add_output(&ok_v4, "10.0.0.1"),
+            classify_macos_scoped_route_add_output(&ok_v4, "198.51.100.1"),
             RouteAddOutcome::Ambiguous
         );
 
         let ok_v6 = CommandOutput {
             success: true,
-            stdout: "add net 8000::: gateway fe80::ea9c:25ff:fec9:33d8%en1\n".into(),
+            stdout: "add net 8000::: gateway fe80::2%en1\n".into(),
             stderr: String::new(),
             stdout_truncated: false,
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&ok_v6, "fe80::ea9c:25ff:fec9:33d8%en1"),
+            classify_macos_scoped_route_add_output(&ok_v6, "fe80::2%en1"),
             RouteAddOutcome::VerifiedSuccess
         );
 
@@ -1731,19 +1731,19 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&eexist, "192.168.100.1"),
+            classify_macos_scoped_route_add_output(&eexist, "192.0.2.1"),
             RouteAddOutcome::FileExists
         );
 
         let unreachable = CommandOutput {
             success: true,
-            stdout: "add net 0.0.0.0: gateway 192.168.100.1: Network is unreachable\n".into(),
+            stdout: "add net 0.0.0.0: gateway 192.0.2.1: Network is unreachable\n".into(),
             stderr: String::new(),
             stdout_truncated: false,
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&unreachable, "192.168.100.1"),
+            classify_macos_scoped_route_add_output(&unreachable, "192.0.2.1"),
             RouteAddOutcome::WriteError
         );
 
@@ -1755,25 +1755,25 @@ default                                 ::                              UGc     
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&not_in_table, "192.168.100.1"),
+            classify_macos_scoped_route_add_output(&not_in_table, "192.0.2.1"),
             RouteAddOutcome::WriteError
         );
 
         let truncated = CommandOutput {
             success: true,
-            stdout: "add net 128.0.0.0: gateway 192.168.100.1\n".into(),
+            stdout: "add net 128.0.0.0: gateway 192.0.2.1\n".into(),
             stderr: String::new(),
             stdout_truncated: true,
             stderr_truncated: false,
         };
         assert_eq!(
-            classify_macos_scoped_route_add_output(&truncated, "192.168.100.1"),
+            classify_macos_scoped_route_add_output(&truncated, "192.0.2.1"),
             RouteAddOutcome::Ambiguous
         );
 
         let v4_route = MacScopedRoute {
             prefix: "0.0.0.0/1",
-            gateway: "192.168.100.1".into(),
+            gateway: "192.0.2.1".into(),
             interface: "en1".into(),
             ipv6: false,
         };
@@ -1784,14 +1784,14 @@ default                                 ::                              UGc     
                 "add",
                 "-inet",
                 "0.0.0.0/1",
-                "192.168.100.1",
+                "192.0.2.1",
                 "-ifscope",
                 "en1"
             ]
         );
         let v6_route = MacScopedRoute {
             prefix: "8000::/1",
-            gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+            gateway: "fe80::2%en1".into(),
             interface: "en1".into(),
             ipv6: true,
         };
@@ -1802,7 +1802,7 @@ default                                 ::                              UGc     
                 "delete",
                 "-inet6",
                 "8000::/1",
-                "fe80::ea9c:25ff:fec9:33d8%en1",
+                "fe80::2%en1",
                 "-ifscope",
                 "en1"
             ]
