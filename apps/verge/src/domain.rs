@@ -1558,8 +1558,25 @@ pub struct ProxySnapshot {
     pub proxies: std::collections::BTreeMap<String, ProxyDetails>,
 }
 
+impl ProxySnapshot {
+    pub fn delay_provider(&self, proxy: &str) -> Result<Option<&str>, AppError> {
+        self.proxies
+            .get(proxy)
+            .map(|details| details.provider.as_deref())
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::ProxyDelayFailed,
+                    format!("Proxy '{proxy}' is missing or its provider is ambiguous"),
+                )
+            })
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProxyDetails {
+    /// Set only for group members uniquely resolved outside Mihomo's /proxies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub kind: String,
     pub udp: Option<bool>,
     #[serde(default)]
@@ -1903,6 +1920,8 @@ pub enum RuntimeCommand {
         proxy: String,
     },
     TestProxyDelay {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
         proxy: String,
         url: String,
         timeout_ms: u32,

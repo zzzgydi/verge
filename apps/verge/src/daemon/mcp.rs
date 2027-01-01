@@ -1474,15 +1474,15 @@ pub(super) fn handle_task(
             }
             let config = backend.config.clone();
             thread::spawn(move || {
-                let result = config.build_runtime().and_then(|mut runtime| {
-                    let delay_ms = runtime.delay(&proxy, &url, timeout_ms)?;
-                    Ok(McpDelayTestOutput {
-                        proxy,
-                        url,
-                        timeout_ms,
-                        delay_ms,
-                    })
-                });
+                let result =
+                    test_proxy_delay_blocking(&config, &proxy, &url, timeout_ms).map(|delay_ms| {
+                        McpDelayTestOutput {
+                            proxy,
+                            url,
+                            timeout_ms,
+                            delay_ms,
+                        }
+                    });
                 let _ = reply.send(result);
             });
         }
@@ -7360,6 +7360,103 @@ fn group_delay_workers_preserve_member_order_and_probe_errors() {
     }
 }
 
+fn test_proxy_delay_blocking(
+    config: &super::BackendConfig,
+    proxy: &str,
+    url: &str,
+    timeout_ms: u32,
+) -> Result<u32, AppError> {
+    let mut runtime = config.build_runtime()?;
+    let snapshot = runtime.proxy_groups()?;
+    let provider = snapshot.delay_provider(proxy)?;
+    runtime.delay_with_provider(provider, proxy, url, timeout_ms)
+}
+
+#[test]
+fn mcp_delay_routes_mixed_groups_and_single_probes_by_source() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let (_dir, config) = super::runtime_tests::fixture();
+    #[cfg(unix)]
+    let listener = {
+        std::fs::create_dir_all(config.internal_socket().parent().unwrap()).unwrap();
+        std::os::unix::net::UnixListener::bind(config.internal_socket()).unwrap()
+    };
+    #[cfg(not(unix))]
+    let listener = std::net::TcpListener::bind(config.controller).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // One snapshot per operation, two probes for the group and one single probe.
+        for _ in 0..7 {
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "missing controller request");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            let body = match request.as_str() {
+                "GET /proxies HTTP/1.1" => {
+                    r#"{"proxies":{
+                    "Route":{"all":["Local","Remote","Duplicate"]},"Local":{"type":"Direct"}
+                }}"#
+                }
+                "GET /providers/proxies HTTP/1.1" => {
+                    r#"{"providers":{
+                    "Feed A":{"vehicleType":"HTTP","proxies":[{"name":"Remote"},{"name":"Duplicate"},{"name":"Local"}]},
+                    "Feed B":{"vehicleType":"File","proxies":[{"name":"Duplicate"}]}
+                }}"#
+                }
+                "GET /proxies/Local/delay?timeout=3000&url=https%3A%2F%2Fexample%2Einvalid HTTP/1.1" => {
+                    r#"{"delay":40}"#
+                }
+                "GET /providers/proxies/Feed%20A/Remote/healthcheck?timeout=3000&url=https%3A%2F%2Fexample%2Einvalid HTTP/1.1" => {
+                    r#"{"delay":20}"#
+                }
+                _ => panic!("unexpected controller request: {request}"),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let url = "https://example.invalid";
+    let report = test_group_delay_blocking(&config, "Route", url, 3000).unwrap();
+    assert_eq!((report.tested_count, report.reachable_count), (3, 2));
+    assert_eq!(report.results[0].proxy, "Remote");
+    assert_eq!(report.results[0].delay_ms, Some(20));
+    assert_eq!(report.results[1].proxy, "Local");
+    assert_eq!(report.results[1].delay_ms, Some(40));
+    assert_eq!(report.results[2].proxy, "Duplicate");
+    assert!(
+        report.results[2]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("ambiguous")
+    );
+    assert_eq!(
+        test_proxy_delay_blocking(&config, "Remote", url, 3000).unwrap(),
+        20
+    );
+    server.join().unwrap();
+}
+
 fn test_group_delay_blocking(
     config: &super::BackendConfig,
     group_name: &str,
@@ -7370,7 +7467,7 @@ fn test_group_delay_blocking(
     let snapshot = runtime.proxy_groups()?;
     let Some(group) = snapshot
         .groups
-        .into_iter()
+        .iter()
         .find(|entry| entry.name == group_name)
     else {
         return Err(AppError::new(
@@ -7378,12 +7475,12 @@ fn test_group_delay_blocking(
             format!("Proxy group '{group_name}' not found"),
         ));
     };
-    let members = group.members;
-    let tested_count = members.len();
-    let mut results = probe_group_members(&members, |node| {
+    let tested_count = group.members.len();
+    let mut results = probe_group_members(&group.members, |node| {
+        let provider = snapshot.delay_provider(node)?;
         config
-            .build_runtime()
-            .and_then(|mut rt| rt.delay(node, url, timeout_ms))
+            .build_runtime()?
+            .delay_with_provider(provider, node, url, timeout_ms)
     });
     results.sort_by(|a, b| match (a.delay_ms, b.delay_ms) {
         (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.proxy.cmp(&b.proxy)),

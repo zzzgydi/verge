@@ -154,6 +154,7 @@ mod envelope_tests {
     fn concurrent_delay_results_are_independent_and_same_node_retries_ignore_stale_results() {
         let request = |id, proxy: &str| UiRequestEnvelope {
             request: UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: proxy.into(),
                 url: "https://example.invalid".into(),
                 timeout_ms: 5000,
@@ -435,6 +436,7 @@ pub enum UiAction {
         proxy: String,
     },
     TestDelay {
+        provider: Option<String>,
         proxy: String,
         url: String,
         timeout_ms: u32,
@@ -855,10 +857,12 @@ impl UiAction {
                 ]
             }
             Self::TestDelay {
+                provider,
                 proxy,
                 url,
                 timeout_ms,
             } => vec![UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                provider,
                 proxy,
                 url,
                 timeout_ms,
@@ -3132,6 +3136,7 @@ mod tests {
             },
         );
         let delay = RuntimeCommand::TestProxyDelay {
+            provider: None,
             proxy: "B".into(),
             url: "https://example.com".into(),
             timeout_ms: 5_000,
@@ -3421,11 +3426,13 @@ mod tests {
     fn delay_pending_is_tracked_per_proxy() {
         let mut state = UiState::default();
         let test_a = UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+            provider: None,
             proxy: "A".into(),
             url: "https://example.com".into(),
             timeout_ms: 5_000,
         });
         let test_b = UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+            provider: None,
             proxy: "B".into(),
             url: "https://example.com".into(),
             timeout_ms: 5_000,
@@ -3437,6 +3444,7 @@ mod tests {
 
         state.apply_response(UiResponse::Runtime {
             request: RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: "A".into(),
                 url: "https://example.com".into(),
                 timeout_ms: 5_000,
@@ -3466,6 +3474,7 @@ mod tests {
                 ..Default::default()
             };
             let command = RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: "Node".into(),
                 url: "https://example.invalid".into(),
                 timeout_ms: 5000,
@@ -3824,6 +3833,7 @@ mod tests {
         // Late failure for a tailnet-only node must not re-populate delay_errors.
         state.fail(
             &UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: crate::domain::TAILSCALE_PROXY.into(),
                 url: "https://www.gstatic.com/generate_204".into(),
                 timeout_ms: 5_000,
@@ -3903,6 +3913,7 @@ mod tests {
             10,
             1,
             UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: crate::domain::TAILSCALE_PROXY.into(),
                 url: "https://www.gstatic.com/generate_204".into(),
                 timeout_ms: 5_000,
@@ -3936,6 +3947,7 @@ mod tests {
             &delay_a,
             UiResponse::Runtime {
                 request: RuntimeCommand::TestProxyDelay {
+                    provider: None,
                     proxy: crate::domain::TAILSCALE_PROXY.into(),
                     url: "https://www.gstatic.com/generate_204".into(),
                     timeout_ms: 5_000,
@@ -3955,6 +3967,7 @@ mod tests {
             12,
             3,
             UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: crate::domain::TAILSCALE_PROXY.into(),
                 url: "https://www.gstatic.com/generate_204".into(),
                 timeout_ms: 5_000,
@@ -3965,6 +3978,7 @@ mod tests {
             &delay_b,
             UiResponse::Runtime {
                 request: RuntimeCommand::TestProxyDelay {
+                    provider: None,
                     proxy: crate::domain::TAILSCALE_PROXY.into(),
                     url: "https://www.gstatic.com/generate_204".into(),
                     timeout_ms: 5_000,
@@ -3982,6 +3996,7 @@ mod tests {
             13,
             4,
             UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: "Custom-Exit".into(),
                 url: "https://www.gstatic.com/generate_204".into(),
                 timeout_ms: 5_000,
@@ -4013,6 +4028,7 @@ mod tests {
             &custom_probe,
             UiResponse::Runtime {
                 request: RuntimeCommand::TestProxyDelay {
+                    provider: None,
                     proxy: "Custom-Exit".into(),
                     url: "https://www.gstatic.com/generate_204".into(),
                     timeout_ms: 5_000,
@@ -4703,6 +4719,7 @@ mod tests {
 
         // Proxies page TestDelay remains completely isolated in `delays` / `delay_pending`.
         let proxy_req = UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+            provider: None,
             proxy: "HK-01".into(),
             url: url.clone(),
             timeout_ms: 5_000,
@@ -4712,6 +4729,7 @@ mod tests {
         assert!(state.node_delay_pending.is_empty());
         state.apply_response(UiResponse::Runtime {
             request: RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: "HK-01".into(),
                 url: url.clone(),
                 timeout_ms: 5_000,

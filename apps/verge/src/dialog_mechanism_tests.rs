@@ -4325,6 +4325,7 @@ fn delay_timeouts_stay_on_the_node_but_core_failures_still_notify() {
     ] {
         let response = UiResponse::Runtime {
             request: RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: "Node".into(),
                 url: "https://example.invalid".into(),
                 timeout_ms: 5000,

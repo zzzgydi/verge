@@ -200,6 +200,14 @@ fn tailscale_public_delay(proxy: &serde_json::Value) -> Option<u32> {
         .map(|(_, delay)| delay)
 }
 
+fn provider_vehicle(provider: &serde_json::Value) -> &str {
+    provider
+        .get("vehicleType")
+        .or_else(|| provider.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Unknown")
+}
+
 fn proxy_details(proxy: &serde_json::Value) -> ProxyDetails {
     let flag = |key: &str| {
         proxy
@@ -218,6 +226,7 @@ fn proxy_details(proxy: &serde_json::Value) -> ProxyDetails {
         proxy.get("history").and_then(last_history_delay)
     };
     ProxyDetails {
+        provider: None,
         kind,
         udp: proxy.get("udp").and_then(serde_json::Value::as_bool),
         xudp: flag("xudp"),
@@ -426,7 +435,10 @@ impl<T: ControllerTransport> MihomoClient<T> {
                 .get("providers")
                 .and_then(serde_json::Value::as_object)
             {
-                for provider in providers.values() {
+                for (provider_name, provider) in providers {
+                    if provider_vehicle(provider).eq_ignore_ascii_case("Compatible") {
+                        continue;
+                    }
                     for proxy in provider
                         .get("proxies")
                         .and_then(serde_json::Value::as_array)
@@ -441,7 +453,12 @@ impl<T: ControllerTransport> MihomoClient<T> {
                             candidates
                                 .entry(name.to_owned())
                                 .and_modify(|value| *value = None)
-                                .or_insert_with(|| Some(proxy_details(proxy)));
+                                .or_insert_with(|| {
+                                    Some(ProxyDetails {
+                                        provider: Some(provider_name.clone()),
+                                        ..proxy_details(proxy)
+                                    })
+                                });
                         }
                     }
                 }
@@ -508,11 +525,7 @@ impl<T: ControllerTransport> MihomoClient<T> {
             .ok_or_else(|| controller_error("Mihomo provider response has no providers object"))?;
         let mut nodes = Vec::new();
         for (provider_name, provider) in providers {
-            let vehicle = provider
-                .get("vehicleType")
-                .or_else(|| provider.get("type"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("Unknown");
+            let vehicle = provider_vehicle(provider);
             if vehicle.eq_ignore_ascii_case("Compatible") {
                 continue;
             }
@@ -1028,7 +1041,13 @@ mod tests {
             ),
             response(
                 200,
-                r#"{"providers":{"one":{"proxies":[{"name":"Remote","type":"Hysteria2","udp":true,"xudp":true,"smux":true},{"name":"Ambiguous","type":"Trojan"}]},"two":{"proxies":[{"name":"Ambiguous","type":"Shadowsocks"}]}}}"#,
+                r#"{"providers":{
+                    "one":{"vehicleType":"HTTP","proxies":[
+                        {"name":"Remote","type":"Hysteria2","udp":true,"xudp":true,"smux":true},
+                        {"name":"Core","type":"Trojan"},{"name":"Ambiguous","type":"Trojan"}]},
+                    "two":{"proxies":[{"name":"Ambiguous","type":"Shadowsocks"}]},
+                    "default":{"vehicleType":"Compatible","proxies":[{"name":"Remote"},{"name":"Missing"}]}
+                }}"#,
             ),
         ]);
         let snapshot = MihomoClient::new(transport).proxy_groups().unwrap();
@@ -1039,6 +1058,10 @@ mod tests {
                 .iter()
                 .any(|g| g.name == "Empty" && g.members.is_empty())
         );
+        assert_eq!(snapshot.delay_provider("Core").unwrap(), None);
+        assert_eq!(snapshot.delay_provider("Remote").unwrap(), Some("one"));
+        assert!(snapshot.delay_provider("Ambiguous").is_err());
+        assert!(snapshot.delay_provider("Missing").is_err());
         assert_eq!(snapshot.proxies["Core"].udp, Some(false));
         assert_eq!(snapshot.proxies["Core"].delay, Some(0));
         assert!(snapshot.proxies["Core"].tfo);

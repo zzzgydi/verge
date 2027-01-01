@@ -161,6 +161,19 @@ impl ProxyPage {
         cx.notify();
     }
 
+    pub(super) fn delay_action(&self, proxy: &str) -> UiAction {
+        UiAction::TestDelay {
+            provider: self
+                .snapshot
+                .proxies
+                .get(proxy)
+                .and_then(|p| p.provider.clone()),
+            proxy: proxy.to_owned(),
+            url: "https://www.gstatic.com/generate_204".into(),
+            timeout_ms: 5_000,
+        }
+    }
+
     pub(super) fn test_all(&mut self, group: usize, cx: &mut Context<Self>) {
         if self.tests_blocked() {
             return;
@@ -198,6 +211,7 @@ impl ProxyPage {
             }
             self.pending.insert(proxy.clone());
             self.test_reserved.insert(proxy.clone());
+            let action = self.delay_action(&proxy);
             let actions = self.actions.clone();
             let page = cx.entity().downgrade();
             cx.defer(move |cx| {
@@ -208,15 +222,7 @@ impl ProxyPage {
                         {
                             return false;
                         }
-                        view.dispatch_sheet_request(
-                            UiAction::TestDelay {
-                                proxy: proxy.clone(),
-                                url: "https://www.gstatic.com/generate_204".into(),
-                                timeout_ms: 5_000,
-                            },
-                            cx,
-                        )
-                        .is_some()
+                        view.dispatch_sheet_request(action, cx).is_some()
                     })
                     .unwrap_or(false);
                 let _ = page.update(cx, |this, cx| {

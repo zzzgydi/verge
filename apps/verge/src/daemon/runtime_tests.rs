@@ -202,6 +202,7 @@ fn isolated_queries_and_delay_use_unix_transport() {
         RuntimeCommand::ListProviders,
         RuntimeCommand::GetNetworkSettings,
         RuntimeCommand::TestProxyDelay {
+            provider: None,
             proxy: "node".into(),
             url: "https://example.invalid".into(),
             timeout_ms: 5_000,
@@ -376,7 +377,18 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
     backend.profiles.import(
         Profile::new(id.clone(), "Worker contract", ProfileSource::Local,
             UpdatePolicy::Manual, 0, None).unwrap(),
-        "mixed-port: 0\nmode: rule\nlog-level: warning\nrules: ['MATCH,DIRECT']\ndns:\n  enable: false\n",
+        "mixed-port: 0
+mode: rule
+log-level: warning
+proxy-providers:
+  Feed:
+    type: inline
+    payload: [{name: Remote, type: direct}]
+proxy-groups:
+  - {name: Route, type: select, proxies: [DIRECT], use: [Feed]}
+rules: ['MATCH,DIRECT']
+dns: {enable: false}
+",
     ).unwrap();
     backend.profiles.select(&id).unwrap();
     let mut engine = backend.build_engine(&id, None).unwrap();
@@ -455,6 +467,7 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
     let (tx, rx) = mpsc::channel();
     let mut bus = CommandBus::default();
     let mut jobs = 0;
+    let mut proxies = crate::domain::ProxySnapshot::default();
     for (index, command) in [
         RuntimeCommand::GetMode,
         RuntimeCommand::ListProxyGroups,
@@ -499,6 +512,8 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
                 assert!(snapshot.groups.iter().any(|group| group.name == "GLOBAL"));
                 assert_eq!(snapshot.proxies["DIRECT"].kind, "Direct");
                 assert_eq!(snapshot.proxies["DIRECT"].udp, Some(true));
+                assert_eq!(snapshot.delay_provider("Remote").unwrap(), Some("Feed"));
+                proxies = snapshot;
             }
             RuntimeCommand::ListRules => assert!(
                 matches!(result.output, RuntimeCommandOutput::Rules(rules) if rules.len() == 1)
@@ -516,7 +531,12 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
     }
     // Test the real node-delay endpoint through the same dispatcher, without external traffic.
     // The first succeeds after the old 2 s socket deadline; the second exceeds Mihomo's deadline.
-    for (index, timeout_ms, target_delay_ms) in [(10, 5_000, 2_500), (11, 100, 350)] {
+    // The third can only succeed via the provider healthcheck endpoint.
+    for (index, proxy, timeout_ms, target_delay_ms, expected_min_ms) in [
+        (10, "DIRECT", 5_000, 2_500, Some(2_000)),
+        (11, "DIRECT", 100, 350, None),
+        (12, "Remote", 5_000, 50, Some(1)),
+    ] {
         use std::io::{BufRead, BufReader, Write};
         let target = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = target.local_addr().unwrap();
@@ -551,7 +571,8 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
             let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
         });
         let command = RuntimeCommand::TestProxyDelay {
-            proxy: "DIRECT".into(),
+            provider: proxies.delay_provider(proxy).unwrap().map(str::to_owned),
+            proxy: proxy.into(),
             url: format!("http://{address}/generate_204"),
             timeout_ms,
         };
@@ -576,9 +597,9 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
         let UiResponse::Runtime { result, .. } = *response else {
             panic!("expected runtime response")
         };
-        if timeout_ms == 5_000 {
+        if let Some(min_ms) = expected_min_ms {
             assert!(
-                matches!(result.unwrap().output, RuntimeCommandOutput::Delay(ms) if ms >= 2_000)
+                matches!(result.unwrap().output, RuntimeCommandOutput::Delay(ms) if ms >= min_ms)
             );
         } else {
             assert_eq!(result.unwrap_err().code, ErrorCode::RequestTimeout);

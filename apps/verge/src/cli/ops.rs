@@ -229,6 +229,10 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
 }
 
 pub fn run_proxies(client: &mut DaemonClient) -> Result<ProxiesOutput, AppError> {
+    Ok(format_proxies_output(proxy_snapshot(client)?))
+}
+
+fn proxy_snapshot(client: &mut DaemonClient) -> Result<ProxySnapshot, AppError> {
     let result = client.runtime_read(RuntimeCommand::ListProxyGroups)?;
     let RuntimeCommandOutput::ProxyGroups(snapshot) = result.output else {
         return Err(AppError::new(
@@ -236,7 +240,7 @@ pub fn run_proxies(client: &mut DaemonClient) -> Result<ProxiesOutput, AppError>
             "daemon returned unexpected output for proxy groups",
         ));
     };
-    Ok(format_proxies_output(snapshot))
+    Ok(snapshot)
 }
 
 fn format_proxies_output(snapshot: ProxySnapshot) -> ProxiesOutput {
@@ -454,8 +458,12 @@ pub fn run_delay_test(
     }
     let io_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(5_000))
         .max(Duration::from_secs(15));
+    let provider = proxy_snapshot(client)?
+        .delay_provider(proxy)?
+        .map(str::to_owned);
     let result = client.runtime_write(
         RuntimeCommand::TestProxyDelay {
+            provider,
             proxy: proxy.to_owned(),
             url: url.to_owned(),
             timeout_ms,

@@ -302,6 +302,18 @@ pub trait RuntimeControl {
     fn set_network_settings(&mut self, settings: &NetworkSettings) -> Result<(), AppError>;
     fn select_proxy(&mut self, group: &str, proxy: &str) -> Result<(), AppError>;
     fn delay(&mut self, proxy: &str, url: &str, timeout_ms: u32) -> Result<u32, AppError>;
+    fn delay_with_provider(
+        &mut self,
+        provider: Option<&str>,
+        proxy: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32, AppError> {
+        match provider {
+            Some(provider) => self.provider_proxy_delay(provider, proxy, url, timeout_ms),
+            None => self.delay(proxy, url, timeout_ms),
+        }
+    }
     fn provider_proxy_delay(
         &mut self,
         provider: &str,
@@ -763,11 +775,17 @@ impl<'a, C: RuntimeControl> RuntimeCommandHandler<'a, C> {
                 (RuntimeCommandOutput::None, "Proxy selected")
             }
             RuntimeCommand::TestProxyDelay {
+                provider,
                 proxy,
                 url,
                 timeout_ms,
             } => (
-                RuntimeCommandOutput::Delay(self.runtime.delay(&proxy, &url, timeout_ms)?),
+                RuntimeCommandOutput::Delay(self.runtime.delay_with_provider(
+                    provider.as_deref(),
+                    &proxy,
+                    &url,
+                    timeout_ms,
+                )?),
                 "Proxy delay tested",
             ),
             RuntimeCommand::CloseAllConnections => {
@@ -5659,6 +5677,7 @@ proxies:
         assert_eq!(
             handler
                 .execute(RuntimeCommand::TestProxyDelay {
+                    provider: None,
                     proxy: "Node".into(),
                     url: "https://example.com/generate_204".into(),
                     timeout_ms: 5_000,
@@ -5666,6 +5685,18 @@ proxies:
                 .unwrap()
                 .output,
             RuntimeCommandOutput::Delay(42)
+        );
+        assert_eq!(
+            handler
+                .execute(RuntimeCommand::TestProxyDelay {
+                    provider: Some("Feed".into()),
+                    proxy: "Remote".into(),
+                    url: "https://example.invalid/check".into(),
+                    timeout_ms: 3_000,
+                })
+                .unwrap()
+                .output,
+            RuntimeCommandOutput::Delay(57)
         );
         handler
             .execute(RuntimeCommand::CloseAllConnections)
@@ -5690,6 +5721,10 @@ proxies:
             .unwrap();
         assert_eq!(runtime.mode, Some(RunMode::Global));
         assert!(runtime.calls.iter().any(|call| call.starts_with("select:")));
+        assert!(
+            runtime.calls.iter().any(|call| call
+                == "provider_proxy_delay:Feed:Remote:https://example.invalid/check:3000")
+        );
         assert!(runtime.calls.contains(&"close_connection:abc".to_owned()));
         assert!(runtime.calls.contains(&"close_all_connections".to_owned()));
         assert!(

@@ -7,6 +7,33 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn proxy_delay_provider_is_optional_on_the_wire() {
+    use crate::domain::{ProxyDetails, RuntimeCommand};
+
+    let legacy = json!({
+        "type": "test_proxy_delay", "proxy": "Local",
+        "url": "https://example.invalid/check", "timeout_ms": 3000
+    });
+    let command: RuntimeCommand = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(command).unwrap(), legacy);
+
+    let mut details: ProxyDetails = serde_json::from_value(json!({"kind":"Direct"})).unwrap();
+    assert_eq!(details.provider, None);
+    assert!(
+        serde_json::to_value(&details)
+            .unwrap()
+            .get("provider")
+            .is_none()
+    );
+    details.provider = Some("Feed".into());
+    let wire = serde_json::to_value(&details).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ProxyDetails>(wire).unwrap(),
+        details
+    );
+}
+
+#[test]
 fn helper_status_new_fields_are_additive_for_legacy_wire_readers() {
     use crate::domain::{HelperIncompatibilityReason, HelperStatus};
 

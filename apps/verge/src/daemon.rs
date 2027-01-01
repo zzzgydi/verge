@@ -8173,6 +8173,7 @@ mod tests {
         )));
         assert!(is_isolated_runtime_request(&UiRequest::Runtime(
             RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: "node".into(),
                 url: "https://example.com".into(),
                 timeout_ms: 1_000,

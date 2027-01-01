@@ -742,6 +742,7 @@ mod tests {
     fn delay_queries_and_realtime_do_not_trigger_system_proxy_reads() {
         assert!(!changes_menu(&UiRequest::Runtime(
             RuntimeCommand::TestProxyDelay {
+                provider: None,
                 proxy: "A".into(),
                 url: "https://example.invalid".into(),
                 timeout_ms: 5000

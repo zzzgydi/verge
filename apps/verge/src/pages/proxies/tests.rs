@@ -115,6 +115,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
         view.update(cx, |view, cx| {
             view.state.apply_runtime(
                 &RuntimeCommand::TestProxyDelay {
+                    provider: None,
                     proxy: "Node 005".into(),
                     url: "https://example.invalid".into(),
                     timeout_ms: 5000,
@@ -572,6 +573,7 @@ fn workbench_chain_resolution_pick_fastest_udp_filter_and_cancel(cx: &mut TestAp
             (
                 "HK-01".into(),
                 ProxyDetails {
+                    provider: Some("Feed".into()),
                     kind: "VLESS".into(),
                     udp: Some(true),
                     delay: Some(120),
@@ -629,8 +631,14 @@ fn workbench_chain_resolution_pick_fastest_udp_filter_and_cancel(cx: &mut TestAp
     cx.run_until_parked();
     let dispatched: Vec<_> = rx.try_iter().collect();
     assert!(dispatched.iter().any(|r| matches!(
-        r.request,
-        UiRequest::Runtime(RuntimeCommand::TestProxyDelay { .. })
+        &r.request,
+        UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, provider: Some(feed), .. })
+            if proxy == "HK-01" && feed == "Feed"
+    )));
+    assert!(dispatched.iter().any(|r| matches!(
+        &r.request,
+        UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, provider: None, .. })
+            if proxy == "SG-01"
     )));
     // Pick fastest selects SG-01 (38ms) in Selector group 0.
     let fastest = cx.debug_bounds("pick-fastest-0").unwrap();

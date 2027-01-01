@@ -731,14 +731,7 @@ fn card(
                 .when_some(failure_tooltip, |this, tip| this.tooltip(tip))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.dispatch(
-                        UiAction::TestDelay {
-                            proxy: test_proxy.clone(),
-                            url: "https://www.gstatic.com/generate_204".into(),
-                            timeout_ms: 5_000,
-                        },
-                        cx,
-                    );
+                    this.dispatch(this.delay_action(&test_proxy), cx);
                 }))
                 .into_any_element()
         })
@@ -766,14 +759,7 @@ fn card(
                 let proxy_name = menu_test_proxy.clone();
                 menu = menu.item(PopupMenuItem::new(test_label).on_click(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
-                        this.dispatch(
-                            UiAction::TestDelay {
-                                proxy: proxy_name.clone(),
-                                url: "https://www.gstatic.com/generate_204".into(),
-                                timeout_ms: 5_000,
-                            },
-                            cx,
-                        );
+                        this.dispatch(this.delay_action(&proxy_name), cx);
                     });
                 }));
             }
