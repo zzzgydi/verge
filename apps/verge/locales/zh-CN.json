@@ -279,6 +279,7 @@
   "profiles.current": "当前",
   "profiles.delete_menu": "删除配置",
   "profiles.edit_details": "编辑信息",
+  "profiles.default_direct": "默认直连",
   "profiles.empty.desc": "导入本地 YAML 或远程订阅后开始使用。",
   "profiles.empty.title": "暂无配置",
   "profiles.global_script": "全局脚本",

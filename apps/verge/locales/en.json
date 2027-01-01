@@ -279,6 +279,7 @@
   "profiles.current": "Current",
   "profiles.delete_menu": "Delete Profile",
   "profiles.edit_details": "Edit details",
+  "profiles.default_direct": "Default Direct",
   "profiles.empty.desc": "Import a local YAML or a remote subscription to get started.",
   "profiles.empty.title": "No Profiles",
   "profiles.global_script": "Global Script",

@@ -579,6 +579,40 @@ impl Backend {
         Ok(backend)
     }
 
+    /// Only seed an uninitialized library. An existing empty manifest or a
+    /// quarantined configuration must not silently turn into a direct route.
+    fn start_first_run_profile(&mut self) -> Result<(), AppError> {
+        if !self.profiles.list().is_empty()
+            || self.startup_config_quarantine.is_some()
+            || self
+                .config
+                .paths()
+                .profiles_manifest_file()
+                .try_exists()
+                .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?
+        {
+            return Ok(());
+        }
+        let id = ProfileId::parse("default-direct")?;
+        let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+        let profile = Profile::new(
+            id.clone(),
+            crate::i18n::tr(lang, "profiles.default_direct"),
+            crate::domain::ProfileSource::Local,
+            crate::domain::UpdatePolicy::Manual,
+            unix_timestamp()?,
+            None,
+        )?;
+        let port = crate::domain::CoreNetworkSettings::default().mixed_port;
+        self.profiles.import(
+            profile,
+            &format!("mixed-port: {port}\nallow-lan: false\nmode: rule\nproxies: []\nproxy-groups: []\nrules: ['MATCH,DIRECT']\n"),
+        )?;
+        // Keep the selection even on failure so saving a free port can retry startup.
+        self.profiles.select(&id)?;
+        self.start_selected()
+    }
+
     fn is_composed(&self, id: &ProfileId) -> bool {
         self.profiles
             .list()
@@ -5339,6 +5373,10 @@ fn run_daemon_backend(
             std::process::exit(1);
         }
     };
+    if let Err(error) = backend.start_first_run_profile() {
+        backend.log_app("error", format!("默认直连配置启动失败: {}", error.message));
+        backend.runtime_error = Some(error);
+    }
     #[cfg(target_os = "macos")]
     let mut network_coalescer = crate::platform::NetworkChangeCoalescer::new();
     #[cfg(target_os = "macos")]
@@ -8169,6 +8207,36 @@ mod tests {
     }
 
     #[test]
+    fn first_run_keeps_a_local_direct_profile_even_when_startup_fails() {
+        let (mut backend, dir) = test_backend("first-run");
+        // Missing test sidecar simulates a failed launch.
+        backend.start_first_run_profile().unwrap_err();
+        let id = backend.profiles.selected().unwrap().clone();
+        let profile = &backend.profiles.list()[0];
+        assert_eq!(profile.id, id);
+        assert_eq!(profile.source, ProfileSource::Local);
+        assert_eq!(profile.update_policy, UpdatePolicy::Manual);
+        let value: serde_yaml::Value =
+            serde_yaml::from_str(&backend.profiles.yaml(&id).unwrap()).unwrap();
+        assert_eq!(value["allow-lan"], false);
+        assert_eq!(
+            value["mixed-port"],
+            crate::domain::CoreNetworkSettings::default().mixed_port
+        );
+        assert!(value["proxies"].as_sequence().unwrap().is_empty());
+        assert_eq!(value["rules"][0], "MATCH,DIRECT");
+        assert!(!backend.settings.system_proxy_enabled());
+        let mut reopened = FileProfileStore::open(&dir).unwrap();
+        assert_eq!(reopened.selected(), Some(&id));
+        reopened.clear_selection().unwrap();
+        reopened.delete(&id).unwrap();
+        let mut empty = Backend::new(backend.config.clone()).unwrap();
+        empty.start_first_run_profile().unwrap();
+        assert!(empty.profiles.list().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn backend_without_selected_profile_still_accepts_first_import() {
         let data_dir = std::env::temp_dir().join(format!(
             "verge-gpui-first-import-{}-{}",
@@ -8202,6 +8270,7 @@ mod tests {
                 update_policy: UpdatePolicy::Manual,
             })
             .unwrap();
+        backend.start_first_run_profile().unwrap();
         let listed = backend.execute_profile(AppCommand::ListProfiles).unwrap();
         assert!(matches!(
             listed.output,
