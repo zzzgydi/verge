@@ -40,6 +40,8 @@ pub(crate) struct Context {
 
 impl Context {
     pub fn client(&self) -> Result<MihomoClient<TcpControllerTransport>, AppError> {
+        let runtime_config_path =
+            crate::config::DataPaths::new(&self.data_dir).runtime_config_yaml();
         #[cfg(unix)]
         {
             if let Some((addr, secret)) = &self.controller
@@ -49,12 +51,14 @@ impl Context {
                     *addr,
                     secret.clone(),
                     Duration::from_secs(2),
-                )?));
+                )?)
+                .with_runtime_config_path(runtime_config_path));
             }
             Ok(MihomoClient::new(TcpControllerTransport::unix(
                 self.socket.clone(),
                 Duration::from_secs(2),
-            )?))
+            )?)
+            .with_runtime_config_path(runtime_config_path))
         }
         #[cfg(not(unix))]
         {
@@ -65,7 +69,8 @@ impl Context {
                 *addr,
                 secret.clone(),
                 Duration::from_secs(2),
-            )?))
+            )?)
+            .with_runtime_config_path(runtime_config_path))
         }
     }
     pub fn baseline(&self, snapshot: &ProxySnapshot, mode: RunMode) -> Result<String, AppError> {

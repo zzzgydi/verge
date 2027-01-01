@@ -481,14 +481,17 @@ fn apply_tun_lease(
     baseline: Option<&RuntimeBaseline>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
-    let candidate = profiles.materialize_runtime(selected, config.controller, &config.secret)?;
+    let source = profiles.yaml(selected)?;
+    let staged =
+        profiles.prepare_runtime_candidate(selected, &source, config.controller, &config.secret)?;
     #[cfg(windows)]
     engine
         .supervisor
         .set_managed_helper_pipe(Some(config.helper_socket.clone()));
     let timeout = Duration::from_secs(if cfg!(windows) { 8 } else { 5 });
     let mut core = SupervisorControl::new(&mut engine.supervisor, timeout);
-    core.validate_candidate(&candidate)?;
+    core.validate_candidate(staged.path())?;
+    let candidate = profiles.commit_runtime_candidate(staged)?;
     core.apply_config(&candidate)?;
     #[cfg(windows)]
     wait_for_elevated_tun(engine, &lease.device, cancel)?;

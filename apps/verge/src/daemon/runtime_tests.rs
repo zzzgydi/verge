@@ -87,6 +87,42 @@ fn first_run_port_conflict_recovers_on_save_and_allows_switching_profiles() {
 }
 
 #[test]
+#[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
+fn real_dns_status_follows_the_applied_override_and_profile() {
+    use crate::application::RuntimeControl as _;
+    let (_dir, mut config) = fixture();
+    config.binary = env::var_os("MIHOMO_BIN").expect("MIHOMO_BIN").into();
+    let mut backend = Backend::new(config).unwrap();
+    let mut settings = crate::domain::CoreNetworkSettings {
+        mixed_port: available_controller().unwrap().port(),
+        dns_override: true,
+        dns_yaml: "enable: true\nenhanced-mode: fake-ip\nnameserver: [127.0.0.1]\n".into(),
+        ..Default::default()
+    };
+    backend.update_core_network(settings.clone()).unwrap();
+    backend.start_first_run_profile().unwrap();
+    let check = |backend: &mut Backend, expected| {
+        let mut query = backend.query_runtime().unwrap();
+        assert_eq!(query.network_settings().unwrap().dns_enabled, expected);
+        let runtime = &mut backend.engine.as_mut().unwrap().runtime;
+        assert_eq!(runtime.network_settings().unwrap().dns_enabled, expected);
+    };
+    check(&mut backend, true);
+    // A saved draft must not change the reported state before restart.
+    let mut pending = settings.clone();
+    pending.dns_yaml = "enable: false\n".into();
+    backend
+        .profiles
+        .set_network_override(Some(pending))
+        .unwrap();
+    check(&mut backend, true);
+    settings.dns_override = false;
+    backend.update_core_network(settings).unwrap();
+    check(&mut backend, false);
+    backend.shutdown();
+}
+
+#[test]
 #[cfg(unix)]
 fn isolated_queries_and_delay_use_unix_transport() {
     use std::io::{BufRead, BufReader, Write};

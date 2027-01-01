@@ -116,8 +116,10 @@ fn runtime_network_overrides_and_independent_internal_controller() {
     assert!(std::net::TcpStream::connect(credentials.controller).is_err());
     let mut client = MihomoClient::new(
         TcpControllerTransport::unix(socket.clone(), Duration::from_secs(1)).unwrap(),
-    );
+    )
+    .with_runtime_config_path(path.clone());
     assert!(client.version().is_ok());
+    assert!(!client.network_settings().unwrap().dns_enabled);
     let mut subscription = RealtimeSubscription::spawn(
         ControllerEndpoint::Unix(socket.clone()),
         "",
@@ -157,6 +159,7 @@ fn runtime_network_overrides_and_independent_internal_controller() {
         verge::domain::TailscaleSettings::from_inputs("verge", "192.168.5.0/24", "100.70.2.3")
             .unwrap();
     apply(&mut profiles, &mut supervisor, private).unwrap();
+    assert!(client.network_settings().unwrap().dns_enabled);
     let rules = client.rules().unwrap();
     assert_eq!(rules[0].proxy, verge::domain::TAILSCALE_PROXY);
     assert_eq!(rules[0].payload, "ts.net");
@@ -169,6 +172,7 @@ fn runtime_network_overrides_and_independent_internal_controller() {
         Some(true)
     );
     apply(&mut profiles, &mut supervisor, settings.clone()).unwrap();
+    assert!(!client.network_settings().unwrap().dns_enabled);
     assert_eq!(client.rules().unwrap().len(), 1);
     assert_eq!(profiles.yaml(&id).unwrap(), source);
     assert!(
@@ -250,6 +254,7 @@ fn runtime_network_overrides_and_independent_internal_controller() {
     invalid.dns_yaml = "enable: true\nnameserver: []\n".into();
     assert!(apply(&mut profiles, &mut supervisor, invalid).is_err());
     assert_eq!(profiles.network_settings().unwrap(), settings);
+    assert!(!client.network_settings().unwrap().dns_enabled);
     assert!(client.version().is_ok());
     assert_eq!(profiles.yaml(&id).unwrap(), source);
     supervisor.stop().unwrap();

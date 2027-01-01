@@ -3,6 +3,7 @@ use std::{
     fmt,
     io::{Read, Write},
     net::SocketAddr,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -235,11 +236,23 @@ fn proxy_details(proxy: &serde_json::Value) -> ProxyDetails {
 
 pub struct MihomoClient<T> {
     transport: T,
+    runtime_config_path: Option<PathBuf>,
 }
 
 impl<T: ControllerTransport> MihomoClient<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            runtime_config_path: None,
+        }
+    }
+
+    /// Attach the running core's committed `runtime-config.yaml` path so fields
+    /// omitted by Mihomo `GET /configs` (such as `dns.enable` in v1.19.36) fall
+    /// back to the active runtime config without reading unapplied settings.
+    pub fn with_runtime_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.runtime_config_path = Some(path.into());
+        self
     }
 
     pub fn version(&mut self) -> Result<String, AppError> {
@@ -325,15 +338,23 @@ impl<T: ControllerTransport> MihomoClient<T> {
 
     pub fn network_settings(&mut self) -> Result<NetworkSettings, AppError> {
         let response: serde_json::Value = self.json("GET", "/configs", None)?;
+        let dns_enabled = match response
+            .pointer("/dns/enable")
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(enabled) => enabled,
+            None => self
+                .runtime_config_path
+                .as_deref()
+                .and_then(runtime_config_dns_enabled)
+                .unwrap_or(false),
+        };
         Ok(NetworkSettings {
             tun_enabled: response
                 .pointer("/tun/enable")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
-            dns_enabled: response
-                .pointer("/dns/enable")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+            dns_enabled,
             ipv6_enabled: response
                 .get("ipv6")
                 .and_then(serde_json::Value::as_bool)
@@ -802,6 +823,23 @@ fn decode_chunked(mut encoded: &[u8]) -> Result<Vec<u8>, AppError> {
     }
 }
 
+fn runtime_config_dns_enabled(path: &Path) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct RuntimeConfig {
+        dns: Option<Dns>,
+    }
+    #[derive(Deserialize)]
+    struct Dns {
+        enable: Option<bool>,
+    }
+
+    let bytes = crate::config::read_bounded(path, 16 * 1024 * 1024).ok()?;
+    serde_yaml::from_slice::<RuntimeConfig>(&bytes)
+        .ok()?
+        .dns?
+        .enable
+}
+
 fn ensure_success(response: &ControllerResponse) -> Result<&str, AppError> {
     if (200..300).contains(&response.status) {
         Ok(&response.body)
@@ -935,6 +973,32 @@ mod tests {
         assert_eq!(body["tun"]["enable"], false);
         assert_eq!(body["dns"]["enable"], true);
         assert_eq!(body["ipv6"], true);
+    }
+
+    #[test]
+    fn network_settings_uses_committed_dns_only_when_controller_omits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime-config.yaml");
+        let transport = FakeTransport::new([
+            response(200, r#"{"tun":{"enable":true}}"#),
+            response(200, r#"{"dns":{"enable":false}}"#),
+            response(200, r#"{"dns":{"enable":true}}"#),
+            response(200, r#"{"dns":{}}"#),
+            response(200, "{}"),
+            response(200, "{}"),
+        ]);
+        let mut client = MihomoClient::new(transport).with_runtime_config_path(&path);
+        std::fs::write(&path, "dns: {enable: true}\n").unwrap();
+        let settings = client.network_settings().unwrap();
+        assert!(settings.tun_enabled && settings.dns_enabled);
+        assert!(!client.network_settings().unwrap().dns_enabled);
+        std::fs::write(&path, "dns: {enable: false}\n").unwrap();
+        assert!(client.network_settings().unwrap().dns_enabled);
+        assert!(!client.network_settings().unwrap().dns_enabled);
+        std::fs::write(&path, "mode: rule\n").unwrap();
+        assert!(!client.network_settings().unwrap().dns_enabled);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!client.network_settings().unwrap().dns_enabled);
     }
 
     #[test]

@@ -145,6 +145,7 @@ impl BackendConfig {
 
     /// The primary runtime and background queries must use the same private controller.
     fn build_runtime(&self) -> Result<MihomoRuntime<TcpControllerTransport>, AppError> {
+        let runtime_config_path = self.paths().runtime_config_yaml();
         #[cfg(unix)]
         {
             let socket = self.internal_socket();
@@ -156,7 +157,7 @@ impl BackendConfig {
             }
             let transport = TcpControllerTransport::unix(socket.clone(), Duration::from_secs(2))?;
             let mut runtime = MihomoRuntime::new(
-                MihomoClient::new(transport),
+                MihomoClient::new(transport).with_runtime_config_path(runtime_config_path),
                 self.controller,
                 self.secret.clone(),
                 RealtimeOptions::default(),
@@ -169,7 +170,7 @@ impl BackendConfig {
             let transport =
                 TcpControllerTransport::new(self.controller, &self.secret, Duration::from_secs(2))?;
             MihomoRuntime::new(
-                MihomoClient::new(transport),
+                MihomoClient::new(transport).with_runtime_config_path(runtime_config_path),
                 self.controller,
                 self.secret.clone(),
                 RealtimeOptions::default(),
