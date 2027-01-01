@@ -83,3 +83,34 @@ for base in [16, 32, 128, 256, 512] {
 }
 try run("iconutil", ["-c", "icns", iconset.path, "-o", "assets/icons/icon.icns"])
 try run("iconutil", ["-c", "icns", devIconset.path, "-o", "assets/icons/dev.icns"])
+
+let windowsIconDir = root.appendingPathComponent(".cache/verge-win-icons")
+try FileManager.default.createDirectory(at: windowsIconDir, withIntermediateDirectories: true)
+var windowsFrames: [(Int, Data)] = []
+for size in [16, 24, 32, 48, 64, 128, 256] {
+    let png = windowsIconDir.appendingPathComponent("icon_\(size)x\(size).png")
+    let style = size <= 64 ? ["--stylesheet", smallStyle.path] : []
+    try run("rsvg-convert", style + ["-w", String(size), "-h", String(size),
+        "-o", png.path, "assets/branding/app-icon.svg"])
+    windowsFrames.append((size, try Data(contentsOf: png)))
+}
+var ico = Data()
+func appendLE16(_ value: UInt16) { var v = value.littleEndian; ico.append(Data(bytes: &v, count: 2)) }
+func appendLE32(_ value: UInt32) { var v = value.littleEndian; ico.append(Data(bytes: &v, count: 4)) }
+appendLE16(0)
+appendLE16(1)
+appendLE16(UInt16(windowsFrames.count))
+var icoOffset = UInt32(6 + 16 * windowsFrames.count)
+for (size, data) in windowsFrames {
+    let dim: UInt8 = size == 256 ? 0 : UInt8(size)
+    ico.append(contentsOf: [dim, dim, 0, 0])
+    appendLE16(1)
+    appendLE16(32)
+    appendLE32(UInt32(data.count))
+    appendLE32(icoOffset)
+    icoOffset += UInt32(data.count)
+}
+for (_, data) in windowsFrames {
+    ico.append(data)
+}
+try ico.write(to: root.appendingPathComponent("assets/icons/icon.ico"))

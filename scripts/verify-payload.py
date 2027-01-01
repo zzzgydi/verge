@@ -25,5 +25,16 @@ if __name__ == "__main__":
         if digest(stage / (name + suffix)) != expected:
             sys.exit(f"{name} does not match its pinned SHA-256 for {target}")
 
+    if "windows" in target:
+        # Query the same icon groups Windows uses for shortcuts to the executable.
+        import ctypes
+
+        extract = ctypes.windll.shell32.ExtractIconExW
+        extract.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        extract.restype = ctypes.c_uint
+        count = extract(str(stage / "verge-gpui.exe"), -1, None, None, 0)
+        if count in (0, 0xFFFFFFFF):
+            sys.exit("Windows could not find an application icon in verge-gpui.exe")
+
     helper = stage / "helper" / ("verge-helper" + suffix)
     helper.with_suffix(".sha256").write_bytes((digest(helper) + "\n").encode("ascii"))

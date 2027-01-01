@@ -1,7 +1,7 @@
-//! Shared VERSIONINFO for the two Verge-owned Windows binaries.
+//! Shared Windows resources (VERSIONINFO and optional application icon) for Verge-owned binaries.
 use std::{env, fs, path::PathBuf};
 
-pub fn embed(binary: &str, description: &str) {
+pub fn embed(binary: &str, description: &str, icon: Option<&str>) {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -42,9 +42,23 @@ pub fn embed(binary: &str, description: &str) {
     let numeric = format!("{major},{minor},{patch},{build}");
     let file_version = numeric.replace(',', ".");
     let flags = if channel.is_empty() { 0 } else { 2 };
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let icon_line = if let Some(icon) = icon {
+        println!("cargo:rerun-if-changed={icon}");
+        // Copy into OUT_DIR so rc.exe (/I OUT_DIR), llvm-rc, and windres resolve
+        // a plain filename without Windows path-escaping or relative-cwd issues.
+        let staged = out_dir.join("verge.ico");
+        fs::copy(icon, &staged)
+            .unwrap_or_else(|err| panic!("copy Windows icon resource {icon}: {err}"));
+        "1 ICON \"verge.ico\"\n"
+    } else {
+        ""
+    };
+
     let rc = format!(
         r#"
-1 VERSIONINFO
+{icon_line}1 VERSIONINFO
 FILEVERSION {numeric}
 PRODUCTVERSION {numeric}
 FILEFLAGSMASK 0x3fL
@@ -73,9 +87,9 @@ BEGIN
 END
 "#
     );
-    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("verge-version.rc");
-    fs::write(&path, rc).expect("write Windows version resource");
+    let path = out_dir.join("verge-version.rc");
+    fs::write(&path, rc).expect("write Windows resource script");
     embed_resource::compile_for(path, [binary], embed_resource::NONE)
         .manifest_required()
-        .expect("embed Windows version resource");
+        .expect("embed Windows resources");
 }

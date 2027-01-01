@@ -39,7 +39,11 @@ mod windows_version;
 
 fn main() {
     println!("cargo:rerun-if-changed=../../packaging/windows/version.rs");
-    windows_version::embed("verge-gpui", "Verge Desktop Client");
+    windows_version::embed(
+        "verge-gpui",
+        "Verge Desktop Client",
+        Some("../../assets/icons/icon.ico"),
+    );
     println!("cargo:rerun-if-env-changed=VERGE_BUILD_CHANNEL");
     let channel = std::env::var("VERGE_BUILD_CHANNEL").unwrap_or_else(|_| "stable".into());
     assert!(
