@@ -590,6 +590,7 @@ impl Backend {
                 ),
             );
         }
+        backend.restore_tun_interruption_notice();
         backend.log_app("info", "守护进程后端就绪");
         Ok(backend)
     }
@@ -2721,7 +2722,7 @@ impl Backend {
             }
             AppCommand::QuitApplication => {
                 self.log_app("info", "收到退出请求，正在清理系统状态");
-                self.cancel_tun_recovery();
+                self.cancel_tun_recovery_on_exit();
                 self.quit_requested = true;
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::None,
@@ -4379,7 +4380,7 @@ impl Backend {
             }
         }
         self.log_app("info", "准备重启，先清理旧实例再拉起新窗口");
-        self.cancel_tun_recovery();
+        self.cancel_tun_recovery_on_exit();
         self.restart_requested = true;
         Ok(())
     }
@@ -6138,7 +6139,7 @@ fn run_daemon_backend(
             }
             DaemonEvent::Tray(TrayCommand::Quit) => {
                 backend.log_app("info", "收到托盘退出请求，正在清理系统状态");
-                backend.cancel_tun_recovery();
+                backend.cancel_tun_recovery_on_exit();
                 quit = true;
             }
             DaemonEvent::Tray(TrayCommand::SetSystemProxy {

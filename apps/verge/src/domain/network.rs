@@ -197,6 +197,7 @@ pub enum TunFailureReason {
     ManagedCoreExited,
     StateVerificationFailed,
     RouteConflict,
+    RecoveryInterrupted,
     #[default]
     #[serde(other)]
     Unknown,
@@ -209,6 +210,7 @@ impl TunFailureReason {
             Self::ManagedCoreExited => "managed_core_exited",
             Self::StateVerificationFailed => "state_verification_failed",
             Self::RouteConflict => "route_conflict",
+            Self::RecoveryInterrupted => "recovery_interrupted",
             Self::Unknown => "unknown",
         }
     }
@@ -219,6 +221,7 @@ impl TunFailureReason {
             Self::ManagedCoreExited => "tun.alert.reason.managed_core_exited",
             Self::StateVerificationFailed => "tun.alert.reason.state_verification_failed",
             Self::RouteConflict => "tun.alert.reason.route_conflict",
+            Self::RecoveryInterrupted => "tun.alert.reason.recovery_interrupted",
             Self::Unknown => "tun.alert.reason.unknown",
         }
     }
@@ -229,13 +232,13 @@ impl TunFailureReason {
             Self::ManagedCoreExited => "tun.alert.suggestion.managed_core_exited",
             Self::StateVerificationFailed => "tun.alert.suggestion.state_verification_failed",
             Self::RouteConflict => "tun.alert.suggestion.route_conflict",
+            Self::RecoveryInterrupted => "tun.alert.suggestion.recovery_interrupted",
             Self::Unknown => "tun.alert.suggestion.unknown",
         }
     }
 }
 
-/// Persistent, redacted failure alert emitted only after quiet TUN auto-recovery
-/// exhausts all retry attempts.
+/// Redacted failure alert for a failed or interrupted TUN recovery.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TunFailureAlert {
     pub id: u64,

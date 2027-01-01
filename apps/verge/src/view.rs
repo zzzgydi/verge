@@ -2055,6 +2055,9 @@ pub(crate) fn format_tun_alert_summary(
     alert: &crate::domain::TunFailureAlert,
 ) -> String {
     let reason = tr(lang, alert.reason.label_key());
+    if alert.reason == crate::domain::TunFailureReason::RecoveryInterrupted {
+        return reason.to_owned();
+    }
     let attempts = alert.attempts.to_string();
     i18n::fmt(
         lang,

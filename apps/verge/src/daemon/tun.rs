@@ -644,6 +644,55 @@ impl Backend {
         }
     }
 
+    fn interrupted_recovery_path(&self) -> PathBuf {
+        self.config
+            .paths()
+            .runtime_dir()
+            .join("tun-recovery-interrupted")
+    }
+
+    pub(super) fn cancel_tun_recovery_on_exit(&mut self) {
+        // Carry only a warning across restarts, never authority to enable TUN.
+        if (self.tun_recovery_active()
+            || self
+                .tun_failure_alert
+                .as_ref()
+                .is_some_and(|alert| alert.reason == TunFailureReason::RecoveryInterrupted))
+            && let Err(err) = crate::config::atomic_write_private(
+                &self.interrupted_recovery_path(),
+                b"interrupted\n",
+            )
+        {
+            self.log_app("error", format!("无法保存 TUN 恢复中断提示: {err}"));
+        }
+        self.cancel_tun_recovery();
+    }
+
+    pub(super) fn restore_tun_interruption_notice(&mut self) {
+        match fs::remove_file(self.interrupted_recovery_path()) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                self.log_app("error", format!("无法清除 TUN 恢复中断提示: {err}"));
+                return;
+            }
+        }
+        if self.tun_lease.is_some() || self.tun_failure_alert.is_some() {
+            return;
+        }
+        self.tun_alert_seq += 1;
+        self.tun_failure_alert = Some(TunFailureAlert {
+            id: self.tun_alert_seq,
+            reason: TunFailureReason::RecoveryInterrupted,
+            attempts: 0,
+            backoff_seconds: Vec::new(),
+            initial_detail: String::new(),
+            last_error: String::new(),
+            occurred_at: unix_timestamp().unwrap_or_default(),
+            diagnostics: "TUN recovery interrupted by shutdown. TUN is off.".into(),
+        });
+    }
+
     /// Cancels any scheduled or in-flight automatic TUN recovery so explicit
     /// user disable, helper uninstall, profile switch, or app shutdown never
     /// restarts TUN behind the user's back.
@@ -2677,6 +2726,30 @@ mod tests {
             TrayCommand::Quit
         )));
         assert!(!cancels_in_flight_recovery(&DaemonEvent::RealtimeTick));
+    }
+
+    #[test]
+    fn interrupted_tun_recovery_prompts_after_restart_without_reenabling() {
+        let (mut backend, dir) = super::super::tests::test_backend("interrupted-tun");
+        backend.begin_tun_recovery(
+            TunFailureReason::StateVerificationFailed,
+            "test detail".into(),
+            Instant::now(),
+        );
+        backend
+            .execute_profile(AppCommand::QuitApplication)
+            .unwrap();
+        let mut restarted = Backend::new(backend.config.clone()).unwrap();
+        let alert = restarted.initial_snapshot().tun_failure_alert.unwrap();
+        assert_eq!(alert.reason, TunFailureReason::RecoveryInterrupted);
+        assert!(!alert.diagnostics.contains("test detail"));
+        assert!(restarted.tun_lease.is_none());
+        assert!(!restarted.tun_recovery_active());
+        assert!(restarted.dismiss_tun_failure_alert());
+        restarted.cancel_tun_recovery_on_exit();
+        let reopened = Backend::new(backend.config.clone()).unwrap();
+        assert!(reopened.tun_failure_alert.is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
