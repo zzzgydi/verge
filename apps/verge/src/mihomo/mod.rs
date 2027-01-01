@@ -282,7 +282,7 @@ pub(crate) fn validate_config_file_with_timeout(
     add_mihomo_paths(&mut command, working_dir, candidate);
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -303,8 +303,18 @@ pub(crate) fn validate_config_file_with_timeout(
     let mut child = command.spawn().map_err(core_io_error)?;
     #[cfg(windows)]
     validation_job.assign(&mut child).map_err(core_io_error)?;
+    // Mihomo writes its `-t` diagnostics (including `level=error` lines) to
+    // stdout, so both streams have to be drained: stdout for the reason, stderr
+    // so a chatty child can never block on a full pipe.
+    let mut stdout = child.stdout.take().expect("piped validation stdout");
     let mut stderr = child.stderr.take().expect("piped validation stderr");
-    let reader = thread::spawn(move || {
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut bytes);
+        let _ = io::copy(&mut stdout, &mut io::sink());
+        bytes
+    });
+    let stderr_reader = thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut bytes);
         let _ = io::copy(&mut stderr, &mut io::sink());
@@ -363,23 +373,60 @@ pub(crate) fn validate_config_file_with_timeout(
             Ok(None) => child.wait().map_err(core_io_error),
             Err(error) => {
                 let _ = child.wait();
-                let _ = reader.join();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(error);
             }
         };
         (Ok::<(), AppError>(()), Ok::<(), AppError>(()), status)
     };
-    let stderr = reader.join().unwrap_or_default();
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
     observed?;
     cleanup?;
-    if status?.success() {
+    let status = status?;
+    if status.success() {
         return Ok(());
     }
-    let message = String::from_utf8_lossy(&stderr);
     Err(AppError::new(
         ErrorCode::CoreRejectedConfig,
-        format!("Mihomo rejected candidate config: {}", message.trim()),
+        format!(
+            "Mihomo rejected candidate config: {}",
+            rejected_config_reason(&stdout, &stderr, status.code())
+        ),
     ))
+}
+
+/// Builds the human-readable reason behind a failed `mihomo -t` run.
+///
+/// Mihomo logs its `-t` diagnostics on stdout, so reading stderr alone yields
+/// an empty reason. Error lines from both streams are collected (deduplicated
+/// and with the `level=error msg=` decoration stripped) and the exit status is
+/// only reported when nothing was logged at all.
+fn rejected_config_reason(stdout: &[u8], stderr: &[u8], exit_code: Option<i32>) -> String {
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+    let mut reasons: Vec<String> = Vec::new();
+    for line in combined.lines().map(str::trim) {
+        if !line.contains("level=error") {
+            continue;
+        }
+        let detail = line.split_once("msg=").map_or(line, |(_, msg)| msg);
+        let detail = detail.trim().trim_matches('"').trim();
+        if !detail.is_empty() && !reasons.iter().any(|seen| seen == detail) {
+            reasons.push(detail.to_owned());
+        }
+    }
+    if reasons.is_empty() {
+        return match exit_code {
+            Some(code) => format!("mihomo exited with status {code} without diagnostics"),
+            None => "mihomo terminated without diagnostics".to_owned(),
+        };
+    }
+    reasons.join("; ")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1384,6 +1431,30 @@ rules:
         let error = validate_config_file(Path::new("/usr/bin/false"), &directory.0, &candidate)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::CoreRejectedConfig);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn validation_surfaces_stdout_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TestDir::new("validation-stdout");
+        let candidate = directory.0.join("config.yaml");
+        fs::write(&candidate, "mode: rule\n").unwrap();
+        // Mihomo logs `-t` diagnostics on stdout, not stderr.
+        let script = directory.0.join("validator.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' 'time=\"now\" level=error msg=\"proxy 0: unsupport proxy type: nope\"'\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = validate_config_file(&script, &directory.0, &candidate).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CoreRejectedConfig);
+        assert!(
+            error.message.contains("unsupport proxy type: nope"),
+            "stdout diagnostics must reach the error, got: {}",
+            error.message
+        );
     }
 
     #[test]
