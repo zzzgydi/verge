@@ -204,10 +204,19 @@ pub(super) fn configured_listener(value: &serde_yaml::Value) -> Option<Configure
 /// Only for cold starts. A running core may legitimately own this port
 /// during validation. The supervisor checks again immediately before spawn.
 pub(crate) fn check_startup_proxy_port(path: &Path, lang: Lang) -> Result<(), AppError> {
-    if let Some(listener) = configured_proxy_listener_from_file(path)? {
-        check_proxy_port_available(listener.bind_ip, listener.port, lang)?;
+    let Some(listener) = configured_proxy_listener_from_file(path)? else {
+        return Ok(());
+    };
+    let check = || check_proxy_port_available(listener.bind_ip, listener.port, lang);
+    match check() {
+        // Another proxy may still be shutting down. Report the owner only
+        // if the port stays busy, without trusting or stopping that process.
+        Err(error) if error.code == ErrorCode::Conflict => {
+            thread::sleep(JUST_STOPPED_WAIT_TIMEOUT);
+            check()
+        }
+        result => result,
     }
-    Ok(())
 }
 
 /// Check before saving a new proxy port or launching Mihomo whether any other
@@ -1305,6 +1314,21 @@ mod tests {
         let low_u16 = u16::from_ne_bytes(port_bytes);
         let raw_dword = u32::from(low_u16) | 0xABCD_0000;
         assert_eq!(decode_windows_tcp_port(raw_dword), 7897);
+    }
+
+    #[test]
+    fn cold_start_rechecks_a_listener_that_is_shutting_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(&path, format!("mixed-port: {port}\n")).unwrap();
+        let old_core = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(listener);
+        });
+        check_startup_proxy_port(&path, Lang::En).unwrap();
+        old_core.join().unwrap();
     }
 
     #[cfg(target_os = "macos")]
