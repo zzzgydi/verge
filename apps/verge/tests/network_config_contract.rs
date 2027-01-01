@@ -2,6 +2,7 @@
 #![cfg(unix)]
 use std::{
     env, fs,
+    io::{Read, Write},
     net::{SocketAddr, TcpListener},
     path::PathBuf,
     thread,
@@ -53,7 +54,10 @@ fn runtime_network_overrides_and_independent_internal_controller() {
     let mut profiles = FileProfileStore::open(dir.0.join("profiles")).unwrap();
     profiles.set_internal_socket(socket.clone());
     let id = ProfileId::parse("contract").unwrap();
-    let source = "mixed-port: 0\nmode: rule\nlog-level: warning\nrules: ['MATCH,DIRECT']\ndns:\n  enable: false\n";
+    let mixed_port = address().port();
+    let source = format!(
+        "port: {mixed_port}\nmixed-port: 0\nmode: rule\nlog-level: warning\nrules: ['MATCH,DIRECT']\ndns:\n  enable: false\n"
+    );
     profiles
         .import(
             Profile::new(
@@ -65,12 +69,12 @@ fn runtime_network_overrides_and_independent_internal_controller() {
                 None,
             )
             .unwrap(),
-            source,
+            &source,
         )
         .unwrap();
     profiles.select(&id).unwrap();
     let mut settings = CoreNetworkSettings {
-        mixed_port: address().port(),
+        mixed_port,
         ..Default::default()
     };
     settings.dns_yaml = "enable: false\nnameserver: [1.1.1.1]\n".into();
@@ -113,6 +117,17 @@ fn runtime_network_overrides_and_independent_internal_controller() {
         }
     };
     ready(&supervisor);
+    // The controller and HTTP listener can both work even if the inherited
+    // HTTP port prevented Mihomo from opening its mixed listener.
+    let mut socks = std::net::TcpStream::connect(("127.0.0.1", mixed_port)).unwrap();
+    socks
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    socks.write_all(&[5, 1, 0]).unwrap();
+    let mut reply = [0; 2];
+    socks.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, [5, 0]);
+    drop(socks);
     assert!(std::net::TcpStream::connect(credentials.controller).is_err());
     let mut client = MihomoClient::new(
         TcpControllerTransport::unix(socket.clone(), Duration::from_secs(1)).unwrap(),

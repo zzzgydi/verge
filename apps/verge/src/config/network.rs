@@ -241,6 +241,14 @@ impl FileProfileStore {
             ] {
                 mapping.insert(Value::String(key.into()), value);
             }
+            // Mihomo binds single-protocol listeners first. Keep independent
+            // listeners, but reserve the overridden mixed port for HTTP + SOCKS.
+            for key in ["port", "socks-port", "redir-port", "tproxy-port"] {
+                if mapping.get(key).and_then(Value::as_u64) == Some(u64::from(settings.mixed_port))
+                {
+                    mapping.remove(key);
+                }
+            }
             if settings.dns_override {
                 // DNS override replaces the whole DNS mapping; disabling it restores the source.
                 mapping.insert(
@@ -628,6 +636,40 @@ mod tests {
         settings.tailscale.enabled = false;
         store.set_network_override(Some(settings)).unwrap();
         assert_eq!(store.merged_yaml(&id).unwrap(), before);
+    }
+
+    #[test]
+    fn mixed_port_override_only_displaces_colliding_listeners() {
+        let directory = TestDir::new("network-listeners");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        let source = "port: 7890\nsocks-port: 7891\nredir-port: 7892\ntproxy-port: 7893\n";
+        store
+            .import(profile("daily", UpdatePolicy::Manual), source)
+            .unwrap();
+        for port in 7890..=7893 {
+            store
+                .set_network_override(Some(CoreNetworkSettings {
+                    mixed_port: port,
+                    ..Default::default()
+                }))
+                .unwrap();
+            let merged = store.effective_value(&id).unwrap();
+            assert_eq!(merged["mixed-port"].as_u64(), Some(u64::from(port)));
+            for (key, value) in serde_yaml::from_str::<serde_yaml::Mapping>(source).unwrap() {
+                if value.as_u64() == Some(u64::from(port)) {
+                    assert!(merged.get(&key).is_none(), "{key:?} still owns {port}");
+                } else {
+                    assert_eq!(merged.get(&key), Some(&value));
+                }
+            }
+        }
+        store.set_network_override(None).unwrap();
+        assert_eq!(store.yaml(&id).unwrap(), source);
+        assert_eq!(
+            store.effective_value(&id).unwrap(),
+            serde_yaml::from_str::<Value>(source).unwrap()
+        );
     }
 
     #[test]
