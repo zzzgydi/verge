@@ -150,7 +150,7 @@ fn release_notes(markdown: Option<&str>, lang: Lang, cx: &mut App) -> Entity<Tex
     let source = markdown
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(tr(lang, "updates.no_notes"));
+        .unwrap_or_else(|| tr(lang, "updates.no_notes"));
     cx.new(|cx| TextViewState::markdown(source, cx))
 }
 

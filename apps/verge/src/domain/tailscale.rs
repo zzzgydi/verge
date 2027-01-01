@@ -144,10 +144,10 @@ pub struct TailRemoteTarget {
 }
 
 pub(crate) fn tailremote_display(address: &str) -> &str {
+    let address = address.trim();
     address
-        .trim()
         .strip_prefix("https://")
-        .unwrap_or(address.trim())
+        .unwrap_or(address)
         .trim_end_matches('/')
 }
 

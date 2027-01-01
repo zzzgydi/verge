@@ -664,7 +664,6 @@ fn evaluate_from(spec: &FromSpec, elapsed_ms: f64, group_index: usize) -> LinePo
 }
 
 fn evaluate_keys(spec: &KeysSpec, elapsed_ms: f64, group_index: usize) -> LinePose {
-    let max_keys = keys_max_len(spec);
     let local_ms = elapsed_ms
         - if spec.by_group {
             group_index as f64 * spec.stagger_ms
@@ -674,7 +673,9 @@ fn evaluate_keys(spec: &KeysSpec, elapsed_ms: f64, group_index: usize) -> LinePo
     let travel_ms = spec
         .duration_ms
         .filter(|value| *value > 0.0)
-        .unwrap_or(190.0 + (max_keys.saturating_sub(1) as f64) * KEYFRAME_STEP_MS);
+        .unwrap_or_else(|| {
+            190.0 + (keys_max_len(spec).saturating_sub(1) as f64) * KEYFRAME_STEP_MS
+        });
 
     let eval_channel = |values: &[f64], rest: f64, is_alpha: bool| -> Option<f64> {
         if values.is_empty() {

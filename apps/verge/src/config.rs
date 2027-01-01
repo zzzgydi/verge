@@ -1188,11 +1188,12 @@ impl ListenerSettings {
     }
 
     pub(crate) fn http(&self) -> Option<u16> {
-        self.mixed().or(self.port.filter(|port| *port > 0))
+        self.mixed().or_else(|| self.port.filter(|port| *port > 0))
     }
 
     pub(crate) fn socks(&self) -> Option<u16> {
-        self.mixed().or(self.socks_port.filter(|port| *port > 0))
+        self.mixed()
+            .or_else(|| self.socks_port.filter(|port| *port > 0))
     }
 }
 

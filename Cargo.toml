@@ -14,6 +14,7 @@ repository = "https://github.com/zzzgydi/verge"
 
 [workspace.lints.clippy]
 redundant_clone = "deny"
+or_fun_call = "deny"
 
 # Work around Cargo resolving disabled optional gpui-fast deps (icu_properties ^2.4)
 # against boa_engine 0.22 (icu_properties ~2.3) while verge uses the default official

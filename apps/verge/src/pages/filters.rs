@@ -473,7 +473,7 @@ pub fn choice(view: &MainView, mut choice: Choice, cx: &mut Context<MainView>) -
         .selected
         .as_ref()
         .and_then(|v| choice.options.iter().find(|(key, _)| key == v))
-        .map_or(tr(lang, "filters.all"), |(_, label)| label.as_str());
+        .map_or_else(|| tr(lang, "filters.all"), |(_, label)| label.as_str());
     let label = if choice.page == Page::Logs {
         crate::i18n::fmt_logs_filter(lang, value)
     } else {
