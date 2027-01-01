@@ -744,22 +744,22 @@ fn render_popover(
         .get(group_index)
         .map(|g| g.name.clone())
         .unwrap_or_default();
-    let mut tiers: Vec<_> = summary
-        .nodes
-        .tiers(cx)
-        .into_iter()
-        .map(|(label, count, color)| (label, count, color, None))
-        .collect();
-    if summary.subgroups > 0 {
-        tiers.push((
+    let subgroup = (summary.subgroups > 0).then(|| {
+        (
             "proxies.spectrum_subgroups",
             summary.subgroups,
             subgroup_tier_color(cx),
             Some("proxies-latency-tier-subgroups"),
-        ));
-    }
+        )
+    });
+    let tiers_with_subgroups = summary
+        .nodes
+        .tiers(cx)
+        .into_iter()
+        .map(|(label, count, color)| (label, count, color, None))
+        .chain(subgroup);
 
-    let tier_rows = v_flex().gap(px(8.)).children(tiers.into_iter().map(
+    let tier_rows = v_flex().gap(px(8.)).children(tiers_with_subgroups.map(
         |(label_key, count, color, selector)| {
             let pct = summary.percent(count);
             let fraction = if total == 0 {

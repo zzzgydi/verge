@@ -3112,26 +3112,22 @@ fn render_inspector(
     let flow_id = summary.id;
     let mono = cx.theme().mono_font_family.clone();
 
-    let sub_tabs: Vec<(InspectorTab, &'static str, &'static str)> =
-        InspectorTab::visible_tabs(is_sse, is_ws)
-            .into_iter()
-            .map(|tab| match tab {
-                InspectorTab::Overview => (tab, "mitm-insp-overview", "mitm.inspector.overview"),
-                InspectorTab::Timing => (tab, "mitm-insp-timing", "mitm.inspector.timing"),
-                InspectorTab::RequestHeaders => {
-                    (tab, "mitm-insp-req-headers", "mitm.inspector.req_headers")
-                }
-                InspectorTab::RequestBody => (tab, "mitm-insp-req-body", "mitm.inspector.req_body"),
-                InspectorTab::ResponseHeaders => {
-                    (tab, "mitm-insp-res-headers", "mitm.inspector.res_headers")
-                }
-                InspectorTab::ResponseBody => {
-                    (tab, "mitm-insp-res-body", "mitm.inspector.res_body")
-                }
-                InspectorTab::Sse => (tab, "mitm-insp-sse", "mitm.inspector.sse"),
-                InspectorTab::Ws => (tab, "mitm-insp-ws", "mitm.inspector.ws"),
-            })
-            .collect();
+    let sub_tabs = InspectorTab::visible_tabs(is_sse, is_ws)
+        .into_iter()
+        .map(|tab| match tab {
+            InspectorTab::Overview => (tab, "mitm-insp-overview", "mitm.inspector.overview"),
+            InspectorTab::Timing => (tab, "mitm-insp-timing", "mitm.inspector.timing"),
+            InspectorTab::RequestHeaders => {
+                (tab, "mitm-insp-req-headers", "mitm.inspector.req_headers")
+            }
+            InspectorTab::RequestBody => (tab, "mitm-insp-req-body", "mitm.inspector.req_body"),
+            InspectorTab::ResponseHeaders => {
+                (tab, "mitm-insp-res-headers", "mitm.inspector.res_headers")
+            }
+            InspectorTab::ResponseBody => (tab, "mitm-insp-res-body", "mitm.inspector.res_body"),
+            InspectorTab::Sse => (tab, "mitm-insp-sse", "mitm.inspector.sse"),
+            InspectorTab::Ws => (tab, "mitm-insp-ws", "mitm.inspector.ws"),
+        });
 
     // Timing is already present on the live summary, even if a body page fails.
     let needs_detail = active_tab != InspectorTab::Timing;
@@ -3357,7 +3353,7 @@ fn render_inspector(
                 .bg(cx.theme().muted)
                 .border_b_1()
                 .border_color(hairline)
-                .children(sub_tabs.into_iter().map(|(tab, id, label_key)| {
+                .children(sub_tabs.map(|(tab, id, label_key)| {
                     let active = active_tab == tab;
                     Button::new(id)
                         .debug_selector(move || id.into())

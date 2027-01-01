@@ -316,14 +316,16 @@ fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContex
     let close_group = cx.debug_bounds("close-connection-group-0").unwrap();
     cx.simulate_click(close_group.center(), Modifiers::default());
     cx.run_until_parked();
-    let closed_ids: Vec<String> = rx
+    let closed_count = rx
         .try_iter()
-        .filter_map(|env| match env.request {
-            UiRequest::Runtime(RuntimeCommand::CloseConnection { id }) => Some(id),
-            _ => None,
+        .filter(|env| {
+            matches!(
+                env.request,
+                UiRequest::Runtime(RuntimeCommand::CloseConnection { .. })
+            )
         })
-        .collect();
-    assert_eq!(closed_ids.len(), 2);
+        .count();
+    assert_eq!(closed_count, 2);
     cx.update(|window, cx| {
         let table = view.read(cx).connections_table.read(cx);
         assert!(

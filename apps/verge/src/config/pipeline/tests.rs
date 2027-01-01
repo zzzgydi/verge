@@ -2964,13 +2964,13 @@ password: secret
         .collect();
     assert!(proxy_members.contains(&"US-Shared-Custom"));
     assert!(!proxy_members.contains(&"US-Shared"));
-    let ai_members: Vec<&str> = groups[1]["proxies"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .filter_map(serde_yaml::Value::as_str)
-        .collect();
-    assert!(ai_members.contains(&"US-Shared-Custom"));
+    assert!(
+        groups[1]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|member| member.as_str() == Some("US-Shared-Custom"))
+    );
 }
 
 #[test]
