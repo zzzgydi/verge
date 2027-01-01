@@ -6,6 +6,8 @@ This guide covers building Verge from source, running an isolated development in
 
 ## Requirements
 
+The default desktop build uses the native C/C++ toolchain for `aws-lc-rs`. The supported native targets need no separate CMake installation for the update verifier. The Ubuntu dependency installer already includes CMake.
+
 ### macOS (Primary)
 - **macOS 15+** (Apple Silicon for `.app` / `.dmg` packaging)
 - **Xcode Command Line Tools**
@@ -25,7 +27,7 @@ Use a native GNU/Linux Rust `1.100+` toolchain and Python 3. On Ubuntu 24.04, ru
 
 ### Windows (`x86_64` or `arm64`)
 
-Install Rust `1.100+` for MSVC, Visual Studio C++ Build Tools, the Windows SDK, PowerShell 5.1+ and Python 3. ARM64 builds also require Clang. Add Inno Setup 6.3+ to `PATH` so the packaging script can find `ISCC.exe`.
+Install Rust `1.100+` for MSVC, Visual Studio C++ Build Tools, the Windows SDK, PowerShell 5.1+ and Python 3. For ARM64, install **C++ Clang Compiler for Windows** in Visual Studio Build Tools and make `clang.exe` and `clang-cl.exe` available on `PATH`. Add Inno Setup 6.3+ to `PATH` so the packaging script can find `ISCC.exe`.
 
 ---
 
@@ -64,7 +66,7 @@ Dev builds block changes to the system proxy and PAC settings, TUN activation, h
 | `VERGE_DATA_DIR` | Absolute data directory path (macOS defaults to `~/Library/Application Support/Verge Dev` for Dev and `~/Library/Application Support/Verge` for release builds) |
 | `VERGE_DEV_PROFILE` | `dev` (default) or `release` optimization for `make dev` |
 | `VERGE_DIST_DIR` | Output directory for desktop packages (defaults to `<repo>/dist`). Use an absolute path on macOS. |
-| `VERGE_UPDATE_PUBLIC_KEY` | Ed25519 public key embedded at compile time for in-app Verge updates. See [release configuration](../packaging/README.md#release-configuration). |
+| `VERGE_UPDATE_MLDSA65_PUBLIC_KEY` | Standard Base64 encoding of the 1952-byte raw ML-DSA-65 public key. The desktop build embeds it for in-app update verification. See [release configuration](../packaging/README.md#release-configuration). |
 | `VERGE_MIHOMO_BIN` | Override the Mihomo executable path |
 | `VERGE_MIHOMO_CACHE_DIR` | Override the local Mihomo cache directory |
 | `VERGE_MIHOMO_MANIFEST` | Override the Mihomo sidecar manifest path |
@@ -123,7 +125,9 @@ The script uses `-Target`, then `CARGO_BUILD_TARGET`, then the Rust host triple.
 
 ### Release workflow
 
-Run **Release** manually to build artifacts and optionally check a proposed tag against `apps/verge/Cargo.toml`. Only a matching tag push triggers draft creation and update manifest signing. Review the [release configuration](../packaging/README.md#release-configuration) before tagging. A manual run skips the update manifest signing step and does not publish a release.
+Run **Release** manually to build artifacts and optionally check a proposed tag against `apps/verge/Cargo.toml`. Desktop builds in GitHub Actions read the verification key from the repository variable. Branch pushes and manual dry runs have no access to the update signing seed.
+
+A matching `v*` tag push starts the release workflow. After maintainer approval in the protected `release` environment, the release job creates a draft and signs the update manifest. Review the [release configuration](../packaging/README.md#release-configuration) before tagging. Publication is a separate manual step.
 
 ---
 
@@ -131,7 +135,7 @@ Run **Release** manually to build artifacts and optionally check a proposed tag 
 
 Use **Settings → About** for Verge and **Settings → Cores** for Mihomo and Verge Tap. Automatic checks default to **on for Verge** and **off for both cores**. Enabled checks run when the GUI starts and every 24 hours while it stays open. Review the release notes and choose **Update now** to download. If the version changes before installation, check again.
 
-**Stable** is the default app channel and follows GitHub's latest stable release. **Beta** compares published stable, beta and RC versions and selects the highest eligible version. Neither channel offers a downgrade. The app verifies the [signed update manifest](../SECURITY.md#5-integrity-and-updates) before offering a newer release. A build without a valid embedded public key cannot verify or install a newer release in-app.
+**Stable** is the default app channel and follows GitHub's latest stable release. **Beta** compares published stable, beta and RC versions and selects the highest eligible version. Neither channel offers a downgrade. The app verifies the [ML-DSA-65 signature on the update manifest](../SECURITY.md#5-integrity-and-updates) before offering a newer release. A build without a valid embedded public key cannot verify or install a newer release in-app.
 
 The updater matches the installed architecture and package format. macOS and Windows use ZIP archives, including Windows installations made with Setup. Linux uses the matching tarball, AppImage or native package. A missing package blocks that update. The updater checks startup after replacement and can restore the previous app on macOS and user-owned Windows and Linux installs. Native Linux packages use PackageKit (`/usr/bin/pkcon`) for installation and rely on the system package manager for recovery.
 
@@ -169,6 +173,9 @@ It leaves cancelled workflows, test failures, and releases alone.
 # Run in a Python 3.11+ virtual environment (CI uses Python 3.13).
 python3 -m pip install --only-binary=:all: cryptography==51.0.1
 python3 -m unittest scripts/test_*.py
+
+# Exercise the actual Python signer and Rust updater with a temporary key.
+cargo test --locked -p verge --lib -- --ignored --exact application::signed_update::tests::verifies_python_release_signatures
 
 # Loopback capture and MCP integration with the pinned cores
 make test-tap-e2e

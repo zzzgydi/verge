@@ -5,7 +5,7 @@ description: Install platform prerequisites and build release packages of Verge 
 
 ## Get the source code
 
-These commands check out v0.2.0. Substitute another release tag to build a different version.
+Choose a tag from [GitHub Releases](https://github.com/zzzgydi/verge/releases). The example uses `v0.2.0`. For the current development version, substitute `main`.
 
 ```bash
 git clone --branch v0.2.0 https://github.com/zzzgydi/verge.git
@@ -54,7 +54,7 @@ The release page may also offer deb, rpm, Arch and AppImage packages. Each forma
 
 ## Windows (x86_64 and ARM64)
 
-Install the Rust MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK, PowerShell 5.1+ and Python 3. ARM64 also requires Clang. Install Inno Setup 6.3 or later and add the directory containing `ISCC.exe` to `PATH`.
+Install the Rust MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK, PowerShell 5.1+ and Python 3. For ARM64, install **C++ Clang Compiler for Windows** in Visual Studio Build Tools and add the directory containing `clang.exe` and `clang-cl.exe` to `PATH`. Install Inno Setup 6.3 or later and add the directory containing `ISCC.exe` to `PATH`.
 
 ```powershell
 .\scripts\build-windows-release.ps1
@@ -69,4 +69,6 @@ The script defaults to the Rust host architecture. Look in `dist/` for the two p
 
 Run `./scripts/check-rust-workspaces.sh` for workspace tests and Clippy. Releases bundle the core versions pinned in `assets/mihomo/manifest.json` and `assets/tap/manifest.json`. To test a local [capture](/en/docs/capture/) binary, set `VERGE_TAPD_PATH` before launching the app.
 
-Official builds use a signed manifest to verify the update version, size and SHA-256. Builds without a valid embedded `VERGE_UPDATE_PUBLIC_KEY` cannot verify or install a newer release in the app. Rebuild from a newer tag or [install the official release](/en/#get).
+Verge verifies the ML-DSA-65 signature on the update manifest before checking the package version, size and SHA-256. To enable in-app verification in a local build, set `VERGE_UPDATE_MLDSA65_PUBLIC_KEY` before compiling. It must contain the release signer's 1952-byte raw public key encoded in standard Base64. Building the app requires no private signing material.
+
+Without a valid embedded public key, the app cannot verify or install updates. Rebuild from a newer tag or [install the official release](/en/#get).

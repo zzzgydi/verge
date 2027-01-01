@@ -5,7 +5,7 @@ description: 在 macOS、Linux 或 Windows 上安装所需工具，从源码构�
 
 ## 获取源码
 
-下面的命令使用 v0.2.0 源码。要构建其他版本，请替换标签。
+请从 [GitHub Releases](https://github.com/zzzgydi/verge/releases) 选择已发布的标签。下面以 `v0.2.0` 为例。要构建当前开发版本，请把标签换成 `main`。
 
 ```bash
 git clone --branch v0.2.0 https://github.com/zzzgydi/verge.git
@@ -56,7 +56,7 @@ make release
 
 ## Windows（x86_64 和 ARM64）
 
-安装 Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK、PowerShell 5.1+ 和 Python 3。ARM64 构建还需要 Clang。安装 Inno Setup 6.3 或更高版本，将 `ISCC.exe` 的目录加入 `PATH`。
+安装 Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK、PowerShell 5.1+ 和 Python 3。构建 ARM64 版本时，请在 Visual Studio 构建工具中安装 **C++ Clang Compiler for Windows** 组件，并将包含 `clang.exe` 和 `clang-cl.exe` 的目录加入 `PATH`。安装 Inno Setup 6.3 或更高版本，将 `ISCC.exe` 的目录加入 `PATH`。
 
 ```powershell
 .\scripts\build-windows-release.ps1
@@ -71,4 +71,6 @@ make release
 
 可用 `./scripts/check-rust-workspaces.sh` 运行工作区测试和 Clippy。发布包使用 `assets/mihomo/manifest.json` 和 `assets/tap/manifest.json` 中的固定内核版本。调试[抓包](/docs/capture/)时，可以在运行应用前设置 `VERGE_TAPD_PATH` 指向本地程序。
 
-官方应用根据签名清单校验更新包的版本、大小和 SHA-256。自行构建时若没有嵌入有效的 `VERGE_UPDATE_PUBLIC_KEY`，应用无法验证或安装后续更新。可以从新标签重新构建，或从[下载区](/#get)安装正式版。
+Verge 先验证更新清单的 ML-DSA-65 签名，再核对更新包的版本、大小和 SHA-256。自行构建时，如需启用应用内更新校验，请在编译前设置 `VERGE_UPDATE_MLDSA65_PUBLIC_KEY`。将发布方的 1952 字节原始公钥用标准 Base64 编码后填入该变量。构建应用无需签名私钥。
+
+未嵌入有效公钥的应用无法在应用内验证或安装更新。可以从新标签重新构建，或从[下载区](/#get)安装正式版。

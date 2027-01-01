@@ -4,7 +4,7 @@ Run commands from the repository root. All builds use the version in the Verge a
 
 ## Windows
 
-Use a native MSVC Rust toolchain, Python 3 and Inno Setup 6.3 or newer with ISCC.exe on PATH. CI pins Inno Setup 6.7.4 and checks its download digest.
+Use a native MSVC Rust toolchain, Python 3 and Inno Setup 6.3 or newer with `ISCC.exe` on `PATH`. For ARM64, install the Visual Studio **C++ Clang Compiler for Windows** component and include `clang.exe` and `clang-cl.exe` on `PATH`. CI pins Inno Setup 6.7.4 and checks its download digest.
 
 ```powershell
 ./scripts/build-windows-release.ps1
@@ -40,13 +40,22 @@ The system packages install under `/opt/Verge`. The desktop entry and `/usr/bin/
 
 ## Release configuration
 
-The [Release workflow](../.github/workflows/release.yml) reads the app version from `apps/verge/Cargo.toml`. Set the repository variable `VERGE_UPDATE_PUBLIC_KEY` before building so each app embeds the verification key. Store the matching `VERGE_UPDATE_PRIVATE_KEY` only as a secret in the protected `release` environment. Both use standard Base64 of 32 raw bytes. The private value is an Ed25519 seed. The signer rejects missing or mismatched keys.
+Configure the [Release workflow](../.github/workflows/release.yml) before building a release. Use standard Base64 with padding and no whitespace for both values.
 
-Manual runs build artifacts only. For a tag push, the tag must match the app version exactly, including the leading `v` on the tag. The workflow checks eight required downloads and their SHA-256 files before creating an unpublished draft.
+| GitHub Actions setting | Name | Value before encoding |
+| --- | --- | --- |
+| Repository variable | `VERGE_UPDATE_MLDSA65_PUBLIC_KEY` | 1952-byte raw ML-DSA-65 public key |
+| Protected `release` environment secret | `VERGE_UPDATE_MLDSA65_PRIVATE_SEED` | 32-byte private seed for that key |
+
+Desktop builds embed the repository variable at compile time. Keep the seed out of build jobs, logs and artifacts. Branch pushes and manual **Release** dry runs do not receive it. The [signer](../scripts/sign-update.py) checks that the public key derived from the seed matches the configured verification key.
+
+Restrict the `release` environment to `v*` tags and require maintainer approval. The tag must match the version in `apps/verge/Cargo.toml` with a leading `v`. After approval, the release job checks eight required downloads and their SHA-256 files before creating an unpublished draft.
 
 | Tag | Draft type | Update metadata |
 | --- | --- | --- |
 | `vX.Y.Z` | Stable | `stable.json` and `stable.json.sig` |
 | `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N` | Prerelease | `beta.json` and `beta.json.sig` |
 
-The workflow verifies and uploads each optional Linux package separately. It reports failures in the workflow summary and signs a manifest covering only successfully uploaded packages. A required upload or signing failure triggers cleanup of the current draft. Before publishing, review the draft assets and keep the manifest and detached signature together. Editing the JSON, even its final newline, invalidates the signature.
+The workflow verifies and uploads each optional Linux package separately. It reports failures in the workflow summary and signs a manifest covering only successfully uploaded packages. A required upload or signing failure triggers cleanup of the current draft.
+
+The signer uses pure ML-DSA-65 with an empty context. It signs the exact UTF-8 bytes of the JSON file, including the final LF. Each `.json.sig` contains one 3309-byte signature encoded in standard Base64, followed by an LF. Before publishing, review the draft assets and keep the JSON and its signature together. Reformatting the JSON or changing its line endings invalidates the signature.

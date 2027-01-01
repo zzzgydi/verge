@@ -49,7 +49,9 @@ Profile, global and pipeline JavaScript transforms run inside an isolated Boa 0.
 
 ### 5. Integrity and updates
 
-Verge 0.2.x uses the Ed25519 public key embedded at build time to verify a detached signature over the exact bytes of `stable.json` or `beta.json`. The updater checks the release version, channel, expected package name and GitHub download URL. It verifies the downloaded bytes against the signed size and SHA-256 digest. A missing key, invalid signature or missing package blocks the update. The separate `.sha256` files let users check manual downloads.
+The Verge 0.2.x app updater accepts a single detached ML-DSA-65 signature per manifest. It uses the public key embedded at build time to verify `stable.json.sig` or `beta.json.sig` against the corresponding JSON file. Verification uses pure ML-DSA-65 with an empty context and covers the original UTF-8 bytes, including the final LF.
+
+The updater checks the release version, channel, package name and GitHub download URL against the verified manifest. It then checks the downloaded package against the signed size and SHA-256 digest. A missing key, invalid signature or missing package blocks the update. There is no fallback to another signature algorithm or to the separate `.sha256` files provided for manual downloads. See [release configuration](packaging/README.md#release-configuration) for the key and signature formats.
 
 - **macOS** — The updater also checks the bundle version, runs `codesign --verify --deep --strict` and compares the signing identity with the installed app. It rejects transitions between ad hoc and Developer ID signatures. Check the release notes for the build's Developer ID and Apple notarization status.
 - **Windows** — Verge executables and Setup currently ship without Authenticode signatures. The [code signing policy](docs/code-signing.md) explains how to check the publisher and downloads.
