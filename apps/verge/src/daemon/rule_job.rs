@@ -280,6 +280,10 @@ fn launch(
     };
     let paths = backend.config.paths();
     let tx = events.clone();
+    let startup_lang = backend
+        .engine
+        .is_none()
+        .then(|| crate::i18n::Lang::from_code(&backend.settings.get().language));
     let worker = std::thread::Builder::new()
         .name("verge-rule-check".into())
         .spawn(move || {
@@ -287,6 +291,9 @@ fn launch(
                 let dir = paths.mihomo_work_dir();
                 DataPaths::ensure_private_dir(&dir)
                     .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+                if let Some(lang) = startup_lang {
+                    crate::mihomo::check_startup_proxy_port(&path, lang)?;
+                }
                 crate::mihomo::validate_config_file_with_timeout(
                     &binary,
                     &dir,

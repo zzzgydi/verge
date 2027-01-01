@@ -26,7 +26,7 @@ mod controller;
 mod endpoint;
 pub use endpoint::ControllerEndpoint;
 mod port_guard;
-pub(crate) use port_guard::check_proxy_port_available;
+pub(crate) use port_guard::{check_proxy_port_available, check_startup_proxy_port};
 pub mod probe;
 mod realtime;
 pub(crate) mod rule_readiness;

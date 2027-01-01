@@ -39,6 +39,54 @@ fn fixture() -> (TestDirectory, BackendConfig) {
 }
 
 #[test]
+#[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
+fn first_run_port_conflict_recovers_on_save_and_allows_switching_profiles() {
+    let (_dir, mut config) = fixture();
+    config.binary = env::var_os("MIHOMO_BIN").expect("MIHOMO_BIN").into();
+    let mut backend = Backend::new(config).unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let mut settings = crate::domain::CoreNetworkSettings {
+        mixed_port: port,
+        ..Default::default()
+    };
+    backend.update_core_network(settings.clone()).unwrap();
+    let error = backend.start_first_run_profile().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains(&port.to_string()));
+    assert!(backend.engine.is_none());
+    assert!(!backend.config.paths().runtime_config_yaml().exists());
+    backend.runtime_error = Some(error);
+
+    settings.mixed_port = available_controller().unwrap().port();
+    backend.update_core_network(settings).unwrap();
+    assert!(backend.runtime_error.is_none());
+    assert!(backend.engine.is_some());
+    let id = ProfileId::parse("imported").unwrap();
+    backend
+        .profiles
+        .import(
+            Profile::new(
+                id.clone(),
+                "Imported",
+                ProfileSource::Local,
+                UpdatePolicy::Manual,
+                0,
+                None,
+            )
+            .unwrap(),
+            "mode: rule\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+    backend
+        .execute_profile(AppCommand::SelectProfile { id: id.clone() })
+        .unwrap();
+    assert_eq!(backend.profiles.selected(), Some(&id));
+    assert!(backend.engine.is_some());
+    backend.shutdown();
+}
+
+#[test]
 #[cfg(unix)]
 fn isolated_queries_and_delay_use_unix_transport() {
     use std::io::{BufRead, BufReader, Write};

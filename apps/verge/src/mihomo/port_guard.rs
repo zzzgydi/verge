@@ -201,6 +201,15 @@ pub(super) fn configured_listener(value: &serde_yaml::Value) -> Option<Configure
     Some(ConfiguredProxyListener { port, bind_ip })
 }
 
+/// Only for cold starts. A running core may legitimately own this port
+/// during validation. The supervisor checks again immediately before spawn.
+pub(crate) fn check_startup_proxy_port(path: &Path, lang: Lang) -> Result<(), AppError> {
+    if let Some(listener) = configured_proxy_listener_from_file(path)? {
+        check_proxy_port_available(listener.bind_ip, listener.port, lang)?;
+    }
+    Ok(())
+}
+
 /// Check before saving a new proxy port or launching Mihomo whether any other
 /// process is already listening on `(bind_ip, port)`.
 pub(crate) fn check_proxy_port_available(

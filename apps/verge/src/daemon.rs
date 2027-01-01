@@ -646,6 +646,10 @@ impl Backend {
                 config.controller,
                 &config.secret,
             )?;
+            crate::mihomo::check_startup_proxy_port(
+                candidate.path(),
+                crate::i18n::Lang::from_code(&self.settings.get().language),
+            )?;
             crate::mihomo::validate_config_file(&config.binary, &working_dir, candidate.path())?;
             candidate
         };
