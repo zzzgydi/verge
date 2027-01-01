@@ -32,7 +32,7 @@ Keep enhanced measurement off for this stream. In addition to standard page and 
 
 ## Content
 
-- Deploy updated download links **after** the matching stable release is published. Before uploading the static site, verify that the `releases/latest/download/` links in `src/components/GetVerge.astro` resolve to the intended release. Keep the list in sync with `../scripts/release_assets.py`. The macOS ZIP is reserved for the in-app updater. Link optional Linux formats through the release page.
+- After publishing a stable release, set `tag` in `src/components/GetVerge.astro` and update both build guides. The release notes and downloads share the same tag. Verify each download before deploying the site. Keep the list in sync with `../scripts/release_assets.py`. The macOS ZIP is reserved for the in-app updater. Link optional Linux formats through the release page.
 - Brand files in `public/` are snapshots of `../assets/branding/{app-icon,logo}.svg`. To refresh the social and touch icon, run `rsvg-convert -w 512 -h 512 public/app-icon.svg > public/app-icon.png`.
 - The light and dark screenshots in `public/overview-*.webp` use example values. Sanitize the underlying image before adding it to the project. Remove identifying data, connection details and metadata from both variants.
 - Edit the paired Markdown files in `src/guides/zh/` and `src/guides/en/`. The order in `src/guides.ts` drives the navigation, page routes and sitemap. Use a short `title` and a one-sentence `description` in frontmatter. Level-two headings populate the page outline.

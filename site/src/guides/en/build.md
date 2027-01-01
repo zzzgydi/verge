@@ -5,7 +5,7 @@ description: Install platform prerequisites and build release packages of Verge 
 
 ## Get the source code
 
-Choose a tag from [GitHub Releases](https://github.com/zzzgydi/verge/releases). The example uses `v0.2.0`. For the current development version, substitute `main`.
+These commands build [Verge v0.2.0](https://github.com/zzzgydi/verge/releases/tag/v0.2.0) from source. To build the current development version, replace the tag with `main`.
 
 ```bash
 git clone --branch v0.2.0 https://github.com/zzzgydi/verge.git

@@ -5,7 +5,7 @@ description: 在 macOS、Linux 或 Windows 上安装所需工具，从源码构�
 
 ## 获取源码
 
-请从 [GitHub Releases](https://github.com/zzzgydi/verge/releases) 选择已发布的标签。下面以 `v0.2.0` 为例。要构建当前开发版本，请把标签换成 `main`。
+以下命令使用 [Verge v0.2.0](https://github.com/zzzgydi/verge/releases/tag/v0.2.0) 的源码。要构建当前开发版本，请把标签换成 `main`。
 
 ```bash
 git clone --branch v0.2.0 https://github.com/zzzgydi/verge.git
