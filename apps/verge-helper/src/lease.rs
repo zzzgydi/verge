@@ -825,8 +825,21 @@ fn sync_scoped_routes(
 
 #[cfg(target_os = "macos")]
 pub(super) fn recover_scoped_routes(owned: &mut Vec<MacScopedRoute>) -> Result<(), HelperFailure> {
-    *owned = journal::load(Path::new(journal::PATH))?;
-    clear_scoped_routes(owned)
+    recover_routes_from(&mut SystemRoutes, Path::new(journal::PATH), owned)
+}
+
+#[cfg(target_os = "macos")]
+fn recover_routes_from(
+    io: &mut impl RouteTable,
+    path: &Path,
+    owned: &mut Vec<MacScopedRoute>,
+) -> Result<(), HelperFailure> {
+    // A failed write can leave more recent ownership information in memory.
+    // Otherwise retry the disk read before allowing a new lease to overwrite it.
+    if owned.is_empty() {
+        *owned = journal::load(path)?;
+    }
+    remove_stale_routes(io, owned, &[], Instant::now() + OPERATION_DEADLINE)
 }
 
 #[cfg(target_os = "macos")]
@@ -1935,6 +1948,31 @@ default                                 ::                              UGc     
         remove_stale_routes(&mut table, &mut owned, &[], deadline).unwrap();
         assert_eq!(table.rows.len(), 1);
         assert_eq!(table.rows[0].gateway, "192.0.2.3");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn invalid_route_record_blocks_new_leases_until_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.json");
+        let mut table = MockRoutes {
+            gateway: "192.0.2.1".into(),
+            journal: Some(path.clone()),
+            ..Default::default()
+        };
+        table.sync(RoutePhase::Activate, &mut Vec::new()).unwrap();
+        let record = fs::read(&path).unwrap();
+        fs::write(&path, b"broken").unwrap();
+        let mut owned = Vec::new();
+        for _ in 0..2 {
+            assert!(recover_routes_from(&mut table, &path, &mut owned).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"broken");
+            assert_eq!(table.deletes, 0);
+        }
+        fs::write(&path, record).unwrap();
+        recover_routes_from(&mut table, &path, &mut owned).unwrap();
+        assert!(!path.exists());
+        assert_eq!(table.deletes, 2);
     }
 
     #[cfg(target_os = "macos")]

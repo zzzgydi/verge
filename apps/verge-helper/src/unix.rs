@@ -721,7 +721,7 @@ impl MacTun {
             ));
         }
         #[cfg(target_os = "macos")]
-        lease::clear_scoped_routes(&mut self.scoped_routes)?;
+        self.recover_routes()?;
         let created = create_utun(config.unit)?;
         if self.devices.contains_key(&created.name) {
             return Err(HelperFailure::new(

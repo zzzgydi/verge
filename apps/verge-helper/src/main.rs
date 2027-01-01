@@ -37,14 +37,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("helper socket must be /var/run/verge-helper.sock".into());
     }
     prepare_socket_path(&socket)?;
-    let listener = UnixListener::bind(&socket)?;
-    restrict_socket(&socket)?;
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let path = CString::new(socket.as_os_str().as_bytes())?;
-    // SAFETY: path is NUL-terminated; chown does not retain the pointer.
-    if unsafe { libc::chown(path.as_ptr(), allowed_uid, u32::MAX) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
     let tun = std::sync::Arc::new(std::sync::Mutex::new(MacTun::default()));
     #[cfg(target_os = "macos")]
     {
@@ -60,7 +52,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(0);
         })?;
         let mut backend = tun.lock().unwrap_or_else(|e| e.into_inner());
-        backend.recover_routes().map_err(|e| e.message)?;
+        if let Err(error) = backend.recover_routes() {
+            // Leave proxy operations available. TUN creation retries cleanup.
+            eprintln!("helper: startup route cleanup failed: {}", error.message);
+        }
+    }
+    let listener = UnixListener::bind(&socket)?;
+    restrict_socket(&socket)?;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let path = CString::new(socket.as_os_str().as_bytes())?;
+    // SAFETY: path is NUL-terminated; chown does not retain the pointer.
+    if unsafe { libc::chown(path.as_ptr(), allowed_uid, u32::MAX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
     let tun: SharedTunBackend = tun;
     let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
