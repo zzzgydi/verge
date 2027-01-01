@@ -2837,6 +2837,27 @@ mod tests {
     }
 
     #[test]
+    fn capture_changes_do_not_start_a_core_during_tun_recovery() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-capture");
+        backend.start_first_run_profile().unwrap_err();
+        let now = Instant::now();
+        backend.begin_tun_recovery(TunFailureReason::HelperDisconnected, "test".into(), now);
+        let original = backend.settings.get().tap.clone();
+        let mut config = original.clone();
+        config.clear_on_start = !config.clear_on_start;
+        let error = backend.start_tap(config).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("TUN"));
+        assert_eq!(backend.settings.get().tap, original);
+        backend.stop_tap().unwrap();
+        assert_eq!(
+            backend.poll_at(now + TUN_RECOVERY_BACKOFFS[0]).unwrap(),
+            TunPollAction::LaunchRecoveryAttempt
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn configuration_writes_preserve_scheduled_tun_recovery() {
         let (mut backend, dir) = super::super::tests::test_backend("tun-config-write");
         // The test backend has no sidecar, but keeps the selected profile.

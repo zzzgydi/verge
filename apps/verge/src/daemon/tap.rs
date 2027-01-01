@@ -403,7 +403,9 @@ impl Backend {
 
         self.profiles.set_tap_injection(None);
         self.tap.retry_route_cleanup = None;
-        if self.engine.is_some()
+        // Recovery stopped the core and will use the updated injection on retry.
+        if !self.tun_recovery_active()
+            && self.engine.is_some()
             && self.profiles.selected().is_some()
             && let Err(error) = self.reload_mihomo_for_tap()
         {
@@ -534,6 +536,7 @@ impl Backend {
         config: TapCaptureConfig,
         allow_clear_on_start: bool,
     ) -> Result<TapSessionStatus, AppError> {
+        self.ensure_tun_recovery_idle()?;
         self.reap_tap_if_exited();
         self.tap.require_regular()?;
         let config = self.persist_tap_config(&config)?;
@@ -721,7 +724,8 @@ impl Backend {
         self.reap_tap_if_exited();
         let previous_injection = self.profiles.tap_injection().cloned();
         self.profiles.set_tap_injection(None);
-        if self.engine.is_some()
+        if !self.tun_recovery_active()
+            && self.engine.is_some()
             && self.profiles.selected().is_some()
             && let Err(error) = self.reload_mihomo_for_tap()
         {
@@ -745,6 +749,9 @@ impl Backend {
             // Preferences belong to the next regular capture. Do not change the live scope.
             self.persist_tap_config(&config)?;
             return Ok(self.tap_status());
+        }
+        if self.tap.is_running_snapshot() {
+            self.ensure_tun_recovery_idle()?;
         }
         let previous_config = self.settings.get().tap.clone();
         let config = self.persist_tap_config(&config)?;
@@ -921,8 +928,13 @@ impl Backend {
                 let was_running = self.tap.is_running();
                 let was_paused = self.tap.is_paused();
                 let saved_config = self.settings.get().tap.clone();
-                if was_running {
-                    let _ = self.stop_tap();
+                if was_running
+                    && let Err(error) = self
+                        .ensure_tun_recovery_idle()
+                        .and_then(|_| self.stop_tap())
+                {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Err(error);
                 }
                 let install_result = install_tap_core_binary(&staged_binary, &self.config.data_dir);
                 let _ = fs::remove_dir_all(&staging_dir);
@@ -981,6 +993,7 @@ impl Backend {
     }
 
     fn reload_mihomo_for_tap(&mut self) -> Result<(), AppError> {
+        self.ensure_tun_recovery_idle()?;
         let selected = self
             .profiles
             .selected()

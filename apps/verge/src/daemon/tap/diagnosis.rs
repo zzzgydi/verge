@@ -219,6 +219,7 @@ impl Backend {
         auth: &AuthContext,
         args: &TapControlArgs,
     ) -> Result<TapSessionStatus, AppError> {
+        self.ensure_tun_recovery_idle()?;
         self.reap_tap_if_exited();
         if self.tap.is_running_snapshot() {
             return Err(AppError::new(
