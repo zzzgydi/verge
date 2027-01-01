@@ -50,7 +50,7 @@ jobs:
     runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
-      VERGE_UPDATE_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_PUBLIC_KEY }}
+      VERGE_UPDATE_MLDSA65_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_MLDSA65_PUBLIC_KEY }}
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Checkout repository
@@ -94,6 +94,11 @@ jobs:
 
       - name: Run Rust workspace tests and clippy
         run: ./scripts/check-rust-workspaces.sh
+
+      - name: Verify Python release signatures with the Rust updater
+        run: |
+          python3 -m pip install --only-binary=:all: cryptography==51.0.1
+          cargo test --locked -p verge --lib -- --ignored --exact application::signed_update::tests::verifies_python_release_signatures
 
   desktop:
     needs: preflight

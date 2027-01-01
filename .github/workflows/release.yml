@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  VERGE_UPDATE_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_PUBLIC_KEY }}
+  VERGE_UPDATE_MLDSA65_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_MLDSA65_PUBLIC_KEY }}
 
 jobs:
   build-macos-arm64:
@@ -61,7 +61,12 @@ jobs:
         id: version
         env:
           INPUT_TAG: ${{ inputs.tag }}
-        run: python3 scripts/release_assets.py >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag && -z "$VERGE_UPDATE_MLDSA65_PUBLIC_KEY" ]]; then
+            echo "::error::Configure VERGE_UPDATE_MLDSA65_PUBLIC_KEY before tagging a release."
+            exit 1
+          fi
+          python3 scripts/release_assets.py >> "$GITHUB_OUTPUT"
 
       - name: Detect Apple signing and notarization configuration
         id: apple
@@ -202,14 +207,14 @@ jobs:
       TAG: ${{ needs.build-macos-arm64.outputs.tag }}
       CHANNEL: ${{ needs.build-macos-arm64.outputs.channel }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
       - name: Download only the core platform archives and installers
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: verge-*-*64
           path: downloaded
@@ -279,9 +284,9 @@ jobs:
           DRAFT: ${{ steps.draft.outputs.id }}
         run: python3 scripts/release_assets.py --attach-packages "$DRAFT"
 
-      - name: Sign the successfully uploaded update assets
+      - name: Sign the update manifest with ML-DSA-65
         env:
-          VERGE_UPDATE_PRIVATE_KEY: ${{ secrets.VERGE_UPDATE_PRIVATE_KEY }}
+          VERGE_UPDATE_MLDSA65_PRIVATE_SEED: ${{ secrets.VERGE_UPDATE_MLDSA65_PRIVATE_SEED }}
         run: python3 scripts/sign-update.py --dir release-assets --tag "$TAG"
 
       - name: Attach the signature and manifest to the draft

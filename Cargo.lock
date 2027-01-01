@@ -8266,6 +8266,7 @@ version = "0.2.0"
 dependencies = [
  "ashpd 0.14.3",
  "auto-launch",
+ "aws-lc-rs",
  "base64 0.23.1",
  "block2 0.6.2",
  "boa_engine",
@@ -8301,7 +8302,6 @@ dependencies = [
  "raw-window-handle",
  "regex",
  "reqwest 0.13.5",
- "ring",
  "rmcp",
  "schemars",
  "semver",

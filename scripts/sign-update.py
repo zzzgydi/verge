@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Sign the final Verge release assets with Ed25519 (requires cryptography).
+"""Sign the final Verge release assets with ML-DSA-65 (requires cryptography).
 
-VERGE_UPDATE_PRIVATE_KEY and VERGE_UPDATE_PUBLIC_KEY contain standard Base64
-of the raw 32-byte seed and public key. The detached .json.sig is Base64 of
-the signature over the exact published JSON bytes, including the final LF.
+VERGE_UPDATE_MLDSA65_PRIVATE_SEED and VERGE_UPDATE_MLDSA65_PUBLIC_KEY contain
+standard Base64 of the 32-byte seed and 1952-byte raw public key. The detached
+.json.sig contains a Base64 signature over the exact published JSON bytes,
+including the final LF, using pure ML-DSA-65 with an empty context.
 """
 
 import argparse
@@ -14,8 +15,8 @@ import os
 from pathlib import Path
 import re
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
@@ -28,15 +29,16 @@ ASSET = re.compile(
 DOWNLOAD = "https://github.com/zzzgydi/verge/releases/download"
 
 
-def read_key(name):
+def read_key(name, size):
+    encoded = os.environ.get(name, "")
     try:
-        raw = base64.b64decode(os.environ.get(name, ""), validate=True)
+        raw = base64.b64decode(encoded, validate=True)
     except ValueError:
         raise ValueError(f"{name} must be standard Base64") from None
-    if base64.b64encode(raw).decode("ascii") != os.environ.get(name, ""):
+    if base64.b64encode(raw).decode("ascii") != encoded:
         raise ValueError(f"{name} must use canonical Base64")
-    if len(raw) != 32:
-        raise ValueError(f"{name} must contain 32 bytes")
+    if len(raw) != size:
+        raise ValueError(f"{name} must contain {size} bytes")
     return raw
 
 
@@ -63,12 +65,11 @@ def sign(directory, tag):
     if not match or any(int(part) >= 2**64 for part in match.groups()[:3]):
         raise ValueError("expected vX.Y.Z, vX.Y.Z-beta.N or vX.Y.Z-rc.N")
     channel = "beta" if match.group(4) else "stable"
-    key = Ed25519PrivateKey.from_private_bytes(read_key("VERGE_UPDATE_PRIVATE_KEY"))
-    public = key.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw
-    )
-    if public != read_key("VERGE_UPDATE_PUBLIC_KEY"):
-        raise ValueError("update signing key does not match VERGE_UPDATE_PUBLIC_KEY")
+    seed = read_key("VERGE_UPDATE_MLDSA65_PRIVATE_SEED", 32)
+    public = read_key("VERGE_UPDATE_MLDSA65_PUBLIC_KEY", 1952)
+    key = MLDSA65PrivateKey.from_seed_bytes(seed)
+    if key.public_key().public_bytes_raw() != public:
+        raise ValueError("update signing seed does not match VERGE_UPDATE_MLDSA65_PUBLIC_KEY")
 
     assets = [
         describe_asset(path, tag)
@@ -96,5 +97,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         sign(args.dir, args.tag)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, UnsupportedAlgorithm) as error:
         parser.error(str(error))

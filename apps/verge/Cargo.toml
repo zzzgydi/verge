@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 auto-launch = "0.6.0"
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
 boa_engine = "=0.22.0"
 bytes = "1"
@@ -37,7 +38,6 @@ markdown = "1.0.0"
 percent-encoding = "2.3.2"
 ipnet = { version = "2.12.1", features = ["serde"] }
 regex = "1.13.1"
-ring = "0.17.14"
 rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"
 semver = "1.0.28"

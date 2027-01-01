@@ -13,7 +13,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_TEST_DEBUG: '0'
-  VERGE_UPDATE_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_PUBLIC_KEY }}
+  VERGE_UPDATE_MLDSA65_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_MLDSA65_PUBLIC_KEY }}
 
 jobs:
   linux:
@@ -194,11 +194,11 @@ jobs:
       - name: Install native Rust stable
         shell: pwsh
         run: |
-          if ('${{ matrix.arch }}' -eq 'arm64' -and -not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+          if ('${{ matrix.arch }}' -eq 'arm64' -and -not (Get-Command clang-cl.exe -ErrorAction SilentlyContinue)) {
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
             $bin = Join-Path $vs 'VC\Tools\Llvm\ARM64\bin'
-            if (-not (Test-Path "$bin\clang.exe")) { throw 'ARM64 builds require Clang for ring' }
+            if (-not (Test-Path "$bin\clang-cl.exe")) { throw 'ARM64 builds require clang-cl for AWS-LC' }
             Add-Content $env:GITHUB_PATH $bin
           }
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --component rustfmt --component clippy

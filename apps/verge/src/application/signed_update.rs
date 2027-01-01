@@ -1,9 +1,9 @@
 //! GitHub supplies release discovery and display notes. Only a detached
-//! Ed25519 signature over the original manifest bytes authorizes an update.
+//! ML-DSA-65 signature over the original manifest bytes authorizes an update.
 use std::{io::Write, path::Path};
 
+use aws_lc_rs::signature::{ML_DSA_65, ML_DSA_65_SIGNING, UnparsedPublicKey};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -187,7 +187,7 @@ pub fn check(
         channel,
         current,
         asset_name,
-        option_env!("VERGE_UPDATE_PUBLIC_KEY"),
+        option_env!("VERGE_UPDATE_MLDSA65_PUBLIC_KEY"),
     )
 }
 
@@ -209,12 +209,12 @@ fn check_with_key(
 
     let key = key
         .filter(|k| !k.is_empty())
-        .ok_or_else(|| invalid("This build has no VERGE_UPDATE_PUBLIC_KEY"))?;
+        .ok_or_else(|| invalid("This build has no VERGE_UPDATE_MLDSA65_PUBLIC_KEY"))?;
     let public_key = STANDARD
         .decode(key)
         .ok()
-        .filter(|bytes| bytes.len() == 32)
-        .ok_or_else(|| invalid("Invalid VERGE_UPDATE_PUBLIC_KEY"))?;
+        .filter(|bytes| bytes.len() == ML_DSA_65_SIGNING.public_key_len())
+        .ok_or_else(|| invalid("Invalid VERGE_UPDATE_MLDSA65_PUBLIC_KEY"))?;
     // Beta users also receive final releases, signed under the stable channel.
     let published = if release.prerelease {
         Channel::Beta
@@ -227,7 +227,8 @@ fn check_with_key(
     let signature = STANDARD
         .decode(signature.trim_ascii_end())
         .map_err(|_| invalid("Invalid Verge update signature encoding"))?;
-    UnparsedPublicKey::new(&ED25519, public_key)
+    // Verify the original bytes (including the final LF) before parsing any fields.
+    UnparsedPublicKey::new(&ML_DSA_65, public_key)
         .verify(&bytes, &signature)
         .map_err(|_| invalid("Verge update manifest signature verification failed"))?;
 
@@ -295,10 +296,7 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::{
-        rand::SystemRandom,
-        signature::{Ed25519KeyPair, KeyPair},
-    };
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair};
     use serde_json::{Value, json};
     use std::{collections::HashMap, fs};
 
@@ -351,26 +349,79 @@ mod tests {
     }
 
     fn fixture(version: &str, data: Value) -> (Fake, String) {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let bytes = serde_json::to_vec(&data).unwrap();
-        let signature = STANDARD.encode(pair.sign(&bytes).as_ref());
-        let mut f = Fake::default();
+        let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(&data).unwrap();
+        bytes.push(b'\n');
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let len = pair.sign(&bytes, &mut signature).unwrap();
+        let signature = STANDARD.encode(&signature[..len]);
+        let mut f = release_files(version);
+        let url = manifest_url(version);
+        f.0.insert(format!("{url}.sig"), format!("{signature}\n").into_bytes());
+        f.0.insert(url, bytes);
+        (f, STANDARD.encode(pair.public_key().as_ref()))
+    }
+
+    fn manifest_url(version: &str) -> String {
         let name = if version.contains('-') {
             "beta.json"
         } else {
             "stable.json"
         };
-        let url = format!("{DOWNLOAD}/v{version}/{name}");
+        format!("{DOWNLOAD}/v{version}/{name}")
+    }
+
+    fn release_files(version: &str) -> Fake {
+        let mut f = Fake::default();
         f.0.insert(
             format!("{RELEASES}/latest"),
             release(version).to_string().into_bytes(),
         );
         f.0.insert(page(1), json!([release(version)]).to_string().into_bytes());
-        f.0.insert(format!("{url}.sig"), format!("{signature}\n").into_bytes());
-        f.0.insert(url, bytes);
         f.0.insert(format!("{DOWNLOAD}/v{version}/{ASSET}"), PACKAGE.to_vec());
-        (f, STANDARD.encode(pair.public_key().as_ref()))
+        f
+    }
+
+    #[test]
+    #[ignore = "requires Python with the release workflow's cryptography wheel"]
+    fn verifies_python_release_signatures() {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        let public = STANDARD.encode(pair.public_key().as_ref());
+        let signer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sign-update.py");
+        for (version, channel) in [(STABLE, Channel::Stable), ("0.3.0-rc.1", Channel::Beta)] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(ASSET), PACKAGE).unwrap();
+            let status =
+                std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+                    .arg(&signer)
+                    .arg("--tag")
+                    .arg(format!("v{version}"))
+                    .arg("--dir")
+                    .arg(dir.path())
+                    .env("VERGE_UPDATE_MLDSA65_PRIVATE_SEED", STANDARD.encode(seed))
+                    .env("VERGE_UPDATE_MLDSA65_PUBLIC_KEY", &public)
+                    .status()
+                    .unwrap();
+            assert!(status.success());
+
+            let mut f = release_files(version);
+            let url = manifest_url(version);
+            for suffix in ["", ".sig"] {
+                let file = dir.path().join(format!("{}{suffix}", channel.manifest()));
+                f.0.insert(format!("{url}{suffix}"), fs::read(file).unwrap());
+            }
+            let update = check_with_key(&mut f, channel, "0.1.1", ASSET, Some(&public))
+                .unwrap()
+                .unwrap();
+            assert_eq!(update.version, version);
+            let dest = dir.path().join("download");
+            download(&mut f, &update, &dest).unwrap();
+            assert_eq!(fs::read(dest).unwrap(), PACKAGE);
+            assert_eq!(f.0.get_mut(&url).unwrap().pop(), Some(b'\n'));
+            assert!(check_with_key(&mut f, channel, "0.1.1", ASSET, Some(&public)).is_err());
+        }
     }
 
     fn stable(f: &mut Fake, key: &str) -> Result<VerifiedUpdate, AppError> {
@@ -459,6 +510,28 @@ mod tests {
         let error = stable(&mut f, &key).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationFailed);
         assert!(error.message.contains("stable.json.sig"));
+    }
+
+    #[test]
+    fn rejects_legacy_key_sizes_and_invalid_detached_signatures() {
+        let (mut f, key) = fixture(STABLE, manifest(STABLE));
+        for invalid_key in [String::new(), "bad-key".into(), STANDARD.encode([0; 32])] {
+            let err = stable(&mut f, &invalid_key).unwrap_err();
+            assert!(err.message.contains("VERGE_UPDATE_MLDSA65_PUBLIC_KEY"));
+        }
+        let url = format!("{DOWNLOAD}/v{STABLE}/stable.json.sig");
+        let mut corrupted = STANDARD.decode(f.0[&url].trim_ascii_end()).unwrap();
+        corrupted[0] ^= 1;
+        for invalid_sig in [
+            "bad-encoding".into(),
+            STANDARD.encode([0; 64]),
+            STANDARD.encode(corrupted),
+        ] {
+            f.0.insert(url.clone(), invalid_sig.into_bytes());
+            let err = stable(&mut f, &key).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationFailed);
+            assert!(err.message.contains("signature"));
+        }
     }
 
     #[test]
