@@ -19,7 +19,7 @@ const title = signing
   : (zh ? '桌面客户端隐私政策' : 'Desktop privacy policy')
 const description = signing
   ? (zh ? '核对 Windows 下载文件，了解签名状态、签名范围和审批责任。' : 'Check Windows downloads, signing status, scope and release responsibilities.')
-  : (zh ? '了解 Verge 在设备上保存的数据、联网功能和清理方法。' : 'Learn what Verge stores locally, which services it contacts and how to remove your data.')
+  : (zh ? '了解 Verge 维护者能看到什么、哪些服务会收到网络请求，以及如何管理本地数据。' : 'Learn what Verge maintainers can see, which services receive network requests and how to manage local data.')
 const Policy = signing ? (zh ? SigningZh : Signing) : (zh ? PrivacyZh : Privacy)
 ---
 <Site {zh} title={title + ' — Verge'} {description} path={'/' + Astro.params.policy + '/'}>
@@ -36,4 +36,11 @@ const Policy = signing ? (zh ? SigningZh : Signing) : (zh ? PrivacyZh : Privacy)
 <style>
   article { max-width: 760px; margin: 0 auto; padding: 48px 20px 72px }
   article :global(h1) { margin-bottom: 24px }
+  article.prose :global(td) { vertical-align: top; white-space: normal }
+  article :global(th:first-child) { width: 30% }
+  @media (max-width: 540px) {
+    article :global(thead) { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+    article.prose :global(td) { display: block; padding: 0 0 12px }
+    article.prose :global(td:first-child) { border: 0; padding: 12px 0 4px; font-weight: 600 }
+  }
 </style>
