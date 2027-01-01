@@ -4960,6 +4960,9 @@ pub(super) fn handle_commit(
                     let applied = (|| {
                         backend.mcp.shared_state().revalidate_write(&auth)?;
                         backend.optimization.invalidate();
+                        if backend.engine.is_none() {
+                            return Err(backend.runtime_unavailable());
+                        }
                         backend.apply_geo_candidate(kind, &asset, &candidate, &digest)?;
                         tray_state.invalidate();
                         Ok(McpUpdateGeoDataOutput {

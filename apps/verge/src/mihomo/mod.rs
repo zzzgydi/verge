@@ -316,7 +316,10 @@ pub(crate) fn validate_config_file_with_timeout(
             return Err(core_error("Mihomo configuration validation cancelled"));
         }
         if Instant::now() >= deadline {
-            return Err(core_error("Mihomo configuration validation timed out"));
+            return Err(AppError::new(
+                ErrorCode::ConfigValidationTimeout,
+                "Mihomo configuration validation timed out. Check network access and any required Geo data downloads, then retry.",
+            ));
         }
         Ok(())
     };
@@ -1410,6 +1413,7 @@ rules:
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConfigValidationTimeout);
         assert!(error.message.contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(5));
         let pid: i32 = fs::read_to_string(pid_file)

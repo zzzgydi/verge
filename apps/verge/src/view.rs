@@ -2624,11 +2624,12 @@ impl Render for MainView {
                                                         },
                                                     )
                                                     .when_some(error, |stack, error| {
+                                                        let detail = i18n::operation_error_message(self.lang(), &error);
                                                         let message = compact_overlay_text(
-                                                            &error.message,
+                                                            detail,
                                                             MAX_OPERATION_ERROR_CHARS,
                                                         )
-                                                        .unwrap_or_else(|| error.message.clone());
+                                                        .unwrap_or_else(|| detail.to_owned());
                                                         stack.child(
                                                             div()
                                                                 .debug_selector(|| {

@@ -295,9 +295,8 @@ fn build_mihomo_core_section(
                             ("IP DB", crate::domain::GeoDataKind::Country),
                         ]
                         .map(|(label, kind)| {
-                            let geo_disabled = view.state.selected_profile.is_none()
-                                || view.state.connection_notice.is_some()
-                                || mihomo_loading;
+                            let geo_disabled =
+                                view.state.connection_notice.is_some() || mihomo_loading;
                             Button::new(format!("update-{label}"))
                                 .label(label)
                                 .small()

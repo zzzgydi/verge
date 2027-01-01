@@ -2175,6 +2175,7 @@ pub enum ErrorCode {
     RequestTimeout,
     ProxyDelayFailed,
     CoreRejectedConfig,
+    ConfigValidationTimeout,
     RuleSetsUnavailable,
     /// A newer peer may introduce codes without breaking the enclosing error response.
     /// Keep its message, but do not infer core health or recovery actions from an unknown code.

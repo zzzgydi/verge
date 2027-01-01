@@ -324,6 +324,15 @@ pub fn fmt_alert_title(lang: Lang, code_debug: &str) -> String {
     format!("{} · {code_debug}", tr(lang, "alert.op_failed"))
 }
 
+pub(crate) fn operation_error_message(lang: Lang, error: &crate::domain::AppError) -> &str {
+    match error.code {
+        crate::domain::ErrorCode::ConfigValidationTimeout => {
+            tr(lang, "hint.config_validation_timeout")
+        }
+        _ => &error.message,
+    }
+}
+
 /// 失败 toast 正文：后端英文 message + 本地化恢复指引。
 pub fn fmt_toast_error(lang: Lang, message: &str, hint: Option<&str>) -> String {
     hint.map_or_else(

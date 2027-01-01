@@ -158,18 +158,22 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
                 name: p.name.clone(),
             })
     });
+    let offline = |code| {
+        matches!(
+            code,
+            ErrorCode::CoreUnavailable
+                | ErrorCode::CoreRejectedConfig
+                | ErrorCode::ConfigValidationTimeout
+                | ErrorCode::Conflict
+        )
+    };
     let mut core_error: Option<String> = None;
     let core_version = match client.try_runtime_read(RuntimeCommand::GetVersion)? {
         Ok(res) => match res.output {
             RuntimeCommandOutput::Version(v) => Some(v),
             _ => None,
         },
-        Err(err)
-            if matches!(
-                err.code,
-                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig | ErrorCode::Conflict
-            ) =>
-        {
+        Err(err) if offline(err.code) => {
             core_error = Some(err.message);
             None
         }
@@ -180,12 +184,7 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
             RuntimeCommandOutput::Mode(m) => Some(m),
             _ => None,
         },
-        Err(err)
-            if matches!(
-                err.code,
-                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig | ErrorCode::Conflict
-            ) =>
-        {
+        Err(err) if offline(err.code) => {
             if core_error.is_none() {
                 core_error = Some(err.message);
             }
@@ -198,12 +197,7 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
             RuntimeCommandOutput::NetworkSettings(n) => Some(n),
             _ => None,
         },
-        Err(err)
-            if matches!(
-                err.code,
-                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig | ErrorCode::Conflict
-            ) =>
-        {
+        Err(err) if offline(err.code) => {
             if core_error.is_none() {
                 core_error = Some(err.message);
             }

@@ -1590,6 +1590,7 @@ fn recovery_hint(lang: Lang, error: &crate::domain::AppError) -> Option<&'static
         ErrorCode::CoreUnavailable => "hint.core_unavailable",
         ErrorCode::RequestTimeout => "hint.request_timeout",
         ErrorCode::ProxyDelayFailed => "hint.proxy_delay_failed",
+        ErrorCode::ConfigValidationTimeout => return None,
         ErrorCode::CoreRejectedConfig => "hint.core_rejected",
         ErrorCode::RuleSetsUnavailable => "profiles.rules_pending_note",
         #[cfg(target_os = "linux")]
@@ -1600,7 +1601,11 @@ fn recovery_hint(lang: Lang, error: &crate::domain::AppError) -> Option<&'static
 }
 
 fn toast_error_message(lang: Lang, error: &crate::domain::AppError) -> String {
-    i18n::fmt_toast_error(lang, &error.message, recovery_hint(lang, error))
+    i18n::fmt_toast_error(
+        lang,
+        i18n::operation_error_message(lang, error),
+        recovery_hint(lang, error),
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1945,6 +1950,16 @@ mod tests {
     };
     use crate::i18n::{Lang, tr};
     use crate::ui::UiResponse;
+
+    #[test]
+    fn validation_timeout_has_specific_recovery_instead_of_a_connection_error() {
+        let error = AppError::new(ErrorCode::ConfigValidationTimeout, "validation timed out");
+        let zh = toast_error_message(Lang::ZhCn, &error);
+        assert!(zh.contains("配置校验超时"));
+        assert!(zh.contains("Geo"));
+        assert!(!zh.contains("无法连接 Mihomo"));
+        assert!(toast_error_message(Lang::En, &error).contains("Geo"));
+    }
 
     #[test]
     fn helper_uninstall_toasts_cover_success_cancel_and_error() {

@@ -4139,19 +4139,25 @@ impl Backend {
         Ok(destination.display().to_string())
     }
 
-    fn update_geo_data(&mut self, kind: crate::domain::GeoDataKind) -> Result<(), AppError> {
-        self.profiles.selected().ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "select a profile before updating Geo data",
-            )
-        })?;
-        if self.engine.is_none() {
-            return Err(self.runtime_unavailable());
+    fn geo_update_target(
+        &self,
+        kind: crate::domain::GeoDataKind,
+    ) -> Result<(&'static str, PathBuf), AppError> {
+        if self.tun_recovery_in_flight() {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "TUN recovery in progress",
+            ));
         }
+        let directory = self.config.paths().mihomo_work_dir();
+        DataPaths::ensure_private_dir(&directory)
+            .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+        crate::application::geodata::geo_asset(kind, &directory)
+    }
+
+    fn update_geo_data(&mut self, kind: crate::domain::GeoDataKind) -> Result<(), AppError> {
+        let (asset, _) = self.geo_update_target(kind)?;
         let paths = self.config.paths();
-        let directory = paths.mihomo_work_dir();
-        let (asset, _) = crate::application::geodata::geo_asset(kind, &directory)?;
         let staging = paths.updates_dir().join("geodata");
         let mut fetcher = geo_download_fetcher(self.local_proxy_url())?;
         let (candidate, digest) =
@@ -4168,29 +4174,27 @@ impl Backend {
         candidate: &std::path::Path,
         digest: &str,
     ) -> Result<(), AppError> {
-        let selected = self.profiles.selected().cloned().ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "select a profile before updating Geo data",
-            )
-        })?;
-        if self.engine.is_none() {
-            return Err(self.runtime_unavailable());
-        }
-        let (current_asset, active) =
-            crate::application::geodata::geo_asset(kind, &self.config.paths().mihomo_work_dir())?;
+        let (current_asset, active) = self.geo_update_target(kind)?;
         if current_asset != asset {
             return Err(AppError::new(
                 ErrorCode::Conflict,
                 "Geo target changed during download; retry",
             ));
         }
+        let Some(engine) = self.engine.as_mut() else {
+            // Validation can itself need Geo data before there is a core to reload.
+            return install_verified_artifact(candidate, &active, digest)?.commit();
+        };
+        let selected = self
+            .profiles
+            .selected()
+            .cloned()
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "no active profile"))?;
         let config = self.profiles.materialize_runtime(
             &selected,
             self.config.controller,
             &self.config.secret,
         )?;
-        let engine = self.engine.as_mut().unwrap();
         let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
         crate::application::update_geo_artifact(&mut core, candidate, &active, digest, &config)
             .map_err(|failure| {
@@ -6752,13 +6756,7 @@ fn handle_daemon_request(
                         "A Geo update is already running",
                     ));
                 }
-                if backend.engine.is_none() {
-                    return Err(backend.runtime_unavailable());
-                }
-                crate::application::geodata::geo_asset(
-                    kind,
-                    &backend.config.paths().mihomo_work_dir(),
-                )
+                backend.geo_update_target(kind)
             });
         match prepare {
             Err(error) => {
@@ -8208,6 +8206,30 @@ mod tests {
         let secret = generate_secret().unwrap();
         assert_eq!(secret.len(), 64);
         assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn offline_geo_download_verifies_digest_without_requiring_a_profile() {
+        use sha2::{Digest, Sha256};
+        let (mut backend, dir) = test_backend("offline-geo");
+        let kind = crate::domain::GeoDataKind::Country;
+        let (asset, active) = backend.geo_update_target(kind).unwrap();
+        let candidate = dir.join("download");
+        fs::write(&candidate, b"database").unwrap();
+        let digest = hex::encode(Sha256::digest(b"database"));
+        backend
+            .apply_geo_candidate(kind, asset, &candidate, &digest)
+            .unwrap();
+        assert_eq!(fs::read(&active).unwrap(), b"database");
+        fs::write(&candidate, b"bad").unwrap();
+        let err = backend
+            .apply_geo_candidate(kind, asset, &candidate, &digest)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert_eq!(fs::read(&active).unwrap(), b"database");
+        assert!(backend.engine.is_none());
+        assert!(backend.profiles.selected().is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

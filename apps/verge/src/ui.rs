@@ -1604,7 +1604,9 @@ impl UiState {
             && self.last_error.as_ref().is_some_and(|error| {
                 matches!(
                     error.code,
-                    ErrorCode::CoreUnavailable | ErrorCode::RequestTimeout
+                    ErrorCode::CoreUnavailable
+                        | ErrorCode::RequestTimeout
+                        | ErrorCode::ConfigValidationTimeout
                 )
             })
         {
@@ -1668,7 +1670,12 @@ impl UiState {
                 return;
             }
         }
-        if matches!(request, UiRequest::Runtime(_)) && error.code == ErrorCode::CoreUnavailable {
+        if matches!(request, UiRequest::Runtime(_))
+            && matches!(
+                error.code,
+                ErrorCode::CoreUnavailable | ErrorCode::ConfigValidationTimeout
+            )
+        {
             self.core_status = CoreStatus::Offline;
         }
         if matches!(request, UiRequest::Tap(_)) && self.pending_tap_writes.is_empty() {
