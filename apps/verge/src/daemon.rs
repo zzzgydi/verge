@@ -924,6 +924,15 @@ impl Backend {
     #[cfg(any(target_os = "macos", test))]
     fn mark_network_change_triggered(&mut self, reason: crate::platform::NetworkChangeReason) {
         self.force_network_scene_poll = true;
+        #[cfg(target_os = "macos")]
+        if let Some(lease) = &mut self.tun_lease
+            && let Err(err) = lease.network_changed()
+        {
+            self.log_app(
+                "warning",
+                format!("通知 Helper 刷新 TUN 路由失败: {}", err.message),
+            );
+        }
         if reason == crate::platform::NetworkChangeReason::SystemWake {
             self.log_app("info", "检测到系统休眠唤醒，已安排网络状态刷新");
             if self.proxy_session.target.is_some() {

@@ -10,6 +10,8 @@ pub(crate) struct TunLease {
     pub device: String,
     pub fd: OwnedFd,
     cleaned: bool,
+    #[cfg(target_os = "macos")]
+    supports_route_refresh: bool,
 }
 #[cfg(unix)]
 impl TunLease {
@@ -38,6 +40,10 @@ impl TunLease {
                 device,
                 fd,
                 cleaned: false,
+                #[cfg(target_os = "macos")]
+                supports_route_refresh: supports_route_refresh(
+                    capabilities.helper_version.as_deref(),
+                ),
             }),
             (HelperResponse::Error { code, message }, _) => Err(tun_helper_error(&code, &message)),
             _ => Err(platform_error("Invalid TUN lease response")),
@@ -57,6 +63,15 @@ impl TunLease {
             _ => Err(platform_error("Invalid TUN readiness response")),
         }
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn network_changed(&mut self) -> Result<(), AppError> {
+        // Earlier helpers release the lease on ANY byte after activation.
+        if self.supports_route_refresh {
+            self.stream.write_all(b"N").map_err(platform_io_error)?;
+        }
+        Ok(())
+    }
+
     pub fn release(mut self) -> Result<(), AppError> {
         drop(self.fd);
         if self.cleaned {
@@ -88,6 +103,22 @@ impl TunLease {
             )
     }
 }
+#[cfg(target_os = "macos")]
+fn supports_route_refresh(version: Option<&str>) -> bool {
+    version
+        .and_then(|v| semver::Version::parse(v).ok())
+        .is_some_and(|v| v >= semver::Version::new(0, 1, 2))
+}
+
+#[cfg(all(target_os = "macos", test))]
+#[test]
+fn legacy_helpers_never_receive_a_refresh_byte() {
+    for version in [None, Some("unknown"), Some("0.1.1"), Some("0.1.2-beta.1")] {
+        assert!(!supports_route_refresh(version));
+    }
+    assert!(supports_route_refresh(Some("0.1.2")));
+}
+
 #[cfg(unix)]
 const TUN_ROUTE_CONFLICT_HELPER_CODE: &str = "tun_route_conflict";
 const TUN_ROUTE_CONFLICT_PREFIX: &str = "TUN_ROUTE_CONFLICT:";
@@ -386,6 +417,18 @@ mod tests {
             self.calls.lock().unwrap().push(format!("activate:{ipv6}"));
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        fn refresh_lease_routes(
+            &mut self,
+            _: u64,
+            device: &str,
+            ipv6: bool,
+        ) -> Result<(), verge_helper::HelperFailure> {
+            assert_eq!(device, "utun9");
+            assert!(ipv6);
+            self.calls.lock().unwrap().push("refresh".into());
+            Ok(())
+        }
         fn disable_tun(&mut self, _: Option<&str>) -> Result<(), verge_helper::HelperFailure> {
             self.calls.lock().unwrap().push("release".into());
             Ok(())
@@ -416,16 +459,19 @@ mod tests {
             assert_eq!(*calls.lock().unwrap(), ["prepare"]);
             lease.activate().unwrap();
             assert!(lease.connected());
+            #[cfg(target_os = "macos")]
+            lease.network_changed().unwrap();
             if explicit {
                 lease.release().unwrap();
             } else {
                 drop(lease);
             }
             worker.join().unwrap();
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["prepare", "activate:true", "release"]
-            );
+            #[cfg(target_os = "macos")]
+            let expected = ["prepare", "activate:true", "refresh", "release"];
+            #[cfg(not(target_os = "macos"))]
+            let expected = ["prepare", "activate:true", "release"];
+            assert_eq!(*calls.lock().unwrap(), expected);
             std::fs::remove_file(path).unwrap();
         }
     }

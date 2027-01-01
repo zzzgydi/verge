@@ -164,6 +164,18 @@ pub trait TunBackend: Send {
     ) -> Result<(), HelperFailure> {
         self.activate(device, ipv6)
     }
+    #[cfg(target_os = "macos")]
+    fn refresh_lease_routes(
+        &mut self,
+        _lease_id: u64,
+        _device: &str,
+        _ipv6: bool,
+    ) -> Result<(), HelperFailure> {
+        Err(HelperFailure::new(
+            "tun_unsupported",
+            "Cannot refresh TUN routes",
+        ))
+    }
     /// 仅当 `(lease_id, device)` 仍为当前活跃租约时拆除设备。
     fn release_lease(&mut self, _lease_id: u64, device: &str) -> Result<(), HelperFailure> {
         self.disable_tun(Some(device))
@@ -854,12 +866,23 @@ impl TunBackend for MacTun {
         lease::activate(device, ipv6, &mut state.routes, &mut state.scoped_routes)
     }
 
+    #[cfg(target_os = "macos")]
+    fn refresh_lease_routes(
+        &mut self,
+        lease_id: u64,
+        device: &str,
+        ipv6: bool,
+    ) -> Result<(), HelperFailure> {
+        let state = self.verify_lease_owner_mut(lease_id, device)?;
+        lease::refresh_scoped_routes(device, ipv6, &mut state.scoped_routes)
+    }
+
     fn release_lease(&mut self, lease_id: u64, device: &str) -> Result<(), HelperFailure> {
         self.verify_lease_owner(lease_id, device)?;
-        let owned = self.devices.remove(device).ok_or_else(|| {
+        let mut owned = self.devices.remove(device).ok_or_else(|| {
             HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
         })?;
-        let result = lease::deactivate(device, &owned.scoped_routes);
+        let result = lease::deactivate(device, &mut owned.scoped_routes);
         drop(owned);
         result
     }
@@ -876,13 +899,13 @@ impl TunBackend for MacTun {
                         "Active TUN lease is owned by its lease connection and cannot be disabled externally",
                     ));
                 }
-                let device = self.devices.remove(name).ok_or_else(|| {
+                let mut device = self.devices.remove(name).ok_or_else(|| {
                     HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
                 })?;
                 // Always close our descriptor, even if bringing the interface down fails.
                 // Interface routes disappear when its last descriptor closes. Never issue
                 // a destination-only delete which could remove another VPN's route.
-                let result = lease::deactivate(name, &device.scoped_routes);
+                let result = lease::deactivate(name, &mut device.scoped_routes);
                 drop(device);
                 result
             }
