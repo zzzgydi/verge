@@ -398,13 +398,11 @@ mod controller_impl {
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use controller_impl::ProxyWatchController;
 
-#[cfg(target_os = "linux")]
-mod linux_impl {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_impl {
     use super::*;
-    use crate::platform::desktop_proxy::NativeDesktopProxyBackend;
     use std::{
         os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-        path::PathBuf,
         sync::{
             OnceLock,
             atomic::{AtomicI32, Ordering},
@@ -480,14 +478,14 @@ mod linux_impl {
     }
 
     /// Install an async-signal-safe termination signal handler (`SIGTERM`,
-    /// `SIGINT`, `SIGHUP`) for the Linux daemon process and invoke `on_terminate`
+    /// `SIGINT`, `SIGHUP`) for the daemon process and invoke `on_terminate`
     /// on a dedicated waiter thread when a signal arrives.
-    pub(crate) fn spawn_linux_termination_watcher(
+    pub(crate) fn spawn_termination_watcher(
         on_terminate: impl Fn() + Send + 'static,
     ) -> io::Result<()> {
         let read_fd = install_termination_signal_pipe()?;
         std::thread::Builder::new()
-            .name("verge-linux-signal".into())
+            .name("verge-signal".into())
             .spawn(move || {
                 let mut buf = [0u8; 16];
                 loop {
@@ -511,7 +509,11 @@ mod linux_impl {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn proxy_watch_main() -> io::Result<()> {
+        use crate::platform::desktop_proxy::NativeDesktopProxyBackend;
+        use std::path::PathBuf;
+
         let mut args = std::env::args_os().skip(2);
         let recovery_path = args
             .next()
@@ -542,7 +544,9 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux_impl::{proxy_watch_main, spawn_linux_termination_watcher};
+pub(crate) use unix_impl::proxy_watch_main;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix_impl::spawn_termination_watcher;
 
 #[cfg(target_os = "windows")]
 mod windows_impl {

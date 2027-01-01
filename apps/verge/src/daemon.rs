@@ -5129,24 +5129,26 @@ pub fn run_daemon() {
         (controller, shutdown_done)
     };
     #[cfg(target_os = "linux")]
-    let proxy_watch = {
-        let controller = (!config.channel.is_dev()).then(|| {
-            Arc::new(crate::platform::ProxyWatchController::new(
-                config.recovery_path.clone(),
-            ))
-        });
-        let signal_controller = controller.clone();
+    let proxy_watch = (!config.channel.is_dev()).then(|| {
+        Arc::new(crate::platform::ProxyWatchController::new(
+            config.recovery_path.clone(),
+        ))
+    });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        #[cfg(target_os = "linux")]
+        let signal_controller = proxy_watch.clone();
         let signal_quit_tx = tray_tx.clone();
-        if let Err(error) = crate::platform::spawn_linux_termination_watcher(move || {
+        if let Err(error) = crate::platform::spawn_termination_watcher(move || {
+            #[cfg(target_os = "linux")]
             if let Some(controller) = &signal_controller {
                 controller.handle_session_end();
             }
             let _ = signal_quit_tx.send(TrayCommand::Quit);
         }) {
-            eprintln!("[verge] failed to install Linux termination signal handler: {error}");
+            eprintln!("[verge] failed to install termination signal handler: {error}");
         }
-        controller
-    };
+    }
     let tray = tray.bind(move |command| {
         let _ = tray_tx.send(command);
     });

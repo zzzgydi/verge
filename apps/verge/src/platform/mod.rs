@@ -10,8 +10,8 @@ mod proxy_watch;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use proxy_watch::ProxyWatchController;
 pub(crate) use proxy_watch::proxy_watch_main;
-#[cfg(target_os = "linux")]
-pub(crate) use proxy_watch::spawn_linux_termination_watcher;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use proxy_watch::spawn_termination_watcher;
 #[cfg(target_os = "macos")]
 mod proxy_snapshot;
 #[cfg(target_os = "macos")]
