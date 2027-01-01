@@ -17,18 +17,17 @@ pub(crate) fn sparkline_stroke(upload: bool) -> PathBuilder {
     }
 }
 
-pub(crate) fn last_point_scrolled(
-    values: &[f64],
+pub(super) fn last_point_scrolled(
+    curves: &[[f64; 4]],
     bounds: Bounds<Pixels>,
     maximum: f64,
     capacity: usize,
     scroll_progress: f32,
 ) -> Option<Point<Pixels>> {
-    if values.len() < 2 || capacity < 2 {
+    if capacity < 2 {
         return None;
     }
     let maximum = maximum.max(1.);
-    let curves = segments(values);
     let [c0, c1, c2, c3] = *curves.last()?;
     let u = f64::from(scroll_progress.clamp(0., 1.));
     let inv = 1. - u;
@@ -79,12 +78,19 @@ impl Axis {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static SEGMENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Shape-preserving Hermite tangents: retain every sample and flatten at extrema.
 // Unlike averaging or unconstrained splines, peaks are neither erased nor invented.
-fn segments(values: &[f64]) -> Vec<[f64; 4]> {
+pub(super) fn segments(values: &[f64]) -> Vec<[f64; 4]> {
     if values.len() < 2 {
         return Vec::new();
     }
+    #[cfg(test)]
+    SEGMENT_BUILDS.set(SEGMENT_BUILDS.get() + 1);
     let slopes: Vec<_> = values.windows(2).map(|v| v[1] - v[0]).collect();
     let mut tangents = vec![0.; values.len()];
     tangents[0] = slopes[0];
@@ -119,29 +125,29 @@ pub(crate) fn curve(
     capacity: usize,
     fill: bool,
 ) {
-    curve_scrolled(path, values, bounds, maximum, capacity, 1., fill);
+    curve_scrolled(path, &segments(values), bounds, maximum, capacity, 1., fill);
 }
 
-pub(crate) fn curve_scrolled(
+pub(super) fn curve_scrolled(
     path: &mut PathBuilder,
-    values: &[f64],
+    curves: &[[f64; 4]],
     bounds: Bounds<Pixels>,
     maximum: f64,
     capacity: usize,
     scroll_progress: f32,
     fill: bool,
 ) {
-    if values.len() < 2 || capacity < 2 {
+    if curves.is_empty() || capacity < 2 {
         return;
     }
     let maximum = maximum.max(1.);
     let scroll = scroll_progress.clamp(0., 1.);
     let step = bounds.size.width / (capacity - 1) as f32;
     let last_x = bounds.right() + step * (1. - scroll);
-    let first_x = last_x - step * (values.len() - 1) as f32;
+    let first_x = last_x - step * curves.len() as f32;
     let y = |value: f64| bounds.bottom() - bounds.size.height * (value / maximum) as f32;
-    path.move_to(point(first_x, y(values[0])));
-    for (i, controls) in segments(values).into_iter().enumerate() {
+    path.move_to(point(first_x, y(curves[0][0])));
+    for (i, controls) in curves.iter().enumerate() {
         let x = first_x + step * i as f32;
         path.cubic_bezier_to(
             point(x + step, y(controls[3])),
@@ -210,8 +216,8 @@ mod tests {
     #[test]
     fn scrolled_last_point_is_continuous_across_sample_boundaries() {
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(390.), px(100.)));
-        let before = vec![10., 20., 60., 40.];
-        let after = vec![20., 60., 40., 80.];
+        let before = segments(&[10., 20., 60., 40.]);
+        let after = segments(&[20., 60., 40., 80.]);
         let end_before = last_point_scrolled(&before, bounds, 100., 40, 1.0).unwrap();
         let start_after = last_point_scrolled(&after, bounds, 100., 40, 0.0).unwrap();
         let mid_after = last_point_scrolled(&after, bounds, 100., 40, 0.5).unwrap();

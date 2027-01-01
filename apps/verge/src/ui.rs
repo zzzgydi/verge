@@ -2501,6 +2501,22 @@ impl UiState {
         }
     }
 
+    /// Apply all request accounting, returning whether the root view needs a notification.
+    pub(crate) fn apply_response_for_view(&mut self, envelope: UiResponseEnvelope) -> bool {
+        let tap_log_poll = matches!(
+            &envelope.response,
+            UiResponse::Tap {
+                request: TapCommand::GetLogs,
+                result: Ok(TapCommandOutput::Logs(_)),
+            }
+        );
+        // apply_tap already compares the complete snapshot and advances its revision on change.
+        let revision = self.logs_for(LogSource::Tap).revision;
+        let busy = self.tap_busy;
+        self.apply_response_envelope(envelope);
+        !tap_log_poll || self.logs_for(LogSource::Tap).revision != revision || self.tap_busy != busy
+    }
+
     pub fn apply_response_envelope(&mut self, envelope: UiResponseEnvelope) {
         let Some(request_id) = envelope.request_id else {
             self.apply_response(envelope.response);

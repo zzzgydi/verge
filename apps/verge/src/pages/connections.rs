@@ -191,15 +191,15 @@ pub struct ClosedConnection {
     pub closed_at: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ConnectionGroup {
     pub key: String,
-    pub title: String,
-    pub subtitle: String,
+    pub title: SharedString,
+    pub subtitle: SharedString,
     pub outbound: ConnectionOutboundKind,
-    pub processes: Vec<String>,
-    pub chains: Vec<String>,
-    pub rules: Vec<String>,
+    pub processes: Vec<SharedString>,
+    pub chains: Vec<SharedString>,
+    pub rules: Vec<SharedString>,
     pub representative_entry: Option<usize>,
     pub can_pin: bool,
     pub active_ids: Vec<String>,
@@ -236,7 +236,7 @@ pub struct ConnectionsDelegate {
     pub sort_desc: bool,
     pub rows: Vec<usize>,
     pub selected: Option<ConnectionSelection>,
-    pub(crate) card_groups: Vec<ConnectionGroup>,
+    pub(crate) card_groups: Vec<Rc<ConnectionGroup>>,
     pub(crate) card_items: Rc<Vec<CardListItem>>,
     pub(crate) card_sizes: Rc<Vec<Size<Pixels>>>,
     pub(crate) expanded_groups: HashSet<String>,
@@ -541,8 +541,8 @@ impl ConnectionsDelegate {
                         accums.push(GroupAccum {
                             group: ConnectionGroup {
                                 key,
-                                title,
-                                subtitle: String::new(),
+                                title: title.into(),
+                                subtitle: SharedString::default(),
                                 outbound: ConnectionOutboundKind::Proxy,
                                 processes: Vec::new(),
                                 chains: Vec::new(),
@@ -610,7 +610,7 @@ impl ConnectionsDelegate {
                     sum.saturating_add(acc.group.upload)
                         .saturating_add(acc.group.download)
                 });
-                let mut groups: Vec<ConnectionGroup> = accums
+                self.card_groups = accums
                     .into_iter()
                     .map(|mut acc| {
                         acc.group.outbound = if acc.tailscale_count >= acc.proxy_count
@@ -623,24 +623,26 @@ impl ConnectionsDelegate {
                         } else {
                             ConnectionOutboundKind::Direct
                         };
-                        let mut processes: Vec<String> = acc.processes.into_iter().collect();
-                        processes.sort_unstable();
-                        let mut chains: Vec<String> = acc.chains.into_iter().collect();
-                        chains.sort_unstable();
-                        let mut hosts: Vec<String> = acc.hosts.into_iter().collect();
-                        hosts.sort_unstable();
-                        let mut rules: Vec<String> = acc.rules.into_iter().collect();
-                        rules.sort_unstable();
+                        let sorted = |values: HashSet<String>| {
+                            let mut labels: Vec<_> =
+                                values.into_iter().map(SharedString::from).collect();
+                            labels.sort_unstable();
+                            labels
+                        };
+                        let processes = sorted(acc.processes);
+                        let chains = sorted(acc.chains);
+                        let hosts = sorted(acc.hosts);
+                        let mut rules = sorted(acc.rules);
                         rules.truncate(8);
 
-                        let summary_list = |list: &[String]| -> String {
+                        let summary_list = |list: &[SharedString]| -> SharedString {
                             match list.len() {
-                                0 => String::new(),
+                                0 => SharedString::default(),
                                 1 => list[0].clone(),
-                                n => format!("{} +{}", list[0], n - 1),
+                                n => format!("{} +{}", list[0], n - 1).into(),
                             }
                         };
-                        let mut sub_parts: Vec<String> = Vec::new();
+                        let mut sub_parts = Vec::new();
                         match group_by {
                             ConnectionGroupBy::Host => {
                                 let c = summary_list(&chains);
@@ -674,7 +676,7 @@ impl ConnectionsDelegate {
                             }
                             ConnectionGroupBy::None => {}
                         }
-                        acc.group.subtitle = sub_parts.join(" · ");
+                        acc.group.subtitle = sub_parts.join(" · ").into();
                         acc.group.processes = processes;
                         acc.group.chains = chains;
                         acc.group.rules = rules;
@@ -692,10 +694,9 @@ impl ConnectionsDelegate {
                         } else {
                             0.0
                         };
-                        acc.group
+                        Rc::new(acc.group)
                     })
                     .collect();
-                self.card_groups = std::mem::take(&mut groups);
                 self.sort_groups();
                 for (group_ix, group) in self.card_groups.iter().enumerate() {
                     items.push(CardListItem::GroupHeader {

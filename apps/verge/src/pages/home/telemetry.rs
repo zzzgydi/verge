@@ -16,6 +16,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Duration;
 #[cfg(not(test))]
 use std::time::Instant;
@@ -476,11 +477,17 @@ impl Telemetry {
     }
 }
 
+struct TrafficCurves {
+    revision: u64,
+    series: [Vec<[f64; 4]>; 2],
+}
+
 /// 独立的 Home 流量曲线渲染与 20fps 平滑左滑动画实体。
 /// 仅观察 `Telemetry` 的真实样本变化；自身 20fps 定时器只通知本视图重绘，
 /// 绝不唤醒 `Telemetry`、`TelemetryKpiStrip` 或 `SidebarTrafficStrip`。
 pub struct TrafficChartView {
     telemetry: Entity<Telemetry>,
+    curves: Option<Rc<TrafficCurves>>,
     last_seed_revision: u64,
     last_live_traffic_revision: u64,
     last_language: Lang,
@@ -562,6 +569,7 @@ impl TrafficChartView {
         });
         Self {
             telemetry,
+            curves: None,
             last_seed_revision: initial_seed_revision,
             last_live_traffic_revision: initial_live_revision,
             last_language: initial_language,
@@ -602,6 +610,26 @@ impl TrafficChartView {
         } else {
             cx.notify();
         }
+    }
+
+    fn curves_for(&mut self, telemetry: &Telemetry) -> Rc<TrafficCurves> {
+        let revision = telemetry.traffic_revision();
+        if let Some(curves) = &self.curves
+            && curves.revision == revision
+        {
+            return Rc::clone(curves);
+        }
+        let series = [false, true].map(|upload| {
+            let values: Vec<_> = telemetry
+                .history
+                .iter()
+                .map(|sample| (if upload { sample.up } else { sample.down }) as f64)
+                .collect();
+            chart::segments(&values)
+        });
+        let curves = Rc::new(TrafficCurves { revision, series });
+        self.curves = Some(Rc::clone(&curves));
+        curves
     }
 
     fn scroll_progress_at(&self, telemetry: &Telemetry, now_ms: f64, reduce_motion: bool) -> f32 {
@@ -747,7 +775,7 @@ impl Render for TrafficChartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduce_motion = cx.reduce_motion();
         let now_ms = self.now_ms();
-        let (lang, axis, samples, summary, is_empty, scroll_progress) = {
+        let (lang, axis, curves, summary, is_empty, scroll_progress) = {
             let telemetry = self.telemetry.read(cx);
             let axis = chart::Axis::new(telemetry.visible_peak());
             let scroll_progress = self.scroll_progress_at(telemetry, now_ms, reduce_motion);
@@ -755,7 +783,7 @@ impl Render for TrafficChartView {
             (
                 telemetry.language,
                 axis,
-                telemetry.history.clone(),
+                self.curves_for(telemetry),
                 summary,
                 telemetry.history.is_empty(),
                 scroll_progress,
@@ -828,24 +856,20 @@ impl Render for TrafficChartView {
                         window.paint_path(path, grid_color);
                     }
                 }
-                if samples.len() < 2 {
+                if curves.series[0].is_empty() {
                     return;
                 }
-                let series: [Vec<f64>; 2] = [
-                    samples.iter().map(|sample| sample.down as f64).collect(),
-                    samples.iter().map(|sample| sample.up as f64).collect(),
-                ];
                 let curve_mask = Bounds::new(
                     point(bounds.left(), bounds.top() - px(2.)),
                     size(bounds.size.width, bounds.size.height + px(4.)),
                 );
                 window.with_content_mask(Some(ContentMask { bounds: curve_mask }), |window| {
                     // Paint translucent gradient fills before strokes so neither series obscures the other.
-                    for (values, color) in series.iter().zip(colors) {
+                    for (controls, color) in curves.series.iter().zip(colors) {
                         let mut area = PathBuilder::fill();
                         chart::curve_scrolled(
                             &mut area,
-                            values,
+                            controls,
                             bounds,
                             maximum,
                             HISTORY_SAMPLES,
@@ -864,11 +888,11 @@ impl Render for TrafficChartView {
                             window.paint_path(path, fill);
                         }
                     }
-                    for (index, (values, color)) in series.iter().zip(colors).enumerate() {
+                    for (index, (controls, color)) in curves.series.iter().zip(colors).enumerate() {
                         let mut line = chart::series_stroke(index == 1);
                         chart::curve_scrolled(
                             &mut line,
-                            values,
+                            controls,
                             bounds,
                             maximum,
                             HISTORY_SAMPLES,
@@ -880,10 +904,9 @@ impl Render for TrafficChartView {
                         }
                     }
                 });
-                for (index, (values, color)) in series.iter().zip(colors).enumerate() {
-                    let _ = index;
+                for (controls, color) in curves.series.iter().zip(colors) {
                     if let Some(end) = chart::last_point_scrolled(
-                        values,
+                        controls,
                         bounds,
                         maximum,
                         HISTORY_SAMPLES,
@@ -1575,6 +1598,52 @@ mod tests {
                 }));
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn chart_reuses_controls_until_live_or_seeded_history_changes(cx: &mut TestAppContext) {
+        use super::chart::{SEGMENT_BUILDS, last_point_scrolled};
+        use gpui_kit::{Bounds, point, px, size};
+
+        cx.update(gpui_kit::init);
+        let telemetry = cx.new(|_| Telemetry::new());
+        let seed = |t: &mut Telemetry, cx: &mut gpui_kit::Context<Telemetry>| {
+            t.seed_initial(&[TrafficEvent { down: 40, up: 60 }], 0, 0, 0, 0, cx);
+        };
+        telemetry.update(cx, seed);
+        let chart = cx.new(|cx| super::TrafficChartView::new(telemetry.clone(), cx));
+        let view = chart.clone();
+        let (_, cx) =
+            cx.add_window_view(move |window, cx| gpui_kit::component::Root::new(view, window, cx));
+        cx.run_until_parked();
+        let initial = SEGMENT_BUILDS.get();
+        telemetry.update(cx, |t, cx| t.set_language(crate::i18n::Lang::ZhCn, cx));
+        cx.run_until_parked();
+        assert_eq!(SEGMENT_BUILDS.get(), initial, "unchanged traffic revision");
+
+        telemetry.update(cx, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent { down: 80, up: 20 })],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(SEGMENT_BUILDS.get(), initial + 2, "one build per series");
+        cx.update(|_, cx| {
+            let curves = chart.read(cx).curves.as_ref().unwrap();
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(390.), px(100.)));
+            for (controls, heights) in curves.series.iter().zip([[60., 40., 20.], [40., 55., 80.]])
+            {
+                for (progress, y) in [0., 0.5, 1.].into_iter().zip(heights) {
+                    let end = last_point_scrolled(controls, bounds, 100., 40, progress).unwrap();
+                    assert_eq!(end.x, bounds.right());
+                    assert!((f32::from(end.y) - y).abs() < 1e-4);
+                }
+            }
+        });
+        telemetry.update(cx, seed);
+        cx.run_until_parked();
+        assert_eq!(SEGMENT_BUILDS.get(), initial + 4, "reseed both series");
     }
 
     #[gpui_kit::test]

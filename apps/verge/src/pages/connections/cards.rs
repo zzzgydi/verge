@@ -318,7 +318,7 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     selected: bool,
                 },
                 GroupHeader {
-                    group: Box<ConnectionGroup>,
+                    group: Rc<ConnectionGroup>,
                     group_ix: usize,
                     expanded: bool,
                     selected: bool,
@@ -365,7 +365,7 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                                 );
                                 VisibleRow::GroupHeader {
                                     expanded: delegate.expanded_groups.contains(&group.key),
-                                    group: Box::new(group.clone()),
+                                    group: Rc::clone(group),
                                     group_ix: *group_ix,
                                     selected,
                                     radar: *radar,
@@ -428,7 +428,7 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         selected,
                         radar,
                     } => render_group_header(
-                        &group,
+                        group,
                         group_ix,
                         expanded,
                         selected,
@@ -750,7 +750,7 @@ fn render_connection_row(
 
 #[allow(clippy::too_many_arguments)]
 fn render_group_header(
-    group: &ConnectionGroup,
+    group: Rc<ConnectionGroup>,
     group_ix: usize,
     expanded: bool,
     selected: bool,
@@ -760,12 +760,11 @@ fn render_group_header(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let group_key = group.key.clone();
+    let toggle_group = Rc::clone(&group);
     let title = group.title.clone();
     let title_tip = title.clone();
     let subtitle = group.subtitle.clone();
     let count = group.items.len();
-    let active_ids = group.active_ids.clone();
     let outbound = group.outbound;
     let accent = outbound_color(outbound, cx);
     let has_rate =
@@ -802,7 +801,7 @@ fn render_group_header(
         })
         .cursor_pointer()
         .on_click(cx.listener(move |view, _, _, cx| {
-            view.select_and_toggle_connection_group(&group_key, cx);
+            view.select_and_toggle_connection_group(&toggle_group.key, cx);
         }))
         .child(
             h_flex()
@@ -932,7 +931,7 @@ fn render_group_header(
                     )
                 })
                 .when(
-                    tab == ConnectionTab::Active && !active_ids.is_empty(),
+                    tab == ConnectionTab::Active && !group.active_ids.is_empty(),
                     |el| {
                         let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -956,7 +955,7 @@ fn render_group_header(
                                     .w(px(22.))
                                     .h(px(22.))
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.close_connection_group(&active_ids, cx);
+                                        view.close_connection_group(&group.active_ids, cx);
                                     })),
                             ),
                         )
