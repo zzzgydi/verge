@@ -73,11 +73,15 @@ impl TunLease {
     }
 
     pub fn release(mut self) -> Result<(), AppError> {
-        drop(self.fd);
         if self.cleaned {
             return Ok(());
         }
-        self.stream.write_all(b"Q").map_err(platform_io_error)?;
+        // A retiring helper may have already sent its final cleanup result.
+        let response_pending = matches!(self.peek(), Ok(1));
+        drop(self.fd);
+        if !response_pending {
+            self.stream.write_all(b"Q").map_err(platform_io_error)?;
+        }
         match read_response(&mut self.stream)? {
             HelperResponse::TunDisabled => Ok(()),
             HelperResponse::Error { code, message } => Err(helper_call_error(&code, &message)),
@@ -452,6 +456,37 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn release_reads_queued_cleanup_results_after_helper_exit() {
+        for response in [
+            HelperResponse::TunDisabled,
+            HelperResponse::Error {
+                code: "tun_cleanup_failed".into(),
+                message: "cleanup failed".into(),
+            },
+        ] {
+            let (stream, mut helper) = UnixStream::pair().unwrap();
+            let lease = TunLease {
+                stream,
+                device: "utun9".into(),
+                fd: std::fs::File::open("/dev/null").unwrap().into(),
+                cleaned: false,
+                #[cfg(target_os = "macos")]
+                supports_route_refresh: true,
+            };
+            serde_json::to_writer(&mut helper, &response).unwrap();
+            helper.write_all(b"\n").unwrap();
+            drop(helper);
+            assert!(!lease.peer_closed());
+            let result = lease.release();
+            if matches!(response, HelperResponse::TunDisabled) {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().message, "helper: cleanup failed");
+            }
+        }
+    }
+
     #[test]
     fn client_negotiates_descriptor_lease_and_releases_on_drop_or_explicitly() {
         for explicit in [false, true] {
