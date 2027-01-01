@@ -318,7 +318,7 @@ pub(crate) fn validate_config_file_with_timeout(
         if Instant::now() >= deadline {
             return Err(AppError::new(
                 ErrorCode::ConfigValidationTimeout,
-                AppError::CONFIG_VALIDATION_TIMEOUT,
+                crate::i18n::CONFIG_VALIDATION_TIMEOUT,
             ));
         }
         Ok(())

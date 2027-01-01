@@ -81,9 +81,17 @@ impl IpcClient {
     /// 连接并完成握手。成功后返回客户端；调用方应在连接失败时决定
     /// 是否清理 stale socket 并拉起守护进程后重试。
     pub fn connect(socket_path: &Path, app_version: &str) -> Result<Self, ConnectError> {
+        Self::connect_with_welcome_timeout(socket_path, app_version, HANDSHAKE_TIMEOUT)
+    }
+
+    pub(crate) fn connect_with_welcome_timeout(
+        socket_path: &Path,
+        app_version: &str,
+        timeout: Duration,
+    ) -> Result<Self, ConnectError> {
         let stream = connect_stream(socket_path).map_err(ConnectError::Io)?;
         stream
-            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .set_read_timeout(Some(timeout))
             .map_err(ConnectError::Io)?;
         stream
             .set_write_timeout(Some(HANDSHAKE_TIMEOUT))

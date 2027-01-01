@@ -1380,9 +1380,21 @@ fn connect_or_start_daemon(
     socket: &Path,
 ) -> Result<IpcClient, ConnectDaemonError> {
     const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+    // The daemon binds before validating the selected profile (up to 10 s)
+    // and checking core health (up to 5 s). Keep one Hello alive throughout.
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let connect = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        IpcClient::connect_with_welcome_timeout(
+            socket,
+            APP_VERSION,
+            remaining.max(Duration::from_millis(1)),
+        )
+    };
     // 先试连：守护可能在跑。只有连接失败说明"无守护进程/正在启动"（Io）时才拉起；
     // Duplicate / 版本不匹配 / 被拒都是明确结论，直接返回，绝不能动 socket。
-    match IpcClient::connect(socket, APP_VERSION) {
+    match connect() {
         Ok(client) => return Ok(client),
         Err(ConnectError::Duplicate) => return Err(ConnectDaemonError::Duplicate),
         Err(ConnectError::VersionMismatch { server, client }) => {
@@ -1412,12 +1424,11 @@ fn connect_or_start_daemon(
     let mut child = spawn_daemon_child().map_err(|error| {
         ConnectDaemonError::Fatal(format!("failed to start Verge daemon: {error}"))
     })?;
-    let deadline = Instant::now() + Duration::from_secs(10);
     let mut delay = Duration::from_millis(10);
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         std::thread::sleep(delay.min(remaining));
         delay = (delay * 2).min(Duration::from_millis(100));
-        match IpcClient::connect(socket, APP_VERSION) {
+        match connect() {
             Ok(client) => return Ok(client),
             Err(ConnectError::VersionMismatch { server, client }) => {
                 return Err(ConnectDaemonError::Fatal(format!(
@@ -1436,7 +1447,7 @@ fn connect_or_start_daemon(
             Err(ConnectError::Io(_) | ConnectError::Protocol(_)) => {
                 if let Ok(Some(status)) = child.try_wait() {
                     // Another daemon instance may have won the lock race; try connecting once more.
-                    match IpcClient::connect(socket, APP_VERSION) {
+                    match connect() {
                         Ok(client) => return Ok(client),
                         Err(ConnectError::Duplicate) => return Err(ConnectDaemonError::Duplicate),
                         Err(_) => {}
@@ -1952,10 +1963,51 @@ mod tests {
     use crate::ui::UiResponse;
 
     #[test]
+    #[ignore = "simulates a slow cold-start configuration check"]
+    fn startup_waits_for_welcome_after_a_full_validation_timeout() {
+        use crate::ipc::{
+            ClientMessage, InitialSnapshot, IpcServer, IpcServerEvent, PROTOCOL_VERSION,
+        };
+        use std::time::Duration;
+
+        #[cfg(unix)]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let (server, events) = IpcServer::bind(&socket).unwrap();
+        server.spawn_accept();
+        let worker = std::thread::spawn(move || {
+            let IpcServerEvent::Connected { conn_id, .. } =
+                events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected GUI connection");
+            };
+            std::thread::sleep(Duration::from_secs(11));
+            let mut initial = InitialSnapshot::default();
+            if crate::identity::AppChannel::current().is_dev() {
+                initial.capabilities.push("dev_instance_v1".into());
+            }
+            server
+                .send(
+                    conn_id,
+                    ClientMessage::Welcome {
+                        protocol_version: PROTOCOL_VERSION,
+                        initial: Box::new(initial),
+                    },
+                )
+                .unwrap();
+            server
+        });
+        let _client = super::connect_or_start_daemon(dir.path(), &socket).unwrap();
+        worker.join().unwrap().shutdown();
+    }
+
+    #[test]
     fn validation_timeout_has_specific_recovery_instead_of_a_connection_error() {
         let mut error = AppError::new(
             ErrorCode::ConfigValidationTimeout,
-            AppError::CONFIG_VALIDATION_TIMEOUT,
+            crate::i18n::CONFIG_VALIDATION_TIMEOUT,
         );
         let zh = toast_error_message(Lang::ZhCn, &error);
         assert!(zh.contains("配置校验超时"));

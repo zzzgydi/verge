@@ -324,11 +324,13 @@ pub fn fmt_alert_title(lang: Lang, code_debug: &str) -> String {
     format!("{} · {code_debug}", tr(lang, "alert.op_failed"))
 }
 
+pub(crate) const CONFIG_VALIDATION_TIMEOUT: &str = "Mihomo configuration validation timed out. Check network access and any required Geo data downloads, then retry.";
+
 pub(crate) fn operation_error_message(lang: Lang, error: &crate::domain::AppError) -> &str {
     match error.code {
         // Keep the complete diagnostic if a failed rollback added details.
         crate::domain::ErrorCode::ConfigValidationTimeout
-            if error.message == crate::domain::AppError::CONFIG_VALIDATION_TIMEOUT =>
+            if error.message == CONFIG_VALIDATION_TIMEOUT =>
         {
             tr(lang, "hint.config_validation_timeout")
         }
