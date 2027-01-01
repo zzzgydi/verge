@@ -652,6 +652,11 @@ impl Backend {
     }
 
     pub(super) fn cancel_tun_recovery_on_exit(&mut self) {
+        self.record_tun_interruption_on_exit();
+        self.cancel_tun_recovery();
+    }
+
+    pub(super) fn record_tun_interruption_on_exit(&mut self) {
         // Carry only a warning across restarts, never authority to enable TUN.
         if (self.tun_recovery_active()
             || self
@@ -665,7 +670,6 @@ impl Backend {
         {
             self.log_app("error", format!("无法保存 TUN 恢复中断提示: {err}"));
         }
-        self.cancel_tun_recovery();
     }
 
     pub(super) fn restore_tun_interruption_notice(&mut self) {
@@ -2653,6 +2657,8 @@ mod tests {
             now,
         );
         let (generation, attempt_index, cancel) = simulate_in_flight_attempt(&mut backend);
+        backend.record_tun_interruption_on_exit();
+        assert!(backend.interrupted_recovery_path().is_file());
         backend.interrupt_tun_attempt();
         assert!(cancel.load(Ordering::SeqCst));
         assert!(backend.tun_recovery_in_flight());

@@ -5591,6 +5591,11 @@ fn run_daemon_backend(
                 && !matches!(&event, DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, .. })
                     if backend.agent_connections.contains(conn_id))
             {
+                // Windows session end sends TrayCommand::Quit and may terminate
+                // the process before a blocked validation worker returns.
+                if matches!(event, DaemonEvent::Tray(TrayCommand::Quit)) {
+                    backend.record_tun_interruption_on_exit();
+                }
                 // The worker still owns the engine. Return it before handling the
                 // user's stop request, even if a lease was acquired concurrently.
                 backend.interrupt_tun_attempt();
