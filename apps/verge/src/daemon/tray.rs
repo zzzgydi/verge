@@ -1,5 +1,6 @@
 //! Daemon-side tray projection. Slow OS/controller reads never run on traffic ticks.
 use super::*;
+use crate::config::TrayMetadataCache;
 use crate::domain::{ProfileSource, ProxySnapshot, RunMode, SystemProxyState};
 use crate::platform::{TrayDirectory, TrayIndicator, TrayMenuState, TraySnapshot};
 
@@ -11,6 +12,7 @@ pub(super) struct RefreshResult {
 }
 
 pub(super) struct TrayState {
+    metadata: TrayMetadataCache,
     generation: u64,
     in_flight: bool,
     next_refresh: Instant,
@@ -27,6 +29,7 @@ pub(super) struct TrayState {
 impl TrayState {
     pub(super) fn new() -> Self {
         Self {
+            metadata: None,
             generation: 0,
             in_flight: false,
             next_refresh: Instant::now(),
@@ -42,6 +45,7 @@ impl TrayState {
     }
 
     pub(super) fn invalidate(&mut self) {
+        self.metadata = None;
         self.menu_dirty = true;
         self.last_sent = None;
         self.generation = self.generation.wrapping_add(1);
@@ -78,9 +82,9 @@ impl TrayState {
         let read_system = Instant::now() >= self.next_system_refresh;
         let services = backend.system_proxy.managed_services().to_vec();
         let recovery = backend.config.recovery_path.clone();
-        let metadata = backend
-            .profiles
-            .proxy_snapshot_metadata()
+        let metadata = runtime
+            .as_ref()
+            .and_then(|_| backend.profiles.tray_metadata(&mut self.metadata).ok())
             .unwrap_or_default();
         let generation = self.generation;
         let events = events.clone();
@@ -538,6 +542,100 @@ fn proxy_env_command_for_backend(backend: &Backend) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TRAY_YAML: &str = "proxy-groups: [{name: One, type: select, proxies: [DIRECT]}]\n";
+
+    fn tray_profile(backend: &mut Backend) -> crate::domain::ProfileId {
+        let id = crate::domain::ProfileId::parse("tray-cache").unwrap();
+        let profile = crate::domain::Profile::new(
+            id.clone(),
+            "Tray",
+            ProfileSource::Local,
+            crate::domain::UpdatePolicy::Manual,
+            100,
+            None,
+        )
+        .unwrap();
+        backend.profiles.import(profile, TRAY_YAML).unwrap();
+        backend.profiles.select(&id).unwrap();
+        id
+    }
+
+    #[test]
+    fn stable_tray_metadata_is_shared_until_invalidated() {
+        let (mut backend, directory) = super::super::tests::test_backend("tray-cache");
+        let id = tray_profile(&mut backend);
+        let path = backend.profiles.yaml_path(&id).unwrap();
+        let mut state = TrayState::new();
+        let (tx, rx) = mpsc::channel();
+        state.next_system_refresh = Instant::now() + Duration::from_secs(30);
+        state.refresh(&backend, &tx);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            DaemonEvent::TrayRefreshed(_)
+        ));
+        assert!(state.metadata.is_none());
+        let read = |state: &mut TrayState| backend.profiles.tray_metadata(&mut state.metadata);
+        let first = read(&mut state).unwrap();
+        assert_eq!(first.group_order, ["One"]);
+        assert!(Arc::ptr_eq(&first, &read(&mut state).unwrap()));
+        state.invalidate();
+        assert!(!Arc::ptr_eq(&first, &read(&mut state).unwrap()));
+        fs::write(&path, TRAY_YAML.replace("One", "Two")).unwrap();
+        assert_eq!(read(&mut state).unwrap().group_order, ["Two"]);
+        fs::write(&path, "[").unwrap();
+        assert!(read(&mut state).is_err());
+        assert!(state.metadata.is_none());
+        fs::remove_file(&path).unwrap();
+        assert!(read(&mut state).is_err());
+        fs::write(&path, TRAY_YAML).unwrap();
+        assert_eq!(read(&mut state).unwrap().group_order, ["One"]);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn tray_metadata_tracks_network_and_script_changes() {
+        let (mut backend, directory) = super::super::tests::test_backend("tray-inputs");
+        let id = tray_profile(&mut backend);
+        let mut cache = None;
+        let mut read = |backend: &Backend| backend.profiles.tray_metadata(&mut cache).unwrap();
+        assert!(read(&backend).tailscale_exit_nodes.is_empty());
+        let mut settings = crate::domain::CoreNetworkSettings::default();
+        settings.tailscale.enabled = true;
+        settings.tailscale.exit_node = Some("100.64.0.10".parse().unwrap());
+        backend
+            .profiles
+            .set_network_override(Some(settings))
+            .unwrap();
+        let updated = read(&backend);
+        assert!(updated.tailscale_exit_nodes.values().any(|&exit| exit));
+        assert_eq!(
+            *updated,
+            backend.profiles.proxy_snapshot_metadata().unwrap()
+        );
+        backend.profiles.set_network_override(None).unwrap();
+        for scope in [None, Some(&id)] {
+            let mut script = backend.profiles.load_script_state(scope).unwrap();
+            script.published =
+                Some("function main(c){c['proxy-groups'][0].name='New';return c}".into());
+            backend
+                .profiles
+                .restore_script_state(scope, &script)
+                .unwrap();
+            assert_eq!(read(&backend).group_order, ["New"]);
+            script.published = None;
+            backend
+                .profiles
+                .restore_script_state(scope, &script)
+                .unwrap();
+            assert_eq!(read(&backend).group_order, ["One"]);
+        }
+        backend.profiles.set_profile_merge_yaml(&id,
+            "version: 1\nsteps:\n  - id: change\n    name: Change\n    op: js\n    with:\n      code: \"function main(c){c['proxy-groups'][0].name='JS';return c}\"",
+        ).unwrap();
+        assert_eq!(read(&backend).group_order, ["JS"]);
+        let _ = fs::remove_dir_all(directory);
+    }
 
     #[test]
     fn identical_refresh_keeps_the_menu_clean_until_state_changes() {
