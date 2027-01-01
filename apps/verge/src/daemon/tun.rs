@@ -1724,6 +1724,17 @@ impl Backend {
         {
             return result;
         }
+        // The installer verified a replacement service. It cannot acknowledge
+        // a release on the previous service's closed socket or named pipe.
+        // Never ignore a stop failure or skip the non-TUN health check.
+        if result.is_ok() {
+            #[cfg(unix)]
+            self.tun_lease.take_if(|lease| lease.peer_closed());
+            #[cfg(windows)]
+            if let Some(engine) = self.engine.as_mut() {
+                engine.supervisor.discard_replaced_helper_pipe();
+            }
+        }
         self.stop_tun_for_helper_change(&session, result.as_ref().err())?;
         self.restore_tun_after_helper_change(session, "Helper upgrade")?;
         result
@@ -2024,7 +2035,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn helper_upgrade_reports_lost_lease_and_post_install_probe_errors() {
+    fn helper_upgrade_accepts_old_disconnect_only_after_successful_probe() {
         for probe_failed in [false, true] {
             let (mut backend, dir) = super::super::tests::test_backend("helper-upgrade-lost");
             backend.config.helper_socket = super::super::tests::temp_socket_dir()
@@ -2054,7 +2065,11 @@ mod tests {
                 })
             };
             let error = backend.finish_helper_upgrade(saved, result).unwrap_err();
-            assert!(error.message.contains("failed to close old TUN lease"));
+            assert_eq!(
+                error.message.contains("failed to close old TUN lease"),
+                probe_failed
+            );
+            assert!(error.message.contains("non-TUN core recovery failed"));
             assert_eq!(error.message.contains("probe failed"), probe_failed);
             assert!(
                 !error
@@ -2063,11 +2078,48 @@ mod tests {
             );
             assert!(backend.tun_lease.is_none());
             let alert = backend.initial_snapshot().tun_failure_alert.unwrap();
-            assert!(alert.last_error.contains("failed to close old TUN lease"));
+            assert_eq!(
+                alert.last_error.contains("failed to close old TUN lease"),
+                probe_failed
+            );
             assert_eq!(alert.last_error.contains("probe failed"), probe_failed);
             assert!(alert.diagnostics.contains("fallback_core_status: failed("));
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
+    fn verified_upgrade_reaches_tun_restore_after_old_socket_closes() {
+        let (_dir, mut config) = super::super::runtime_tests::fixture();
+        config.binary = env::var_os("MIHOMO_BIN").expect("MIHOMO_BIN").into();
+        let mut backend = Backend::new(config).unwrap();
+        backend
+            .update_core_network(crate::domain::CoreNetworkSettings {
+                mixed_port: available_controller().unwrap().port(),
+                dns_override: true,
+                dns_yaml: "enable: true\nnameserver: [127.0.0.1]\n".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        backend.start_first_run_profile().unwrap();
+        backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+        let saved = backend.tun_context_for_helper_change();
+        let ready = HelperStatus::Ready {
+            protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
+            helper_version: Some("0.1.2".into()),
+            bundled_version: Some("0.1.2".into()),
+            upgrade_available: false,
+        };
+        // No actual privileged service in this fixture. The re-enable attempt
+        // must be reached, then fail explicitly and leave a verified fallback.
+        let error = backend.finish_helper_upgrade(saved, Ok(ready)).unwrap_err();
+        assert!(error.message.contains("failed to re-enable TUN"), "{error}");
+        assert!(!error.message.contains("failed to close old TUN lease"));
+        assert!(backend.tun_failure_alert.is_some());
+        assert!(!backend.tun_baseline().unwrap().network.tun_enabled);
+        backend.shutdown();
     }
 
     #[test]

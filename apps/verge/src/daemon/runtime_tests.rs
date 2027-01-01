@@ -4,7 +4,7 @@ use super::*;
 use crate::domain::{CommandActor, CommandContext};
 use crate::domain::{ProfileId, ProfileSource, RunMode, UpdatePolicy};
 
-struct TestDirectory(PathBuf);
+pub(super) struct TestDirectory(PathBuf);
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
@@ -12,7 +12,7 @@ impl Drop for TestDirectory {
     }
 }
 
-fn fixture() -> (TestDirectory, BackendConfig) {
+pub(super) fn fixture() -> (TestDirectory, BackendConfig) {
     let dir = TestDirectory(super::tests::temp_socket_dir().join(format!(
         "verge-worker-{}-{}",
         std::process::id(),

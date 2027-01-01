@@ -722,6 +722,13 @@ impl CoreSupervisor {
         self.managed_helper_pipe = pipe;
     }
 
+    #[cfg(windows)]
+    pub(crate) fn discard_replaced_helper_pipe(&mut self) {
+        // A verified replacement service has already stopped the old job.
+        // stop() still performs normal local teardown and handles live pipes.
+        self.managed_lease.take_if(|lease| !lease.connected());
+    }
+
     pub fn state(&self) -> &SupervisorState {
         &self.state
     }

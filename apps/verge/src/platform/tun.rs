@@ -84,7 +84,7 @@ impl TunLease {
             _ => Err(platform_error("Invalid TUN cleanup response")),
         }
     }
-    pub fn connected(&self) -> bool {
+    fn peek(&self) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
         let mut byte = 0u8;
         // SAFETY: nonblocking peek reads at most one byte from this borrowed socket.
@@ -96,11 +96,29 @@ impl TunLease {
                 libc::MSG_PEEK | libc::MSG_DONTWAIT,
             )
         };
-        n < 0
-            && matches!(
-                io::Error::last_os_error().kind(),
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.peek().is_err_and(|e| {
+            matches!(
+                e.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             )
+        })
+    }
+
+    /// Only EOF or reset proves the old service disappeared. A queued
+    /// response may be a real cleanup failure and must not be discarded.
+    pub(crate) fn peer_closed(&self) -> bool {
+        match self.peek() {
+            Ok(n) => n == 0,
+            Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+        }
     }
 }
 #[cfg(target_os = "macos")]
