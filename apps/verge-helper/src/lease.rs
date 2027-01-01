@@ -399,6 +399,17 @@ pub(crate) fn validate_macos_gateway(gateway: &str, ipv6: bool) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn valid_uplink(interface: &str, gateway: &str, ipv6: bool) -> bool {
+    !interface.starts_with("utun")
+        && !interface.starts_with("lo")
+        && validate_macos_interface_name(interface)
+        && validate_macos_gateway(gateway, ipv6)
+        && gateway
+            .split_once('%')
+            .is_none_or(|(_, zone)| zone == interface)
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_default_gateways(
     output: &str,
     ipv6: bool,
@@ -430,13 +441,7 @@ pub(crate) fn parse_macos_default_gateways(
             || !flags.contains('U')
             || !flags.contains('G')
             || netif == own_device
-            || netif.starts_with("utun")
-            || netif.starts_with("lo")
-            || !validate_macos_interface_name(netif)
-            || !validate_macos_gateway(gateway, ipv6)
-            || gateway
-                .split_once('%')
-                .is_some_and(|(_, zone)| zone != netif)
+            || !valid_uplink(netif, gateway, ipv6)
         {
             continue;
         }
@@ -607,8 +612,13 @@ pub(super) fn add_macos_route(
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "route_journal.rs"]
+mod journal;
+
 #[cfg(any(target_os = "macos", test))]
 trait RouteTable {
+    fn record(&self, owned: &[MacScopedRoute]) -> Result<(), HelperFailure>;
     fn read(&mut self, ipv6: bool, deadline: Instant) -> Result<String, HelperFailure>;
     fn change(
         &mut self,
@@ -623,6 +633,10 @@ struct SystemRoutes;
 
 #[cfg(target_os = "macos")]
 impl RouteTable for SystemRoutes {
+    fn record(&self, owned: &[MacScopedRoute]) -> Result<(), HelperFailure> {
+        journal::save(Path::new(journal::PATH), owned)
+    }
+
     fn read(&mut self, ipv6: bool, deadline: Instant) -> Result<String, HelperFailure> {
         read_macos_netstat(ipv6, deadline)
             .filter(|out| !out.stdout_truncated)
@@ -726,6 +740,9 @@ fn remove_stale_routes(
         match remove_scoped_route(io, &owned[i], deadline) {
             Ok(()) => {
                 owned.remove(i);
+                if let Err(err) = io.record(owned) {
+                    failure.get_or_insert(err);
+                }
             }
             Err(err) => {
                 failure.get_or_insert(err);
@@ -788,7 +805,11 @@ fn sync_scoped_routes(
         ));
     }
     // Forget entries removed or replaced by the OS before touching any routes.
+    let previous_count = owned.len();
     owned.retain(|route| existing.contains(route));
+    if owned.len() != previous_count {
+        io.record(owned)?;
+    }
     remove_stale_routes(io, owned, &desired, deadline)?;
     for route in desired {
         if existing.contains(&route) {
@@ -796,9 +817,16 @@ fn sync_scoped_routes(
         }
         if add_scoped_route(io, &route, deadline)? {
             owned.push(route);
+            io.record(owned)?;
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn recover_scoped_routes(owned: &mut Vec<MacScopedRoute>) -> Result<(), HelperFailure> {
+    *owned = journal::load(Path::new(journal::PATH))?;
+    clear_scoped_routes(owned)
 }
 
 #[cfg(target_os = "macos")]
@@ -1758,6 +1786,8 @@ default                                 ::                              UGc     
 
     #[derive(Default)]
     struct MockRoutes {
+        #[cfg(target_os = "macos")]
+        journal: Option<std::path::PathBuf>,
         gateway: String,
         rows: Vec<MacScopedRoute>,
         fail_add: Option<&'static str>,
@@ -1784,6 +1814,14 @@ default                                 ::                              UGc     
     }
 
     impl RouteTable for MockRoutes {
+        fn record(&self, _owned: &[MacScopedRoute]) -> Result<(), HelperFailure> {
+            #[cfg(target_os = "macos")]
+            if let Some(path) = &self.journal {
+                return journal::save(path, _owned);
+            }
+            Ok(())
+        }
+
         fn read(&mut self, ipv6: bool, _: Instant) -> Result<String, HelperFailure> {
             assert!(!ipv6);
             let mut table = format!("default {} UGScg en0\n", self.gateway);
@@ -1897,6 +1935,38 @@ default                                 ::                              UGc     
         remove_stale_routes(&mut table, &mut owned, &[], deadline).unwrap();
         assert_eq!(table.rows.len(), 1);
         assert_eq!(table.rows[0].gateway, "192.0.2.3");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restarted_helper_reclaims_only_its_own_unchanged_routes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.json");
+        let mut table = MockRoutes {
+            gateway: "192.0.2.1".into(),
+            journal: Some(path.clone()),
+            ..Default::default()
+        };
+        table.sync(RoutePhase::Activate, &mut Vec::new()).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A different service replaced one of the routes while the helper was down.
+        table.rows[1].gateway = "192.0.2.2".into();
+        let deadline = Instant::now() + OPERATION_DEADLINE;
+        let mut recovered = journal::load(&path).unwrap();
+        assert_eq!(recovered.len(), 2);
+        table.refuse_delete = true;
+        assert!(remove_stale_routes(&mut table, &mut recovered, &[], deadline).is_err());
+        table.refuse_delete = false;
+        let mut retry = journal::load(&path).unwrap();
+        assert_eq!(retry.len(), 1);
+        remove_stale_routes(&mut table, &mut retry, &[], deadline).unwrap();
+        assert!(!path.exists());
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].gateway, "192.0.2.2");
     }
 
     #[test]

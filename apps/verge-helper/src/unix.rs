@@ -692,6 +692,23 @@ impl Drop for TunDevice {
 }
 
 impl MacTun {
+    /// Recover static uplink routes left behind by a previous service process.
+    #[cfg(target_os = "macos")]
+    pub fn recover_routes(&mut self) -> Result<(), HelperFailure> {
+        lease::recover_scoped_routes(&mut self.scoped_routes)
+    }
+
+    /// Called only during service termination, including launchctl bootout.
+    #[cfg(target_os = "macos")]
+    pub fn shutdown_routes(&mut self) -> Result<(), HelperFailure> {
+        let result = match self.devices.keys().next() {
+            Some(device) => lease::deactivate(device, &mut self.scoped_routes),
+            None => lease::clear_scoped_routes(&mut self.scoped_routes),
+        };
+        self.devices.clear();
+        result
+    }
+
     fn create_device(
         &mut self,
         lease_id: Option<u64>,
