@@ -434,6 +434,26 @@ fn resolve_contract_mihomo_binary() -> Option<PathBuf> {
 }
 
 #[test]
+fn real_mihomo_rejection_includes_the_cause_without_echoing_the_rule() {
+    let Some(binary) = resolve_contract_mihomo_binary() else {
+        return;
+    };
+    let dir = TestDir::new();
+    let candidate = dir.0.join("candidate.yaml");
+    fs::write(
+        &candidate,
+        "rules: ['INVALID-RULE,private.invalid,DIRECT']\n",
+    )
+    .unwrap();
+    let error = verge::mihomo::validate_config_file(&binary, &dir.0, &candidate).unwrap_err();
+    assert_eq!(error.code, ErrorCode::CoreRejectedConfig);
+    assert!(error.message.contains("rules[0]"));
+    assert!(error.message.contains("unsupported rule type"));
+    assert!(!error.message.contains("private.invalid"));
+    assert!(!error.message.contains("candidate.yaml"));
+}
+
+#[test]
 fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
     let Some(binary) = resolve_contract_mihomo_binary() else {
         eprintln!(

@@ -303,23 +303,11 @@ pub(crate) fn validate_config_file_with_timeout(
     let mut child = command.spawn().map_err(core_io_error)?;
     #[cfg(windows)]
     validation_job.assign(&mut child).map_err(core_io_error)?;
-    // Mihomo writes its `-t` diagnostics (including `level=error` lines) to
-    // stdout, so both streams have to be drained: stdout for the reason, stderr
-    // so a chatty child can never block on a full pipe.
-    let mut stdout = child.stdout.take().expect("piped validation stdout");
-    let mut stderr = child.stderr.take().expect("piped validation stderr");
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut bytes);
-        let _ = io::copy(&mut stdout, &mut io::sink());
-        bytes
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut bytes);
-        let _ = io::copy(&mut stderr, &mut io::sink());
-        bytes
-    });
+    // A full pipe on either stream would stall validation.
+    let stdout = child.stdout.take().expect("piped validation stdout");
+    let stderr = child.stderr.take().expect("piped validation stderr");
+    let stdout_reader = thread::spawn(move || validation_output(stdout));
+    let stderr_reader = thread::spawn(move || validation_output(stderr));
     let deadline = Instant::now() + timeout;
     let check_deadline = || {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -397,36 +385,80 @@ pub(crate) fn validate_config_file_with_timeout(
     ))
 }
 
-/// Builds the human-readable reason behind a failed `mihomo -t` run.
-///
-/// Mihomo logs its `-t` diagnostics on stdout, so reading stderr alone yields
-/// an empty reason. Error lines from both streams are collected (deduplicated
-/// and with the `level=error msg=` decoration stripped) and the exit status is
-/// only reported when nothing was logged at all.
+// Keep the end of a verbose run, where the actual rejection usually appears.
+fn validation_output(mut stream: impl Read) -> Vec<u8> {
+    const LIMIT: usize = 64 * 1024;
+    let mut tail = VecDeque::new();
+    let mut buf = [0; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                tail.drain(..(tail.len() + n).saturating_sub(LIMIT));
+                tail.extend(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break, // Keep any diagnostics already read.
+        }
+    }
+    tail.into()
+}
+
+fn validation_detail(line: &str) -> String {
+    // Logrus quotes and escapes the message. Decode before stripping quoted
+    // values and URLs, otherwise an escaped quote can hide the end of a URL.
+    let msg = line.split_once("msg=").map_or(line, |(_, msg)| msg.trim());
+    let decoded = serde_json::from_str::<String>(msg);
+    let detail = decoded.as_deref().unwrap_or(msg);
+    // Keep the rule index and diagnosis without echoing the original rule.
+    let summary = match detail.split_once("] [") {
+        Some((index, rule)) if index.starts_with("rules[") => {
+            let reason = rule
+                .rsplit_once("] error: ")
+                .map_or("invalid rule", |(_, why)| why);
+            format!("{index}]: {reason}")
+        }
+        _ => detail.to_owned(),
+    };
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let safe = crate::application::redact_sensitive_text(&summary, "", &[&home]);
+    crate::config::quarantine::sanitize_log_reason(&safe)
+}
+
 fn rejected_config_reason(stdout: &[u8], stderr: &[u8], exit_code: Option<i32>) -> String {
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(stdout),
-        String::from_utf8_lossy(stderr)
-    );
-    let mut reasons: Vec<String> = Vec::new();
-    for line in combined.lines().map(str::trim) {
-        if !line.contains("level=error") {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut reasons = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()).map(str::trim) {
+        if !line
+            .split_whitespace()
+            .any(|field| matches!(field, "level=error" | "level=fatal" | "level=panic"))
+        {
             continue;
         }
-        let detail = line.split_once("msg=").map_or(line, |(_, msg)| msg);
-        let detail = detail.trim().trim_matches('"').trim();
-        if !detail.is_empty() && !reasons.iter().any(|seen| seen == detail) {
-            reasons.push(detail.to_owned());
+        let detail = validation_detail(line);
+        if !reasons.contains(&detail) {
+            reasons.push(detail);
+            if reasons.len() == 3 {
+                break;
+            }
         }
     }
-    if reasons.is_empty() {
-        return match exit_code {
-            Some(code) => format!("mihomo exited with status {code} without diagnostics"),
-            None => "mihomo terminated without diagnostics".to_owned(),
-        };
+    if !reasons.is_empty() {
+        return reasons.join("; ");
     }
-    reasons.join("; ")
+    // Plain stderr was supported before parsing structured Mihomo logs.
+    if let Some(line) = stderr.lines().map(str::trim).find(|line| {
+        !line.is_empty() && !line.contains("level=") && !line.starts_with("configuration file ")
+    }) {
+        return validation_detail(line);
+    }
+    match exit_code {
+        Some(code) => format!("mihomo exited with status {code} without diagnostics"),
+        None => "mihomo terminated without diagnostics".to_owned(),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1454,6 +1486,40 @@ rules:
             error.message.contains("unsupport proxy type: nope"),
             "stdout diagnostics must reach the error, got: {}",
             error.message
+        );
+    }
+
+    #[test]
+    fn validation_diagnostics_keep_the_cause_and_redact_inputs() {
+        let log = br#"time="now" level=error msg="rules[52] [DOMAIN,private.invalid,DIRECT] error: can't download MMDB: Get \"https://example.invalid/private?token=sample\": connection refused""#;
+        let reason = rejected_config_reason(log, log, Some(1));
+        assert_eq!(reason.matches("rules[52]").count(), 1);
+        assert!(reason.contains("can't download MMDB"));
+        assert!(reason.contains("connection refused"));
+        assert!(!reason.contains("private"));
+        assert!(!reason.contains("sample"));
+        assert_eq!(
+            rejected_config_reason(b"level=info msg=init", b"invalid YAML on line 3", Some(1)),
+            "invalid YAML on line 3"
+        );
+        assert_eq!(
+            rejected_config_reason(b"level=fatal msg=\"failed to parse rules\"", b"", Some(1)),
+            "failed to parse rules"
+        );
+        let empty =
+            rejected_config_reason(b"configuration file example.yaml test failed", b"", Some(2));
+        assert!(empty.contains("status 2") && !empty.contains("example.yaml"));
+    }
+
+    #[test]
+    fn validation_keeps_late_errors_in_bounded_output() {
+        let mut bytes = vec![b'x'; 128 * 1024];
+        bytes.extend_from_slice(b"\nlevel=error msg=\"bad proxy type\"\n");
+        let captured = validation_output(&bytes[..]);
+        assert_eq!(captured.len(), 64 * 1024);
+        assert_eq!(
+            rejected_config_reason(&captured, b"", Some(1)),
+            "bad proxy type"
         );
     }
 
