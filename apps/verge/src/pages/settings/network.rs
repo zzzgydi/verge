@@ -793,6 +793,9 @@ mod tun_dialog {
                             lang,
                             bundled_version.as_deref(),
                         ),
+                        Some(HelperStatus::Ready { .. }) if cfg!(target_os = "macos") => {
+                            tr(lang, "settings.network.tun.helper.macos_routes").to_owned()
+                        }
                         _ => i18n::helper_platform_desc(lang).to_owned(),
                     }
                 };

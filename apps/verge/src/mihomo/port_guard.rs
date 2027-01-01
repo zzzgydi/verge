@@ -1307,6 +1307,24 @@ mod tests {
         assert_eq!(decode_windows_tcp_port(raw_dword), 7897);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn closed_proxy_listener_does_not_block_startup_during_time_wait() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // The server closes first, leaving TIME_WAIT on the former proxy port.
+        drop(accepted);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        drop(client);
+        drop(listener);
+        check_proxy_port_available(addr.ip(), addr.port(), Lang::En).unwrap();
+    }
+
     #[test]
     fn macos_lsof_parser_handles_ipv4_ipv6_wildcards_and_spaces_in_names() {
         let sample = "\

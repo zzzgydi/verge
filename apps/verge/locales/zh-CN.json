@@ -1729,6 +1729,7 @@
   "settings.network.tun.settings.title": "TUN 设置",
   "settings.network.tun.helper.reinstall": "安装 / 重新安装 Helper",
   "settings.network.tun.helper.uninstall": "卸载 Helper",
+  "settings.network.tun.helper.macos_routes": "macOS 的 TUN 路由由特权 Helper 管理，配置中的 tun.route-exclude-address 不会生效。",
   "settings.network.tun.helper.non_macos_note": "可在「设置 → 系统」中管理用于 TUN 模式的特权 Helper",
   "settings.network.tun.helper.unsupported_platform": "当前平台不支持特权 Helper",
   "settings.network.tun.stack": "协议栈",

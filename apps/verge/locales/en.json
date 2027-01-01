@@ -1729,6 +1729,7 @@
   "settings.network.tun.settings.title": "TUN Settings",
   "settings.network.tun.helper.reinstall": "Install / Reinstall Helper",
   "settings.network.tun.helper.uninstall": "Uninstall Helper",
+  "settings.network.tun.helper.macos_routes": "The privileged helper manages TUN routes on macOS. It does not apply tun.route-exclude-address from the profile.",
   "settings.network.tun.helper.non_macos_note": "Manage the privileged Helper for TUN mode in Settings → System",
   "settings.network.tun.helper.unsupported_platform": "Privileged Helper is not supported on this platform",
   "settings.network.tun.stack": "Stack",
