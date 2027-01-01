@@ -1191,24 +1191,41 @@ fn create_utun(_unit: Option<u32>) -> Result<CreatedUtun, HelperFailure> {
 #[cfg(target_os = "macos")]
 fn configure_utun(device: &str, config: &ValidatedTun) -> Result<(), HelperFailure> {
     let batch_deadline = Instant::now() + OPERATION_DEADLINE;
-    run_fixed_until(
-        "/sbin/ifconfig",
-        &[
-            device.to_owned(),
-            "inet".into(),
-            config.address.to_string(),
-            config.address.to_string(),
-            "netmask".into(),
-            config.netmask.to_string(),
-            "mtu".into(),
-            config.mtu.to_string(),
-            "up".into(),
-        ],
-        batch_deadline,
-    )?;
+    configure_macos_addresses(device, config, |args| {
+        run_fixed_until("/sbin/ifconfig", args, batch_deadline)
+    })?;
     for (network, prefix) in &config.routes {
         let route = format!("{network}/{prefix}");
         lease::add_macos_route(device, &route, false, batch_deadline)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_addresses(
+    device: &str,
+    config: &ValidatedTun,
+    mut ifconfig: impl FnMut(&[String]) -> Result<(), HelperFailure>,
+) -> Result<(), HelperFailure> {
+    ifconfig(&[
+        device.to_owned(),
+        "inet".into(),
+        config.address.to_string(),
+        config.address.to_string(),
+        "netmask".into(),
+        config.netmask.to_string(),
+        "mtu".into(),
+        config.mtu.to_string(),
+        "up".into(),
+    ])?;
+    // Mihomo binds before it signals readiness. Only routes and DNS can wait.
+    if config.ipv6 {
+        ifconfig(&[
+            device.into(),
+            "inet6".into(),
+            "fdfe:dcba:9876::1/126".into(),
+            "alias".into(),
+        ])?;
     }
     Ok(())
 }
@@ -1610,6 +1627,42 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_prepares_listener_addresses_before_descriptor_handoff() {
+        for ipv6 in [false, true] {
+            let config = validate_tun_config(&TunConfig::verge_default(), ipv6).unwrap();
+            let mut calls = Vec::new();
+            configure_macos_addresses("utun7", &config, |args| {
+                calls.push(args.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(&calls[0][..2], ["utun7", "inet"]);
+            assert_eq!(calls.len(), if ipv6 { 2 } else { 1 });
+            if ipv6 {
+                assert_eq!(
+                    calls[1],
+                    ["utun7", "inet6", "fdfe:dcba:9876::1/126", "alias"]
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ipv6_assignment_failure_aborts_preparation() {
+        let config = validate_tun_config(&TunConfig::verge_default(), true).unwrap();
+        let error = configure_macos_addresses("utun7", &config, |args| {
+            if args[1] == "inet6" {
+                return Err(HelperFailure::new("injected", "IPv6 assignment failed"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "injected");
+    }
 
     struct FakeTun {
         supported: bool,

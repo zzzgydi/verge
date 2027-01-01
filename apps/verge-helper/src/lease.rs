@@ -877,19 +877,6 @@ pub(super) fn activate(
         batch_deadline,
     )?;
 
-    if ipv6 {
-        run_fixed_until(
-            "/sbin/ifconfig",
-            &[
-                device.into(),
-                "inet6".into(),
-                "fdfe:dcba:9876::1/126".into(),
-                "alias".into(),
-            ],
-            batch_deadline,
-        )?;
-    }
-
     for (route, v6) in [
         ("0.0.0.0/1", false),
         ("128.0.0.0/1", false),
