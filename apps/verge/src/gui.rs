@@ -873,7 +873,7 @@ pub fn run() {
                                         _ => None,
                                     };
                                     let response_request_id = envelope.request_id;
-                                    view.state.apply_response_envelope(*envelope);
+                                    let redraw = view.state.apply_response_for_view(*envelope);
                                     if let Some((title_key, path)) = settings_exported_toast {
                                         crate::pages::settings::push_settings_exported_notification(
                                             view.lang(),
@@ -972,7 +972,9 @@ pub fn run() {
                                     if let Some(toast) = toast {
                                         window.push_notification(toast, cx);
                                     }
-                                    cx.notify();
+                                    if redraw {
+                                        cx.notify();
+                                    }
                                 });
                             }
                             if let Some((title, body)) = os_notification {

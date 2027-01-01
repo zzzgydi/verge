@@ -907,6 +907,7 @@ impl MainView {
                 | UiAction::RefreshTapStatus
                 | UiAction::LoadMcpSnapshot
         );
+        let tap_log_poll = matches!(action, UiAction::RefreshTapLogs);
         let requests: Vec<_> = action
             .requests()
             .into_iter()
@@ -976,7 +977,10 @@ impl MainView {
             }
         }
         self.sync_proxies(cx);
-        cx.notify();
+        // GetLogs only changes request bookkeeping on acceptance. Rejections remain visible.
+        if !tap_log_poll || !accepted {
+            cx.notify();
+        }
         accepted
     }
 
@@ -1088,6 +1092,7 @@ impl MainView {
         self.telemetry
             .update(cx, |telemetry, cx| telemetry.apply(&events, cx));
         let was_offline = self.state.core_status == crate::ui::CoreStatus::Offline;
+        let had_error = self.state.last_error.is_some();
         let mut redraw = false;
         let mut connections_updated = false;
         let mut reconnecting = false;
@@ -1272,7 +1277,7 @@ impl MainView {
             }
         }
         let recovered = was_offline && self.state.core_status == crate::ui::CoreStatus::Running;
-        if recovered {
+        if recovered || (had_error && self.state.last_error.is_none()) {
             redraw = true;
         }
         if connections_updated && self.state.page == Page::Connections {

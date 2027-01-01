@@ -7,6 +7,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::rc::Rc;
 #[cfg(not(test))]
 use std::time::Instant;
 
@@ -243,7 +244,7 @@ impl InspectorPanelState {
 
 enum InspectorSubject {
     Group {
-        group: Box<ConnectionGroup>,
+        group: Rc<ConnectionGroup>,
         rep_connection: Option<Box<Connection>>,
         tab: ConnectionTab,
     },
@@ -278,7 +279,7 @@ pub(super) fn render_inspector(
                         .and_then(|ix| d.entry(ix))
                         .map(|(conn, _, _)| Box::new(conn.clone()));
                     InspectorSubject::Group {
-                        group: Box::new(group.clone()),
+                        group: Rc::clone(group),
                         rep_connection,
                         tab: d.tab,
                     }
@@ -309,7 +310,7 @@ pub(super) fn render_inspector(
             tab,
         } => render_group_inspector(
             view,
-            *group,
+            group,
             rep_connection.map(|c| *c),
             tab,
             lang,
@@ -386,7 +387,7 @@ fn render_empty_inspector(lang: Lang, cx: &App) -> AnyElement {
 #[allow(clippy::too_many_arguments)]
 fn render_group_inspector(
     view: &MainView,
-    group: ConnectionGroup,
+    group: Rc<ConnectionGroup>,
     rep_connection: Option<Connection>,
     tab: ConnectionTab,
     lang: Lang,
@@ -398,7 +399,7 @@ fn render_group_inspector(
     let bar_color = outbound_color(group.outbound, cx);
     let title_tip = group.title.clone();
     let can_pin = group.can_pin && rep_connection.is_some();
-    let active_ids = group.active_ids.clone();
+    let can_close = is_active && !group.active_ids.is_empty();
 
     let outbound_value = if let Some(primary_chain) = group.chains.first() {
         let first_hop = primary_chain.split(" → ").next().unwrap_or("");
@@ -416,7 +417,7 @@ fn render_group_inspector(
         } else {
             ConnectionOutboundKind::Proxy
         };
-        let all_chains_tip = group.chains.join("\n");
+        let all_chains_tip = SharedString::from(group.chains.join("\n"));
         let extra = group.chains.len().saturating_sub(1);
         h_flex()
             .w_full()
@@ -449,7 +450,7 @@ fn render_group_inspector(
     };
 
     let processes_value = if let Some(primary_proc) = group.processes.first() {
-        let all_procs_tip = group.processes.join(", ");
+        let all_procs_tip = SharedString::from(group.processes.join(", "));
         let extra = group.processes.len().saturating_sub(1);
         h_flex()
             .w_full()
@@ -624,7 +625,7 @@ fn render_group_inspector(
                     cx,
                 )),
         )
-        .when(can_pin || (is_active && !active_ids.is_empty()), |panel| {
+        .when(can_pin || can_close, |panel| {
             let add_route_label = tr(lang, "connections.inspector.add_route");
             let close_group_label = tr(lang, "connections.inspector.close_group");
             panel.child(
@@ -639,7 +640,7 @@ fn render_group_inspector(
                     .border_t_1()
                     .border_color(hairline)
                     .when(can_pin, |actions| {
-                        let conn = rep_connection.clone().unwrap();
+                        let conn = rep_connection.unwrap();
                         actions.child(
                             inspector_action_button(
                                 "connections-inspector-pin",
@@ -656,7 +657,7 @@ fn render_group_inspector(
                             )),
                         )
                     })
-                    .when(is_active && !active_ids.is_empty(), |actions| {
+                    .when(can_close, |actions| {
                         actions.child(
                             inspector_action_button(
                                 "connections-inspector-close-group",
@@ -668,7 +669,7 @@ fn render_group_inspector(
                             )
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
-                                    view.close_connection_group(&active_ids, cx);
+                                    view.close_connection_group(&group.active_ids, cx);
                                 },
                             )),
                         )
@@ -1094,11 +1095,12 @@ fn inspector_meta_row(
 
 fn inspector_value_pill(
     id: SharedString,
-    label: String,
-    tooltip_text: String,
+    label: impl Into<SharedString>,
+    tooltip_text: impl Into<SharedString>,
     accent: Option<Hsla>,
     cx: &App,
 ) -> Stateful<Div> {
+    let tooltip_text = tooltip_text.into();
     let dark = cx.theme().is_dark();
     let (bg, border, fg) = match accent {
         Some(color) => (
@@ -1127,14 +1129,14 @@ fn inspector_value_pill(
         .bg(bg)
         .border_color(border)
         .text_color(fg)
-        .child(label)
+        .child(label.into())
         .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
 }
 
 fn inspector_overflow_pill(
     id: SharedString,
     extra_count: usize,
-    tooltip_text: String,
+    tooltip_text: SharedString,
     cx: &App,
 ) -> Stateful<Div> {
     let dark = cx.theme().is_dark();

@@ -277,6 +277,151 @@ fn selected_log_recomputes_live_line_number_after_front_eviction() {
 }
 
 #[gpui_kit::test]
+fn traffic_clears_read_timeout_overlay_without_a_tap_log_change(cx: &mut TestAppContext) {
+    use crate::domain::{AppError, ErrorCode, RuntimeCommand, TrafficEvent};
+    use crate::ui::{CoreStatus, UiRequest};
+    use std::cell::Cell;
+
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let entity = cx.new(|cx| MainView::new(tx, window, cx));
+        view = Some(entity.clone());
+        Root::new(entity, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.page = Page::Logs;
+            v.log_source = super::LogSource::Tap;
+            v.state.core_status = CoreStatus::Running;
+            v.state.fail(
+                &UiRequest::Runtime(RuntimeCommand::GetMode),
+                AppError::new(ErrorCode::RequestTimeout, "slow controller"),
+            );
+            assert_eq!(v.state.core_status, CoreStatus::Running);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("global-operation-error-overlay").is_some());
+    let notifications = Rc::new(Cell::new(0));
+    let observed = notifications.clone();
+    let _subscription =
+        cx.update(|_, app| app.observe(&view, move |_, _| observed.set(observed.get() + 1)));
+
+    for expected_notifications in [1, 0] {
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.apply_realtime_batch(
+                    vec![RealtimeEvent::Traffic(TrafficEvent { up: 1, down: 2 })],
+                    window,
+                    cx,
+                );
+                assert!(v.state.last_error.is_none());
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.replace(0), expected_notifications);
+        assert!(cx.debug_bounds("global-operation-error-overlay").is_none());
+    }
+}
+
+#[gpui_kit::test]
+fn tap_log_polls_only_notify_for_visible_changes(cx: &mut TestAppContext) {
+    use crate::domain::{AppError, ErrorCode, TapCommand, TapCommandOutput};
+    use crate::tap::TapLogEntry;
+    use crate::ui::{UiAction, UiRequest, UiResponse, UiResponseEnvelope};
+    use std::cell::Cell;
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let entity = cx.new(|cx| MainView::new(tx, window, cx));
+        view = Some(entity.clone());
+        Root::new(entity, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.page = Page::Logs;
+            v.log_source = super::LogSource::Tap;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let notifications = Rc::new(Cell::new(0));
+    let observed = notifications.clone();
+    let _subscription =
+        cx.update(|_, app| app.observe(&view, move |_, _| observed.set(observed.get() + 1)));
+    let snapshot = |payload: &str| {
+        Ok(TapCommandOutput::Logs(vec![TapLogEntry {
+            level: "info".into(),
+            payload: payload.into(),
+        }]))
+    };
+    let mut poll = |result| {
+        cx.update(|_, app| view.update(app, |v, cx| v.dispatch(UiAction::RefreshTapLogs, cx)));
+        let request = rx.try_recv().unwrap();
+        assert!(matches!(
+            request.request,
+            UiRequest::Tap(TapCommand::GetLogs)
+        ));
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.state.pending_request_count()),
+            1
+        );
+        let response = UiResponseEnvelope::for_request(
+            &request,
+            UiResponse::Tap {
+                request: TapCommand::GetLogs,
+                result,
+            },
+        );
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                if v.state.apply_response_for_view(response) {
+                    cx.notify();
+                }
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.state.pending_request_count()),
+            0
+        );
+        notifications.replace(0)
+    };
+
+    assert!(poll(snapshot("first")) > 0);
+    let unchanged_notifications = poll(snapshot("first")) + poll(snapshot("first"));
+    assert_eq!(unchanged_notifications, 0);
+    assert!(poll(snapshot("other")) > 0);
+    assert!(poll(Err(AppError::new(ErrorCode::RequestTimeout, "timeout"))) > 0);
+    assert!(poll(snapshot("after timeout")) > 0);
+    assert!(cx.read_entity(&view, |v, _| v.state.last_error.is_none()));
+
+    // A full transport must still surface the rejection without adding a pending request.
+    for _ in 0..2 {
+        cx.update(|_, app| view.update(app, |v, cx| v.dispatch(UiAction::RefreshTapLogs, cx)));
+    }
+    assert!(notifications.replace(0) > 0);
+    cx.read_entity(&view, |v, _| {
+        assert_eq!(v.state.pending_request_count(), 1);
+        assert_eq!(
+            v.state.last_error.as_ref().unwrap().code,
+            ErrorCode::Conflict
+        );
+    });
+    rx.try_recv().unwrap();
+    cx.update(|_, app| view.update(app, |v, cx| v.dispatch(UiAction::RefreshTapStatus, cx)));
+    assert!(notifications.get() > 0);
+    assert!(cx.read_entity(&view, |v, _| v.state.last_error.is_none()));
+}
+
+#[gpui_kit::test]
 fn logs_source_switcher_decouples_mihomo_and_tap_logs_clear_and_polling(cx: &mut TestAppContext) {
     use crate::domain::{TapCommand, TapCommandOutput};
     use crate::tap::TapLogEntry;

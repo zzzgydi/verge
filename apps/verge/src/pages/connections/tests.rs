@@ -150,6 +150,60 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn group_clones_share_storage_and_close_the_displayed_ids_after_refresh(cx: &mut TestAppContext) {
+    use crate::{domain::RuntimeCommand, ui::UiRequest};
+
+    cx.update(gpui_kit::init);
+    for selector in [
+        "close-connection-group-0",
+        "connections-inspector-close-group",
+    ] {
+        let (tx, rx) = mpsc::sync_channel(32);
+        let (view, cx) = cx.add_window_view(|window, cx| MainView::new(tx, window, cx));
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state.page = Page::Connections;
+                view.state.connections = Some(snapshot((1, 2), (3, 4)));
+                view.sync_connections(cx);
+                view.set_connections_group_by(ConnectionGroupBy::Chain, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds(selector).unwrap();
+        cx.simulate_mouse_down(close.center(), MouseButton::Left, Modifiers::default());
+
+        // Mouse-down can repaint. Refresh the model after it, before the displayed button fires.
+        cx.update(|_, cx| {
+            let table = view.read(cx).connections_table.clone();
+            table.update(cx, |table, _| {
+                let d = table.delegate_mut();
+                let displayed = d.card_groups[0].clone();
+                assert!(Rc::ptr_eq(&displayed, &d.card_groups[0]));
+                let mut next = snapshot((1, 2), (3, 4));
+                Arc::get_mut(&mut next).unwrap().connections[0].id = "replacement".into();
+                d.sync(Some(next), Arc::default(), Default::default());
+                assert_eq!(d.card_groups[0].key, displayed.key);
+                assert_eq!(d.card_groups[0].active_ids, ["replacement", "b"]);
+                assert_eq!(displayed.active_ids, ["a", "b"]);
+            });
+        });
+
+        cx.simulate_mouse_up(close.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let closed: Vec<_> = rx
+            .try_iter()
+            .filter_map(|env| match env.request {
+                UiRequest::Runtime(RuntimeCommand::CloseConnection { id }) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, ["a", "b"], "{selector}");
+    }
+}
+
+#[gpui_kit::test]
 fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContext) {
     use crate::domain::RuntimeCommand;
     use crate::ui::UiRequest;
