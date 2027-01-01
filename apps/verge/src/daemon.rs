@@ -838,6 +838,7 @@ impl Backend {
     /// 检查到期订阅并标记 `in_flight`；无到期项时直接早退，避免空跑全量哈希与代理同步。
     fn claim_due_profile_updates(&mut self) -> Result<Vec<ProfileUpdateJob>, AppError> {
         if self.engine.is_none()
+            || self.tun_recovery_active()
             || (!self.startup_updates_pending
                 && self.last_update_poll.elapsed() < Duration::from_secs(60))
         {
@@ -867,6 +868,9 @@ impl Backend {
         let now = unix_timestamp()?;
         let previous_digest = self.profiles.preview_digest().ok();
         let changes_runtime = self.profiles.selected() == Some(&job.id);
+        if changes_runtime {
+            self.ensure_tun_recovery_idle()?;
+        }
         let previous_selections = if changes_runtime {
             self.snapshot_select_group_selections()
         } else {
@@ -2013,6 +2017,7 @@ impl Backend {
         };
         let is_active_existing = self.engine.is_some() && self.profiles.selected() == Some(&id);
         let (profile, output) = if is_active_existing {
+            self.ensure_tun_recovery_idle()?;
             let engine = self.engine.as_mut().expect("engine was checked above");
             let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
             let candidate_yaml = output.yaml.clone();
@@ -2278,6 +2283,9 @@ impl Backend {
                 | AppCommand::UndoLastPinnedRule
                 | AppCommand::UpdateRemoteProfile { .. }
         );
+        if changes_runtime {
+            self.ensure_tun_recovery_idle()?;
+        }
         match &command {
             AppCommand::GetProfileScript { .. }
             | AppCommand::SaveScriptDraft { .. }
@@ -3447,9 +3455,6 @@ impl Backend {
             AppCommand::SelectProfile { .. }
             | AppCommand::UpdateProfileYaml { .. }
             | AppCommand::UpdateMergeConfig { .. } => {
-                if self.tun_recovery_active() {
-                    self.cancel_tun_recovery();
-                }
                 let engine = self.engine.as_mut().expect("engine was checked above");
                 let mut core =
                     SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
@@ -3479,6 +3484,7 @@ impl Backend {
         now: i64,
     ) -> Result<(), AppError> {
         use crate::application::RuntimeControl as _;
+        self.ensure_tun_recovery_idle()?;
         let Some(engine) = self.engine.as_mut() else {
             let rollback = target
                 .write(&mut self.profiles, change)
@@ -3633,9 +3639,7 @@ impl Backend {
     ) -> Result<(), AppError> {
         settings.validate()?;
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
-        if self.tun_recovery_active() {
-            self.cancel_tun_recovery();
-        }
+        self.ensure_tun_recovery_idle()?;
         let Some(engine) = &mut self.engine else {
             // If a profile is already selected (e.g. initial startup failed due to a
             // proxy port conflict), changing the port in Settings → Network should
@@ -4171,12 +4175,7 @@ impl Backend {
         &self,
         kind: crate::domain::GeoDataKind,
     ) -> Result<(&'static str, PathBuf), AppError> {
-        if self.tun_recovery_in_flight() {
-            return Err(AppError::new(
-                ErrorCode::Conflict,
-                "TUN recovery in progress",
-            ));
-        }
+        self.ensure_tun_recovery_idle()?;
         let directory = self.config.paths().mihomo_work_dir();
         DataPaths::ensure_private_dir(&directory)
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
@@ -4260,6 +4259,7 @@ impl Backend {
         version: String,
         validated: Option<crate::config::CandidateConfig>,
     ) -> Result<String, AppError> {
+        self.ensure_tun_recovery_idle()?;
         let old_manifest = self.config.manifest.clone();
         let manifest = self.config.paths().bin_dir().join("mihomo-manifest.json");
         let restart = self.engine.is_some();

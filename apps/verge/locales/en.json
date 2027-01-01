@@ -1215,6 +1215,7 @@
   "settings.network.tun.system_proxy_overlap": "System proxy is also enabled; consider turning it off so TUN manages all traffic",
   "tun.error.helper_not_installed": "Privileged helper is not installed. Install it in Settings -> Network or Settings -> System before enabling TUN mode.",
   "tun.error.helper_incompatible": "Privileged helper needs repair ({message}). Repair it in Settings -> Network or Settings -> System before enabling TUN mode.",
+  "tun.error.recovering": "TUN recovery is in progress. Wait for recovery to finish or turn off TUN before changing the configuration.",
   "tun.error.dns_required": "TUN mode requires DNS to be enabled. Enable \"DNS override\" in Settings -> Network to use the built-in compatible template, or set dns.enable: true in your profile.",
   "tun.error.fake_ip_range": "TUN mode requires DNS fake-ip-range to be 198.18.0.1/16. Enable \"DNS override\" in Settings -> Network to use the built-in compatible template, or set fake-ip-range to 198.18.0.1/16 in your profile.",
   "tun.error.route_conflict": "Another network connection is using routes required by TUN. Disconnect the conflicting VPN or virtual adapter and try again.",

@@ -242,24 +242,17 @@ pub(super) fn notify_tun_failure(
     notify(&title, &body)
 }
 
-/// Returns true if an incoming daemon event represents an explicit user/lifecycle
-/// stop or config replacement that must immediately cancel an in-flight TUN recovery.
+/// Only explicit TUN or lifecycle operations may interrupt recovery.
+/// Configuration writes wait for the worker to hand the engine back.
 pub(super) fn cancels_in_flight_recovery(event: &DaemonEvent) -> bool {
     match event {
-        DaemonEvent::Tray(
-            TrayCommand::Quit
-            | TrayCommand::RestartApplication
-            | TrayCommand::SelectProfile(_)
-            | TrayCommand::RestartCore,
-        ) => true,
+        DaemonEvent::Tray(TrayCommand::Quit | TrayCommand::RestartApplication) => true,
         DaemonEvent::Ipc(IpcServerEvent::Request { envelope, .. }) => matches!(
             envelope.request,
             UiRequest::Profile(
                 AppCommand::QuitApplication
                     | AppCommand::RestartApplication
                     | AppCommand::UninstallHelper
-                    | AppCommand::SelectProfile { .. }
-                    | AppCommand::UpdateCoreNetworkSettings { .. }
             ) | UiRequest::Runtime(RuntimeCommand::SetNetworkSettings { .. })
         ),
         _ => false,
@@ -629,6 +622,17 @@ impl Backend {
         self.tun_recovery.is_some()
     }
 
+    pub(super) fn ensure_tun_recovery_idle(&self) -> Result<(), AppError> {
+        if self.tun_recovery_active() {
+            let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                crate::i18n::tr(lang, "tun.error.recovering"),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn tun_recovery_in_flight(&self) -> bool {
         matches!(
             self.tun_recovery.as_ref().map(|r| &r.phase),
@@ -698,7 +702,7 @@ impl Backend {
     }
 
     /// Cancels any scheduled or in-flight automatic TUN recovery so explicit
-    /// user disable, helper uninstall, profile switch, or app shutdown never
+    /// user disable, helper uninstall, or app shutdown never
     /// restarts TUN behind the user's back.
     pub(super) fn cancel_tun_recovery(&mut self) {
         if let Some(active) = self.tun_recovery.take() {
@@ -2710,6 +2714,22 @@ mod tests {
         )));
         assert!(deferred_while_in_flight(&DaemonEvent::PollTick));
 
+        for event in [
+            make_ipc(UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings {
+                settings: Default::default(),
+            })),
+            make_ipc(UiRequest::Profile(AppCommand::SelectProfile {
+                id: ProfileId::parse("example").unwrap(),
+            })),
+            DaemonEvent::Tray(TrayCommand::RestartCore),
+            DaemonEvent::Tray(TrayCommand::SelectProfile(
+                ProfileId::parse("example").unwrap(),
+            )),
+        ] {
+            assert!(!cancels_in_flight_recovery(&event));
+            assert!(deferred_while_in_flight(&event));
+        }
+
         let disable_tun = make_ipc(UiRequest::Runtime(RuntimeCommand::SetNetworkSettings {
             settings: NetworkSettings {
                 tun_enabled: false,
@@ -2732,6 +2752,43 @@ mod tests {
             TrayCommand::Quit
         )));
         assert!(!cancels_in_flight_recovery(&DaemonEvent::RealtimeTick));
+    }
+
+    #[test]
+    fn configuration_writes_preserve_scheduled_tun_recovery() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-config-write");
+        // The test backend has no sidecar, but keeps the selected profile.
+        backend.start_first_run_profile().unwrap_err();
+        let id = backend.profiles.selected().unwrap().clone();
+        let old = backend.profiles.network_settings().unwrap();
+        let mut settings = old.clone();
+        settings.mixed_port = 17777;
+        let now = Instant::now();
+        backend.begin_tun_recovery(TunFailureReason::HelperDisconnected, "test".into(), now);
+        let generation = backend.tun_recovery_generation;
+        for request in [
+            AppCommand::UpdateCoreNetworkSettings { settings },
+            AppCommand::SelectProfile { id: id.clone() },
+            AppCommand::UpdateProfileYaml {
+                id: id.clone(),
+                yaml: "mode: global\n".into(),
+            },
+        ] {
+            let error = backend.execute_profile(request).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(error.message.contains("TUN"));
+            assert_eq!(backend.profiles.network_settings().unwrap(), old);
+            assert_eq!(backend.tun_recovery_generation, generation);
+            assert_eq!(
+                backend.poll_at(now + TUN_RECOVERY_BACKOFFS[0]).unwrap(),
+                TunPollAction::LaunchRecoveryAttempt
+            );
+        }
+        backend
+            .execute_profile(AppCommand::QuitApplication)
+            .unwrap();
+        assert!(backend.interrupted_recovery_path().is_file());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

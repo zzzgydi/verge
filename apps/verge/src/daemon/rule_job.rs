@@ -104,6 +104,7 @@ fn prepare(
     if backend.optimization.verifying() {
         return Err(crate::optimization::error("optimization.verifying"));
     }
+    backend.ensure_tun_recovery_idle()?;
     let profiles = &backend.profiles;
     let compile = |id: &ProfileId, source: &str| {
         profiles.prepare_runtime_candidate(
@@ -326,9 +327,7 @@ fn commit(backend: &mut Backend, plan: Plan) -> Result<AppCommandResult, AppErro
     };
     let id = runtime.id().clone();
     let now = unix_timestamp()?;
-    if backend.tun_recovery_active() {
-        backend.cancel_tun_recovery();
-    }
+    backend.ensure_tun_recovery_idle()?;
     if let Some(engine) = backend.engine.as_mut() {
         let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
         let credentials = RuntimeCredentials {

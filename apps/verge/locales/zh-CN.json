@@ -1215,6 +1215,7 @@
   "settings.network.tun.system_proxy_overlap": "系统代理同时开启，建议关闭系统代理以由 TUN 统一接管",
   "tun.error.helper_not_installed": "特权 Helper 尚未安装，请先在「设置 → 网络」或「设置 → 系统」中安装特权 Helper，再开启 TUN 模式。",
   "tun.error.helper_incompatible": "特权 Helper 需要修复（{message}），请先在「设置 → 网络」或「设置 → 系统」中修复特权 Helper，再开启 TUN 模式。",
+  "tun.error.recovering": "正在恢复 TUN。请等恢复结束后再修改配置，或先关闭 TUN。",
   "tun.error.dns_required": "开启 TUN 模式需要先启用 DNS。请在「设置 → 网络」开启「DNS 覆写」以使用内置兼容模板，或在订阅配置中启用 dns.enable: true。",
   "tun.error.fake_ip_range": "TUN 模式要求 DNS 的 fake-ip-range 为 198.18.0.1/16。请在「设置 → 网络」开启「DNS 覆写」以使用内置兼容模板，或在订阅配置中将其改为 198.18.0.1/16。",
   "tun.error.route_conflict": "其他网络连接正在使用 TUN 所需的路由，请先关闭冲突的 VPN 或虚拟网卡后重试。",

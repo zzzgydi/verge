@@ -421,6 +421,9 @@ impl Backend {
         } else {
             None
         };
+        if capture_selected.is_some() {
+            self.ensure_tun_recovery_idle()?;
+        }
         let validated_selected = self.validate_scoped_profiles(scope, capture_selected)?;
         if let Some((selected_id, candidate)) = validated_selected {
             {
