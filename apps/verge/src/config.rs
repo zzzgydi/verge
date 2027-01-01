@@ -80,6 +80,8 @@ pub(crate) fn restore_runtime_artifact(path: &Path, bytes: &[u8]) -> Result<(), 
 }
 use serde::{Deserialize, Serialize};
 
+pub(crate) type TrayMetadataCache = Option<([u8; 32], std::sync::Arc<ProxySnapshotMetadata>)>;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProxySnapshotMetadata {
     pub group_order: Vec<String>,
@@ -3391,7 +3393,10 @@ impl FileProfileStore {
         let Some(id) = self.selected() else {
             return Ok(ProxySnapshotMetadata::default());
         };
-        let value = self.effective_value(id)?;
+        Ok(Self::metadata_from_value(self.effective_value(id)?))
+    }
+
+    fn metadata_from_value(value: serde_yaml::Value) -> ProxySnapshotMetadata {
         let group_order = value
             .get("proxy-groups")
             .and_then(serde_yaml::Value::as_sequence)
@@ -3401,10 +3406,10 @@ impl FileProfileStore {
             .map(str::to_owned)
             .collect();
         let tailscale_exit_nodes = tailscale_exit_node_map(&value);
-        Ok(ProxySnapshotMetadata {
+        ProxySnapshotMetadata {
             group_order,
             tailscale_exit_nodes,
-        })
+        }
     }
 
     /// Read Tailscale `exit-node` configuration for the running config, falling back to effective YAML.

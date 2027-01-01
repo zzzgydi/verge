@@ -781,6 +781,62 @@ impl FileProfileStore {
         Ok(ScriptPreview { yaml, logs })
     }
 
+    pub(crate) fn tray_metadata(
+        &self,
+        cache: &mut TrayMetadataCache,
+    ) -> Result<std::sync::Arc<ProxySnapshotMetadata>, AppError> {
+        let previous = cache.take();
+        let Some(id) = self.selected() else {
+            return Ok(Default::default());
+        };
+        // Pipelines can read other profiles' nodes and external scripts.
+        let empty = PipelineConfig::default();
+        let local = self.profile_merges.get(id.as_str()).unwrap_or(&empty);
+        if !self.merge.steps.is_empty()
+            || !local.steps.is_empty()
+            || self.script_enabled(None)?
+            || self.script_enabled(Some(id))?
+        {
+            return self.proxy_snapshot_metadata().map(Into::into);
+        }
+        let source = self.yaml(id)?;
+        let mut digest = Sha256::new();
+        serde_json::to_writer(Sha256Writer(&mut digest), &(id, &self.network))
+            .map_err(storage_error)?;
+        digest.update(source.as_bytes());
+        let key: [u8; 32] = digest.finalize().into();
+        let metadata = match previous {
+            Some((old, value)) if old == key => value,
+            _ => {
+                let name = &self.manifest.profiles[self.profile_index(id)?].name;
+                let (value, _) = self.compile_static(id, name, &source, &self.merge, local)?;
+                Self::metadata_from_value(self.apply_network(value)?).into()
+            }
+        };
+        *cache = Some((key, metadata.clone()));
+        Ok(metadata)
+    }
+
+    fn compile_static(
+        &self,
+        id: &ProfileId,
+        profile_name: &str,
+        source: &str,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
+    ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
+        let parsed = serde_yaml::from_str(source).map_err(storage_error)?;
+        let (value, logs, _) = self.apply_global_and_profile_pipelines(
+            id,
+            profile_name,
+            &parsed,
+            global_merge,
+            profile_merge,
+            false,
+        )?;
+        Ok((value, logs))
+    }
+
     /// A content-addressed, private artifact makes validation, apply, getters and
     /// rollback reuse the exact same JS result, including across daemon restarts.
     pub(super) fn compile(
@@ -817,16 +873,7 @@ impl FileProfileStore {
             }
         }
         if scripts.is_empty() && !has_pipeline_js(global_merge, profile_merge) {
-            let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
-            let (value, pipeline_logs, _) = self.apply_global_and_profile_pipelines(
-                id,
-                profile_name,
-                &parsed,
-                global_merge,
-                profile_merge,
-                false,
-            )?;
-            return Ok((value, pipeline_logs));
+            return self.compile_static(id, profile_name, source, global_merge, profile_merge);
         }
 
         let paths = self.paths();
