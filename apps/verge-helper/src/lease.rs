@@ -119,6 +119,22 @@ const MACOS_NETSTAT_MAX_BYTES: usize = 256 * 1024;
 #[cfg(target_os = "macos")]
 const MACOS_ROUTE_OUTPUT_MAX_BYTES: usize = 16 * 1024;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MacScopedRoute {
+    pub prefix: &'static str,
+    pub gateway: String,
+    pub interface: String,
+    pub ipv6: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MacDefaultGateway {
+    pub interface: String,
+    pub gateway: String,
+    pub ipv6: bool,
+}
+
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MacRouteEntry {
@@ -283,6 +299,22 @@ pub(crate) fn classify_macos_route_add_output(
     output: &CommandOutput,
     device: &str,
 ) -> RouteAddOutcome {
+    classify_macos_route_add_output_for_gateway(output, device)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_scoped_route_add_output(
+    output: &CommandOutput,
+    gateway: &str,
+) -> RouteAddOutcome {
+    classify_macos_route_add_output_for_gateway(output, gateway)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_route_add_output_for_gateway(
+    output: &CommandOutput,
+    expected_gateway: &str,
+) -> RouteAddOutcome {
     let stdout_lower = output.stdout.to_ascii_lowercase();
     let stderr_lower = output.stderr.to_ascii_lowercase();
     if stdout_lower.contains("file exists") || stderr_lower.contains("file exists") {
@@ -318,7 +350,7 @@ pub(crate) fn classify_macos_route_add_output(
         return RouteAddOutcome::Ambiguous;
     }
     let trimmed = output.stdout.trim();
-    let expected_suffix = format!(": gateway {device}");
+    let expected_suffix = format!(": gateway {expected_gateway}");
     if !trimmed.contains('\n')
         && trimmed.starts_with("add net ")
         && trimmed.ends_with(&expected_suffix)
@@ -327,6 +359,178 @@ pub(crate) fn classify_macos_route_add_output(
     } else {
         RouteAddOutcome::Ambiguous
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_macos_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 16
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_macos_gateway(gateway: &str, ipv6: bool) -> bool {
+    if gateway.is_empty()
+        || gateway.starts_with('-')
+        || gateway.chars().any(char::is_whitespace)
+        || gateway.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if !ipv6 {
+        gateway
+            .parse::<Ipv4Addr>()
+            .ok()
+            .is_some_and(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+    } else {
+        let (addr_str, zone) = match gateway.split_once('%') {
+            Some((addr, zone)) => (addr, Some(zone)),
+            None => (gateway, None),
+        };
+        if let Some(zone) = zone
+            && !validate_macos_interface_name(zone)
+        {
+            return false;
+        }
+        addr_str
+            .parse::<Ipv6Addr>()
+            .ok()
+            .is_some_and(|ip| !ip.is_unspecified() && !ip.is_multicast())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_default_gateways(
+    output: &str,
+    ipv6: bool,
+    truncated: bool,
+    own_device: &str,
+) -> Vec<MacDefaultGateway> {
+    let complete = if truncated {
+        output.rsplit_once('\n').map_or("", |(prefix, _)| prefix)
+    } else {
+        output
+    };
+    let mut gateways = Vec::new();
+    let mut seen_interfaces = Vec::new();
+    for raw_line in complete.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split_whitespace();
+        let (Some(dest), Some(gateway), Some(flags), Some(netif)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if dest.eq_ignore_ascii_case("Destination") || flags == "Flags" {
+            continue;
+        }
+        if !dest.eq_ignore_ascii_case("default")
+            || !flags.contains('U')
+            || !flags.contains('G')
+            || netif == own_device
+            || netif.starts_with("utun")
+            || netif.starts_with("lo")
+            || !validate_macos_interface_name(netif)
+            || !validate_macos_gateway(gateway, ipv6)
+        {
+            continue;
+        }
+        if seen_interfaces.iter().any(|seen| seen == netif) {
+            continue;
+        }
+        seen_interfaces.push(netif.to_owned());
+        gateways.push(MacDefaultGateway {
+            interface: netif.to_owned(),
+            gateway: gateway.to_owned(),
+            ipv6,
+        });
+    }
+    gateways
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_existing_scoped_half_prefixes(
+    output: &str,
+    ipv6: bool,
+    truncated: bool,
+) -> Vec<(&'static str, String)> {
+    let complete = if truncated {
+        output.rsplit_once('\n').map_or("", |(prefix, _)| prefix)
+    } else {
+        output
+    };
+    let mut scoped = Vec::new();
+    for raw_line in complete.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split_whitespace();
+        let (Some(dest), Some(_gateway), Some(flags), Some(netif)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if dest.eq_ignore_ascii_case("Destination") || flags == "Flags" {
+            continue;
+        }
+        if !flags.contains('U') || !flags.contains('I') {
+            continue;
+        }
+        let Some(prefix) = normalize_macos_half_prefix(dest, ipv6) else {
+            continue;
+        };
+        scoped.push((prefix, netif.to_owned()));
+    }
+    scoped
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn plan_macos_scoped_routes(
+    gateways: &[MacDefaultGateway],
+    existing_scoped: &[(&'static str, String)],
+) -> Vec<MacScopedRoute> {
+    let mut planned = Vec::new();
+    for gw in gateways {
+        let prefixes: [&'static str; 2] = if gw.ipv6 {
+            ["::/1", "8000::/1"]
+        } else {
+            ["0.0.0.0/1", "128.0.0.0/1"]
+        };
+        for prefix in prefixes {
+            if existing_scoped.iter().any(|(existing_prefix, iface)| {
+                *existing_prefix == prefix && iface == &gw.interface
+            }) {
+                continue;
+            }
+            planned.push(MacScopedRoute {
+                prefix,
+                gateway: gw.gateway.clone(),
+                interface: gw.interface.clone(),
+                ipv6: gw.ipv6,
+            });
+        }
+    }
+    planned
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_scoped_route_args(action: &str, route: &MacScopedRoute) -> Vec<String> {
+    vec![
+        "-n".into(),
+        action.into(),
+        if route.ipv6 { "-inet6" } else { "-inet" }.into(),
+        route.prefix.into(),
+        route.gateway.clone(),
+        "-ifscope".into(),
+        route.interface.clone(),
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -341,33 +545,6 @@ fn read_macos_netstat(ipv6: bool, deadline: Instant) -> Option<CommandOutput> {
         Ok(out) if out.success => Some(out),
         _ => None,
     }
-}
-
-#[cfg(target_os = "macos")]
-fn detect_macos_half_prefix_conflict(
-    own_device: &str,
-    ipv6: bool,
-    deadline: Instant,
-) -> Option<MacRouteConflict> {
-    let mut entries = Vec::new();
-    if let Some(v4) = read_macos_netstat(false, deadline) {
-        entries.extend(parse_macos_netstat_routes(
-            &v4.stdout,
-            false,
-            v4.stdout_truncated,
-        ));
-    }
-    if ipv6
-        && !deadline.saturating_duration_since(Instant::now()).is_zero()
-        && let Some(v6) = read_macos_netstat(true, deadline)
-    {
-        entries.extend(parse_macos_netstat_routes(
-            &v6.stdout,
-            true,
-            v6.stdout_truncated,
-        ));
-    }
-    find_macos_half_prefix_conflict(&entries, own_device)
 }
 
 #[cfg(target_os = "macos")]
@@ -450,16 +627,116 @@ pub(super) fn add_macos_route(
 }
 
 #[cfg(target_os = "macos")]
+fn add_macos_scoped_route(
+    route: &MacScopedRoute,
+    batch_deadline: Instant,
+) -> Result<bool, HelperFailure> {
+    let args = build_macos_scoped_route_args("add", route);
+    let output = run_fixed_output_until(
+        "/sbin/route",
+        &args,
+        batch_deadline,
+        MACOS_ROUTE_OUTPUT_MAX_BYTES,
+    )?;
+    match classify_macos_scoped_route_add_output(&output, &route.gateway) {
+        RouteAddOutcome::VerifiedSuccess => Ok(true),
+        RouteAddOutcome::FileExists => Ok(false),
+        RouteAddOutcome::WriteError => Err(HelperFailure::new(
+            "tun_configure_failed",
+            format!(
+                "/sbin/route add {} -ifscope {} failed",
+                route.prefix, route.interface
+            ),
+        )),
+        RouteAddOutcome::Ambiguous => {
+            if let Some(out) = read_macos_netstat(route.ipv6, batch_deadline)
+                && parse_macos_existing_scoped_half_prefixes(
+                    &out.stdout,
+                    route.ipv6,
+                    out.stdout_truncated,
+                )
+                .iter()
+                .any(|(prefix, iface)| *prefix == route.prefix && iface == &route.interface)
+            {
+                return Ok(true);
+            }
+            Err(HelperFailure::new(
+                "tun_configure_failed",
+                format!(
+                    "/sbin/route add {} -ifscope {} could not be verified",
+                    route.prefix, route.interface
+                ),
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_macos_scoped_routes(routes: &[MacScopedRoute]) {
+    if routes.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + OPERATION_DEADLINE;
+    for route in routes.iter().rev() {
+        let args = build_macos_scoped_route_args("delete", route);
+        let _ =
+            run_fixed_output_until("/sbin/route", &args, deadline, MACOS_ROUTE_OUTPUT_MAX_BYTES);
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn activate(
     device: &str,
     ipv6: bool,
     owned: &mut Vec<(String, bool)>,
+    owned_scoped: &mut Vec<MacScopedRoute>,
 ) -> Result<(), HelperFailure> {
     let batch_deadline = Instant::now() + OPERATION_DEADLINE;
     let precheck_deadline = (Instant::now() + MACOS_PRECHECK_BUDGET).min(batch_deadline);
-    if let Some(conflict) = detect_macos_half_prefix_conflict(device, ipv6, precheck_deadline) {
+    let v4_netstat = read_macos_netstat(false, precheck_deadline);
+    let v6_netstat = if ipv6
+        && !precheck_deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+    {
+        read_macos_netstat(true, precheck_deadline)
+    } else {
+        None
+    };
+
+    let mut conflict_entries = Vec::new();
+    if let Some(v4) = &v4_netstat {
+        conflict_entries.extend(parse_macos_netstat_routes(
+            &v4.stdout,
+            false,
+            v4.stdout_truncated,
+        ));
+    }
+    if let Some(v6) = &v6_netstat {
+        conflict_entries.extend(parse_macos_netstat_routes(
+            &v6.stdout,
+            true,
+            v6.stdout_truncated,
+        ));
+    }
+    if let Some(conflict) = find_macos_half_prefix_conflict(&conflict_entries, device) {
         return Err(conflict.to_helper_failure());
     }
+
+    let mut planned_scoped = Vec::new();
+    if let Some(v4) = &v4_netstat {
+        let gateways = parse_macos_default_gateways(&v4.stdout, false, v4.stdout_truncated, device);
+        let existing =
+            parse_macos_existing_scoped_half_prefixes(&v4.stdout, false, v4.stdout_truncated);
+        planned_scoped.extend(plan_macos_scoped_routes(&gateways, &existing));
+    }
+    if let Some(v6) = &v6_netstat {
+        let gateways = parse_macos_default_gateways(&v6.stdout, true, v6.stdout_truncated, device);
+        let existing =
+            parse_macos_existing_scoped_half_prefixes(&v6.stdout, true, v6.stdout_truncated);
+        planned_scoped.extend(plan_macos_scoped_routes(&gateways, &existing));
+    }
+
     if ipv6 {
         run_fixed_until(
             "/sbin/ifconfig",
@@ -472,6 +749,20 @@ pub(super) fn activate(
             batch_deadline,
         )?;
     }
+
+    for route in planned_scoped {
+        match add_macos_scoped_route(&route, batch_deadline) {
+            Ok(true) => owned_scoped.push(route),
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!(
+                    "helper: skipping scoped route {} via {} ({}): {}",
+                    route.prefix, route.gateway, route.interface, err.message
+                );
+            }
+        }
+    }
+
     for (route, v6) in [
         ("0.0.0.0/1", false),
         ("128.0.0.0/1", false),
@@ -484,23 +775,33 @@ pub(super) fn activate(
         // Never issue blind per-prefix `route delete` on failure: `serve_with_timeout`
         // tears down this lease via `release_lease` (`ifconfig down` + closing our fd),
         // letting the kernel remove only routes owned by our utun device.
-        add_macos_route(device, route, v6, batch_deadline)?;
+        if let Err(err) = add_macos_route(device, route, v6, batch_deadline) {
+            remove_macos_scoped_routes(owned_scoped);
+            owned_scoped.clear();
+            return Err(err);
+        }
         owned.push((route.into(), v6));
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn deactivate(device: &str) -> Result<(), HelperFailure> {
+pub(super) fn deactivate(
+    device: &str,
+    scoped_routes: &[MacScopedRoute],
+) -> Result<(), HelperFailure> {
     // Stop capture even when a client still has a descriptor. Device teardown
     // removes interface-owned routes after the daemon/core close their copies.
-    run_fixed("/sbin/ifconfig", &[device.into(), "down".into()])
+    let down = run_fixed("/sbin/ifconfig", &[device.into(), "down".into()]);
+    remove_macos_scoped_routes(scoped_routes);
+    down
 }
 #[cfg(target_os = "linux")]
 pub(super) fn activate(
     device: &str,
     ipv6: bool,
     owned: &mut Vec<(String, bool)>,
+    _owned_scoped: &mut Vec<MacScopedRoute>,
 ) -> Result<(), HelperFailure> {
     let batch_deadline = Instant::now() + OPERATION_DEADLINE;
     for (route, v6) in [
@@ -546,7 +847,10 @@ pub(super) fn activate(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn deactivate(device: &str) -> Result<(), HelperFailure> {
+pub(super) fn deactivate(
+    device: &str,
+    _scoped_routes: &[MacScopedRoute],
+) -> Result<(), HelperFailure> {
     run_fixed(
         "ip",
         &[
@@ -560,14 +864,19 @@ pub(super) fn deactivate(device: &str) -> Result<(), HelperFailure> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn activate(_: &str, _: bool, _: &mut Vec<(String, bool)>) -> Result<(), HelperFailure> {
+pub(super) fn activate(
+    _: &str,
+    _: bool,
+    _: &mut Vec<(String, bool)>,
+    _: &mut Vec<MacScopedRoute>,
+) -> Result<(), HelperFailure> {
     Err(HelperFailure::new(
         "tun_unsupported",
         "unsupported platform",
     ))
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn deactivate(_: &str) -> Result<(), HelperFailure> {
+pub(super) fn deactivate(_: &str, _: &[MacScopedRoute]) -> Result<(), HelperFailure> {
     Ok(())
 }
 
@@ -1267,5 +1576,236 @@ default                                 fe80::2%utun5                   UGcIg   
         assert_eq!(response(&mut client), HelperResponse::TunDisabled);
         worker.join().unwrap().unwrap();
         assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
+    }
+
+    #[test]
+    fn macos_default_gateway_parser_filters_interfaces_flags_and_deduplicates() {
+        let v4_table = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.100.1      UGScg                 en1
+default            10.0.0.1           UGScIg                en0
+default            192.168.100.254    UGScIg                en1
+default            link#20            UCSIg               utun4
+default            127.0.0.1          UGSc                  lo0
+default            192.168.1.1        UGSc                  utun9
+default            192.168.1.2        GSc                   en2
+default            192.168.1.3        USc                   en3
+default            0.0.0.0            UGSc                  en4
+default            -invalid           UGSc                  en5
+default            192.168.1.4        UGSc                -bad
+default            192.168.1.5        UGSc                  en6";
+        assert_eq!(
+            parse_macos_default_gateways(v4_table, false, true, "utun9"),
+            vec![
+                MacDefaultGateway {
+                    interface: "en1".into(),
+                    gateway: "192.168.100.1".into(),
+                    ipv6: false,
+                },
+                MacDefaultGateway {
+                    interface: "en0".into(),
+                    gateway: "10.0.0.1".into(),
+                    ipv6: false,
+                },
+            ]
+        );
+        assert_eq!(
+            parse_macos_default_gateways(v4_table, false, false, "utun9").len(),
+            3
+        );
+
+        let v6_table = "Routing tables
+
+Internet6:
+Destination                             Gateway                         Flags               Netif Expire
+default                                 fe80::ea9c:25ff:fec9:33d8%en1   UGcg                  en1
+default                                 fe80::%utun0                    UGcIg               utun0
+default                                 fe80::1%en0                     UGcIg                 en0
+default                                 ::                              UGc                   en2
+";
+        assert_eq!(
+            parse_macos_default_gateways(v6_table, true, false, "utun5"),
+            vec![
+                MacDefaultGateway {
+                    interface: "en1".into(),
+                    gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+                    ipv6: true,
+                },
+                MacDefaultGateway {
+                    interface: "en0".into(),
+                    gateway: "fe80::1%en0".into(),
+                    ipv6: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_scoped_route_planner_expands_v4_v6_and_skips_existing_scoped_rows() {
+        let v4_table = "Destination        Gateway            Flags               Netif Expire
+0/1                192.168.100.1      UGScI                 en1
+128.0/1            link#25            USc                 utun5
+";
+        let v6_table = "Destination                             Gateway                         Flags               Netif Expire
+8000::/1                                fe80::ea9c:25ff:fec9:33d8%en1   UGcI                  en1
+";
+        let existing_v4 = parse_macos_existing_scoped_half_prefixes(v4_table, false, false);
+        assert_eq!(existing_v4, vec![("0.0.0.0/1", "en1".into())]);
+        let existing_v6 = parse_macos_existing_scoped_half_prefixes(v6_table, true, false);
+        assert_eq!(existing_v6, vec![("8000::/1", "en1".into())]);
+
+        let v4_planned = plan_macos_scoped_routes(
+            &[MacDefaultGateway {
+                interface: "en1".into(),
+                gateway: "192.168.100.1".into(),
+                ipv6: false,
+            }],
+            &existing_v4,
+        );
+        assert_eq!(
+            v4_planned,
+            vec![MacScopedRoute {
+                prefix: "128.0.0.0/1",
+                gateway: "192.168.100.1".into(),
+                interface: "en1".into(),
+                ipv6: false,
+            }]
+        );
+
+        let v6_planned = plan_macos_scoped_routes(
+            &[MacDefaultGateway {
+                interface: "en1".into(),
+                gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+                ipv6: true,
+            }],
+            &existing_v6,
+        );
+        assert_eq!(
+            v6_planned,
+            vec![MacScopedRoute {
+                prefix: "::/1",
+                gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+                interface: "en1".into(),
+                ipv6: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn macos_scoped_route_add_classifier_and_arg_builder() {
+        let ok_v4 = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0: gateway 192.168.100.1\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_scoped_route_add_output(&ok_v4, "192.168.100.1"),
+            RouteAddOutcome::VerifiedSuccess
+        );
+        assert_eq!(
+            classify_macos_scoped_route_add_output(&ok_v4, "10.0.0.1"),
+            RouteAddOutcome::Ambiguous
+        );
+
+        let ok_v6 = CommandOutput {
+            success: true,
+            stdout: "add net 8000::: gateway fe80::ea9c:25ff:fec9:33d8%en1\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_scoped_route_add_output(&ok_v6, "fe80::ea9c:25ff:fec9:33d8%en1"),
+            RouteAddOutcome::VerifiedSuccess
+        );
+
+        let eexist = CommandOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: "route: writing to routing socket: File exists\n".into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_scoped_route_add_output(&eexist, "192.168.100.1"),
+            RouteAddOutcome::FileExists
+        );
+
+        let unreachable = CommandOutput {
+            success: true,
+            stdout: "add net 0.0.0.0: gateway 192.168.100.1: Network is unreachable\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_scoped_route_add_output(&unreachable, "192.168.100.1"),
+            RouteAddOutcome::WriteError
+        );
+
+        let not_in_table = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "route: writing to routing socket: not in table\n".into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_scoped_route_add_output(&not_in_table, "192.168.100.1"),
+            RouteAddOutcome::WriteError
+        );
+
+        let truncated = CommandOutput {
+            success: true,
+            stdout: "add net 128.0.0.0: gateway 192.168.100.1\n".into(),
+            stderr: String::new(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+        };
+        assert_eq!(
+            classify_macos_scoped_route_add_output(&truncated, "192.168.100.1"),
+            RouteAddOutcome::Ambiguous
+        );
+
+        let v4_route = MacScopedRoute {
+            prefix: "0.0.0.0/1",
+            gateway: "192.168.100.1".into(),
+            interface: "en1".into(),
+            ipv6: false,
+        };
+        assert_eq!(
+            build_macos_scoped_route_args("add", &v4_route),
+            [
+                "-n",
+                "add",
+                "-inet",
+                "0.0.0.0/1",
+                "192.168.100.1",
+                "-ifscope",
+                "en1"
+            ]
+        );
+        let v6_route = MacScopedRoute {
+            prefix: "8000::/1",
+            gateway: "fe80::ea9c:25ff:fec9:33d8%en1".into(),
+            interface: "en1".into(),
+            ipv6: true,
+        };
+        assert_eq!(
+            build_macos_scoped_route_args("delete", &v6_route),
+            [
+                "-n",
+                "delete",
+                "-inet6",
+                "8000::/1",
+                "fe80::ea9c:25ff:fec9:33d8%en1",
+                "-ifscope",
+                "en1"
+            ]
+        );
     }
 }

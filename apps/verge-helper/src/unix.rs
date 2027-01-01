@@ -667,6 +667,7 @@ struct TunDevice {
     lease_id: Option<u64>,
     fd: i32,
     routes: Vec<(String, bool)>,
+    scoped_routes: Vec<lease::MacScopedRoute>,
 }
 
 impl Drop for TunDevice {
@@ -842,7 +843,7 @@ impl TunBackend for MacTun {
         ipv6: bool,
     ) -> Result<(), HelperFailure> {
         let state = self.verify_lease_owner_mut(lease_id, device)?;
-        lease::activate(device, ipv6, &mut state.routes)
+        lease::activate(device, ipv6, &mut state.routes, &mut state.scoped_routes)
     }
 
     fn activate(&mut self, device: &str, ipv6: bool) -> Result<(), HelperFailure> {
@@ -850,7 +851,7 @@ impl TunBackend for MacTun {
             .devices
             .get_mut(device)
             .ok_or_else(|| HelperFailure::new("tun_not_managed", "Unknown lease"))?;
-        lease::activate(device, ipv6, &mut state.routes)
+        lease::activate(device, ipv6, &mut state.routes, &mut state.scoped_routes)
     }
 
     fn release_lease(&mut self, lease_id: u64, device: &str) -> Result<(), HelperFailure> {
@@ -858,7 +859,7 @@ impl TunBackend for MacTun {
         let owned = self.devices.remove(device).ok_or_else(|| {
             HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
         })?;
-        let result = lease::deactivate(device);
+        let result = lease::deactivate(device, &owned.scoped_routes);
         drop(owned);
         result
     }
@@ -881,7 +882,7 @@ impl TunBackend for MacTun {
                 // Always close our descriptor, even if bringing the interface down fails.
                 // Interface routes disappear when its last descriptor closes. Never issue
                 // a destination-only delete which could remove another VPN's route.
-                let result = lease::deactivate(name);
+                let result = lease::deactivate(name, &device.scoped_routes);
                 drop(device);
                 result
             }
@@ -939,6 +940,7 @@ impl CreatedUtun {
             lease_id,
             fd: self.fd,
             routes: Vec::new(),
+            scoped_routes: Vec::new(),
         }
     }
 }
@@ -2076,6 +2078,7 @@ mod tests {
                 lease_id: Some(1),
                 fd: stream1.into_raw_fd(),
                 routes: Vec::new(),
+                scoped_routes: Vec::new(),
             },
         );
         // Simulate lease 1 being replaced by lease 2 on the same utun name.
@@ -2086,6 +2089,7 @@ mod tests {
                 lease_id: Some(2),
                 fd: stream2.into_raw_fd(),
                 routes: Vec::new(),
+                scoped_routes: Vec::new(),
             },
         );
 
@@ -2134,6 +2138,7 @@ mod tests {
                 lease_id: Some(42),
                 fd: stream.into_raw_fd(),
                 routes: Vec::new(),
+                scoped_routes: Vec::new(),
             },
         );
 
