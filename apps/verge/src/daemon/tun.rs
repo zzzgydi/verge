@@ -52,7 +52,6 @@ pub(super) enum TunRecoveryPhase {
         attempt_index: usize,
         retry_at: Instant,
     },
-    Interrupted,
     InFlight {
         cancel: Arc<AtomicBool>,
     },
@@ -1089,7 +1088,12 @@ impl Backend {
                 && let TunRecoveryPhase::InFlight { cancel } = &active.phase
                 && cancel.load(Ordering::SeqCst)
             {
-                active.phase = TunRecoveryPhase::Interrupted;
+                // The queued stop runs before the next poll. If its client has
+                // disconnected or the request is rejected, retry the same attempt.
+                active.phase = TunRecoveryPhase::Scheduled {
+                    attempt_index: completion.attempt_index,
+                    retry_at: now + TUN_RECOVERY_BACKOFFS[completion.attempt_index],
+                };
                 return true;
             }
             false
@@ -2704,6 +2708,21 @@ mod tests {
     }
 
     #[test]
+    fn session_end_records_interruption_before_the_worker_returns() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-session-end");
+        backend.begin_tun_recovery(
+            TunFailureReason::HelperDisconnected,
+            "test".into(),
+            Instant::now(),
+        );
+        simulate_in_flight_attempt(&mut backend);
+        backend.record_tun_interruption_on_exit();
+        assert!(backend.interrupted_recovery_path().is_file());
+        assert!(backend.tun_recovery_in_flight());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn interrupt_keeps_engine_handoff_pending_until_the_worker_returns() {
         let (mut backend, dir) = super::super::tests::test_backend("tun-handoff");
         let now = Instant::now();
@@ -2713,8 +2732,6 @@ mod tests {
             now,
         );
         let (generation, attempt_index, cancel) = simulate_in_flight_attempt(&mut backend);
-        backend.record_tun_interruption_on_exit();
-        assert!(backend.interrupted_recovery_path().is_file());
         backend.interrupt_tun_attempt();
         assert!(cancel.load(Ordering::SeqCst));
         assert!(backend.tun_recovery_in_flight());
@@ -2729,12 +2746,25 @@ mod tests {
         );
         assert!(matches!(outcome, TunRecoveryOutcome::None));
         assert!(!backend.tun_recovery_in_flight());
+        // The IPC client disconnected before the queued request could be handled.
+        assert_eq!(backend.poll_at(now).unwrap(), TunPollAction::None);
+        assert_eq!(
+            backend
+                .poll_at(now + TUN_RECOVERY_BACKOFFS[attempt_index])
+                .unwrap(),
+            TunPollAction::LaunchRecoveryAttempt
+        );
+        assert!(backend.tun_failure_alert.is_none());
+        // A delivered quit still cancels the retry and records the interruption.
+        backend
+            .execute_profile(AppCommand::QuitApplication)
+            .unwrap();
+        assert!(backend.interrupted_recovery_path().is_file());
+        assert!(!backend.tun_recovery_active());
         assert_eq!(
             backend.poll_at(now + Duration::from_secs(60)).unwrap(),
             TunPollAction::None
         );
-        assert!(backend.tun_failure_alert.is_none());
-        backend.cancel_tun_recovery();
         let _ = fs::remove_dir_all(dir);
     }
 
