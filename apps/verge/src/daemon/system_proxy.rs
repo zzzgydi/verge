@@ -1094,7 +1094,7 @@ mod tests {
             };
             service.secure_web = ProxyProtocolState {
                 enabled: true,
-                endpoint: original_endpoint.clone(),
+                endpoint: original_endpoint,
             };
         }
         let original_state = proxy.state().unwrap();

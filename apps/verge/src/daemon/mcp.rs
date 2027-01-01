@@ -2331,7 +2331,7 @@ pub(super) fn handle_task(
                 false,
                 "delay test URL",
             ) {
-                Ok(parsed) => parsed.to_string(),
+                Ok(parsed) => parsed,
                 Err(err) => {
                     let _ = reply.send(Err(err));
                     return;
@@ -8954,9 +8954,9 @@ fn handle_update_tailscale_settings(
         ));
     }
 
-    let current_core = backend.profiles.network_settings()?;
-    let current_ts = (*current_core.tailscale).clone();
-    let mut next_ts = current_ts.clone();
+    let mut next_core = backend.profiles.network_settings()?;
+    let current_ts = (*next_core.tailscale).clone();
+    let next_ts = next_core.tailscale.as_mut();
 
     if let Some(enabled) = input.enabled {
         next_ts.enabled = enabled;
@@ -9001,10 +9001,8 @@ fn handle_update_tailscale_settings(
         }
     }
 
-    let mut next_core = current_core.clone();
-    *next_core.tailscale = next_ts.clone();
-    next_ts.validate()?;
     next_core.validate()?;
+    let next_ts = next_core.tailscale.as_ref();
 
     let mut changes_summary = Vec::new();
     let mut high_impact_reasons = Vec::new();
@@ -9088,6 +9086,7 @@ fn handle_update_tailscale_settings(
     }
 
     backend.mcp.shared_state().revalidate_write(auth)?;
+    let fallback_ts = next_ts.clone();
     let finish = move |backend: &mut Backend| {
         let after_fingerprint = compute_tailscale_settings_fingerprint(backend)?;
         let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
@@ -9106,7 +9105,7 @@ fn handle_update_tailscale_settings(
             .profiles
             .network_settings()
             .map(|net| *net.tailscale)
-            .unwrap_or(next_ts);
+            .unwrap_or(fallback_ts);
         Ok(McpUpdateTailscaleSettingsOutput {
         applied: true,
         needs_confirmation: false,
@@ -10389,7 +10388,7 @@ fn handle_pipeline_set_enabled(
     let action = if enabled { "enabled" } else { "disabled" };
     let action_label = format!("agent pipeline {action}");
     let effective_next = if enabled {
-        current_draft.clone()
+        current_draft
     } else {
         PipelineConfig::default()
     };
@@ -11480,7 +11479,6 @@ fn handle_update_network_test_config(
                 true,
                 "custom IP provider ipv6_url",
             )?
-            .to_string()
         };
         let format = match custom_in
             .format
@@ -11514,7 +11512,7 @@ fn handle_update_network_test_config(
         );
         next_provider.custom = crate::domain::CustomIpProviderConfig {
             name: custom_in.name.trim().to_owned(),
-            ipv4_url: v4_parsed.to_string(),
+            ipv4_url: v4_parsed,
             ipv6_url: v6_url,
             format,
             mapping,
@@ -11832,9 +11830,11 @@ fn handle_ruleset_upsert(
                 "ruleset url contains a redaction placeholder; provide the real public HTTP(S) URL",
             ));
         }
-        let parsed =
-            crate::mcp::security::validate_mcp_public_http_url(raw_url, false, "ruleset url")?;
-        Some(parsed.to_string())
+        Some(crate::mcp::security::validate_mcp_public_http_url(
+            raw_url,
+            false,
+            "ruleset url",
+        )?)
     } else {
         if input
             .url
@@ -13427,7 +13427,7 @@ mod node_list_tests {
             .profiles
             .import(
                 Profile::new(
-                    healthy_id.clone(),
+                    healthy_id,
                     "Healthy Sub",
                     ProfileSource::Local,
                     UpdatePolicy::Manual,
@@ -13615,11 +13615,7 @@ proxies:
             &backend.profiles,
             &crate::mcp::backend::McpNodeProbeIpInput {
                 node_ids: None,
-                node_refs: Some(vec![
-                    sub_a_ref.clone(),
-                    sub_b_ref.clone(),
-                    manual_ref.clone(),
-                ]),
+                node_refs: Some(vec![sub_a_ref.clone(), sub_b_ref, manual_ref.clone()]),
                 dialers: None,
                 profile_id: None,
                 timeout_secs: Some(15),
@@ -13701,7 +13697,7 @@ proxies:
         // 3. Node delay batch inherits subscription profile DNS as well.
         let delay_batch = super::prepare_node_delay_batch(
             &backend.profiles,
-            &[sub_a_ref.clone(), manual_ref.clone()],
+            &[sub_a_ref.clone(), manual_ref],
             "https://www.gstatic.com/generate_204",
             5000,
             false,

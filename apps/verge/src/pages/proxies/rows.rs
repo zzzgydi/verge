@@ -123,7 +123,7 @@ pub(super) fn render_tailnet_status_badge(
     let tooltip = status.tooltip.clone();
     h_flex()
         .id(id.into())
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(move || debug_id)
         .h(px(metrics::COMPACT_CONTROL))
         .px_2()
         .gap_1p5()
@@ -254,7 +254,7 @@ pub(super) fn render_group_nav_row(
 
     div()
         .id(SharedString::from(label_id.clone()))
-        .debug_selector(move || label_id.clone())
+        .debug_selector(move || label_id)
         .role(Role::Tab)
         .aria_label(group.name.clone())
         .aria_selected(active)
@@ -387,7 +387,7 @@ pub(super) fn render_group_strip_pill(
     let label_id = format!("proxy-group-{ix}");
     h_flex()
         .id(SharedString::from(label_id.clone()))
-        .debug_selector(move || label_id.clone())
+        .debug_selector(move || label_id)
         .flex_shrink_0()
         .h(px(28.))
         .px_2p5()
@@ -598,7 +598,7 @@ fn card(
     let select_label = tr(page.lang, "proxies.select_node");
     let test_label = tr(page.lang, "proxies.test_delay");
     let jump_label = tr(page.lang, "proxies.jump_to_group");
-    gpui_kit::base::Button::new(SharedString::from(id.clone()))
+    gpui_kit::base::Button::new(SharedString::from(id))
         .role(Role::RadioButton)
         .accessibility_label(format!("{}: {}", entry.name, proxy))
         .aria_selected(selected)

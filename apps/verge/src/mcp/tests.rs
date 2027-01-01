@@ -4813,7 +4813,7 @@ fn dcr_metadata_bounds_and_atomic_persistence_protect_state_consistency() {
     let (at, _rt, _) = handle
         .shared_state()
         .issue_oauth_tokens(
-            cid.clone(),
+            cid,
             "PersistTest".into(),
             vec!["verge:read".into()],
             Some(format!("{base}/mcp")),
@@ -4827,7 +4827,7 @@ fn dcr_metadata_bounds_and_atomic_persistence_protect_state_consistency() {
         let backup_bytes = fs::read(&state_path).unwrap();
         fs::remove_file(&state_path).unwrap();
         fs::create_dir(&state_path).unwrap();
-        let before_token = handle.snapshot().static_token.clone();
+        let before_token = handle.snapshot().static_token;
         assert!(handle.rotate_static_token().is_err());
         assert_eq!(
             handle.snapshot().static_token,

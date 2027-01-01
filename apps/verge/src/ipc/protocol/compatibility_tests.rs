@@ -656,7 +656,7 @@ fn initial_snapshot_and_tun_recovery_events_stay_backward_and_forward_compatible
             .any(|cap| cap == TUN_RECOVERY_V1)
     );
 
-    let event_set = RealtimeEvent::TunFailureAlert(Some(alert.clone()));
+    let event_set = RealtimeEvent::TunFailureAlert(Some(alert));
     let event_set_wire = serde_json::to_value(&event_set).unwrap();
     assert_eq!(
         serde_json::from_value::<RealtimeEvent>(event_set_wire).unwrap(),
@@ -734,7 +734,7 @@ fn initial_snapshot_and_network_test_commands_remain_additive_in_v12() {
         add_cmd
     );
     let update_cmd = crate::domain::NetworkTestCommand::UpdateIpProvider {
-        settings: Box::new(provider.clone()),
+        settings: Box::new(provider),
     };
     let update_wire = serde_json::to_value(&update_cmd).unwrap();
     assert_eq!(

@@ -2273,7 +2273,7 @@ fn render_step_nodes(
                                 )
                                 .child(
                                     Button::new(SharedString::from(btn_id))
-                                        .debug_selector(move || dbg_id.clone())
+                                        .debug_selector(move || dbg_id)
                                         .xsmall()
                                         .h(px(24.))
                                         .px(px(7.))
@@ -2467,7 +2467,7 @@ fn render_step_nodes(
                                                                 replace_id,
                                                             ))
                                                             .debug_selector(move || {
-                                                                replace_dbg.clone()
+                                                                replace_dbg
                                                             })
                                                             .xsmall()
                                                             .h(px(22.))
@@ -2545,7 +2545,7 @@ fn render_step_nodes(
                                                     })
                                                     .child(
                                                         Button::new(SharedString::from(dup_id))
-                                                            .debug_selector(move || dup_dbg.clone())
+                                                            .debug_selector(move || dup_dbg)
                                                             .ghost()
                                                             .xsmall()
                                                             .w(px(22.))
@@ -2573,7 +2573,7 @@ fn render_step_nodes(
                                                     )
                                                     .child(
                                                         Button::new(SharedString::from(del_id))
-                                                            .debug_selector(move || del_dbg.clone())
+                                                            .debug_selector(move || del_dbg)
                                                             .ghost()
                                                             .xsmall()
                                                             .w(px(22.))
@@ -2601,7 +2601,7 @@ fn render_step_nodes(
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .debug_selector(move || alias_dbg.clone())
+                                                    .debug_selector(move || alias_dbg)
                                                     .flex_1()
                                                     .min_w_0()
                                                     .child(Input::new(&node.alias_input).small()),
@@ -2623,7 +2623,7 @@ fn render_step_nodes(
                                                     .child(
                                                         Button::new(SharedString::from(dialer_id))
                                                             .debug_selector(move || {
-                                                                dialer_dbg.clone()
+                                                                dialer_dbg
                                                             })
                                                             .xsmall()
                                                             .h(px(metrics::COMPACT_CONTROL))
@@ -2730,7 +2730,7 @@ fn render_step_nodes(
                                     .when_some(alias_error, |row, message| {
                                         row.child(
                                             div()
-                                                .debug_selector(move || alias_err_dbg.clone())
+                                                .debug_selector(move || alias_err_dbg)
                                                 .text_size(px(11.))
                                                 .text_color(cx.theme().danger)
                                                 .child(message),
@@ -2869,7 +2869,7 @@ fn render_step_groups(
 
                                 h_flex()
                                     .id(SharedString::from(row_id))
-                                    .debug_selector(move || row_dbg.clone())
+                                    .debug_selector(move || row_dbg)
                                     .relative()
                                     .w_full()
                                     .px_2p5()
@@ -2996,7 +2996,7 @@ fn render_step_groups(
                                             )
                                             .child(
                                                 Button::new(SharedString::from(del_id))
-                                                    .debug_selector(move || del_dbg.clone())
+                                                    .debug_selector(move || del_dbg)
                                                     .ghost()
                                                     .xsmall()
                                                     .w(px(20.))
@@ -3116,7 +3116,7 @@ fn render_step_groups(
                                             let id = format!("composer-group-type-{gt}");
                                             let dbg = id.clone();
                                             Button::new(SharedString::from(id))
-                                                .debug_selector(move || dbg.clone())
+                                                .debug_selector(move || dbg)
                                                 .xsmall()
                                                 .h(px(metrics::COMPACT_CONTROL))
                                                 .px(px(9.))
@@ -3566,7 +3566,7 @@ fn render_step_groups(
                                                                         up_id,
                                                                     ))
                                                                     .debug_selector(move || {
-                                                                        up_dbg.clone()
+                                                                        up_dbg
                                                                     })
                                                                     .ghost()
                                                                     .xsmall()
@@ -3593,7 +3593,7 @@ fn render_step_groups(
                                                                         dn_id,
                                                                     ))
                                                                     .debug_selector(move || {
-                                                                        dn_dbg.clone()
+                                                                        dn_dbg
                                                                     })
                                                                     .ghost()
                                                                     .xsmall()
@@ -3623,7 +3623,7 @@ fn render_step_groups(
                                                                         rm_id,
                                                                     ))
                                                                     .debug_selector(move || {
-                                                                        rm_dbg.clone()
+                                                                        rm_dbg
                                                                     })
                                                                     .ghost()
                                                                     .xsmall()
@@ -3678,7 +3678,7 @@ fn render_target_dropdown(
         SharedString::from(current.clone())
     };
     Button::new(SharedString::from(id))
-        .debug_selector(move || dbg.clone())
+        .debug_selector(move || dbg)
         .xsmall()
         .h(px(metrics::COMPACT_CONTROL))
         .w(px(136.))
@@ -3766,7 +3766,7 @@ fn render_optional_proxy_dropdown(
         None => SharedString::from(none_label),
     };
     Button::new(SharedString::from(id))
-        .debug_selector(move || dbg.clone())
+        .debug_selector(move || dbg)
         .xsmall()
         .h(px(metrics::COMPACT_CONTROL))
         .w(px(width))
@@ -3927,7 +3927,7 @@ fn render_step_routing(
                             let id = format!("composer-template-{key}");
                             let dbg = id.clone();
                             Button::new(SharedString::from(id))
-                                .debug_selector(move || dbg.clone())
+                                .debug_selector(move || dbg)
                                 .xsmall()
                                 .h(px(metrics::COMPACT_CONTROL))
                                 .px(px(9.))
@@ -4185,7 +4185,7 @@ fn render_step_routing(
                                                     div().flex_1().min_w_0().child(
                                                         Button::new(SharedString::from(rs_btn_id))
                                                             .debug_selector(move || {
-                                                                rs_btn_dbg.clone()
+                                                                rs_btn_dbg
                                                             })
                                                             .xsmall()
                                                             .h(px(metrics::COMPACT_CONTROL))
@@ -4306,7 +4306,7 @@ fn render_step_routing(
                                                 ))
                                                 .child(
                                                     div()
-                                                        .debug_selector(move || dbg.clone())
+                                                        .debug_selector(move || dbg)
                                                         .flex_1()
                                                         .min_w_0()
                                                         .child(Input::new(input).small()),
@@ -4342,7 +4342,7 @@ fn render_step_routing(
                                                 .gap(px(2.))
                                                 .child(
                                                     Button::new(SharedString::from(up_id))
-                                                        .debug_selector(move || up_dbg.clone())
+                                                        .debug_selector(move || up_dbg)
                                                         .ghost()
                                                         .xsmall()
                                                         .w(px(22.))
@@ -4358,7 +4358,7 @@ fn render_step_routing(
                                                 )
                                                 .child(
                                                     Button::new(SharedString::from(dn_id))
-                                                        .debug_selector(move || dn_dbg.clone())
+                                                        .debug_selector(move || dn_dbg)
                                                         .ghost()
                                                         .xsmall()
                                                         .w(px(22.))
@@ -4376,7 +4376,7 @@ fn render_step_routing(
                                                 )
                                                 .child(
                                                     Button::new(SharedString::from(del_id))
-                                                        .debug_selector(move || del_dbg.clone())
+                                                        .debug_selector(move || del_dbg)
                                                         .ghost()
                                                         .xsmall()
                                                         .w(px(22.))

@@ -357,7 +357,7 @@ pub(super) fn render(
                             .font_features(appearance::tabular_nums())
                             .child(
                                 selectable_text("mitm-mobile-cert-url", cert_download_url)
-                                    .font_family(mono.clone())
+                                    .font_family(mono)
                                     .text_xs()
                                     .text_color(cx.theme().foreground),
                             ),

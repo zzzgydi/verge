@@ -757,7 +757,7 @@ impl MainView {
             select_node: None,
             groups,
         });
-        let view = cx.entity().clone();
+        let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
             let state = draft.read(cx);
             let name_input = state.name_input.clone();
@@ -1035,8 +1035,6 @@ impl MainView {
                         }),
                 )
                 .footer({
-                    let built = built.clone();
-                    let view = view.clone();
                     h_flex()
                         .w_full()
                         .justify_end()
@@ -1062,7 +1060,7 @@ impl MainView {
                                         view.update(cx, |view, cx| {
                                             if let Some(snap) = &view.state.application_settings {
                                                 let mut next = snap.settings.network_scenes.clone();
-                                                next.push(rule.clone());
+                                                next.push(rule);
                                                 view.dispatch(
                                                     UiAction::UpdateNetworkScenes(next),
                                                     cx,

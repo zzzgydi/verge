@@ -12,6 +12,9 @@ rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/zzzgydi/verge"
 
+[workspace.lints.clippy]
+redundant_clone = "deny"
+
 # Work around Cargo resolving disabled optional gpui-fast deps (icu_properties ^2.4)
 # against boa_engine 0.22 (icu_properties ~2.3) while verge uses the default official
 # gpui 0.3.0 backend. Remove these patches and crates/gpui-fast-stubs/ once boa_engine

@@ -914,12 +914,10 @@ impl UiAction {
             }
             Self::StartTap { config } => vec![UiRequest::Tap(TapCommand::Start { config })],
             Self::StopTap => vec![UiRequest::Tap(TapCommand::Stop)],
-            Self::TakeOverTap(id) => vec![UiRequest::Tap(TapCommand::TakeOver {
-                instance_id: id.clone(),
-            })],
-            Self::StopTapInstance(id) => vec![UiRequest::Tap(TapCommand::StopInstance {
-                instance_id: id.clone(),
-            })],
+            Self::TakeOverTap(id) => vec![UiRequest::Tap(TapCommand::TakeOver { instance_id: id })],
+            Self::StopTapInstance(id) => {
+                vec![UiRequest::Tap(TapCommand::StopInstance { instance_id: id })]
+            }
             Self::SetTapPaused { paused } => vec![UiRequest::Tap(TapCommand::SetPaused { paused })],
             Self::UpdateTapConfig { config } => {
                 vec![UiRequest::Tap(TapCommand::UpdateConfig { config })]
@@ -2253,13 +2251,13 @@ impl UiState {
                 self.tap_status.last_error = None;
             }
             TapCommandOutput::CoreUpdate(result) => {
-                if let Some(session) = result.session.as_ref() {
-                    self.tap_status = (**session).clone();
+                if let Some(session) = result.session {
+                    self.tap_status = *session;
                 } else {
-                    if let Some(version) = result.installed_version.clone() {
+                    if let Some(version) = result.installed_version {
                         self.tap_status.version = Some(version);
                     }
-                    if let Some(path) = result.binary_path.clone() {
+                    if let Some(path) = result.binary_path {
                         self.tap_status.binary_available = true;
                         self.tap_status.binary_path = Some(path);
                     }
@@ -3330,7 +3328,7 @@ mod tests {
     fn helper_user_cancel_does_not_pollute_last_error() {
         for command in [AppCommand::InstallHelper, AppCommand::UninstallHelper] {
             let mut state = UiState::default();
-            let req = UiRequest::Profile(command.clone());
+            let req = UiRequest::Profile(command);
             state.begin(&req);
             state.fail(
                 &req,
@@ -4855,7 +4853,7 @@ mod tests {
         // DeleteProfile clears sub:<id>: cache for that profile.
         let p1 = ProfileId::parse("p1").unwrap();
         state.apply_response(UiResponse::Profile {
-            request: AppCommand::DeleteProfile { id: p1.clone() },
+            request: AppCommand::DeleteProfile { id: p1 },
             result: Ok(AppCommandResult {
                 output: AppCommandOutput::None,
                 summary: "deleted".into(),

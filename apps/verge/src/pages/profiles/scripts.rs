@@ -227,9 +227,8 @@ impl MainView {
             Some(profile) => format!("{} · {}", tr(lang, "profiles.script"), profile.name),
             None => tr(lang, "profiles.global_script").to_owned(),
         };
-        let sheet_editor = editor.clone();
         window.open_sheet(cx, move |sheet, _, cx| {
-            let editor = sheet_editor.clone();
+            let editor = editor.clone();
             let state = editor.read(cx);
             let source = state.source.clone();
             let busy = state.request.is_some() || !state.connected;

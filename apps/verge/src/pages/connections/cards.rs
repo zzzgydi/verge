@@ -152,7 +152,7 @@ pub fn bandwidth_share_pie(
 
     let mut container = div().size(px(GROUP_SHARE_PIE_SIZE)).flex_shrink_0();
     if let Some(id) = debug_id {
-        container = container.debug_selector(move || id.clone());
+        container = container.debug_selector(move || id);
     }
     container.child(
         canvas(

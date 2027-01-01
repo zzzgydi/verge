@@ -2392,15 +2392,14 @@ rules:
         add_manual(&mut store, "Exit-A", 1080);
         let id_a = pool_id_by_name(&store, "Exit-A");
 
-        let base = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
+        let mut base = recipe(vec![node(&id_a, Some("Exit-A"), None)], Vec::new(), "Proxy");
         let base_out = compose_profile_yaml(&base, store.nodes(), &store).unwrap();
         let base_val = parsed_composed(&base_out.yaml);
         assert_eq!(base_val.get("mode").and_then(Value::as_str), Some("rule"));
         assert!(base_val.get("dns").is_none());
 
-        let mut with_empty_map = base.clone();
-        with_empty_map.verge_merge = Some(serde_json::Map::new());
-        let empty_out = compose_profile_yaml(&with_empty_map, store.nodes(), &store).unwrap();
+        base.verge_merge = Some(serde_json::Map::new());
+        let empty_out = compose_profile_yaml(&base, store.nodes(), &store).unwrap();
         assert_eq!(empty_out.yaml, base_out.yaml);
         assert!(
             parse_composed_verge_merge_yaml("   \n# comment only\n")
@@ -2734,12 +2733,7 @@ tcp-concurrent: true
         desktop_recipe.verge_merge = Some(desktop_merge.clone());
         let pid = ProfileId::parse("composed-desktop-protected").unwrap();
         store
-            .compose_profile(
-                pid.clone(),
-                "Desktop Protected".into(),
-                desktop_recipe.clone(),
-                100,
-            )
+            .compose_profile(pid.clone(), "Desktop Protected".into(), desktop_recipe, 100)
             .unwrap();
 
         // Omitting verge-merge on overwrite must be rejected.

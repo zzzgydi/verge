@@ -995,7 +995,7 @@ mod tests {
             responses: VecDeque::from([
                 Ok(release_json("v0.2.0", false, false)),
                 Ok(format!("{digest}  {APP_ASSET_NAME}\n").into_bytes()),
-                Ok(zip_bytes.clone()),
+                Ok(zip_bytes),
             ]),
             requested_urls: Vec::new(),
         };

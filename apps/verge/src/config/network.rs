@@ -592,7 +592,7 @@ mod tests {
         store.set_network_override(Some(settings.clone())).unwrap();
         let mut store = FileProfileStore::open(&directory.0).unwrap();
         let yaml = store.merged_yaml(&id).unwrap();
-        let root: Value = serde_yaml::from_str(&yaml).unwrap();
+        let mut root: Value = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(
             root["rules"],
             serde_yaml::to_value([
@@ -615,14 +615,10 @@ mod tests {
         );
         assert!(!yaml.contains("auth-key"));
         assert_eq!(store.yaml(&id).unwrap(), source);
-        let mut collision = root.clone();
         assert_eq!(
-            super::super::tailscale::inject(
-                collision.as_mapping_mut().unwrap(),
-                &settings.tailscale
-            )
-            .unwrap_err()
-            .code,
+            super::super::tailscale::inject(root.as_mapping_mut().unwrap(), &settings.tailscale)
+                .unwrap_err()
+                .code,
             ErrorCode::Conflict
         );
         settings.tailscale.enabled = false;

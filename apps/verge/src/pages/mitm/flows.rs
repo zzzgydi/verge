@@ -3262,7 +3262,7 @@ fn render_inspector(
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     div()
-                                        .font_family(mono.clone())
+                                        .font_family(mono)
                                         .font_semibold()
                                         .text_color(status_color(summary.status, cx))
                                         .child(if summary.status > 0 {

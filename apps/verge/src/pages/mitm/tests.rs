@@ -1407,7 +1407,7 @@ fn mitm_topbar_tabs_precede_status_pill_and_rules_tab_edits_offline(
         &get_rules_req,
         UiResponse::Tap {
             request: TapCommand::GetRules,
-            result: Ok(TapCommandOutput::Rules(loaded.clone())),
+            result: Ok(TapCommandOutput::Rules(loaded)),
         },
     );
     cx.update(|window, cx| {

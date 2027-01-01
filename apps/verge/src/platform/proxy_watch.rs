@@ -911,7 +911,7 @@ mod tests {
         };
 
         // 1. Re-arming on mode switch (Manual -> PAC) then EOF restores original.
-        let mut proxy = DesktopSystemProxy::new(FakeBackend::new(original.clone()), &recovery_path)
+        let mut proxy = DesktopSystemProxy::new(FakeBackend::new(original), &recovery_path)
             .with_owner_id("daemon-1");
         let services = proxy.list_network_services().unwrap();
         proxy.configure(&services, &verge_target).unwrap();
@@ -953,9 +953,8 @@ mod tests {
         );
 
         // 3. New daemon instance ("daemon-2") takes over before old watcher runs -> untouched!
-        let mut daemon2 =
-            DesktopSystemProxy::new(FakeBackend::new(user_custom.clone()), &recovery_path)
-                .with_owner_id("daemon-2");
+        let mut daemon2 = DesktopSystemProxy::new(FakeBackend::new(user_custom), &recovery_path)
+            .with_owner_id("daemon-2");
         let daemon2_target = SystemProxyTarget::Manual {
             endpoint: ProxyEndpoint::new("127.0.0.1", 7898).unwrap(),
             bypass: vec!["localhost".into()],

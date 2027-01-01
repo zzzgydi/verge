@@ -213,16 +213,13 @@ impl MainView {
                         .cancel_text(tr(lang, "common.cancel"))
                         .show_cancel(true),
                 )
-                .on_close({
-                    let view = view.clone();
-                    move |_, _, cx| {
-                        view.update(cx, |view, cx| {
-                            view.details_request.update(cx, |request, cx| {
-                                *request = None;
-                                cx.notify();
-                            });
+                .on_close(move |_, _, cx| {
+                    view.update(cx, |view, cx| {
+                        view.details_request.update(cx, |request, cx| {
+                            *request = None;
+                            cx.notify();
                         });
-                    }
+                    });
                 })
                 .on_ok(move |event, window, cx| save(event, window, cx))
         });

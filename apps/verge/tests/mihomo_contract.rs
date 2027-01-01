@@ -836,7 +836,7 @@ fn real_mihomo_validates_generated_composed_profile_yaml() {
     store
         .import(
             verge::domain::Profile {
-                id: source_id.clone(),
+                id: source_id,
                 name: "Airport".into(),
                 source: verge::domain::ProfileSource::Local,
                 update_policy: verge::domain::UpdatePolicy::Manual,

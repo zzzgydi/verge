@@ -1165,7 +1165,7 @@ fn live_tap_mcp_expiration_takeover_and_preferences() {
     // User stops the taken-over session by matching instance ID.
     harness
         .execute_tap(TapCommand::StopInstance {
-            instance_id: session_b.instance_id.clone(),
+            instance_id: session_b.instance_id,
         })
         .unwrap();
 

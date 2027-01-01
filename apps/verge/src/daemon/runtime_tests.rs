@@ -827,7 +827,6 @@ fn slow_provider_update_does_not_block_concurrent_ipc_and_orders_followup_list()
     let put_started_srv = provider_put_started.clone();
     let put_finished_srv = provider_put_finished.clone();
     let list_saw_srv = list_saw_finished.clone();
-    let release_srv = release_rx.clone();
 
     // Serve 4 concurrent Mihomo HTTP requests: 1 slow PUT, 1 fast GET /configs, and 2 GET /providers/*
     let mock_server = std::thread::spawn(move || {
@@ -837,7 +836,7 @@ fn slow_provider_update_does_not_block_concurrent_ipc_and_orders_followup_list()
             let put_started = put_started_srv.clone();
             let put_finished = put_finished_srv.clone();
             let list_saw = list_saw_srv.clone();
-            let release = release_srv.clone();
+            let release = release_rx.clone();
             handles.push(std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
@@ -1411,7 +1410,7 @@ fn backend_init_quarantines_incompatible_profiles_manifest_without_touching_sibl
     );
     assert!(!paths.profiles_manifest_file().exists());
     assert!(!config.is_first_run());
-    let reopened = Backend::new(config.clone()).unwrap();
+    let reopened = Backend::new(config).unwrap();
     assert!(reopened.startup_config_quarantine.is_none());
     assert!(!reopened.config.is_first_run());
     // Sibling profile source and non-conflicting legacy root files remain untouched.

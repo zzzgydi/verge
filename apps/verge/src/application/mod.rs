@@ -6098,7 +6098,7 @@ proxies:
             res
         };
         assert!(!reloaded);
-        let node_id = created_node.node_id.clone();
+        let node_id = created_node.node_id;
         let node_pipeline = format!(
             "version: 1\nsteps:\n  - id: add-node\n    name: Add Node\n    op: proxy-node\n    with:\n      target:\n        node-id: '{node_id}'\n  - id: p-rand\n    name: Profile Random\n    op: js\n    with:\n      code: |\n        function main(c){{c.pnonce=Math.random();return c}}\n"
         );

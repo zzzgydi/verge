@@ -2787,9 +2787,8 @@ fn render_step_row(
                                     let ui_state = ui_state.clone();
                                     let merge_editor = el.merge_editor.clone();
                                     let view = el.view.clone();
-                                    let target_id = step_id.clone();
                                     move |_, window, cx| {
-                                        if target_id == PINNED_ROUTES_STEP_ID {
+                                        if step_id == PINNED_ROUTES_STEP_ID {
                                             return;
                                         }
                                         if mutate_pipeline_yaml(
@@ -2798,7 +2797,7 @@ fn render_step_row(
                                             window,
                                             cx,
                                             |cfg| {
-                                                cfg.steps.retain(|s| s.id != target_id);
+                                                cfg.steps.retain(|s| s.id != step_id);
                                                 Ok(())
                                             },
                                         )
@@ -2806,12 +2805,12 @@ fn render_step_row(
                                         {
                                             ui_state.update(cx, |state, cx| {
                                                 if state.expanded_step_id.as_deref()
-                                                    == Some(target_id.as_str())
+                                                    == Some(step_id.as_str())
                                                 {
                                                     state.expanded_step_id = None;
                                                     state.clear_active_form();
                                                 }
-                                                state.replaced_original_node_ids.remove(&target_id);
+                                                state.replaced_original_node_ids.remove(&step_id);
                                                 state.step_error = None;
                                                 cx.notify();
                                             });
@@ -3042,14 +3041,13 @@ fn render_step_form(
                                             let ui_state = ui_state.clone();
                                             let step_id = step_id.clone();
                                             let node_id_input = node_id.clone();
-                                            let orig_missing = picker_orig_missing.clone();
                                             move |_, window, cx| {
                                                 open_node_picker_dialog(
                                                     view.clone(),
                                                     ui_state.clone(),
                                                     step_id.clone(),
                                                     node_id_input.clone(),
-                                                    orig_missing.clone(),
+                                                    picker_orig_missing.clone(),
                                                     lang,
                                                     window,
                                                     cx,
@@ -3681,10 +3679,7 @@ fn render_step_form(
         )
         .child(
             Button::new(SharedString::from(format!("pipeline-apply-{step_id}")))
-                .debug_selector({
-                    let step_id = step_id.clone();
-                    move || format!("pipeline-step-apply-{step_id}")
-                })
+                .debug_selector(move || format!("pipeline-step-apply-{step_id}"))
                 .label(tr(lang, "pipeline.action.apply_step"))
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
@@ -4066,11 +4061,8 @@ fn render_node_ref_card(
                                 )
                                 .child(
                                     div()
-                                        .debug_selector({
-                                            let step_id_owned = step_id_owned.clone();
-                                            move || {
-                                                format!("pipeline-missing-node-id-{step_id_owned}")
-                                            }
+                                        .debug_selector(move || {
+                                            format!("pipeline-missing-node-id-{step_id_owned}")
                                         })
                                         .min_w_0()
                                         .truncate()
@@ -4097,9 +4089,8 @@ fn render_node_ref_card(
         }
         NodeIdRefStatus::Resolved(node) => {
             let proto = node.protocol.trim().to_ascii_uppercase();
-            let resolved_dbg = step_id_owned.clone();
             v_flex()
-                .debug_selector(move || format!("pipeline-resolved-node-card-{resolved_dbg}"))
+                .debug_selector(move || format!("pipeline-resolved-node-card-{step_id_owned}"))
                 .w_full()
                 .min_w_0()
                 .px_3()

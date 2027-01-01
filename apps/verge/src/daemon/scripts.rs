@@ -601,7 +601,7 @@ mod tests {
             .execute_profile(AppCommand::PublishScriptDraft {
                 id: Some(id.clone()),
                 source: None,
-                expected_revision: st.revision.clone(),
+                expected_revision: st.revision,
             })
             .unwrap();
         assert!(!backend.profiles.script_enabled(Some(&id)).unwrap());

@@ -610,8 +610,6 @@ impl MainView {
             let save = {
                 let name_input = name_input.clone();
                 let addr_input = addr_input.clone();
-                let view = view.clone();
-                let editing_id = editing_id.clone();
                 std::rc::Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
                     let name = name_input.read(cx).value().trim().to_owned();
                     if name.is_empty() || name.chars().count() > 80 {

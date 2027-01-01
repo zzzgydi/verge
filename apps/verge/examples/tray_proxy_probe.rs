@@ -42,7 +42,7 @@ mod native {
             .unwrap()
             .bind(move |command| tx.send(command).unwrap());
         let tray = bound.get(marker);
-        let snapshot = TraySnapshot {
+        let mut stale = TraySnapshot {
             menu: Arc::new(TrayMenuState {
                 language: "zh-CN".into(),
                 can_enable_system_proxy: true,
@@ -50,7 +50,7 @@ mod native {
             }),
             ..Default::default()
         };
-        tray.update(&snapshot).unwrap();
+        tray.update(&stale).unwrap();
         let menu = tray
             .status
             .menu(marker)
@@ -73,7 +73,6 @@ mod native {
             .unwrap()
             .to_vec();
         let old_animation = tray.start_click_animation().unwrap();
-        let mut stale = snapshot.clone();
         Arc::make_mut(&mut stale.menu).language = "en".into();
         let active = Arc::new(dispatch2::MainThreadBound::new(
             (bound.clone(), menu.clone()),
@@ -135,8 +134,7 @@ mod native {
         // Neither old traffic nor deferred structural updates can revive a quitting tray.
         tray.update_menu(&stale.menu).unwrap();
         tray.update(&stale).unwrap();
-        let updates = TrayUpdateSender::new(bound.clone());
-        let sender = updates.clone();
+        let sender = TrayUpdateSender::new(bound.clone());
         std::thread::spawn(move || {
             sender.send(stale);
             sender.begin_shutdown();

@@ -1457,7 +1457,7 @@ pub(super) fn open_rule_set_editor_dialog(
                 let active = behavior.eq_ignore_ascii_case(choice);
                 let debug = format!("ruleset-behavior-{choice}");
                 Button::new(debug.clone())
-                    .debug_selector(move || debug.clone())
+                    .debug_selector(move || debug)
                     .xsmall()
                     .outline()
                     .cursor_pointer()
@@ -1485,7 +1485,7 @@ pub(super) fn open_rule_set_editor_dialog(
                     let active = format_val.eq_ignore_ascii_case(choice);
                     let debug = format!("ruleset-format-{choice}");
                     Button::new(debug.clone())
-                        .debug_selector(move || debug.clone())
+                        .debug_selector(move || debug)
                         .xsmall()
                         .outline()
                         .cursor_pointer()
@@ -1623,11 +1623,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         div()
                             .debug_selector(|| "ruleset-editor-payload".into())
                             .w_full()
-                            .child(
-                                Textarea::new(&payload_input)
-                                    .font_family(mono.clone())
-                                    .h(px(140.)),
-                            ),
+                            .child(Textarea::new(&payload_input).font_family(mono).h(px(140.))),
                     ),
             ),
         };
@@ -1773,7 +1769,7 @@ fn open_delete_rule_set_dialog(
     }
     let lang = view.lang();
     let name = display_name(&rule_set).to_owned();
-    let id = rule_set.id.clone();
+    let id = rule_set.id;
     let submission = cx.new(|_| DialogSubmission::default());
     let observation = Rc::new(cx.observe(&submission, |_, _, cx| cx.notify()));
     let view_entity = cx.entity();

@@ -277,8 +277,7 @@ pub(super) fn render_unsupported_desktop_card(
                                         ),
                                 )
                                 .child({
-                                    let copy_value = address.clone();
-                                    let disabled = copy_value.is_none();
+                                    let disabled = address.is_none();
                                     Button::new("settings-unsupported-copy-address")
                                         .debug_selector(|| {
                                             "settings-unsupported-copy-address".into()
@@ -291,7 +290,7 @@ pub(super) fn render_unsupported_desktop_card(
                                         .disabled(disabled)
                                         .when(!disabled, |b| b.cursor_pointer())
                                         .on_click(move |_, window, cx| {
-                                            if let Some(addr) = copy_value.clone() {
+                                            if let Some(addr) = address.clone() {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     addr,
                                                 ));
@@ -356,8 +355,7 @@ pub(super) fn render_unsupported_desktop_card(
                                         ),
                                 )
                                 .child({
-                                    let copy_cmd = proxy_env.clone();
-                                    let disabled = copy_cmd.is_none();
+                                    let disabled = proxy_env.is_none();
                                     Button::new("settings-unsupported-copy-env")
                                         .debug_selector(|| "settings-unsupported-copy-env".into())
                                         .label(tr(lang, "proxy.unsupported_desktop.copy_command"))
@@ -368,7 +366,7 @@ pub(super) fn render_unsupported_desktop_card(
                                         .disabled(disabled)
                                         .when(!disabled, |b| b.cursor_pointer())
                                         .on_click(move |_, window, cx| {
-                                            if let Some(cmd) = copy_cmd.clone() {
+                                            if let Some(cmd) = proxy_env.clone() {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     cmd,
                                                 ));

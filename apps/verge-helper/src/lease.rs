@@ -1295,7 +1295,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let tun = shared_tun_backend(LeaseScopedFake {
             active: None,
-            events: events.clone(),
+            events,
         });
         let (mut client, server) = UnixStream::pair().unwrap();
         let tun_worker = tun.clone();
