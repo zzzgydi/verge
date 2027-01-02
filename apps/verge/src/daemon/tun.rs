@@ -3258,8 +3258,8 @@ mod tests {
 
         let (_, en_body) = format_tun_failure_notification("en", &alert);
         let (_, zh_body) = format_tun_failure_notification("zh-CN", &alert);
-        assert!(en_body.contains("1"));
-        assert!(zh_body.contains("1"));
+        assert!(en_body.contains('1'));
+        assert!(zh_body.contains('1'));
 
         // Pure CIDR payload falls back to generic localized wording without appending raw CIDR.
         backend.begin_tun_recovery(

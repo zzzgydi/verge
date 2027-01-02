@@ -625,7 +625,7 @@ impl RawYamlOp {
         if self.yaml.len() > PIPELINE_RAW_YAML_LIMIT {
             return Err(AppError::new(
                 ErrorCode::ValidationFailed,
-                format!("raw-yaml exceeds {} bytes", PIPELINE_RAW_YAML_LIMIT),
+                format!("raw-yaml exceeds {PIPELINE_RAW_YAML_LIMIT} bytes"),
             ));
         }
         let Some(mapping) = parse_raw_yaml_mapping(&self.yaml)? else {

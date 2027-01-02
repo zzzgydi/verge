@@ -3147,8 +3147,8 @@ proxy-groups:
     let err = validate_proxy_graph_acyclic(&cyclic_backtick)
         .expect_err("backtick-split filter '^A$`^B$' must match A and detect A -> G -> A cycle");
     assert_eq!(err.code, ErrorCode::ValidationFailed);
-    assert!(err.message.contains("A"));
-    assert!(err.message.contains("G"));
+    assert!(err.message.contains('A'));
+    assert!(err.message.contains('G'));
 
     // Backtick-split exclude-filter "^A$`^C$" excludes A cleanly -> acyclic!
     let excluded_backtick: serde_yaml::Value = serde_yaml::from_str(

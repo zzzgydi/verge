@@ -4293,8 +4293,7 @@ nameserver-policy:
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\nprintf 'level=fatal msg=\"parse \\\"%s\\\": failed %s\"\\n' '{}' '{}'\nexit 1\n",
-                    clean_ipv6_url, ipv6_uuid
+                    "#!/bin/sh\nprintf 'level=fatal msg=\"parse \\\"%s\\\": failed %s\"\\n' '{clean_ipv6_url}' '{ipv6_uuid}'\nexit 1\n"
                 ),
             )
             .unwrap();

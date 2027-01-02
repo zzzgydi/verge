@@ -364,8 +364,7 @@ fn mcp_pipeline_js_crud_toggle_reorder_placeholder_guards_and_undo() {
                 err.code,
                 ErrorCode::ValidationFailed | ErrorCode::InvalidInput | ErrorCode::NotFound
             ),
-            "expected rejection for '{bad_file}', got {:?}",
-            err
+            "expected rejection for '{bad_file}', got {err:?}"
         );
     }
     assert!(

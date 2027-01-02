@@ -111,9 +111,7 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     let longest_text = cx.debug_bounds("log-text-100").unwrap();
     assert!(
         longest.right() <= viewport.right() - px(16.) + px(0.5),
-        "longest line must clear vertical scrollbar track: {:?} vs {:?}",
-        longest,
-        viewport
+        "longest line must clear vertical scrollbar track: {longest:?} vs {viewport:?}"
     );
     assert!(
         (longest.right() - (scroll.bounds().right() - px(super::LOG_LIST_RIGHT_PAD))).abs()
@@ -150,9 +148,7 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     let last_text = cx.debug_bounds("log-text-120").unwrap();
     assert!(
         last_row.bottom() <= viewport.bottom() - px(16.) + px(0.5),
-        "bottom-most log row must clear horizontal scrollbar track: {:?} vs {:?}",
-        last_row,
-        viewport
+        "bottom-most log row must clear horizontal scrollbar track: {last_row:?} vs {viewport:?}"
     );
     assert!(
         (last_row.bottom() - (scroll.bounds().bottom() - px(super::LOG_LIST_BOTTOM_PAD))).abs()
