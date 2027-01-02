@@ -2107,11 +2107,7 @@ fn sanitize_host_target_value(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if trimmed.parse::<IpAddr>().is_ok() || is_plain_hostname(trimmed) {
-        Some(trimmed.to_owned())
-    } else {
-        None
-    }
+    (trimmed.parse::<IpAddr>().is_ok() || is_plain_hostname(trimmed)).then(|| trimmed.to_owned())
 }
 
 fn sanitize_hosts_mapping(hosts_value: &serde_yaml::Value) -> BTreeMap<String, Vec<String>> {

@@ -434,11 +434,9 @@ pub fn search(input: &Entity<InputState>, id: &'static str) -> impl IntoElement 
 }
 
 pub fn choices<'a>(values: impl IntoIterator<Item = Cow<'a, str>>) -> Vec<(String, String)> {
-    let mut seen: HashSet<Cow<'a, str>> = HashSet::new();
+    let mut seen = HashSet::new();
     for value in values {
-        if !seen.contains(&value) {
-            seen.insert(value);
-        }
+        seen.insert(value);
     }
     let mut unique: Vec<String> = seen.into_iter().map(Cow::into_owned).collect();
     unique.sort_unstable();

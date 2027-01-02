@@ -3034,11 +3034,7 @@ pub(super) fn handle_task(
                 } else {
                     resolve_global_script_preview_profile(backend, profile_id.as_deref())?
                 };
-                let scope_id = if scope == "profile" {
-                    Some(&target.id)
-                } else {
-                    None
-                };
+                let scope_id = (scope == "profile").then_some(&target.id);
                 let sensitive = backend.sensitive_values();
                 let sensitive_refs = sensitive_refs(&sensitive);
                 let redact = text_redactor(backend, &sensitive_refs);

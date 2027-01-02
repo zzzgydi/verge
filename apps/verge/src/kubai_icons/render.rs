@@ -586,11 +586,8 @@ fn maybe_bend_path(
         let active = candidate?;
         let gx = active.geom_scale_x.unwrap_or(1.0);
         let gy = active.geom_scale_y.unwrap_or(1.0);
-        if (gx - 1.0).abs() > 1e-6 || (gy - 1.0).abs() > 1e-6 {
-            Some((gx, gy, active.origin.unwrap_or([12.0, 12.0])))
-        } else {
-            None
-        }
+        ((gx - 1.0).abs() > 1e-6 || (gy - 1.0).abs() > 1e-6)
+            .then(|| (gx, gy, active.origin.unwrap_or([12.0, 12.0])))
     };
     let chosen = pick(pose).or_else(|| if in_mask { None } else { pick(all_pose) });
     match chosen {
