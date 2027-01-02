@@ -150,8 +150,7 @@ impl LiveTapMcpHarness {
                     Ok(DaemonEvent::McpCommit(commit)) => {
                         handle_commit(&mut backend, &pump_server, &mut tray_state, *commit);
                     }
-                    Ok(_) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }

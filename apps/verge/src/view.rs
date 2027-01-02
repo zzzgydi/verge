@@ -1147,8 +1147,8 @@ impl MainView {
                     pending_mcp_auths.push(request.clone());
                     true
                 }
-                crate::domain::RealtimeEvent::McpClientsUpdated(_) => true,
-                crate::domain::RealtimeEvent::TunFailureAlert(_) => true,
+                crate::domain::RealtimeEvent::McpClientsUpdated(_)
+                | crate::domain::RealtimeEvent::TunFailureAlert(_) => true,
                 crate::domain::RealtimeEvent::GlobalHotkeyStatus(status) => {
                     let prev = &self.state.global_hotkey_status;
                     if prev != status {
@@ -1987,8 +1987,7 @@ impl MainView {
                     self.dispatch(UiAction::RefreshTapLogs, cx);
                 }
             }
-            Page::Connections => {}
-            Page::Test => {}
+            Page::Connections | Page::Test => {}
             Page::Mitm => {
                 self.dispatch(UiAction::RefreshTapStatus, cx);
                 let should_load_rules = {

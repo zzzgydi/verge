@@ -802,9 +802,8 @@ fn trailing_odd_proxy_card_matches_full_row_column_width(cx: &mut TestAppContext
     assert!(columns >= 2, "expected multi-column grid, got {columns}");
     let first_row_left = cx.debug_bounds("proxy-card-0-0").unwrap();
     let trailing_selector = match columns {
-        2 => "proxy-card-0-4",
         3 => "proxy-card-0-3",
-        4 => "proxy-card-0-4",
+        2 | 4 => "proxy-card-0-4",
         other => panic!("unexpected column count: {other}"),
     };
     let trailing_card = cx.debug_bounds(trailing_selector).unwrap();

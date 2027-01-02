@@ -519,10 +519,10 @@ pub(super) fn response_system_proxy(response: &UiResponse) -> Option<SystemProxy
 
 pub(super) fn changes_menu(request: &UiRequest) -> bool {
     match request {
-        UiRequest::Optimization(crate::optimization::Command::Apply { .. }) => true,
-        UiRequest::Optimization(crate::optimization::Command::RevertFailover { .. }) => true,
-        UiRequest::Optimization(_) => false,
-        UiRequest::NetworkTest(_) => false,
+        UiRequest::Optimization(
+            crate::optimization::Command::Apply { .. }
+            | crate::optimization::Command::RevertFailover { .. },
+        ) => true,
         UiRequest::SystemProxy(command) => !matches!(command, SystemProxyCommand::GetState),
         UiRequest::Runtime(command) => matches!(
             command,
@@ -531,7 +531,9 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
                 | RuntimeCommand::SetNetworkSettings { .. }
                 | RuntimeCommand::UpdateProvider { .. }
         ),
-        UiRequest::Profile(
+        UiRequest::Optimization(_)
+        | UiRequest::NetworkTest(_)
+        | UiRequest::Profile(
             AppCommand::SaveNetworkTestCache { .. }
             | AppCommand::DismissTunFailureAlert
             | AppCommand::DismissStartupConfigQuarantine,

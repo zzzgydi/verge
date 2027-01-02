@@ -270,11 +270,9 @@ impl FlowColumn {
             Self::Method => Some(48.0),
             Self::Status => Some(44.0),
             Self::Address => None,
-            Self::Protocol => Some(58.0),
-            Self::ContentType => Some(58.0),
+            Self::Protocol | Self::ContentType => Some(58.0),
             Self::Rules => Some(84.0),
-            Self::Duration => Some(64.0),
-            Self::Size => Some(64.0),
+            Self::Duration | Self::Size => Some(64.0),
             Self::StartedAt => Some(68.0),
         }
     }

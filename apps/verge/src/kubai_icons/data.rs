@@ -484,7 +484,6 @@ pub const KUBAI_ASSET_PATHS: &[&str] = &[
 /// Resolves an `icons/<name>.svg` asset path to its Kubai Line icon definition and variant.
 pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant)> {
     match path {
-        "icons/a-large-small.svg" => Some((KubaiLineIcon::TextSize, KubaiLineVariant::Outline)),
         "icons/arrow-down.svg" => Some((KubaiLineIcon::ArrowDown, KubaiLineVariant::Outline)),
         "icons/arrow-left.svg" => Some((KubaiLineIcon::ArrowLeft, KubaiLineVariant::Outline)),
         "icons/arrow-right.svg" => Some((KubaiLineIcon::ArrowRight, KubaiLineVariant::Outline)),
@@ -492,16 +491,18 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/arrow-up-down.svg" => Some((KubaiLineIcon::ArrowUpDown, KubaiLineVariant::Outline)),
         "icons/asterisk.svg" => Some((KubaiLineIcon::Asterisk, KubaiLineVariant::Outline)),
         "icons/ban.svg" => Some((KubaiLineIcon::Ban, KubaiLineVariant::Outline)),
-        "icons/battery.svg" => Some((KubaiLineIcon::Battery, KubaiLineVariant::Outline)),
+        "icons/battery.svg" | "icons/battery-full.svg" => {
+            Some((KubaiLineIcon::Battery, KubaiLineVariant::Outline))
+        }
         "icons/battery-charging.svg" => {
             Some((KubaiLineIcon::BatteryCharging, KubaiLineVariant::Outline))
         }
-        "icons/battery-full.svg" => Some((KubaiLineIcon::Battery, KubaiLineVariant::Outline)),
-        "icons/battery-low.svg" => Some((KubaiLineIcon::BatteryLow, KubaiLineVariant::Outline)),
+        "icons/battery-low.svg" | "icons/battery-warning.svg" => {
+            Some((KubaiLineIcon::BatteryLow, KubaiLineVariant::Outline))
+        }
         "icons/battery-medium.svg" => {
             Some((KubaiLineIcon::BatteryMedium, KubaiLineVariant::Outline))
         }
-        "icons/battery-warning.svg" => Some((KubaiLineIcon::BatteryLow, KubaiLineVariant::Outline)),
         "icons/bell.svg" => Some((KubaiLineIcon::Bell, KubaiLineVariant::Outline)),
         "icons/book-open.svg" => Some((KubaiLineIcon::BookOpen, KubaiLineVariant::Outline)),
         "icons/bot.svg" => Some((KubaiLineIcon::Bot, KubaiLineVariant::Outline)),
@@ -515,7 +516,9 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/chevron-down.svg" => Some((KubaiLineIcon::ChevronDown, KubaiLineVariant::Outline)),
         "icons/chevron-left.svg" => Some((KubaiLineIcon::ChevronLeft, KubaiLineVariant::Outline)),
         "icons/chevron-right.svg" => Some((KubaiLineIcon::ChevronRight, KubaiLineVariant::Outline)),
-        "icons/chevron-up.svg" => Some((KubaiLineIcon::ChevronUp, KubaiLineVariant::Outline)),
+        "icons/chevron-up.svg" | "icons/sort-ascending.svg" => {
+            Some((KubaiLineIcon::ChevronUp, KubaiLineVariant::Outline))
+        }
         "icons/chevrons-down-up.svg" => {
             Some((KubaiLineIcon::ChevronsDownUp, KubaiLineVariant::Outline))
         }
@@ -528,10 +531,14 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/circle-user.svg" => Some((KubaiLineIcon::UserRound, KubaiLineVariant::Outline)),
         "icons/circle-x.svg" => Some((KubaiLineIcon::CircleX, KubaiLineVariant::Outline)),
         "icons/clock.svg" => Some((KubaiLineIcon::Clock, KubaiLineVariant::Outline)),
-        "icons/close.svg" => Some((KubaiLineIcon::X, KubaiLineVariant::Outline)),
+        "icons/close.svg" | "icons/window-close.svg" => {
+            Some((KubaiLineIcon::X, KubaiLineVariant::Outline))
+        }
         "icons/copy.svg" => Some((KubaiLineIcon::Copy, KubaiLineVariant::Outline)),
         "icons/cpu.svg" => Some((KubaiLineIcon::Cpu, KubaiLineVariant::Outline)),
-        "icons/dash.svg" => Some((KubaiLineIcon::Minus, KubaiLineVariant::Outline)),
+        "icons/dash.svg" | "icons/minus.svg" | "icons/window-minimize.svg" => {
+            Some((KubaiLineIcon::Minus, KubaiLineVariant::Outline))
+        }
         "icons/delete.svg" => Some((KubaiLineIcon::Delete, KubaiLineVariant::Outline)),
         "icons/ellipsis.svg" => Some((KubaiLineIcon::MoreHorizontal, KubaiLineVariant::Outline)),
         "icons/ellipsis-vertical.svg" => {
@@ -542,8 +549,9 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/eye-off.svg" => Some((KubaiLineIcon::EyeOff, KubaiLineVariant::Outline)),
         "icons/file.svg" => Some((KubaiLineIcon::File, KubaiLineVariant::Outline)),
         "icons/file-text.svg" => Some((KubaiLineIcon::FileText, KubaiLineVariant::Outline)),
-        "icons/folder.svg" => Some((KubaiLineIcon::Folder, KubaiLineVariant::Outline)),
-        "icons/folder-closed.svg" => Some((KubaiLineIcon::Folder, KubaiLineVariant::Outline)),
+        "icons/folder.svg" | "icons/folder-closed.svg" => {
+            Some((KubaiLineIcon::Folder, KubaiLineVariant::Outline))
+        }
         "icons/folder-open.svg" => Some((KubaiLineIcon::FolderOpen, KubaiLineVariant::Outline)),
         "icons/frame.svg" => Some((KubaiLineIcon::Frame, KubaiLineVariant::Outline)),
         "icons/gallery-vertical-end.svg" => {
@@ -553,8 +561,9 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/github.svg" => Some((KubaiLineIcon::GitBranch, KubaiLineVariant::Outline)),
         "icons/globe.svg" => Some((KubaiLineIcon::Globe, KubaiLineVariant::Outline)),
         "icons/hard-drive.svg" => Some((KubaiLineIcon::HardDrive, KubaiLineVariant::Outline)),
-        "icons/heart.svg" => Some((KubaiLineIcon::Heart, KubaiLineVariant::Outline)),
-        "icons/heart-off.svg" => Some((KubaiLineIcon::Heart, KubaiLineVariant::Outline)),
+        "icons/heart.svg" | "icons/heart-off.svg" => {
+            Some((KubaiLineIcon::Heart, KubaiLineVariant::Outline))
+        }
         "icons/inbox.svg" => Some((KubaiLineIcon::Inbox, KubaiLineVariant::Outline)),
         "icons/info.svg" => Some((KubaiLineIcon::Info, KubaiLineVariant::Outline)),
         "icons/inspector.svg" => Some((KubaiLineIcon::Inspect, KubaiLineVariant::Outline)),
@@ -572,7 +581,6 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/menu.svg" => Some((KubaiLineIcon::Menu, KubaiLineVariant::Outline)),
         "icons/mic.svg" => Some((KubaiLineIcon::Mic, KubaiLineVariant::Outline)),
         "icons/minimize.svg" => Some((KubaiLineIcon::Minimize, KubaiLineVariant::Outline)),
-        "icons/minus.svg" => Some((KubaiLineIcon::Minus, KubaiLineVariant::Outline)),
         "icons/moon.svg" => Some((KubaiLineIcon::Moon, KubaiLineVariant::Outline)),
         "icons/network.svg" => Some((KubaiLineIcon::Network, KubaiLineVariant::Outline)),
         "icons/palette.svg" => Some((KubaiLineIcon::Palette, KubaiLineVariant::Outline)),
@@ -599,24 +607,26 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/plus.svg" => Some((KubaiLineIcon::Plus, KubaiLineVariant::Outline)),
         "icons/redo.svg" => Some((KubaiLineIcon::Redo, KubaiLineVariant::Outline)),
         "icons/redo-2.svg" => Some((KubaiLineIcon::Redo2, KubaiLineVariant::Outline)),
-        "icons/refresh-cw.svg" => Some((KubaiLineIcon::RotateCw, KubaiLineVariant::Outline)),
+        "icons/refresh-cw.svg" | "icons/rotate-cw.svg" => {
+            Some((KubaiLineIcon::RotateCw, KubaiLineVariant::Outline))
+        }
         "icons/replace.svg" => Some((KubaiLineIcon::Replace, KubaiLineVariant::Outline)),
         "icons/resize-corner.svg" => {
             Some((KubaiLineIcon::MoveDiagonal2, KubaiLineVariant::Outline))
         }
-        "icons/rotate-cw.svg" => Some((KubaiLineIcon::RotateCw, KubaiLineVariant::Outline)),
         "icons/search.svg" => Some((KubaiLineIcon::Search, KubaiLineVariant::Outline)),
         "icons/settings.svg" => Some((KubaiLineIcon::Settings, KubaiLineVariant::Outline)),
         "icons/settings-2.svg" => Some((KubaiLineIcon::Sliders, KubaiLineVariant::Outline)),
         "icons/signal-high.svg" => Some((KubaiLineIcon::SignalHigh, KubaiLineVariant::Outline)),
         "icons/signal-low.svg" => Some((KubaiLineIcon::SignalLow, KubaiLineVariant::Outline)),
         "icons/signal-medium.svg" => Some((KubaiLineIcon::SignalMedium, KubaiLineVariant::Outline)),
-        "icons/sort-ascending.svg" => Some((KubaiLineIcon::ChevronUp, KubaiLineVariant::Outline)),
         "icons/sort-descending.svg" => {
             Some((KubaiLineIcon::ChevronDown, KubaiLineVariant::Outline))
         }
         "icons/sparkles.svg" => Some((KubaiLineIcon::Sparkles, KubaiLineVariant::Outline)),
-        "icons/square.svg" => Some((KubaiLineIcon::Square, KubaiLineVariant::Outline)),
+        "icons/square.svg" | "icons/window-maximize.svg" => {
+            Some((KubaiLineIcon::Square, KubaiLineVariant::Outline))
+        }
         "icons/square-terminal.svg" => {
             Some((KubaiLineIcon::SquareTerminal, KubaiLineVariant::Outline))
         }
@@ -634,10 +644,9 @@ pub fn resolve_asset_path(path: &str) -> Option<(KubaiLineIcon, KubaiLineVariant
         "icons/undo.svg" => Some((KubaiLineIcon::Undo, KubaiLineVariant::Outline)),
         "icons/undo-2.svg" => Some((KubaiLineIcon::Undo2, KubaiLineVariant::Outline)),
         "icons/user.svg" => Some((KubaiLineIcon::User, KubaiLineVariant::Outline)),
-        "icons/whole-word.svg" => Some((KubaiLineIcon::TextSize, KubaiLineVariant::Outline)),
-        "icons/window-close.svg" => Some((KubaiLineIcon::X, KubaiLineVariant::Outline)),
-        "icons/window-maximize.svg" => Some((KubaiLineIcon::Square, KubaiLineVariant::Outline)),
-        "icons/window-minimize.svg" => Some((KubaiLineIcon::Minus, KubaiLineVariant::Outline)),
+        "icons/a-large-small.svg" | "icons/whole-word.svg" => {
+            Some((KubaiLineIcon::TextSize, KubaiLineVariant::Outline))
+        }
         "icons/window-restore.svg" => Some((KubaiLineIcon::AppWindows, KubaiLineVariant::Outline)),
         "icons/zap.svg" => Some((KubaiLineIcon::Zap, KubaiLineVariant::Outline)),
         _ => None,

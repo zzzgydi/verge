@@ -235,19 +235,18 @@ pub enum UiRequest {
 impl UiRequest {
     pub fn risk(&self) -> CommandRisk {
         match self {
-            Self::Optimization(crate::optimization::Command::GetState) => CommandRisk::ReadOnly,
-            Self::Optimization(_) => CommandRisk::LowRiskWrite,
             Self::NetworkTest(command) => command.risk(),
             Self::Profile(command) => command.risk(),
             Self::Runtime(command) => command.risk(),
             Self::SystemProxy(command) => command.risk(),
-            Self::Tap(TapCommand::GetStatus | TapCommand::GetLogs | TapCommand::GetRules) => {
+            Self::Optimization(crate::optimization::Command::GetState)
+            | Self::Tap(TapCommand::GetStatus | TapCommand::GetLogs | TapCommand::GetRules) => {
                 CommandRisk::ReadOnly
             }
             Self::Tap(TapCommand::InstallCaCert | TapCommand::UpdateCore { .. }) => {
                 CommandRisk::PrivilegedWrite
             }
-            Self::Tap(_) => CommandRisk::LowRiskWrite,
+            Self::Optimization(_) | Self::Tap(_) => CommandRisk::LowRiskWrite,
         }
     }
 }
@@ -1948,10 +1947,8 @@ impl UiState {
             AppCommandOutput::HelperStatus(status) => {
                 self.helper_status = Some(status);
             }
-            AppCommandOutput::DiagnosticsExported { path } => {
-                self.last_diagnostic_path = Some(path);
-            }
-            AppCommandOutput::ApplicationSettingsExported { path } => {
+            AppCommandOutput::DiagnosticsExported { path }
+            | AppCommandOutput::ApplicationSettingsExported { path } => {
                 self.last_diagnostic_path = Some(path);
             }
             AppCommandOutput::ApplicationSettingsImportPreview(preview) => {
@@ -1982,7 +1979,6 @@ impl UiState {
             AppCommandOutput::ProfileYaml { id, yaml } => {
                 self.profile_yaml = Some((id, yaml));
             }
-            AppCommandOutput::ProfileScript(_) | AppCommandOutput::ScriptPreview(_) => {}
             AppCommandOutput::MergeConfigYaml { yaml, enabled } => {
                 if let Some(enabled) = enabled {
                     self.merge_config_enabled = Some(enabled);
@@ -2008,7 +2004,6 @@ impl UiState {
             AppCommandOutput::MergedProfileYaml { id, yaml } => {
                 self.merged_yaml = Some((id, yaml));
             }
-            AppCommandOutput::RuntimeConfigYaml(_) | AppCommandOutput::NodeYaml(_) => {}
             AppCommandOutput::PinnedRule {
                 rule,
                 profile_id,
@@ -2030,10 +2025,6 @@ impl UiState {
                     }
                 }
             }
-            AppCommandOutput::RecentLogs(_)
-            | AppCommandOutput::PinRulePreview { .. }
-            | AppCommandOutput::MergePreviewDiff(_)
-            | AppCommandOutput::RuntimeConfigAudit(_) => {}
             AppCommandOutput::McpSnapshot(snapshot) => {
                 self.mcp_snapshot = Some(snapshot);
             }
@@ -2095,7 +2086,6 @@ impl UiState {
                     self.node_probe_errors.clear();
                 }
             }
-            AppCommandOutput::NodeDelayStarted { .. } => {}
             AppCommandOutput::RuleSets {
                 rules, references, ..
             } => {
@@ -2103,7 +2093,16 @@ impl UiState {
                 self.rule_sets = rules;
                 self.rule_set_references = references;
             }
-            AppCommandOutput::Composition { .. }
+            AppCommandOutput::ProfileScript(_)
+            | AppCommandOutput::ScriptPreview(_)
+            | AppCommandOutput::RuntimeConfigYaml(_)
+            | AppCommandOutput::NodeYaml(_)
+            | AppCommandOutput::RecentLogs(_)
+            | AppCommandOutput::PinRulePreview { .. }
+            | AppCommandOutput::MergePreviewDiff(_)
+            | AppCommandOutput::RuntimeConfigAudit(_)
+            | AppCommandOutput::NodeDelayStarted { .. }
+            | AppCommandOutput::Composition { .. }
             | AppCommandOutput::CompositionPreview { .. }
             | AppCommandOutput::CompositionReview { .. } => {}
             AppCommandOutput::ComposedProfile(result) => {
@@ -2261,7 +2260,6 @@ impl UiState {
                     buffer.entries = logs.into_iter().map(LogEvent::from).collect();
                 }
             }
-            TapCommandOutput::Rules(_) => {}
             TapCommandOutput::Exported { path } => {
                 self.tap_last_exported_path = Some(path);
                 self.tap_status.last_error = None;
@@ -2280,7 +2278,7 @@ impl UiState {
                 }
                 self.update_checks.remove(&UpdateTarget::Tap);
             }
-            TapCommandOutput::NavigateMitm => {}
+            TapCommandOutput::Rules(_) | TapCommandOutput::NavigateMitm => {}
         }
     }
 
@@ -2609,8 +2607,8 @@ fn is_write_request(request: &UiRequest) -> bool {
     match request {
         UiRequest::SystemProxy(
             SystemProxyCommand::SetEnabled { .. } | SystemProxyCommand::RecoverPending,
-        ) => true,
-        UiRequest::Runtime(
+        )
+        | UiRequest::Runtime(
             RuntimeCommand::SelectProxy { .. }
             | RuntimeCommand::SetMode { .. }
             | RuntimeCommand::SetNetworkSettings { .. }
@@ -2769,7 +2767,6 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::SetScriptEnabled { .. }
             | AppCommand::PublishScriptDraft { .. },
         ) => "profile_script",
-        UiRequest::Profile(AppCommand::UpdateProfileDetails { .. }) => "profile_write",
         UiRequest::Profile(AppCommand::GetMergeConfig) => "merge_config",
         UiRequest::Profile(AppCommand::GetProfileMergeConfig { .. }) => "profile_merge_config",
         UiRequest::Profile(
@@ -2802,7 +2799,8 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::GetPipelineConfig { .. }) => "pipeline_config",
         UiRequest::Profile(AppCommand::SavePipelineConfig { .. }) => "pipeline_config_write",
         UiRequest::Profile(
-            AppCommand::MoveProfile { .. }
+            AppCommand::UpdateProfileDetails { .. }
+            | AppCommand::MoveProfile { .. }
             | AppCommand::ImportProfile { .. }
             | AppCommand::ImportRemoteProfile { .. }
             | AppCommand::SelectProfile { .. }
@@ -2853,7 +2851,6 @@ fn request_key(request: &UiRequest) -> &'static str {
 fn log_meets_level(level: &str, minimum: &str) -> bool {
     let rank = |level| match level {
         "debug" => 0,
-        "info" => 1,
         "warning" | "warn" => 2,
         "error" => 3,
         "silent" => 4,

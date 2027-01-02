@@ -334,11 +334,10 @@ impl MacHelperClient {
             {
                 HelperTunReadiness::Ready
             }
-            Ok(_) => HelperTunReadiness::Incompatible,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 HelperTunReadiness::NotInstalled
             }
-            Err(_) => HelperTunReadiness::Incompatible,
+            Ok(_) | Err(_) => HelperTunReadiness::Incompatible,
         }
     }
 

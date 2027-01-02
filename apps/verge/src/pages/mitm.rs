@@ -2346,9 +2346,8 @@ pub(super) fn method_color(method: &str, cx: &App) -> Hsla {
 
 pub(super) fn status_color(status: i32, cx: &App) -> Hsla {
     match status {
-        101 => cx.theme().chart_2,
         200..=299 => cx.theme().success,
-        300..=399 => cx.theme().chart_2,
+        101 | 300..=399 => cx.theme().chart_2,
         400..=599 | 0 => cx.theme().danger,
         _ => cx.theme().muted_foreground,
     }

@@ -502,11 +502,7 @@ fn validate_whistle_regex(expr: &str) -> Result<(), String> {
                 i += 1;
                 can_repeat = true;
             }
-            '|' => {
-                i += 1;
-                can_repeat = false;
-            }
-            '^' | '$' => {
+            '|' | '^' | '$' => {
                 i += 1;
                 can_repeat = false;
             }
