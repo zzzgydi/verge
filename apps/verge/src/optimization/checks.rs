@@ -129,7 +129,7 @@ pub(crate) fn fingerprint() -> Result<String, AppError> {
                 let interface = &*item;
                 if !interface.ifa_addr.is_null() && interface.ifa_flags & libc::IFF_UP as u32 != 0 {
                     let name = CStr::from_ptr(interface.ifa_name).to_string_lossy();
-                    let address = match (*interface.ifa_addr).sa_family as i32 {
+                    let address = match i32::from((*interface.ifa_addr).sa_family) {
                         libc::AF_INET => Some(
                             Ipv4Addr::from(
                                 (*(interface.ifa_addr as *const libc::sockaddr_in))

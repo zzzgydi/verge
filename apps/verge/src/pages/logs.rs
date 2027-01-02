@@ -238,7 +238,7 @@ impl LogDrawerState {
         }
         self.target_open = open;
         if open {
-            let remaining = (1.0 - self.progress).clamp(0.0, 1.0) as f64;
+            let remaining = f64::from((1.0 - self.progress).clamp(0.0, 1.0));
             if remaining <= 0.001 {
                 self.progress = 1.0;
                 self.from_progress = 1.0;
@@ -251,7 +251,7 @@ impl LogDrawerState {
                 self.animating = true;
             }
         } else {
-            let remaining = self.progress.clamp(0.0, 1.0) as f64;
+            let remaining = f64::from(self.progress.clamp(0.0, 1.0));
             if remaining <= 0.001 {
                 self.progress = 0.0;
                 self.from_progress = 0.0;

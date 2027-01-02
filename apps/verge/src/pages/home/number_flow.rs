@@ -55,9 +55,9 @@ pub enum SlotKey {
 fn visual_order(key: SlotKey) -> (u8, i32) {
     match key {
         SlotKey::Sign => (0, 0),
-        SlotKey::Int(place) => (1, -(place as i32)),
+        SlotKey::Int(place) => (1, -i32::from(place)),
         SlotKey::Decimal => (2, 0),
-        SlotKey::Frac(index) => (3, index as i32),
+        SlotKey::Frac(index) => (3, i32::from(index)),
     }
 }
 

@@ -152,7 +152,7 @@ impl InspectorPanelState {
         } else {
             INSPECTOR_CLOSE_DURATION_MS
         };
-        self.duration_ms = (base_ms * delta as f64).max(16.0);
+        self.duration_ms = (base_ms * f64::from(delta)).max(16.0);
         self.started_at_ms = now_ms;
         self.animating = true;
         true
