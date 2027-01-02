@@ -129,6 +129,7 @@ pub fn export_portable_settings(
     serde_json::to_vec_pretty(&TransferFile {
         version: TRANSFER_FILE_VERSION,
         settings: ApplicationSettings {
+            launch_in_tray: false,
             restore_tun_on_startup: false,
             ..settings.clone()
         },
@@ -179,6 +180,7 @@ pub fn portable_settings_preview(
     bytes: &[u8],
 ) -> Result<SettingsImportPreview, AppError> {
     let mut incoming = parse_portable_settings(bytes)?;
+    incoming.settings.launch_in_tray = incoming.settings.launch_at_login && current.launch_in_tray;
     incoming.settings.restore_tun_on_startup = current.restore_tun_on_startup;
     let mut changes = diff_application_settings(current, &incoming.settings);
     incoming.network.apply_to(network).validate()?;
@@ -692,6 +694,30 @@ mod tests {
                 .iter()
                 .any(|c| c.field == "automation.observe_enabled")
         );
+    }
+
+    #[test]
+    fn silent_login_remains_a_local_preference() {
+        let local = ApplicationSettings {
+            launch_at_login: true,
+            launch_in_tray: true,
+            ..Default::default()
+        };
+        let network = CoreNetworkSettings::default();
+        let providers = IpProviderSettings::default();
+        let automation = PortableAutomation::default();
+        let bytes =
+            export_portable_settings(&local, &network, &[], &providers, &automation).unwrap();
+        assert!(
+            !parse_portable_settings(&bytes)
+                .unwrap()
+                .settings
+                .launch_in_tray
+        );
+        let preview =
+            portable_settings_preview(&local, &network, &[], &providers, &automation, &bytes)
+                .unwrap();
+        assert!(!preview.changes.iter().any(|c| c.field == "launch_in_tray"));
     }
 
     #[test]

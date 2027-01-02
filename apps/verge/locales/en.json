@@ -551,6 +551,8 @@
   "settings.language": "Language",
   "settings.launch_at_login": "Launch at Login",
   "settings.launch_at_login.desc": "Start Verge automatically when you sign in",
+  "settings.launch_in_tray": "Start in System Tray",
+  "settings.launch_in_tray.desc": "Keep the main window closed at login. Open it from the tray icon.",
   "settings.log_limit": "Log Buffer",
   "settings.log_limit.desc": "Keep the latest 100–5000 log entries",
   "settings.nav.general": "General",

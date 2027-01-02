@@ -5056,6 +5056,71 @@ fn settings_menu_and_standard_shortcut_preserve_modal_context(cx: &mut TestAppCo
     assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
 }
 
+#[cfg(windows)]
+#[gpui_kit::test]
+fn silent_login_switch_requires_login_and_dispatches_tray_mode(cx: &mut TestAppContext) {
+    use crate::{
+        domain::{AppCommand, ApplicationSettings, ApplicationSettingsSnapshot},
+        pages::settings::SettingsCategory,
+        ui::{Page, UiRequest},
+    };
+    use gpui_kit::{Modifiers, px, size};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    for launch_at_login in [false, true] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Settings;
+                v.settings_category = SettingsCategory::General;
+                v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings: ApplicationSettings {
+                        launch_at_login,
+                        ..Default::default()
+                    },
+                    data_directory: "/tmp/verge-test".into(),
+                    app_version: None,
+                    network_scene_status: Default::default(),
+                });
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let toggle = cx.update(|window, _| {
+            let id = gpui_kit::ElementId::from("switch-launch-in-tray");
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|element| element.visible() && element.path().contains(&id))
+                .map(|element| element.bounds())
+        });
+        assert_eq!(toggle.is_some(), launch_at_login);
+        if let Some(bounds) = toggle {
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+            if crate::identity::AppChannel::current().is_dev() {
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(matches!(
+                    rx.try_recv().unwrap().request,
+                    UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings })
+                        if settings.launch_at_login && settings.launch_in_tray
+                ));
+            }
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn home_and_settings_switches_have_localized_names(cx: &mut TestAppContext) {
     use crate::{domain::*, ui::Page};
