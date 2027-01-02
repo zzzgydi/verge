@@ -1,6 +1,6 @@
 use super::quarantine::{JsonVersion, parse_versioned_json};
 use super::*;
-use crate::domain::CoreNetworkSettings;
+use crate::domain::{CoreNetworkSettings, QuicPolicy};
 use serde_yaml::Value;
 
 const NETWORK_SETTINGS_VERSION: u32 = 1;
@@ -76,6 +76,29 @@ pub(super) fn load_with_quarantine(
 ) -> Result<Option<CoreNetworkSettings>, AppError> {
     let path = DataPaths::new(root).network_settings_file();
     quarantine.load_or_quarantine(&path, |p| load_typed(p, keychain_service), || None)
+}
+
+const QUIC_REJECT_RULE: &str = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT";
+
+fn apply_quic_policy(root: &mut serde_yaml::Mapping, policy: QuicPolicy) -> Result<(), AppError> {
+    if policy == QuicPolicy::Off {
+        return Ok(());
+    }
+    let rules = super::tap::sequence(root, "rules")?;
+    // Mihomo skips a matching outbound when it cannot carry UDP. A final
+    // guard catches the implicit DIRECT fallback without guessing group
+    // membership or overriding an explicit DIRECT or UDP-capable route.
+    let existing = rules.iter().position(|rule| {
+        rule.as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(QUIC_REJECT_RULE))
+    });
+    match (policy, existing) {
+        (QuicPolicy::Smart, None) => rules.push(Value::String(QUIC_REJECT_RULE.into())),
+        (QuicPolicy::Always, None) => rules.insert(0, Value::String(QUIC_REJECT_RULE.into())),
+        (QuicPolicy::Always, Some(i)) => rules[..=i].rotate_right(1),
+        _ => {}
+    }
+    Ok(())
 }
 
 impl FileProfileStore {
@@ -256,6 +279,7 @@ impl FileProfileStore {
             if settings.tailscale.enabled {
                 super::tailscale::inject(mapping, &settings.tailscale)?;
             }
+            apply_quic_policy(mapping, settings.quic_policy)?;
         }
         Ok(value)
     }
@@ -486,6 +510,74 @@ impl FileProfileStore {
 mod tests {
     use super::*;
     use crate::config::tests::{TestDir, profile};
+
+    #[test]
+    fn quic_policy_only_changes_effective_rules_and_survives_restart() {
+        let directory = TestDir::new("quic-policy");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        let source = "mode: rule\nproxy-groups: [{name: choice, type: select, proxies: [DIRECT]}]\nrules: ['DOMAIN,local.example,DIRECT', 'MATCH,choice']\n";
+        store
+            .import(profile("daily", UpdatePolicy::Manual), source)
+            .unwrap();
+        store.select(&id).unwrap();
+        let local = "DOMAIN,local.example,DIRECT";
+        let fallback = "MATCH,choice";
+        let controller = "127.0.0.1:9090".parse().unwrap();
+        for (policy, expected) in [
+            (QuicPolicy::Smart, vec![local, fallback, QUIC_REJECT_RULE]),
+            (QuicPolicy::Always, vec![QUIC_REJECT_RULE, local, fallback]),
+            (QuicPolicy::Off, vec![local, fallback]),
+        ] {
+            let settings = CoreNetworkSettings {
+                quic_policy: policy,
+                ..Default::default()
+            };
+            let candidate = store
+                .prepare_network_restart(&id, settings.clone(), controller, "test")
+                .unwrap();
+            let staged: Value =
+                serde_yaml::from_slice(&fs::read(candidate.path()).unwrap()).unwrap();
+            assert_eq!(staged["rules"], serde_yaml::to_value(&expected).unwrap());
+
+            store.set_network_override(Some(settings)).unwrap();
+            store = FileProfileStore::open(&directory.0).unwrap();
+            assert_eq!(store.network_settings().unwrap().quic_policy, policy);
+            let path = store.materialize_runtime(&id, controller, "test").unwrap();
+            let loaded: Value = serde_yaml::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(loaded["rules"], staged["rules"]);
+            assert_eq!(store.yaml(&id).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn quic_policy_preserves_manual_guards_and_handles_missing_or_invalid_rules() {
+        let legacy: CoreNetworkSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.quic_policy, QuicPolicy::Off);
+        let mut root = serde_yaml::Mapping::new();
+        apply_quic_policy(&mut root, QuicPolicy::Off).unwrap();
+        assert!(!root.contains_key("rules"));
+        apply_quic_policy(&mut root, QuicPolicy::Smart).unwrap();
+        assert_eq!(root["rules"][0], QUIC_REJECT_RULE);
+        let manual = "AND,((NETWORK,udp),(DST-PORT,443)),REJECT";
+        root.insert(
+            "rules".into(),
+            serde_yaml::to_value(["MATCH,DIRECT", manual]).unwrap(),
+        );
+        apply_quic_policy(&mut root, QuicPolicy::Smart).unwrap();
+        assert_eq!(
+            root["rules"],
+            serde_yaml::to_value(["MATCH,DIRECT", manual]).unwrap()
+        );
+        apply_quic_policy(&mut root, QuicPolicy::Always).unwrap();
+        apply_quic_policy(&mut root, QuicPolicy::Always).unwrap();
+        assert_eq!(
+            root["rules"],
+            serde_yaml::to_value([manual, "MATCH,DIRECT"]).unwrap()
+        );
+        root.insert("rules".into(), Value::String("invalid".into()));
+        assert!(apply_quic_policy(&mut root, QuicPolicy::Smart).is_err());
+    }
 
     #[test]
     fn private_tun_overrides_cannot_be_changed_by_source_merge_or_scripts() {

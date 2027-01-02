@@ -93,6 +93,17 @@ impl TunConfigSettings {
     }
 }
 
+/// Placement of the UDP/443 guard in Mihomo's rule list. The rule is
+/// retained across live mode switches but only evaluated in rule mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuicPolicy {
+    #[default]
+    Off,
+    Smart,
+    Always,
+}
+
 /// User overrides are separate from subscription YAML and temporary TUN state.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -101,6 +112,7 @@ pub struct CoreNetworkSettings {
     pub allow_lan: bool,
     pub ipv6: bool,
     pub unified_delay: bool,
+    pub quic_policy: QuicPolicy,
     pub log_level: String,
     pub mixed_port: u16,
     pub dns_override: bool,
@@ -139,7 +151,7 @@ impl Default for CoreNetworkSettings {
     fn default() -> Self {
         Self {
             tailscale: Default::default(), allow_lan: false, ipv6: false, unified_delay: true,
-            log_level: "info".into(), mixed_port: 7897, dns_override: false,
+            quic_policy: QuicPolicy::Off, log_level: "info".into(), mixed_port: 7897, dns_override: false,
             dns_yaml: "enable: true\nenhanced-mode: fake-ip\nfake-ip-range: 198.18.0.1/16\nnameserver:\n  - https://1.1.1.1/dns-query\n  - https://dns.alidns.com/dns-query\n".into(),
             external_controller: ExternalControllerSettings::default(),
             tun: TunConfigSettings::default(),
