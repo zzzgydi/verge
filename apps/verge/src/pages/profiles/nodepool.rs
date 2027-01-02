@@ -23,7 +23,7 @@ use gpui_kit::component::{
     input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
-    scroll::ScrollableElement as _,
+    scroll::{ScrollableElement as _, Scrollbar},
     spinner::Spinner,
     switch::Switch,
     tooltip::Tooltip,
@@ -35,6 +35,8 @@ pub(crate) const DELAY_COL_WIDTH: f32 = 66.;
 pub(crate) const ID_COL_WIDTH: f32 = 80.;
 pub(crate) const SOURCE_COL_WIDTH: f32 = 144.;
 const ACTIONS_COL_WIDTH: f32 = 84.;
+// Single-line estimate only. GPUI measures taller rows with tags or IP details.
+const ROW_HEIGHT_HINT: f32 = 41.;
 const ROUTE_COMPARISON_MAX_TARGETS: usize = 24;
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TEST_TIMEOUT_MS: u32 = 5_000;
@@ -181,6 +183,7 @@ pub struct NodePoolState {
 
 struct NodePoolInputs {
     search: Entity<InputState>,
+    scroll: ListState,
     lang: Lang,
     _subscriptions: Vec<Subscription>,
 }
@@ -198,6 +201,7 @@ impl NodePoolInputs {
         });
         Self {
             search,
+            scroll: ListState::new(0, ListAlignment::Top, px(60.)),
             lang,
             _subscriptions: vec![search_sub],
         }
@@ -2081,8 +2085,8 @@ pub fn render_node_pool(
 
     let table_body = render_table_body(
         view,
-        &filtered.indices,
-        &search_input,
+        filtered,
+        &inputs,
         !search_query.trim().is_empty() || source_filter != NodeSourceFilter::All,
         layout,
         hairline,
@@ -2837,14 +2841,18 @@ fn render_table_header(
 
 fn render_table_body(
     view: &MainView,
-    filtered_nodes: &[usize],
-    search_input: &Entity<InputState>,
+    filtered: Rc<SourceRows>,
+    inputs: &Entity<NodePoolInputs>,
     has_active_filter: bool,
     layout: TableLayout,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
+    let scroll = inputs.read(cx).scroll.clone();
+    if scroll.item_count() != filtered.indices.len() {
+        scroll.reset_with_uniform_height(filtered.indices.len(), px(ROW_HEIGHT_HINT));
+    }
 
     if view.state.nodes_loading && view.state.nodes.is_empty() {
         return div()
@@ -2858,7 +2866,7 @@ fn render_table_body(
             .into_any_element();
     }
 
-    if filtered_nodes.is_empty() {
+    if filtered.indices.is_empty() {
         let empty = if view.state.nodes.is_empty() || !has_active_filter {
             crate::pages::EmptyState::new(
                 IconName::Network,
@@ -2880,7 +2888,7 @@ fn render_table_body(
             )
             .into_any_element()
         } else {
-            let clear_search = search_input.clone();
+            let clear_search = inputs.read(cx).search.clone();
             crate::pages::EmptyState::new(
                 IconName::Search,
                 tr(lang, "profiles.nodepool.empty_filtered_title"),
@@ -2916,24 +2924,36 @@ fn render_table_body(
             .into_any_element();
     }
 
-    let mut rows = v_flex().w_full();
-    for (idx, &index) in filtered_nodes.iter().enumerate() {
-        let node = &view.state.nodes[index];
-        rows = rows.child(render_node_row(idx, node, view, layout, hairline, cx));
-    }
+    let old_width = scroll.viewport_bounds().size.width;
+    let rows = list(
+        scroll.clone(),
+        cx.processor(move |view, idx: usize, _, cx| {
+            let node = &view.state.nodes[filtered.indices[idx]];
+            render_node_row(idx, node, view, layout, hairline, cx)
+        }),
+    );
+    let scrollbar = Scrollbar::vertical(&scroll);
 
     div()
+        .id("nodepool-table-scroll")
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
         .overflow_hidden()
         .child(
-            v_flex()
-                .id("nodepool-table-scroll")
+            div()
                 .size_full()
-                .overflow_y_scrollbar()
-                .child(rows),
+                .child(rows.size_full())
+                .on_children_prepainted(move |_, _, _| {
+                    // GPUI clears all height hints when the width changes, including
+                    // on first layout. Restore them before the scrollbar is measured.
+                    if scroll.viewport_bounds().size.width != old_width {
+                        scroll.clone().with_uniform_item_height(px(ROW_HEIGHT_HINT));
+                    }
+                }),
         )
+        .child(scrollbar)
         .into_any_element()
 }
 

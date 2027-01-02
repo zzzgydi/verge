@@ -3906,6 +3906,76 @@ fn nodepool_column_menu_persists_across_reopen_and_reset(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn nodepool_scrolls_variable_height_rows_and_selects_offscreen_nodes(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px, size};
+
+    let (view, _rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(size(px(1280.), px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.nodes = (0..64)
+                .map(|i| {
+                    let id = format!("nd_{i}");
+                    sample_node_entry("manual", Some(&id), &format!("manual:{id}"), &id, "ss")
+                })
+                .collect();
+            v.state.nodes[0].tags = vec!["home".into()];
+            v.state.nodes.push(sample_node_entry(
+                "subscription",
+                Some("abcd1234"),
+                "sub:main:abcd1234",
+                "Last",
+                "ss",
+            ));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let first = cx.debug_bounds("nodepool-row-0").unwrap();
+    let second = cx.debug_bounds("nodepool-row-1").unwrap();
+    assert!(first.size.height > second.size.height);
+    assert!(cx.debug_bounds("nodepool-row-64").is_none());
+
+    let select_all = cx.debug_bounds("nodepool-select-all").unwrap();
+    cx.simulate_click(select_all.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).profiles_page.node_pool.selected_refs.len(),
+            65
+        )
+    });
+
+    let position = cx.debug_bounds("nodepool-row-3").unwrap().center();
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-row-0").is_none());
+    let last = cx.debug_bounds("nodepool-check-64").unwrap();
+    cx.simulate_click(last.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let selected = &view.read(cx).profiles_page.node_pool.selected_refs;
+        assert_eq!(selected.len(), 64);
+        assert!(!selected.contains("sub:main:abcd1234"));
+    });
+
+    let filter = cx.debug_bounds("nodepool-filter-subscription").unwrap();
+    cx.simulate_click(filter.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nodepool-row-0").is_some());
+    assert!(cx.debug_bounds("nodepool-row-1").is_none());
+}
+
+#[gpui_kit::test]
 fn nodepool_table_renders_origins_fixed_delay_hidden_toggle_and_delete_guard(
     cx: &mut TestAppContext,
 ) {
