@@ -1874,6 +1874,8 @@ const PROXY_URI_PREFIXES: &[&str] = &[
 pub struct ReqwestProfileFetcher {
     timeout: Duration,
     max_bytes: u64,
+    #[cfg(test)]
+    test_root_cert_der: Option<Vec<u8>>,
 }
 
 impl ReqwestProfileFetcher {
@@ -1884,13 +1886,29 @@ impl ReqwestProfileFetcher {
                 "profile fetch timeout and size limit must be greater than zero",
             ));
         }
-        Ok(Self { timeout, max_bytes })
+        Ok(Self {
+            timeout,
+            max_bytes,
+            #[cfg(test)]
+            test_root_cert_der: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_test_root_cert_der(mut self, cert_der: Vec<u8>) -> Self {
+        self.test_root_cert_der = Some(cert_der);
+        self
     }
 
     fn build_client(&self, parsed: &reqwest::Url) -> Result<reqwest::blocking::Client, AppError> {
         let mut builder = reqwest::blocking::Client::builder().timeout(self.timeout);
         if is_loopback_host(parsed.host_str()) {
             builder = builder.no_proxy();
+        }
+        #[cfg(test)]
+        if let Some(cert_der) = self.test_root_cert_der.as_deref() {
+            let cert = reqwest::Certificate::from_der(cert_der).map_err(reqwest_fetch_error)?;
+            builder = builder.tls_certs_only([cert]);
         }
         builder.build().map_err(reqwest_fetch_error)
     }
@@ -4118,13 +4136,103 @@ mod tests {
         );
     }
 
+    // Static self-signed ECDSA P-256 test CA + IP:127.0.0.1 leaf certificate
+    // (DER base64, valid 2027-01-02 to 2126-12-09) used only by local TLS 1.3 tests.
+    const TEST_TLS13_CA_CERT_DER_B64: &str = concat!(
+        "MIIBdjCCARygAwIBAgIUBDH1qZ8n/LQOLnf+kbK3jDCNMJkwCgYIKoZIzj0EAwIw",
+        "GDEWMBQGA1UEAwwNdmVyZ2UtdGVzdC1jYTAgFw0yNzAxMDIwODU3MTVaGA8yMTI2",
+        "MTIwOTA4NTcxNVowGDEWMBQGA1UEAwwNdmVyZ2UtdGVzdC1jYTBZMBMGByqGSM49",
+        "AgEGCCqGSM49AwEHA0IABPnBXFhgTZJNRc2DeCWcmQeq+/pgBgge6Io2Qt4p1Wtk",
+        "Rrh1lf5fp6MQ724R4FUiVYL+DC/4+nnewtqxSBjRcVqjQjBAMA8GA1UdEwEB/wQF",
+        "MAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBTJ7VLJg05gS8G9aUBU0B62",
+        "enfA4zAKBggqhkjOPQQDAgNIADBFAiEA+PErwLwlTlP1JXgrpWFlcrueR0USHtNs",
+        "eNi+Ee3EiqMCIBHvLq3cxEKogmJPkZ+YA9vkBvzW8mKH56NoLY+0Ggow",
+    );
+    const TEST_TLS13_LEAF_CERT_DER_B64: &str = concat!(
+        "MIIBdTCCARygAwIBAgIUOZvooDUXHCQg4lVLHCYmR8HcrW0wCgYIKoZIzj0EAwIw",
+        "GDEWMBQGA1UEAwwNdmVyZ2UtdGVzdC1jYTAgFw0yNzAxMDIwODU3MTVaGA8yMTI2",
+        "MTIwOTA4NTcxNVowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYI",
+        "KoZIzj0DAQcDQgAEsfO9X4M7vjfya7xta7attiGGrPLJOpfESJW0oTFGWGorH+4G",
+        "vnlbYqcxwrbnr7zm9d0HnNuVGIcw3QokHcwjYqNGMEQwDAYDVR0TAQH/BAIwADAO",
+        "BgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwDwYDVR0RBAgwBocE",
+        "fwAAATAKBggqhkjOPQQDAgNHADBEAiAfcFkGv3z56XGh7/2WxuONJbnjlJcOZLwe",
+        "MOLk2HY1tQIgcHVLkJwdHuVuF64agSV7w8ypLpa8t7ErTzuZbcOKYhQ=",
+    );
+    const TEST_TLS13_LEAF_KEY_PKCS8_DER_B64: &str = concat!(
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgjdyomIUPN3BYWCZg",
+        "vVKn/vKMPvkRk4nlgmW25k5YTtWhRANCAASx871fgzu+N/JrvG1rtq22IYas8sk6",
+        "l8RIlbShMUZYaisf7ga+eVtipzHCtuevvOb13Qec25UYhzDdCiQdzCNi",
+    );
+
+    fn serve_tls13_only_response(body: &'static str) -> (String, thread::JoinHandle<()>) {
+        use base64::Engine as _;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+
+        let engine = base64::engine::general_purpose::STANDARD;
+        let leaf_der = engine.decode(TEST_TLS13_LEAF_CERT_DER_B64).unwrap();
+        let key_der = engine.decode(TEST_TLS13_LEAF_KEY_PKCS8_DER_B64).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(leaf_der)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+                )
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = rustls::ServerConnection::new(server_config).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut buf = [0u8; 4096];
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match tls.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                    Err(err) => panic!("TLS 1.3 test server failed reading request: {err}"),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(response.as_bytes()).unwrap();
+            let _ = tls.flush();
+            assert_eq!(
+                conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            conn.send_close_notify();
+            let _ = conn.complete_io(&mut tcp);
+        });
+        (format!("https://{addr}/sub.yaml"), handle)
+    }
+
     #[test]
-    fn http_profile_fetcher_tls_backend_supports_tls_1_3() {
-        reqwest::blocking::Client::builder()
-            .use_rustls_tls()
-            .min_tls_version(reqwest::tls::Version::TLS_1_3)
-            .build()
-            .expect("reqwest must build a rustls client capable of TLS 1.3 on all platforms");
+    fn http_profile_fetcher_fetches_from_tls_1_3_only_server() {
+        use base64::Engine as _;
+
+        let expected_yaml = "mode: rule\nproxies: []\n";
+        let (url, server) = serve_tls13_only_response(expected_yaml);
+        let ca_der = base64::engine::general_purpose::STANDARD
+            .decode(TEST_TLS13_CA_CERT_DER_B64)
+            .unwrap();
+        let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(5), 4096)
+            .unwrap()
+            .with_test_root_cert_der(ca_der);
+        let fetched = fetcher.fetch(&url, None).unwrap();
+        assert_eq!(fetched.yaml, expected_yaml);
+        server.join().unwrap();
     }
 
     struct FakeArtifactFetcher {

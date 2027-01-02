@@ -109,6 +109,8 @@ tar = { version = "0.4.47", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", features = ["test-support"] }
+rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pki-types = { version = "1.15.1", default-features = false, features = ["std"] }
 tokio = { version = "1.53.2", features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]

@@ -8198,6 +8198,8 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rmcp",
+ "rustls",
+ "rustls-pki-types",
  "schemars",
  "semver",
  "serde",
