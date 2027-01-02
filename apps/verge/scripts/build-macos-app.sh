@@ -5,7 +5,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 app_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 repo_dir=$(CDPATH= cd -- "$app_dir/../.." && pwd)
 dist_dir=${VERGE_DIST_DIR:-"$repo_dir/dist"}
-target_arch=$(uname -m)
+arch=$(uname -m)
 export MACOSX_DEPLOYMENT_TARGET=15.0
 
 case "$dist_dir" in
@@ -13,10 +13,10 @@ case "$dist_dir" in
     *) echo "VERGE_DIST_DIR must be an absolute path" >&2; exit 1 ;;
 esac
 
-case "$target_arch" in
-    arm64) arch=arm64; target=aarch64-apple-darwin ;;
-    x86_64) arch=x86_64; target=x86_64-apple-darwin ;;
-    *) echo "Unsupported macOS architecture: $target_arch" >&2; exit 1 ;;
+case "$arch" in
+    arm64) target=aarch64-apple-darwin ;;
+    x86_64) target=x86_64-apple-darwin ;;
+    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
 esac
 
 python3 "$repo_dir/scripts/mihomo-release.py" check
@@ -37,8 +37,8 @@ if [ -n "$rust_toolchain" ]; then
     export RUSTUP_TOOLCHAIN="$rust_toolchain"
 fi
 
-VERGE_BUILD_CHANNEL=stable cargo build --manifest-path "$repo_dir/Cargo.toml" -p verge --bin verge-gpui --release --locked
-cargo build --manifest-path "$repo_dir/Cargo.toml" -p verge-helper --release --locked
+VERGE_BUILD_CHANNEL=stable cargo build --target "$target" --manifest-path "$repo_dir/Cargo.toml" -p verge --bin verge-gpui --release --locked
+cargo build --target "$target" --manifest-path "$repo_dir/Cargo.toml" -p verge-helper --release --locked
 # Resolve Cargo's actual output directory, including CARGO_TARGET_DIR overrides.
 target_dir=$(cargo metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 | jq -r '.target_directory')
 
@@ -47,9 +47,9 @@ contents="$bundle/Contents"
 /bin/mkdir -p "$dist_dir"
 /bin/rm -rf "$bundle"
 /bin/mkdir -p "$contents/MacOS" "$contents/Resources/bin" "$contents/Resources/helper"
-/bin/cp "$target_dir/release/verge-gpui" "$contents/MacOS/verge-gpui"
+/bin/cp "$target_dir/$target/release/verge-gpui" "$contents/MacOS/verge-gpui"
 /bin/cp "$mihomo_bin" "$contents/Resources/bin/verge-mihomo"
-/bin/cp "$target_dir/release/verge-helper" "$contents/Resources/helper/verge-helper"
+/bin/cp "$target_dir/$target/release/verge-helper" "$contents/Resources/helper/verge-helper"
 /bin/cp "$repo_dir/assets/icons/icon.icns" "$contents/Resources/AppIcon.icns"
 /bin/chmod 755 "$contents/MacOS/verge-gpui" "$contents/Resources/bin/verge-mihomo"
 /bin/chmod 755 "$contents/Resources/helper/verge-helper"
@@ -67,6 +67,10 @@ fi
 # Cargo.toml is the source of truth for the version; write it into Info.plist for in-app updates.
 version=$(/usr/bin/sed -n 's/^version = "\(.*\)"/\1/p' "$app_dir/Cargo.toml" | /usr/bin/head -1)
 python3 "$repo_dir/scripts/set-bundle-version.py" "$contents/Info.plist" "$version"
+
+for binary in "$contents/MacOS/verge-gpui" "$contents/Resources/helper/verge-helper" "$contents/Resources/bin/"*; do
+    /usr/bin/lipo "$binary" -verify_arch "$arch"
+done
 
 signing_identity=${VERGE_CODESIGN_IDENTITY:--}
 # Strip only the bundled Rust binaries; preserve Cargo outputs for profiling.
