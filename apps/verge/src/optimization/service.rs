@@ -1306,7 +1306,7 @@ mod tests {
         {
             let mut state = service.state.lock().unwrap();
             state.snapshot.observe = true;
-            state.next_check = Instant::now() + Duration::from_secs(900);
+            state.next_check = Instant::now() + Duration::from_mins(15);
             state.observed_errors.extend([now() - 301; 3]);
         }
         let warning = crate::domain::RealtimeEvent::Log(crate::domain::LogEvent {

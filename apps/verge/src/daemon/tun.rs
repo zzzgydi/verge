@@ -710,7 +710,7 @@ impl Backend {
     /// restarts TUN behind the user's back.
     pub(super) fn cancel_tun_recovery(&mut self) {
         if let Some(active) = self.tun_recovery.take() {
-            if let TunRecoveryPhase::InFlight { cancel, .. } = active.phase {
+            if let TunRecoveryPhase::InFlight { cancel } = active.phase {
                 cancel.store(true, Ordering::SeqCst);
             }
             self.tun_recovery_generation = self.tun_recovery_generation.wrapping_add(1);

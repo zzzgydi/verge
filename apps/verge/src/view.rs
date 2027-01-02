@@ -1552,7 +1552,7 @@ impl MainView {
         self.update_check_task = Some(cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(24 * 60 * 60))
+                    .timer(std::time::Duration::from_hours(24))
                     .await;
                 if view
                     .update(cx, |view, cx| view.check_enabled_updates(cx))
