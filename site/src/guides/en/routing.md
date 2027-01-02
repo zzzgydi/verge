@@ -32,7 +32,7 @@ Verge saves the rule in the **Pinned Routes** step of the active profile’s [Pr
 Start with **System Proxy** for browsers and other apps that respect system settings. Consider TUN for apps that ignore these settings or need UDP. TUN changes system routing, so choose a time when a brief interruption is acceptable.
 
 1. In **Settings → System**, install, upgrade or repair the helper as prompted. This requires separate system authorization. Then open **Settings → Network**.
-2. Enable Mihomo DNS. You can omit `fake-ip-range`. If you set it explicitly, use `198.18.0.1/16`. The built-in DNS override template also works.
+2. Enable Mihomo DNS. You can omit `fake-ip-range`. If you set it explicitly, use `198.18.0.1/16`. Builds after v0.2.1-beta.2 also accept `198.18.0.1/15`. The built-in DNS override template also works.
 3. Enable **TUN Mode**. You can usually turn off System Proxy to avoid overlapping routes. Reopen the app and check **Connections**.
 
 TUN starts off after a normal restart. During an in-app update, Verge tries to restore TUN if it was active. Check its status afterward. Turn TUN off before changing IPv6 settings.

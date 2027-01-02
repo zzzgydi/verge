@@ -1223,7 +1223,7 @@
   "tun.error.helper_incompatible": "Privileged helper needs repair ({message}). Repair it in Settings -> Network or Settings -> System before enabling TUN mode.",
   "tun.error.recovering": "TUN recovery is in progress. Wait for recovery to finish or turn off TUN before changing the configuration.",
   "tun.error.dns_required": "TUN mode requires DNS to be enabled. Enable \"DNS override\" in Settings -> Network to use the built-in compatible template, or set dns.enable: true in your profile.",
-  "tun.error.fake_ip_range": "TUN mode requires DNS fake-ip-range to be 198.18.0.1/16. Enable \"DNS override\" in Settings -> Network to use the built-in compatible template, or set fake-ip-range to 198.18.0.1/16 in your profile.",
+  "tun.error.fake_ip_range": "TUN supports DNS fake-ip-range 198.18.0.1/16 or 198.18.0.1/15. Edit your profile or enable DNS override in Settings → Network.",
   "tun.error.route_conflict": "Another network connection is using routes required by TUN. Disconnect the conflicting VPN or virtual adapter and try again.",
   "tun.error.route_conflict_rollback_incomplete": "Another network connection is using routes required by TUN. Disconnect the conflicting VPN or virtual adapter and try again. Rollback was incomplete; check the helper and core status.",
   "settings.system.data_dir.open": "Open Folder",

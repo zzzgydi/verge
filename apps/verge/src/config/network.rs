@@ -369,10 +369,12 @@ impl FileProfileStore {
                         crate::i18n::tr(crate::i18n::Lang::ZhCn, "tun.error.dns_required"),
                     ));
                 }
+                // Mihomo derives the leased /30 from the host address. Both
+                // pools keep the helper's interface and DNS peer unchanged.
                 if dns
                     .and_then(|v| v.get("fake-ip-range"))
                     .and_then(Value::as_str)
-                    .is_some_and(|v| v != "198.18.0.1/16")
+                    .is_some_and(|v| !matches!(v, "198.18.0.1/16" | "198.18.0.1/15"))
                 {
                     return Err(AppError::new(
                         ErrorCode::ValidationFailed,
@@ -790,6 +792,32 @@ mod tests {
         assert!(value.get("external-controller-unix").is_none());
         assert!(value.get("external-controller-pipe").is_none());
         assert!(value.get("external-controller-tls").is_none());
+    }
+
+    #[test]
+    fn tun_preserves_compatible_fake_ip_pools_and_rejects_other_hosts() {
+        let directory = TestDir::new("tun-fake-ip-pool");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        store.set_internal_socket(directory.0.join("controller.sock"));
+        store.set_tun_device(Some(("utun8".into(), false)));
+        for range in [
+            "198.18.0.1/15",
+            "198.18.0.1/16",
+            "198.18.0.2/15",
+            "198.18.0.1/14",
+        ] {
+            let yaml = format!(
+                "ipv6: false\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: {range}}}\n"
+            );
+            let runtime = store.render_runtime(&yaml, "127.0.0.1:9090".parse().unwrap(), "test");
+            if matches!(range, "198.18.0.1/15" | "198.18.0.1/16") {
+                let config: Value = serde_yaml::from_str(&runtime.unwrap()).unwrap();
+                assert_eq!(config["dns"]["fake-ip-range"], range);
+                assert_eq!(config["tun"]["enable"], true);
+            } else {
+                assert_eq!(runtime.unwrap_err().code, ErrorCode::ValidationFailed);
+            }
+        }
     }
 
     #[test]
