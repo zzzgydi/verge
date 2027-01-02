@@ -919,6 +919,9 @@ pub struct ApplicationSettings {
     /// 登录时自动启动（macOS SMAppService 登录项）。
     #[serde(default)]
     pub launch_at_login: bool,
+    /// Local opt-in. Only an orderly shutdown with a live lease records intent.
+    #[serde(default)]
+    pub restore_tun_on_startup: bool,
     /// “显示/隐藏主窗口”的全局快捷键（如 `CmdOrCtrl+Shift+V`），`None` 表示禁用。
     #[serde(default)]
     pub global_hotkey: Option<String>,
@@ -1103,6 +1106,7 @@ impl Default for ApplicationSettings {
             auto_update_checks: Default::default(),
             update_channel: Default::default(),
             launch_at_login: false,
+            restore_tun_on_startup: false,
             global_hotkey: None,
             network_scenes: Vec::new(),
             tailremote_targets: Vec::new(),
@@ -1148,7 +1152,10 @@ impl ApplicationSettings {
                 self.accent_color = defaults.accent_color;
                 self.language = defaults.language;
             }
-            SettingsScope::Network => self.system_proxy = defaults.system_proxy,
+            SettingsScope::Network => {
+                self.system_proxy = defaults.system_proxy;
+                self.restore_tun_on_startup = false;
+            }
             SettingsScope::System => {
                 self.log_limit = defaults.log_limit;
                 self.auto_update_checks = AutomaticChecks::default();

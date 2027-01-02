@@ -333,6 +333,7 @@ struct Backend {
     tun_session: Option<tun::TunSessionContext>,
     tun_recovery: Option<tun::ActiveTunRecovery>,
     tun_recovery_generation: u64,
+    startup_tun_profile: Option<ProfileId>,
     tun_alert_seq: u64,
     tun_failure_alert: Option<crate::domain::TunFailureAlert>,
     startup_config_quarantine: Option<crate::domain::StartupConfigQuarantineNotice>,
@@ -513,6 +514,7 @@ impl Backend {
             tun_session: None,
             tun_recovery: None,
             tun_recovery_generation: 0,
+            startup_tun_profile: None,
             tun_alert_seq: 0,
             tun_failure_alert: None,
             startup_config_quarantine,
@@ -570,13 +572,15 @@ impl Backend {
             realtime_logs_for_generation: false,
             event_tx: None,
         };
+        backend.restore_tun_interruption_notice();
+        backend.consume_tun_startup_record();
         if backend
             .profiles
             .selected()
             .is_some_and(|id| !backend.is_composed(id))
         {
             match backend.start_selected() {
-                Ok(_) => backend.resume_after_update(),
+                Ok(_) => backend.resume_on_startup(),
                 Err(error) => {
                     backend.clear_update_resume();
                     backend.log_app("error", format!("选中配置启动内核失败: {}", error.message));
@@ -596,7 +600,6 @@ impl Backend {
                 ),
             );
         }
-        backend.restore_tun_interruption_notice();
         backend.log_app("info", "守护进程后端就绪");
         Ok(backend)
     }
@@ -3975,6 +3978,7 @@ impl Backend {
         validated: Option<crate::config::CandidateConfig>,
     ) -> Result<ApplicationSettings, AppError> {
         let mut settings = bundle.settings;
+        settings.restore_tun_on_startup = self.settings.get().restore_tun_on_startup;
         let effective_scenes = if bundle.automation.network_scenes != settings.network_scenes
             && !bundle.automation.network_scenes.is_empty()
         {
@@ -4899,6 +4903,7 @@ impl Backend {
                 crate::ipc::protocol::MCP_HTTP_V1.into(),
                 crate::ipc::protocol::TAP_MITM_V1.into(),
                 crate::ipc::protocol::TUN_RECOVERY_V1.into(),
+                crate::ipc::protocol::TUN_STARTUP.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],

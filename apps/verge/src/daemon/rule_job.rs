@@ -502,7 +502,13 @@ pub(super) fn finish(
                 backend.runtime_error = Some(error);
                 backend.clear_update_resume();
             } else {
-                backend.resume_after_update();
+                backend.resume_on_startup();
+                if backend.tun_lease.is_some() {
+                    tray::send_response(
+                        server,
+                        backend.execute(UiRequest::Runtime(RuntimeCommand::GetNetworkSettings)),
+                    );
+                }
                 if let Some(alert) = backend.tun_failure_alert.clone() {
                     server.broadcast_gui_realtime(RealtimeEvent::TunFailureAlert(Some(alert)));
                 }

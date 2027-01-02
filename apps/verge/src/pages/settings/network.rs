@@ -379,6 +379,36 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 .child(control),
         );
     }
+    if let Some(snapshot) = &view.state.application_settings
+        && view
+            .state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::TUN_STARTUP)
+    {
+        section = section.row(
+            field()
+                .label(tr(lang, "settings.network.tun.restore"))
+                .description(tr(lang, "settings.network.tun.restore.desc"))
+                .keywords(&["tun", "startup", "restore", "启动", "恢复"])
+                .child(
+                    Switch::new("restore-tun-on-startup")
+                        .accessibility_label(tr(lang, "settings.network.tun.restore"))
+                        .checked(snapshot.settings.restore_tun_on_startup)
+                        .disabled(
+                            crate::identity::AppChannel::current().is_dev()
+                                || view.is_pending(&["application_settings_write"]),
+                        )
+                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                            if let Some(snapshot) = &this.state.application_settings {
+                                let mut settings = snapshot.settings.clone();
+                                settings.restore_tun_on_startup = *enabled;
+                                this.dispatch(UiAction::UpdateSettings(settings), cx);
+                            }
+                        })),
+                ),
+        );
+    }
     if let Some(warning) = view.tun_dns_notice() {
         section = section.persistent_notice(
             div()

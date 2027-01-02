@@ -111,7 +111,7 @@ TUN requires a separately authorized helper. Verge checks helper protocol v3 and
 - On Linux, the helper configures per-link DNS when systemd-resolved is available. When TUN is on, the active Home and Settings pages check system resolver routes every 30 seconds. A warning indicates an outside route or an inconclusive check. Verge does not overwrite `/etc/resolv.conf`. The check cannot verify application-specific DNS or all split DNS policies.
 - On Windows, the helper service starts its verified copy of Mihomo and ties its lifetime to the named pipe lease. The daemon checks the adapter and proxy listener before accepting the new core.
 
-Enable Mihomo DNS and use `198.18.0.1/16` (default) or `198.18.0.1/15` for `fake-ip-range`. Disable TUN before changing IPv6 routing. A normal app restart starts with TUN off. A verified in-app update can restore TUN, mode and selector choices after the new core starts with the same profile.
+Enable Mihomo DNS and use `198.18.0.1/16` (default) or `198.18.0.1/15` for `fake-ip-range`. Disable TUN before changing IPv6 routing. TUN starts off by default. An opt-in local setting records the active profile ID at normal shutdown with a live TUN lease. The next launch consumes it once before core startup and only attempts to restore TUN with the same healthy profile. The CLI cannot change this setting or toggle TUN. A verified in-app update can restore TUN, mode and selector choices after the new core starts with the same profile.
 
 ---
 

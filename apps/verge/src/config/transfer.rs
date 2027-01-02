@@ -128,7 +128,10 @@ pub fn export_portable_settings(
     automation.validate()?;
     serde_json::to_vec_pretty(&TransferFile {
         version: TRANSFER_FILE_VERSION,
-        settings: settings.clone(),
+        settings: ApplicationSettings {
+            restore_tun_on_startup: false,
+            ..settings.clone()
+        },
         network: PortableNetwork::from_settings(network),
         test_sites: validated_sites,
         ip_providers: normalized_providers,
@@ -175,7 +178,8 @@ pub fn portable_settings_preview(
     current_automation: &PortableAutomation,
     bytes: &[u8],
 ) -> Result<SettingsImportPreview, AppError> {
-    let incoming = parse_portable_settings(bytes)?;
+    let mut incoming = parse_portable_settings(bytes)?;
+    incoming.settings.restore_tun_on_startup = current.restore_tun_on_startup;
     let mut changes = diff_application_settings(current, &incoming.settings);
     incoming.network.apply_to(network).validate()?;
     append_object_diff(
@@ -620,6 +624,12 @@ mod tests {
         let bytes =
             export_portable_settings(&settings, &network, &test_sites, &ip_providers, &automation)
                 .unwrap();
+        let mut local = settings.clone();
+        local.restore_tun_on_startup = true;
+        let local_export =
+            export_portable_settings(&local, &network, &test_sites, &ip_providers, &automation)
+                .unwrap();
+        assert_eq!(bytes, local_export);
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("private-controller-token"));
         assert!(!text.contains("external_controller"));

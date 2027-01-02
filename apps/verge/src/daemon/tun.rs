@@ -655,6 +655,7 @@ impl Backend {
     }
 
     pub(super) fn cancel_tun_recovery_on_exit(&mut self) {
+        self.record_tun_on_clean_exit();
         self.record_tun_interruption_on_exit();
         self.cancel_tun_recovery();
     }
@@ -1420,7 +1421,6 @@ impl Backend {
         });
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn tun_toggle_settings(
         &mut self,
         enabled: bool,
@@ -2913,6 +2913,116 @@ mod tests {
             .unwrap();
         assert!(backend.interrupted_recovery_path().is_file());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agent_cannot_enable_tun_or_opt_into_startup_restore() {
+        assert!(!is_agent_allowed(&UiRequest::Runtime(
+            RuntimeCommand::SetNetworkSettings {
+                settings: NetworkSettings {
+                    tun_enabled: true,
+                    ..Default::default()
+                },
+            }
+        )));
+        assert!(!is_agent_allowed(&UiRequest::Profile(
+            AppCommand::UpdateApplicationSettings {
+                settings: ApplicationSettings {
+                    restore_tun_on_startup: true,
+                    ..Default::default()
+                },
+            }
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_tun_requires_opt_in_same_profile_and_a_live_lease() {
+        let (_dir, config) = super::super::runtime_tests::fixture();
+        let mut backend = Backend::new(config).unwrap();
+        backend.start_first_run_profile().unwrap_err();
+        let socket = &backend.config.helper_socket;
+        let (_, worker) = bind_fake_helper(socket, 2);
+        backend.tun_lease = Some(prepare_active_lease(socket));
+        assert!(!backend.settings.get().restore_tun_on_startup);
+        backend.record_tun_on_clean_exit();
+        backend.consume_tun_startup_record();
+        assert!(backend.startup_tun_profile.is_none());
+
+        let mut settings = backend.settings.get().clone();
+        settings.restore_tun_on_startup = true;
+        backend.settings.update(settings.clone()).unwrap();
+        backend.record_tun_on_clean_exit();
+        backend.consume_tun_startup_record();
+        assert_eq!(
+            backend.startup_tun_profile.take().as_ref(),
+            backend.profiles.selected()
+        );
+        backend.consume_tun_startup_record();
+        assert!(backend.startup_tun_profile.is_none());
+
+        backend.record_tun_on_clean_exit();
+        let other = ProfileId::parse("other").unwrap();
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    other.clone(),
+                    "Other",
+                    crate::domain::ProfileSource::Local,
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\n",
+            )
+            .unwrap();
+        backend.profiles.select(&other).unwrap();
+        backend.consume_tun_startup_record();
+        assert!(backend.startup_tun_profile.is_none());
+        backend.tun_lease.take().unwrap().release().unwrap();
+        worker.join().unwrap();
+        backend.record_tun_on_clean_exit();
+        backend.consume_tun_startup_record();
+        assert!(backend.startup_tun_profile.is_none());
+        settings.reset_scope(crate::domain::SettingsScope::Network);
+        assert!(!settings.restore_tun_on_startup);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
+    fn startup_tun_restore_without_helper_warns_once_and_keeps_normal_core() {
+        let (_dir, mut config) = super::super::runtime_tests::fixture();
+        config.binary = env::var_os("MIHOMO_BIN").unwrap().into();
+        let mut backend = Backend::new(config.clone()).unwrap();
+        backend
+            .update_core_network(crate::domain::CoreNetworkSettings {
+                mixed_port: available_controller().unwrap().port(),
+                dns_override: true,
+                dns_yaml: "enable: true\nnameserver: [127.0.0.1]\n".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        backend.start_first_run_profile().unwrap();
+        let mut settings = backend.settings.get().clone();
+        settings.restore_tun_on_startup = true;
+        backend.settings.update(settings).unwrap();
+        let (_, worker) = bind_fake_helper(&config.helper_socket, 2);
+        backend.tun_lease = Some(prepare_active_lease(&config.helper_socket));
+        backend.cancel_tun_recovery_on_exit();
+        backend.shutdown();
+        worker.join().unwrap();
+        fs::remove_file(&config.helper_socket).unwrap();
+        let mut restarted = Backend::new(config.clone()).unwrap();
+        assert!(restarted.tun_failure_alert.is_some());
+        assert!(!restarted.tun_baseline().unwrap().network.tun_enabled);
+        restarted.shutdown();
+        let mut next = Backend::new(config).unwrap();
+        assert!(next.tun_failure_alert.is_none());
+        assert!(!next.tun_baseline().unwrap().network.tun_enabled);
+        next.shutdown();
     }
 
     #[test]

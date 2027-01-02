@@ -1,4 +1,4 @@
-//! One-shot handoff between the installed daemon and the verified app update.
+//! Separate one-shot records for verified app updates and optional TUN restoration.
 //! System proxy intent already has its own persistent setting and startup checks.
 use super::*;
 use crate::{
@@ -139,8 +139,84 @@ impl Backend {
         crate::config::restore_runtime_artifact(&path, &bytes)
     }
 
+    fn startup_tun_path(&self) -> PathBuf {
+        self.config.paths().runtime_dir().join("tun-on-exit")
+    }
+
+    pub(super) fn record_tun_on_clean_exit(&mut self) {
+        let path = self.startup_tun_path();
+        let active = self.settings.get().restore_tun_on_startup
+            && !self.config.channel.is_dev()
+            && !self.tun_recovery_active()
+            && self
+                .tun_lease
+                .as_ref()
+                .is_some_and(crate::platform::TunLease::connected);
+        let result = match self.profiles.selected().filter(|_| active) {
+            Some(id) => crate::config::atomic_write_private(&path, id.as_str().as_bytes())
+                .map_err(storage_error),
+            None => clear(&path),
+        };
+        if let Err(error) = result {
+            self.log_app(
+                "warning",
+                format!("保存 TUN 启动状态失败: {}", error.message),
+            );
+        }
+    }
+
+    // Consume before starting a core, including failed or deferred startup.
+    pub(super) fn consume_tun_startup_record(&mut self) {
+        let path = self.startup_tun_path();
+        let saved = crate::config::read_bounded_config(&path, 64);
+        if let Err(error) = clear(&path) {
+            self.log_app(
+                "warning",
+                format!("清理 TUN 启动状态失败: {}", error.message),
+            );
+            return;
+        }
+        match saved {
+            Ok(Some(bytes)) => {
+                self.startup_tun_profile = self
+                    .profiles
+                    .selected()
+                    .filter(|id| id.as_str().as_bytes() == bytes)
+                    .cloned();
+            }
+            Ok(None) => {}
+            Err(error) => self.log_app(
+                "warning",
+                format!("读取 TUN 启动状态失败: {}", error.into_app_error().message),
+            ),
+        }
+    }
+
     // Only the ordinary and composed startup paths call this after core health checks.
-    pub(super) fn resume_after_update(&mut self) {
+    pub(super) fn resume_on_startup(&mut self) {
+        let saved = self.startup_tun_profile.take();
+        if saved.is_some()
+            && saved.as_ref() == self.profiles.selected()
+            && self.settings.get().restore_tun_on_startup
+            && !self.config.channel.is_dev()
+            && !trial_launch()
+            && self.startup_config_quarantine.is_none()
+            && self.tun_failure_alert.is_none()
+            && self.tun_lease.is_none()
+        {
+            self.clear_update_resume();
+            if let Err(error) = self
+                .tun_toggle_settings(true)
+                .and_then(|s| self.set_tun_network(&s))
+            {
+                let fallback_error = self.verify_update_fallback().err();
+                self.helper_tun_failure(
+                    &format!("TUN startup restore failed: {error}"),
+                    fallback_error,
+                );
+            }
+            return;
+        }
         if let Err(error) = self.try_resume_after_update() {
             self.log_app(
                 "warning",
