@@ -2052,8 +2052,7 @@ fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
                 Ok(DaemonEvent::McpCommit(commit)) => {
                     super::mcp::handle_commit(&mut backend, &pump_server, &mut tray_state, *commit);
                 }
-                Ok(_) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }

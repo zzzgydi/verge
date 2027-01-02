@@ -572,7 +572,6 @@ fn level_color(level: &str, cx: &App) -> Hsla {
         "error" | "fatal" | "panic" => cx.theme().danger,
         "warning" => cx.theme().warning,
         "info" => cx.theme().chart_2,
-        "debug" | "trace" => cx.theme().muted_foreground,
         _ => cx.theme().muted_foreground,
     }
 }

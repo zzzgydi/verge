@@ -717,7 +717,7 @@ fn stage_existing_provider_files(
                     staged_paths.insert(rel_path.clone(), digest);
                 }
             }
-            RuleProviderKind::Http { rel_path: None, .. } => {}
+            RuleProviderKind::Http { rel_path: None, .. } | RuleProviderKind::Inline => {}
             RuleProviderKind::File { rel_path } => {
                 prepare_temp_provider_parent(temp_dir, rel_path)?;
                 let Some(src) = existing_safe_production_file(working_dir, rel_path)? else {
@@ -736,7 +736,6 @@ fn stage_existing_provider_files(
                     staged_paths.insert(rel_path.clone(), digest);
                 }
             }
-            RuleProviderKind::Inline => {}
         }
     }
 

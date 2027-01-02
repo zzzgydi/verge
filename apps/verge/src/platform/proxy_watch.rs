@@ -101,7 +101,7 @@ pub(crate) fn run_watch_stream<R: BufRead, B: DesktopProxyBackend>(
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) => {
+            Ok(0) | Err(_) => {
                 return recover_once(state, proxy, owner_id);
             }
             Ok(_) => match apply_watch_line(
@@ -114,9 +114,6 @@ pub(crate) fn run_watch_stream<R: BufRead, B: DesktopProxyBackend>(
                     eprintln!("[verge] ignoring malformed proxy-watch message: {error}");
                 }
             },
-            Err(_) => {
-                return recover_once(state, proxy, owner_id);
-            }
         }
     }
 }

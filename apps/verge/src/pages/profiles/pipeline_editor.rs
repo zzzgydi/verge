@@ -1567,8 +1567,7 @@ impl RenderOnce for PipelineEditorElement {
             let expanded_id = ui_state.read(cx).expanded_step_id.clone();
             let needs_sync = match (&expanded_id, &ui_state.read(cx).active_form) {
                 (Some(id), Some(form)) => form.original_id != *id,
-                (Some(_), None) => true,
-                (None, Some(_)) => true,
+                (Some(_), None) | (None, Some(_)) => true,
                 (None, None) => false,
             };
             if needs_sync {

@@ -6712,7 +6712,6 @@ fn infer_core_log_level(line: &crate::mihomo::CoreLogLine) -> &'static str {
 fn daemon_log_meets_level(level: &str, minimum: &str) -> bool {
     let rank = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
         "debug" => 0,
-        "info" => 1,
         "warn" | "warning" => 2,
         "error" => 3,
         _ => 1,

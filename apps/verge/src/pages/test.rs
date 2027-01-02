@@ -3858,8 +3858,7 @@ pub(crate) fn format_site_error_label(error: Option<&str>, lang: Lang) -> String
         Some(ERROR_PROXY_UNAVAILABLE) => tr(lang, "test.sites.proxy_offline").to_owned(),
         Some(ERROR_TIMEOUT) => tr(lang, "test.sites.timeout").to_owned(),
         Some(err) if err.starts_with("HTTP ") => err.to_owned(),
-        Some(ERROR_CONNECT_FAILED) => tr(lang, "test.sites.unreachable").to_owned(),
-        Some(_) | None => tr(lang, "test.sites.unreachable").to_owned(),
+        _ => tr(lang, "test.sites.unreachable").to_owned(),
     }
 }
 

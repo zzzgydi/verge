@@ -1040,8 +1040,8 @@ pub fn run() {
                             events = client.into_events();
                             break;
                         }
-                        Err(ConnectError::Duplicate) => {
-                            // An old primary may still be draining. Retry after it is released.
+                        Err(ConnectError::Duplicate | ConnectError::Io(_)) => {
+                            // Retry transient I/O failures or a previous primary still draining.
                         }
                         Err(ConnectError::Closed { .. } | ConnectError::VersionMismatch { .. } | ConnectError::Protocol(_)) => {
                             let _ = weak_view.update_in(cx, |view, _, cx| {
@@ -1050,7 +1050,6 @@ pub fn run() {
                             });
                             return;
                         }
-                        Err(ConnectError::Io(_)) => {}
                     }
                     delay = (delay * 2).min(Duration::from_secs(5));
                 }
@@ -1847,9 +1846,8 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             }
         }
         UiResponse::SystemProxy { request, result } => match result {
-            Ok(_) => None,
             Err(error) if !matches!(request, SystemProxyCommand::GetState) => Some(fail(error)),
-            Err(_) => None,
+            _ => None,
         },
         UiResponse::Tap { request, result } => match result {
             Ok(TapCommandOutput::CoreUpdate(update)) => match update.status {
@@ -1884,7 +1882,6 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                     "mitm.diagnosis.taken_over_toast",
                 )))
             }
-            Ok(_) => None,
             Err(error)
                 if !matches!(
                     request,
@@ -1893,14 +1890,13 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             {
                 Some(fail(error))
             }
-            Err(_) => None,
+            _ => None,
         },
         UiResponse::NetworkTest { result, .. } => match result {
             Ok(_) => None,
             Err(error) => Some(fail(error)),
         },
-        UiResponse::Realtime(_) => None,
-        UiResponse::Optimization { .. } => None,
+        UiResponse::Realtime(_) | UiResponse::Optimization { .. } => None,
     }
 }
 

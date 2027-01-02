@@ -3059,7 +3059,6 @@ fn render_system_inject_section(
                 let directive_color = match line.directive {
                     "LISTENER" => cx.theme().success,
                     "OUTBOUND" => cx.theme().primary,
-                    "UPSTREAM" => cx.theme().chart_2,
                     "RULE #1" => cx.theme().warning,
                     _ => cx.theme().chart_2,
                 };
