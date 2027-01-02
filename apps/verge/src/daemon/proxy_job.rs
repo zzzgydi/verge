@@ -291,7 +291,7 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
         }
         DaemonEvent::Ipc(IpcServerEvent::Request { envelope, .. }) => !matches!(
             envelope.request,
-            UiRequest::Profile(AppCommand::QuitApplication)
+            UiRequest::Profile(AppCommand::QuitApplication | AppCommand::GetRecentLogs { .. })
                 | UiRequest::Runtime(
                     RuntimeCommand::GetVersion
                         | RuntimeCommand::GetMode
@@ -305,7 +305,6 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
                         | RuntimeCommand::DrainRealtime
                 )
                 | UiRequest::Optimization(crate::optimization::Command::GetState)
-                | UiRequest::Profile(AppCommand::GetRecentLogs { .. })
         ),
         _ => true,
     }

@@ -1914,8 +1914,8 @@ pub(super) fn handle_task(
                     )?;
                     let AppCommandOutput::PinRulePreview {
                         rule,
-                        next_merge_yaml: _,
                         profile_id,
+                        ..
                     } = res.output
                     else {
                         return Err(AppError::new(

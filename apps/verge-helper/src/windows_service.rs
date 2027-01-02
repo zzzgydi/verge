@@ -127,7 +127,7 @@ impl ManagedCore {
 pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("--version") | Some("-V") | Some("version") => {
+        Some("--version" | "-V" | "version") => {
             if args.next().is_some() {
                 return Err("unexpected argument for version".into());
             }
