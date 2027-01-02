@@ -131,19 +131,37 @@ const MACOS_NETSTAT_MAX_BYTES: usize = 256 * 1024;
 #[cfg(target_os = "macos")]
 const MACOS_ROUTE_OUTPUT_MAX_BYTES: usize = 16 * 1024;
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_IPV4_CAPTURE_ROUTES: [&str; 8] = [
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/1",
+];
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_IPV6_CAPTURE_ROUTES: [&str; 8] = [
+    "100::/8", "200::/7", "400::/6", "800::/5", "1000::/4", "2000::/3", "4000::/2", "8000::/1",
+];
+
+#[cfg(any(target_os = "macos", test))]
+fn capture_prefixes(ipv6: bool) -> &'static [&'static str] {
+    if ipv6 {
+        &MACOS_IPV6_CAPTURE_ROUTES
+    } else {
+        &MACOS_IPV4_CAPTURE_ROUTES
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MacScopedRoute {
     pub prefix: &'static str,
     pub gateway: String,
     pub interface: String,
-    pub ipv6: bool,
-}
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MacDefaultGateway {
-    pub interface: String,
-    pub gateway: String,
     pub ipv6: bool,
 }
 
@@ -213,9 +231,47 @@ pub(crate) fn normalize_macos_half_prefix(dest: &str, ipv6: bool) -> Option<&'st
     }
 }
 
-/// Parses `netstat -rnf inet` / `netstat -rnf inet6` rows for active non-scoped `/1` routes.
-/// Skips headers, missing `U` (`RTF_UP`), uppercase `I` (`RTF_IFSCOPE`), and any truncated tail.
-/// Lowercase `i` (`RTF_IFREF`) is intentionally preserved.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn normalize_macos_capture_prefix(dest: &str, ipv6: bool) -> Option<&'static str> {
+    if !ipv6 {
+        match dest {
+            "0/1" | "0.0/1" | "0.0.0/1" | "0.0.0.0/1" => Some("0.0.0.0/1"),
+            "1" | "1/8" | "1.0/8" | "1.0.0/8" | "1.0.0.0/8" => Some("1.0.0.0/8"),
+            "2/7" | "2.0/7" | "2.0.0/7" | "2.0.0.0/7" => Some("2.0.0.0/7"),
+            "4/6" | "4.0/6" | "4.0.0/6" | "4.0.0.0/6" => Some("4.0.0.0/6"),
+            "8/5" | "8.0/5" | "8.0.0/5" | "8.0.0.0/5" => Some("8.0.0.0/5"),
+            "16/4" | "16.0/4" | "16.0.0/4" | "16.0.0.0/4" => Some("16.0.0.0/4"),
+            "32/3" | "32.0/3" | "32.0.0/3" | "32.0.0.0/3" => Some("32.0.0.0/3"),
+            "64/2" | "64.0/2" | "64.0.0/2" | "64.0.0.0/2" => Some("64.0.0.0/2"),
+            "128/1" | "128.0/1" | "128.0.0/1" | "128.0.0.0/1" => Some("128.0.0.0/1"),
+            _ => None,
+        }
+    } else {
+        let (addr_str, prefix_len) = dest.split_once('/')?;
+        let addr: Ipv6Addr = addr_str.parse().ok()?;
+        let segments = addr.segments();
+        if segments[1..].iter().any(|&seg| seg != 0) {
+            return None;
+        }
+        match (segments[0], prefix_len) {
+            (0x0000, "1") => Some("::/1"),
+            (0x0100, "8") => Some("100::/8"),
+            (0x0200, "7") => Some("200::/7"),
+            (0x0400, "6") => Some("400::/6"),
+            (0x0800, "5") => Some("800::/5"),
+            (0x1000, "4") => Some("1000::/4"),
+            (0x2000, "3") => Some("2000::/3"),
+            (0x4000, "2") => Some("4000::/2"),
+            (0x8000, "1") => Some("8000::/1"),
+            _ => None,
+        }
+    }
+}
+
+/// Parses `netstat -rnf inet` / `netstat -rnf inet6` rows for active non-scoped global capture
+/// routes (the sub-range prefixes and legacy `/1` half-default routes). Skips headers, missing
+/// `U` (`RTF_UP`), uppercase `I` (`RTF_IFSCOPE`), and any truncated tail. Lowercase `i`
+/// (`RTF_IFREF`) is intentionally preserved.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_netstat_routes(
     output: &str,
@@ -245,7 +301,7 @@ pub(crate) fn parse_macos_netstat_routes(
         if !flags.contains('U') || flags.contains('I') {
             continue;
         }
-        let Some(prefix) = normalize_macos_half_prefix(dest, ipv6) else {
+        let Some(prefix) = normalize_macos_capture_prefix(dest, ipv6) else {
             continue;
         };
         entries.push(MacRouteEntry {
@@ -410,55 +466,6 @@ fn valid_uplink(interface: &str, gateway: &str, ipv6: bool) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn parse_macos_default_gateways(
-    output: &str,
-    ipv6: bool,
-    truncated: bool,
-    own_device: &str,
-) -> Vec<MacDefaultGateway> {
-    let complete = if truncated {
-        output.rsplit_once('\n').map_or("", |(prefix, _)| prefix)
-    } else {
-        output
-    };
-    let mut gateways = Vec::new();
-    let mut seen_interfaces = Vec::new();
-    for raw_line in complete.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut cols = line.split_whitespace();
-        let (Some(dest), Some(gateway), Some(flags), Some(netif)) =
-            (cols.next(), cols.next(), cols.next(), cols.next())
-        else {
-            continue;
-        };
-        if dest.eq_ignore_ascii_case("Destination") || flags == "Flags" {
-            continue;
-        }
-        if !dest.eq_ignore_ascii_case("default")
-            || !flags.contains('U')
-            || !flags.contains('G')
-            || netif == own_device
-            || !valid_uplink(netif, gateway, ipv6)
-        {
-            continue;
-        }
-        if seen_interfaces.iter().any(|seen| seen == netif) {
-            continue;
-        }
-        seen_interfaces.push(netif.to_owned());
-        gateways.push(MacDefaultGateway {
-            interface: netif.to_owned(),
-            gateway: gateway.to_owned(),
-            ipv6,
-        });
-    }
-    gateways
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn scoped_half_routes(output: &str, ipv6: bool) -> Vec<MacScopedRoute> {
     output
         .lines()
@@ -479,31 +486,6 @@ fn scoped_half_routes(output: &str, ipv6: bool) -> Vec<MacScopedRoute> {
             })
         })
         .collect()
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn half_prefixes(ipv6: bool) -> [&'static str; 2] {
-    if ipv6 {
-        ["::/1", "8000::/1"]
-    } else {
-        ["0.0.0.0/1", "128.0.0.0/1"]
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn desired_scoped_routes(gateways: &[MacDefaultGateway]) -> Vec<MacScopedRoute> {
-    let mut planned = Vec::new();
-    for gw in gateways {
-        for prefix in half_prefixes(gw.ipv6) {
-            planned.push(MacScopedRoute {
-                prefix,
-                gateway: gw.gateway.clone(),
-                interface: gw.interface.clone(),
-                ipv6: gw.ipv6,
-            });
-        }
-    }
-    planned
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -575,7 +557,7 @@ pub(super) fn add_macos_route(
     match classify_macos_route_add_output(&output, device) {
         RouteAddOutcome::VerifiedSuccess => Ok(()),
         RouteAddOutcome::FileExists | RouteAddOutcome::WriteError => {
-            if let Some(canonical) = normalize_macos_half_prefix(route, v6)
+            if let Some(canonical) = normalize_macos_capture_prefix(route, v6)
                 && let PrefixOwnership::OtherInterface(interface) =
                     recheck_macos_prefix_ownership(device, canonical, v6, batch_deadline)
             {
@@ -591,7 +573,7 @@ pub(super) fn add_macos_route(
             ))
         }
         RouteAddOutcome::Ambiguous => {
-            if let Some(canonical) = normalize_macos_half_prefix(route, v6) {
+            if let Some(canonical) = normalize_macos_capture_prefix(route, v6) {
                 match recheck_macos_prefix_ownership(device, canonical, v6, batch_deadline) {
                     PrefixOwnership::OwnDevice => return Ok(()),
                     PrefixOwnership::OtherInterface(interface) => {
@@ -675,32 +657,6 @@ fn scoped_route_present(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn add_scoped_route(
-    io: &mut impl RouteTable,
-    route: &MacScopedRoute,
-    deadline: Instant,
-) -> Result<bool, HelperFailure> {
-    let output = io.change("add", route, deadline)?;
-    let result = classify_macos_route_add_output(&output, &route.gateway);
-    match result {
-        RouteAddOutcome::VerifiedSuccess => Ok(true),
-        // A concurrent creator owns EEXIST, even when the route is usable.
-        RouteAddOutcome::FileExists | RouteAddOutcome::Ambiguous
-            if scoped_route_present(io, route, deadline)? =>
-        {
-            Ok(result != RouteAddOutcome::FileExists)
-        }
-        _ => Err(HelperFailure::new(
-            "tun_configure_failed",
-            format!(
-                "Cannot verify scoped route {} on {}",
-                route.prefix, route.interface
-            ),
-        )),
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn remove_scoped_route(
     io: &mut impl RouteTable,
     route: &MacScopedRoute,
@@ -759,18 +715,23 @@ enum RoutePhase {
     Refresh,
 }
 
+/// Checks for conflicting global capture routes on other interfaces and verifies
+/// that `device` retains all active sub-range capture routes across network changes.
+/// Physical interfaces are never modified with `-ifscope` routes; any legacy scoped
+/// routes left from earlier helper versions are drained first.
 #[cfg(any(target_os = "macos", test))]
-fn sync_scoped_routes(
+fn verify_capture_routes(
     io: &mut impl RouteTable,
     phase: RoutePhase,
     device: &str,
     ipv6: bool,
-    owned: &mut Vec<MacScopedRoute>,
+    owned_scoped: &mut Vec<MacScopedRoute>,
     deadline: Instant,
 ) -> Result<(), HelperFailure> {
+    if !owned_scoped.is_empty() {
+        remove_stale_routes(io, owned_scoped, &[], deadline)?;
+    }
     let precheck = (Instant::now() + MACOS_PRECHECK_BUDGET).min(deadline);
-    let mut desired = Vec::new();
-    let mut existing = Vec::new();
     for family in [false, true] {
         if family && !ipv6 {
             continue;
@@ -781,7 +742,7 @@ fn sync_scoped_routes(
             return Err(conflict.to_helper_failure());
         }
         if phase == RoutePhase::Refresh
-            && !half_prefixes(family).iter().all(|prefix| {
+            && !capture_prefixes(family).iter().all(|prefix| {
                 global
                     .iter()
                     .any(|entry| entry.interface == device && entry.prefix == *prefix)
@@ -791,33 +752,6 @@ fn sync_scoped_routes(
                 "tun_configure_failed",
                 "TUN capture route missing after network change",
             ));
-        }
-        let gateways = parse_macos_default_gateways(&table, family, false, device);
-        desired.extend(desired_scoped_routes(&gateways));
-        existing.extend(scoped_half_routes(&table, family));
-    }
-    // A Wi-Fi handoff can briefly leave no gateway. Keep the active TUN
-    // lease and let the next network notification install the new uplink.
-    if phase == RoutePhase::Activate && desired.is_empty() {
-        return Err(HelperFailure::new(
-            "tun_configure_failed",
-            "No usable default gateway for TUN",
-        ));
-    }
-    // Forget entries removed or replaced by the OS before touching any routes.
-    let previous_count = owned.len();
-    owned.retain(|route| existing.contains(route));
-    if owned.len() != previous_count {
-        io.record(owned)?;
-    }
-    remove_stale_routes(io, owned, &desired, deadline)?;
-    for route in desired {
-        if existing.contains(&route) {
-            continue;
-        }
-        if add_scoped_route(io, &route, deadline)? {
-            owned.push(route);
-            io.record(owned)?;
         }
     }
     Ok(())
@@ -848,7 +782,7 @@ pub(super) fn refresh_scoped_routes(
     ipv6: bool,
     owned: &mut Vec<MacScopedRoute>,
 ) -> Result<(), HelperFailure> {
-    sync_scoped_routes(
+    verify_capture_routes(
         &mut SystemRoutes,
         RoutePhase::Refresh,
         device,
@@ -866,9 +800,7 @@ pub(super) fn activate(
     owned_scoped: &mut Vec<MacScopedRoute>,
 ) -> Result<(), HelperFailure> {
     let batch_deadline = Instant::now() + OPERATION_DEADLINE;
-    // On any partial failure serve_with_timeout releases this device and
-    // its scoped routes together, including errors during DNS setup.
-    sync_scoped_routes(
+    verify_capture_routes(
         &mut SystemRoutes,
         RoutePhase::Activate,
         device,
@@ -877,15 +809,15 @@ pub(super) fn activate(
         batch_deadline,
     )?;
 
-    for (route, v6) in [
-        ("0.0.0.0/1", false),
-        ("128.0.0.0/1", false),
-        ("::/1", true),
-        ("8000::/1", true),
-    ] {
-        if v6 && !ipv6 {
-            continue;
-        }
+    for (route, v6) in MACOS_IPV4_CAPTURE_ROUTES
+        .iter()
+        .map(|&route| (route, false))
+        .chain(
+            ipv6.then(|| MACOS_IPV6_CAPTURE_ROUTES.iter().map(|&route| (route, true)))
+                .into_iter()
+                .flatten(),
+        )
+    {
         // Never issue blind per-prefix `route delete` on failure: `serve_with_timeout`
         // tears down this lease via `release_lease` (`ifconfig down` + closing our fd),
         // letting the kernel remove only routes owned by our utun device.
@@ -1311,44 +1243,81 @@ mod tests {
     }
 
     #[test]
-    fn macos_half_prefix_normalization_handles_apple_classful_shorthands_and_ipv6() {
+    fn macos_capture_prefix_normalization_handles_apple_classful_shorthands_and_ipv6() {
         assert_eq!(normalize_macos_half_prefix("0/1", false), Some("0.0.0.0/1"));
-        assert_eq!(
-            normalize_macos_half_prefix("0.0.0.0/1", false),
-            Some("0.0.0.0/1")
-        );
         assert_eq!(
             normalize_macos_half_prefix("128.0/1", false),
             Some("128.0.0.0/1")
         );
-        assert_eq!(
-            normalize_macos_half_prefix("128.0.0.0/1", false),
-            Some("128.0.0.0/1")
-        );
-        assert_eq!(normalize_macos_half_prefix("default", false), None);
-        assert_eq!(normalize_macos_half_prefix("10.0.0.0/8", false), None);
-        assert_eq!(normalize_macos_half_prefix("192.168.1/24", false), None);
         assert_eq!(normalize_macos_half_prefix("2/7", false), None);
-
         assert_eq!(normalize_macos_half_prefix("::/1", true), Some("::/1"));
-        assert_eq!(
-            normalize_macos_half_prefix("8000::/1", true),
-            Some("8000::/1")
-        );
         assert_eq!(
             normalize_macos_half_prefix("8000:0::/1", true),
             Some("8000::/1")
         );
-        assert_eq!(normalize_macos_half_prefix("default", true), None);
         assert_eq!(normalize_macos_half_prefix("2000::/3", true), None);
-        assert_eq!(normalize_macos_half_prefix("4000::/2", true), None);
-        assert_eq!(normalize_macos_half_prefix("0/1", true), None);
+
+        for (raw, expected) in [
+            ("0/1", "0.0.0.0/1"),
+            ("1", "1.0.0.0/8"),
+            ("1/8", "1.0.0.0/8"),
+            ("1.0/8", "1.0.0.0/8"),
+            ("1.0.0/8", "1.0.0.0/8"),
+            ("1.0.0.0/8", "1.0.0.0/8"),
+            ("2/7", "2.0.0.0/7"),
+            ("2.0.0.0/7", "2.0.0.0/7"),
+            ("4/6", "4.0.0.0/6"),
+            ("4.0.0.0/6", "4.0.0.0/6"),
+            ("8/5", "8.0.0.0/5"),
+            ("8.0.0.0/5", "8.0.0.0/5"),
+            ("16/4", "16.0.0.0/4"),
+            ("16.0.0.0/4", "16.0.0.0/4"),
+            ("32/3", "32.0.0.0/3"),
+            ("32.0.0.0/3", "32.0.0.0/3"),
+            ("64/2", "64.0.0.0/2"),
+            ("64.0.0.0/2", "64.0.0.0/2"),
+            ("128/1", "128.0.0.0/1"),
+            ("128.0/1", "128.0.0.0/1"),
+            ("128.0.0.0/1", "128.0.0.0/1"),
+        ] {
+            assert_eq!(normalize_macos_capture_prefix(raw, false), Some(expected));
+        }
+        for ignored in [
+            "default",
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "127",
+            "192.168.100/24",
+            "192.168.1/24",
+        ] {
+            assert_eq!(normalize_macos_capture_prefix(ignored, false), None);
+        }
+
+        for (raw, expected) in [
+            ("::/1", "::/1"),
+            ("100::/8", "100::/8"),
+            ("100:0::/8", "100::/8"),
+            ("200::/7", "200::/7"),
+            ("400::/6", "400::/6"),
+            ("800::/5", "800::/5"),
+            ("1000::/4", "1000::/4"),
+            ("2000::/3", "2000::/3"),
+            ("2000:0:0::/3", "2000::/3"),
+            ("4000::/2", "4000::/2"),
+            ("8000::/1", "8000::/1"),
+            ("8000:0::/1", "8000::/1"),
+        ] {
+            assert_eq!(normalize_macos_capture_prefix(raw, true), Some(expected));
+        }
+        for ignored in ["default", "::/0", "fe80::/64", "fd00::/8", "0/1"] {
+            assert_eq!(normalize_macos_capture_prefix(ignored, true), None);
+        }
     }
 
     #[test]
     fn macos_netstat_parser_respects_flags_own_device_truncation_and_split_tunnels() {
-        // Scoped `I` (RTF_IFSCOPE) /1 routes must be ignored, while lowercase `i` (RTF_IFREF)
-        // non-scoped /1 routes must be kept. Own lease device must be skipped by exact name.
+        // Scoped `I` (RTF_IFSCOPE) routes must be ignored, while lowercase `i` (RTF_IFREF)
+        // non-scoped capture routes must be kept. Own lease device must be skipped by exact name.
         let v4_table = "Routing tables
 
 Internet:
@@ -1357,9 +1326,8 @@ default            192.168.1.1        UGScg                 en0
 default            link#20            UCSIg               utun3
 default            link#21            UGScg               utun4
 0/1                link#20            UCSIg               utun3
+1                  link#22            UCS                 utun7
 128.0/1            link#22            UCS                 utun7
-2/7                link#21            UCS                 utun4
-4/6                link#21            UCS                 utun4
 10/8               link#21            UCS                 utun4
 100.64/10          link#21            UCS                 utun4
 172.16/12          link#21            UCS                 utun4
@@ -1369,10 +1337,16 @@ default            link#21            UGScg               utun4
         let entries = parse_macos_netstat_routes(v4_table, false, false);
         assert_eq!(
             entries,
-            vec![MacRouteEntry {
-                prefix: "128.0.0.0/1",
-                interface: "utun7".into(),
-            }]
+            vec![
+                MacRouteEntry {
+                    prefix: "1.0.0.0/8",
+                    interface: "utun7".into(),
+                },
+                MacRouteEntry {
+                    prefix: "128.0.0.0/1",
+                    interface: "utun7".into(),
+                },
+            ]
         );
         // Own device (`utun7`) is skipped -> split-tunnel + non-scoped utun default alone allowed.
         assert_eq!(find_macos_half_prefix_conflict(&entries, "utun7"), None);
@@ -1381,11 +1355,11 @@ default            link#21            UGScg               utun4
             find_macos_half_prefix_conflict(&entries, "utun70"),
             Some(MacRouteConflict {
                 interface: "utun7".into(),
-                prefixes: vec!["128.0.0.0/1"],
+                prefixes: vec!["1.0.0.0/8", "128.0.0.0/1"],
             })
         );
 
-        // Lowercase `i` (IFREF) on non-scoped /1 route is kept and detected as conflict.
+        // Lowercase `i` (IFREF) on non-scoped capture route is kept and detected as conflict.
         let lowercase_i_table =
             "Destination        Gateway            Flags               Netif Expire
 0/1                link#21            UCSi                utun4
@@ -1407,7 +1381,7 @@ default            link#21            UGScg               utun4
             "TUN_ROUTE_CONFLICT:utun4:0.0.0.0/1,128.0.0.0/1"
         );
 
-        // Truncated final line is ignored even if it resembles a conflicting /1 row.
+        // Truncated final line is ignored even if it resembles a conflicting capture row.
         let truncated_table =
             "Destination        Gateway            Flags               Netif Expire
 default            192.168.1.1        UGScg                 en0
@@ -1427,6 +1401,7 @@ Internet:
 Destination        Gateway            Flags               Netif Expire
 default            192.0.2.1          UGScg                 en0
 default            link#25            UCSIg               utun5
+1                  link#25            UCS                 utun5
 2/7                link#25            UCS                 utun5
 4/6                link#25            UCS                 utun5
 8/5                link#25            UCS                 utun5
@@ -1452,14 +1427,23 @@ default                                 fe80::2%utun5                   UGcIg   
             find_macos_half_prefix_conflict(&v4_entries, "utun9"),
             Some(MacRouteConflict {
                 interface: "utun5".into(),
-                prefixes: vec!["128.0.0.0/1"],
+                prefixes: vec![
+                    "1.0.0.0/8",
+                    "2.0.0.0/7",
+                    "4.0.0.0/6",
+                    "8.0.0.0/5",
+                    "16.0.0.0/4",
+                    "32.0.0.0/3",
+                    "64.0.0.0/2",
+                    "128.0.0.0/1",
+                ],
             })
         );
         assert_eq!(
             find_macos_half_prefix_conflict(&v6_entries, "utun9"),
             Some(MacRouteConflict {
                 interface: "utun5".into(),
-                prefixes: vec!["8000::/1"],
+                prefixes: vec!["2000::/3", "4000::/2", "8000::/1"],
             })
         );
 
@@ -1470,17 +1454,23 @@ default                                 fe80::2%utun5                   UGcIg   
                 .unwrap()
                 .to_helper_failure()
                 .message,
-            "TUN_ROUTE_CONFLICT:utun5:128.0.0.0/1,8000::/1"
+            "TUN_ROUTE_CONFLICT:utun5:1.0.0.0/8,2.0.0.0/7,4.0.0.0/6,8.0.0.0/5,16.0.0.0/4,32.0.0.0/3,64.0.0.0/2,128.0.0.0/1,2000::/3,4000::/2,8000::/1"
         );
 
-        // Removing the /1 rows leaves only split-tunnel prefixes + scoped defaults -> allowed.
-        let split_only_v4 = mixed_v4.replace(
-            "128.0/1            link#25            UCS                 utun5\n",
-            "",
-        );
-        let split_only_v6 = mixed_v6.replace("8000::/1                                link#25                         UCS                 utun5\n", "");
-        assert!(parse_macos_netstat_routes(&split_only_v4, false, false).is_empty());
-        assert!(parse_macos_netstat_routes(&split_only_v6, true, false).is_empty());
+        // Private / split-tunnel prefixes + scoped defaults alone -> allowed.
+        let split_only_v4 = "Destination        Gateway            Flags               Netif Expire
+default            192.0.2.1          UGScg                 en0
+default            link#25            UCSIg               utun5
+10/8               link#25            UCS                 utun5
+100.64/10          link#25            UCS                 utun5
+";
+        let split_only_v6 = "Destination                             Gateway                         Flags               Netif Expire
+default                                 fe80::1%en0                     UGcg                  en0
+default                                 fe80::2%utun5                   UGcIg               utun5
+fd7a:115c:a1e0::/48                     link#25                         UCS                 utun5
+";
+        assert!(parse_macos_netstat_routes(split_only_v4, false, false).is_empty());
+        assert!(parse_macos_netstat_routes(split_only_v6, true, false).is_empty());
     }
 
     #[test]
@@ -1697,117 +1687,31 @@ default                                 fe80::2%utun5                   UGcIg   
         assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
     }
 
-    #[test]
-    fn macos_default_gateway_parser_filters_interfaces_flags_and_deduplicates() {
-        let v4_table = "Routing tables
-
-Internet:
-Destination        Gateway            Flags               Netif Expire
-default            192.0.2.1          UGScg               en1
-default            198.51.100.1       UGScIg              en0
-default            192.0.2.254        UGScIg              en1
-default            link#20            UCSIg               utun4
-default            127.0.0.1          UGSc                lo0
-default            203.0.113.1        UGSc                utun9
-default            203.0.113.2        GSc                 en2
-default            203.0.113.3        USc                 en3
-default            0.0.0.0            UGSc                en4
-default            -invalid           UGSc                en5
-default            203.0.113.4        UGSc                -bad
-default            203.0.113.5        UGSc                en6";
-        assert_eq!(
-            parse_macos_default_gateways(v4_table, false, true, "utun9"),
-            vec![
-                MacDefaultGateway {
-                    interface: "en1".into(),
-                    gateway: "192.0.2.1".into(),
-                    ipv6: false,
-                },
-                MacDefaultGateway {
-                    interface: "en0".into(),
-                    gateway: "198.51.100.1".into(),
-                    ipv6: false,
-                },
-            ]
-        );
-        assert_eq!(
-            parse_macos_default_gateways(v4_table, false, false, "utun9").len(),
-            3
-        );
-
-        let v6_table = "Routing tables
-
-Internet6:
-Destination                             Gateway                         Flags               Netif Expire
-default                                 fe80::2%en1                     UGcg                en1
-default                                 fe80::%utun0                    UGcIg               utun0
-default                                 fe80::1%en0                     UGcIg               en0
-default                                 ::                              UGc                 en2
-";
-        assert_eq!(
-            parse_macos_default_gateways(v6_table, true, false, "utun5"),
-            vec![
-                MacDefaultGateway {
-                    interface: "en1".into(),
-                    gateway: "fe80::2%en1".into(),
-                    ipv6: true,
-                },
-                MacDefaultGateway {
-                    interface: "en0".into(),
-                    gateway: "fe80::1%en0".into(),
-                    ipv6: true,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn scoped_routes_distinguish_gateway_scope_and_family() {
-        for (ipv6, table) in [
-            (
-                false,
-                "default 192.0.2.1 UGScg en1\n0/1 192.0.2.1 UGScI en1\n128/1 link#25 USc utun5",
-            ),
-            (
-                true,
-                "default fe80::2%en1 UGcg en1\n::/1 fe80::2%en1 UGcI en1",
-            ),
-        ] {
-            let gateways = parse_macos_default_gateways(table, ipv6, false, "utun5");
-            let desired = desired_scoped_routes(&gateways);
-            assert_eq!(desired.len(), 2);
-            assert_eq!(scoped_half_routes(table, ipv6), desired[..1]);
-        }
-        assert!(
-            parse_macos_default_gateways("default fe80::2%en0 UGcg en1", true, false, "utun5")
-                .is_empty()
-        );
-    }
-
     #[derive(Default)]
     struct MockRoutes {
         #[cfg(target_os = "macos")]
         journal: Option<std::path::PathBuf>,
-        gateway: String,
         rows: Vec<MacScopedRoute>,
-        fail_add: Option<&'static str>,
         refuse_delete: bool,
-        global: &'static str,
+        global_v4: &'static str,
+        global_v6: &'static str,
+        adds: usize,
         deletes: usize,
     }
 
     impl MockRoutes {
-        fn sync(
+        fn verify(
             &mut self,
             phase: RoutePhase,
-            owned: &mut Vec<MacScopedRoute>,
+            ipv6: bool,
+            owned_scoped: &mut Vec<MacScopedRoute>,
         ) -> Result<(), HelperFailure> {
-            sync_scoped_routes(
+            verify_capture_routes(
                 self,
                 phase,
                 "utun7",
-                false,
-                owned,
+                ipv6,
+                owned_scoped,
                 Instant::now() + OPERATION_DEADLINE,
             )
         }
@@ -1823,17 +1727,22 @@ default                                 ::                              UGc     
         }
 
         fn read(&mut self, ipv6: bool, _: Instant) -> Result<String, HelperFailure> {
-            assert!(!ipv6);
-            let mut table = format!("default {} UGScg en0\n", self.gateway);
-            table.push_str(self.global);
+            let mut table = if ipv6 {
+                self.global_v6.to_owned()
+            } else {
+                self.global_v4.to_owned()
+            };
             for row in &self.rows {
-                table.push_str(&format!(
-                    "{} {} UGScI {}\n",
-                    row.prefix, row.gateway, row.interface
-                ));
+                if row.ipv6 == ipv6 {
+                    table.push_str(&format!(
+                        "{} {} UGScI {}\n",
+                        row.prefix, row.gateway, row.interface
+                    ));
+                }
             }
             Ok(table)
         }
+
         fn change(
             &mut self,
             action: &str,
@@ -1857,84 +1766,138 @@ default                                 ::                              UGc     
                     });
                 }
             } else {
-                match self.fail_add {
-                    Some("second") if route.prefix == "128.0.0.0/1" => {
-                        result.stderr = "route: Network is unreachable".into();
-                    }
-                    Some("foreign") => {
-                        self.rows.push(MacScopedRoute {
-                            gateway: "192.0.2.99".into(),
-                            ..route.clone()
-                        });
-                    }
-                    Some("exists") => {
-                        self.rows.push(route.clone());
-                        result.stderr = "route: File exists".into();
-                    }
-                    _ => {
-                        self.rows.push(route.clone());
-                        result.stdout =
-                            format!("add net {}: gateway {}", route.prefix, route.gateway);
-                    }
-                }
+                self.adds += 1;
             }
             Ok(result)
         }
     }
 
     #[test]
-    fn partial_scoped_failure_is_fatal_and_cleanup_preserves_replacements() {
-        let mut table = MockRoutes {
-            gateway: "192.0.2.1".into(),
-            fail_add: Some("second"),
-            ..Default::default()
-        };
-        let deadline = Instant::now() + OPERATION_DEADLINE;
-        let mut owned = Vec::new();
-        assert!(table.sync(RoutePhase::Activate, &mut owned).is_err());
-        assert_eq!(owned.len(), 1);
-        remove_stale_routes(&mut table, &mut owned, &[], deadline).unwrap();
-        assert!(table.rows.is_empty());
+    fn capture_verification_never_writes_physical_scoped_routes_and_allows_offline_start() {
+        // Activation succeeds even with no physical default gateway and adds zero -ifscope routes.
+        let mut table = MockRoutes::default();
+        let mut owned_scoped = Vec::new();
+        table
+            .verify(RoutePhase::Activate, true, &mut owned_scoped)
+            .unwrap();
+        assert_eq!(table.adds, 0);
+        assert_eq!(table.deletes, 0);
+        assert!(owned_scoped.is_empty());
 
-        table.fail_add = Some("foreign");
-        assert!(table.sync(RoutePhase::Activate, &mut owned).is_err());
-        assert!(owned.is_empty());
-        table.rows.clear();
-        table.fail_add = Some("exists");
-        table.sync(RoutePhase::Activate, &mut owned).unwrap();
-        assert!(owned.is_empty());
-        table.fail_add = None;
-        table.sync(RoutePhase::Activate, &mut owned).unwrap();
-        assert!(owned.is_empty());
-        assert_eq!(table.rows.len(), 2);
+        // Conflicting global capture routes on another interface are rejected across both families.
+        for (ipv6, v4, v6, expected_msg) in [
+            (
+                false,
+                "0/1 link#21 UCS utun4\n",
+                "",
+                "TUN_ROUTE_CONFLICT:utun4:0.0.0.0/1",
+            ),
+            (
+                false,
+                "1 link#21 UCS utun4\n",
+                "",
+                "TUN_ROUTE_CONFLICT:utun4:1.0.0.0/8",
+            ),
+            (
+                false,
+                "128.0/1 link#21 UCS utun4\n",
+                "",
+                "TUN_ROUTE_CONFLICT:utun4:128.0.0.0/1",
+            ),
+            (
+                true,
+                "",
+                "2000::/3 link#21 UCS utun4\n",
+                "TUN_ROUTE_CONFLICT:utun4:2000::/3",
+            ),
+        ] {
+            table.global_v4 = v4;
+            table.global_v6 = v6;
+            let err = table
+                .verify(RoutePhase::Activate, ipv6, &mut owned_scoped)
+                .unwrap_err();
+            assert_eq!(err.code, TUN_ROUTE_CONFLICT_CODE);
+            assert_eq!(err.message, expected_msg);
+        }
     }
 
     #[test]
-    fn refresh_replaces_stale_gateways_and_cleanup_verifies_deletion() {
+    fn capture_refresh_verifies_all_subranges_and_detects_missing_routes() {
+        let all_v4 = "default 192.0.2.1 UGScg en1
+1 link#7 USc utun7
+2/7 link#7 USc utun7
+4/6 link#7 USc utun7
+8/5 link#7 USc utun7
+16/4 link#7 USc utun7
+32/3 link#7 USc utun7
+64/2 link#7 USc utun7
+128.0/1 link#7 USc utun7
+";
+        let all_v6 = "default fe80::1%en1 UGcg en1
+100::/8 link#7 USc utun7
+200::/7 link#7 USc utun7
+400::/6 link#7 USc utun7
+800::/5 link#7 USc utun7
+1000::/4 link#7 USc utun7
+2000::/3 link#7 USc utun7
+4000::/2 link#7 USc utun7
+8000::/1 link#7 USc utun7
+";
         let mut table = MockRoutes {
-            gateway: "192.0.2.1".into(),
+            global_v4: all_v4,
+            global_v6: all_v6,
             ..Default::default()
         };
-        let deadline = Instant::now() + OPERATION_DEADLINE;
-        let mut owned = Vec::new();
-        table.sync(RoutePhase::Activate, &mut owned).unwrap();
-        table.gateway = "192.0.2.2".into();
-        table.global = "0/1 link#7 USc utun7\n128.0/1 link#7 USc utun7\n";
-        table.sync(RoutePhase::Refresh, &mut owned).unwrap();
-        assert_eq!(table.deletes, 2);
-        assert_eq!(owned.len(), 2);
-        assert!(owned.iter().all(|route| route.gateway == table.gateway));
-        assert_eq!(table.rows, owned);
+        let mut owned_scoped = Vec::new();
+        table
+            .verify(RoutePhase::Refresh, true, &mut owned_scoped)
+            .unwrap();
+        assert_eq!(table.adds, 0);
+        assert_eq!(table.deletes, 0);
 
-        table.rows[0].gateway = "192.0.2.3".into();
-        table.refuse_delete = true;
-        assert!(remove_stale_routes(&mut table, &mut owned, &[], deadline).is_err());
-        assert_eq!(table.deletes, 3);
-        assert_eq!(owned.len(), 1);
-        table.refuse_delete = false;
-        remove_stale_routes(&mut table, &mut owned, &[], deadline).unwrap();
-        assert_eq!(table.rows.len(), 1);
-        assert_eq!(table.rows[0].gateway, "192.0.2.3");
+        // Dropping even one IPv4 capture subrange triggers recovery.
+        table.global_v4 = "default 192.0.2.1 UGScg en1
+1 link#7 USc utun7
+2/7 link#7 USc utun7
+4/6 link#7 USc utun7
+8/5 link#7 USc utun7
+16/4 link#7 USc utun7
+32/3 link#7 USc utun7
+128.0/1 link#7 USc utun7
+";
+        let err = table
+            .verify(RoutePhase::Refresh, true, &mut owned_scoped)
+            .unwrap_err();
+        assert_eq!(err.code, "tun_configure_failed");
+        assert_eq!(
+            err.message,
+            "TUN capture route missing after network change"
+        );
+
+        // Dropping one IPv6 capture subrange triggers recovery when IPv6 is enabled.
+        table.global_v4 = all_v4;
+        table.global_v6 = "default fe80::1%en1 UGcg en1
+200::/7 link#7 USc utun7
+400::/6 link#7 USc utun7
+800::/5 link#7 USc utun7
+1000::/4 link#7 USc utun7
+2000::/3 link#7 USc utun7
+4000::/2 link#7 USc utun7
+8000::/1 link#7 USc utun7
+";
+        let err = table
+            .verify(RoutePhase::Refresh, true, &mut owned_scoped)
+            .unwrap_err();
+        assert_eq!(err.code, "tun_configure_failed");
+        assert_eq!(
+            err.message,
+            "TUN capture route missing after network change"
+        );
+
+        // With IPv6 disabled, only the 8 IPv4 capture routes are required.
+        table
+            .verify(RoutePhase::Refresh, false, &mut owned_scoped)
+            .unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -1942,12 +1905,26 @@ default                                 ::                              UGc     
     fn invalid_route_record_blocks_new_leases_until_retry_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("routes.json");
+        let legacy = vec![
+            MacScopedRoute {
+                prefix: "0.0.0.0/1",
+                gateway: "192.0.2.1".into(),
+                interface: "en0".into(),
+                ipv6: false,
+            },
+            MacScopedRoute {
+                prefix: "128.0.0.0/1",
+                gateway: "192.0.2.1".into(),
+                interface: "en0".into(),
+                ipv6: false,
+            },
+        ];
+        journal::save(&path, &legacy).unwrap();
         let mut table = MockRoutes {
-            gateway: "192.0.2.1".into(),
             journal: Some(path.clone()),
+            rows: legacy,
             ..Default::default()
         };
-        table.sync(RoutePhase::Activate, &mut Vec::new()).unwrap();
         let record = fs::read(&path).unwrap();
         fs::write(&path, b"broken").unwrap();
         let mut owned = Vec::new();
@@ -1960,30 +1937,50 @@ default                                 ::                              UGc     
         recover_routes_from(&mut table, &path, &mut owned).unwrap();
         assert!(!path.exists());
         assert_eq!(table.deletes, 2);
+        assert!(table.rows.is_empty());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn restarted_helper_reclaims_only_its_own_unchanged_routes() {
+    fn restarted_helper_reclaims_only_its_own_unchanged_legacy_routes() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("routes.json");
-        let mut table = MockRoutes {
-            gateway: "192.0.2.1".into(),
-            journal: Some(path.clone()),
-            ..Default::default()
-        };
-        table.sync(RoutePhase::Activate, &mut Vec::new()).unwrap();
+        let legacy = vec![
+            MacScopedRoute {
+                prefix: "0.0.0.0/1",
+                gateway: "192.0.2.1".into(),
+                interface: "en0".into(),
+                ipv6: false,
+            },
+            MacScopedRoute {
+                prefix: "128.0.0.0/1",
+                gateway: "192.0.2.1".into(),
+                interface: "en0".into(),
+                ipv6: false,
+            },
+        ];
+        journal::save(&path, &legacy).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        // A different service replaced one of the routes while the helper was down.
-        table.rows[1].gateway = "192.0.2.2".into();
+        // A different service replaced one of the legacy routes while the helper was down.
+        let mut table = MockRoutes {
+            journal: Some(path.clone()),
+            rows: vec![
+                legacy[0].clone(),
+                MacScopedRoute {
+                    gateway: "192.0.2.2".into(),
+                    ..legacy[1].clone()
+                },
+            ],
+            refuse_delete: true,
+            ..Default::default()
+        };
         let deadline = Instant::now() + OPERATION_DEADLINE;
         let mut recovered = journal::load(&path).unwrap();
         assert_eq!(recovered.len(), 2);
-        table.refuse_delete = true;
         assert!(remove_stale_routes(&mut table, &mut recovered, &[], deadline).is_err());
         table.refuse_delete = false;
         let mut retry = journal::load(&path).unwrap();
@@ -1992,21 +1989,6 @@ default                                 ::                              UGc     
         assert!(!path.exists());
         assert_eq!(table.rows.len(), 1);
         assert_eq!(table.rows[0].gateway, "192.0.2.2");
-    }
-
-    #[test]
-    fn handoff_keeps_capture_while_offline_and_detects_missing_global_routes() {
-        let mut table = MockRoutes::default();
-        let mut owned = Vec::new();
-        assert!(table.sync(RoutePhase::Activate, &mut owned).is_err());
-        table.global = "0/1 link#7 USc utun7\n128.0/1 link#7 USc utun7\n";
-        table.sync(RoutePhase::Refresh, &mut owned).unwrap();
-        assert!(owned.is_empty());
-        table.gateway = "192.0.2.1".into();
-        table.sync(RoutePhase::Refresh, &mut owned).unwrap();
-        assert_eq!(owned.len(), 2);
-        table.global = "0/1 link#7 USc utun7\n";
-        assert!(table.sync(RoutePhase::Refresh, &mut owned).is_err());
     }
 
     #[test]
