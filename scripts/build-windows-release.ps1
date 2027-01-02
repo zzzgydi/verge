@@ -11,7 +11,7 @@ if (-not $Target) {
     $Target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
 }
 switch ($Target) {
-    'x86_64-pc-windows-msvc' { $StageName = 'Verge-windows-x86_64'; $Machine = 0x8664; $SetupArch = 'x64os' }
+    'x86_64-pc-windows-msvc' { $StageName = 'Verge-windows-x86_64'; $Machine = 0x8664; $SetupArch = 'x64compatible' }
     'aarch64-pc-windows-msvc' { $StageName = 'Verge-windows-arm64'; $Machine = 0xAA64; $SetupArch = 'arm64' }
     default { throw "Unsupported Windows target: $Target" }
 }
@@ -35,7 +35,7 @@ function Assert-VergeVersion([string]$Path, [string]$Description) {
 
 $Compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $Compiler) {
-    throw 'Inno Setup 6.3+ is required. Add its ISCC.exe directory to PATH.'
+    throw 'Inno Setup 7.1.1+ is required. Add its ISCC.exe directory to PATH.'
 }
 
 $PythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) {
