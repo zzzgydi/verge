@@ -2,11 +2,11 @@ module: apps/verge/src/pages/
 level: L2
 parent: ../../../../GEMINI.md
 members:
-  mod.rs: 页面模块入口，导出各子页与通用 muted、selectable_text、skeleton_rows、EmptyState
+  mod.rs: 页面模块入口，导出各子页与 selectable_text、skeleton_rows
   components.rs: 页面共享视觉原语、窗口拖区与内容区圆角遮罩
   design_system.rs: 实时设计系统展台页，组合 ShowcaseView（12 分区）与 Verge × Cell 体系及 64 枚 Hugeicons 图库
   home.rs: 总览页主视图，编排 KPI 条、流量波形、健康轨与本地代理管线
-  home/: 总览页子模块（telemetry、nodes、optimization、pipeline_beam 等）
+  home/: 总览页子模块（number_flow 模糊计数、telemetry 120Hz 波形与涟漪灯标、nodes、optimization、pipeline_beam）
   proxies.rs: 代理页主视图，编排模式切换、分组导航与虚拟化节点矩阵
   proxies/: 代理页子模块
   profiles.rs: 配置页主视图，承载订阅列表与节点池工作台

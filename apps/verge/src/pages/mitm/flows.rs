@@ -2595,7 +2595,7 @@ fn render_flow_list(
                     h_flex()
                         .w_full()
                         .pl(px(FLOW_LIST_PAD_LEFT))
-                        .pr(px(FLOW_LIST_PAD_RIGHT))
+                        .pr(px(FLOW_LIST_PAD_RIGHT + 34.))
                         .py(px(6.))
                         .gap_2()
                         .items_center()

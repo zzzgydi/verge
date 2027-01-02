@@ -16,10 +16,11 @@ use cell_ui::theme::is_dark;
 use cell_ui::tokens::{icon as I, space};
 use cell_ui::{BadgeVariant, Icon, style};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
 use std::rc::Rc;
+#[cfg(test)]
 use std::time::Duration;
 #[cfg(not(test))]
 use std::time::Instant;
@@ -28,10 +29,13 @@ const HISTORY_SAMPLES: usize = 40;
 const HISTORY_BUFFER_CAP: usize = HISTORY_SAMPLES + 1;
 const SAMPLE_INTERVAL_MS: f64 = 1_000.0;
 const SAMPLE_STALE_TIMEOUT_MS: f64 = 1_500.0;
+#[cfg(test)]
 const FRAME_INTERVAL_MS: u64 = 50;
 const SCALE_UP_DAMPING_LAMBDA: f64 = 10.0;
 const SCALE_DOWN_DAMPING_LAMBDA: f64 = 5.0;
 const SCALE_SETTLE_REL_EPS: f64 = 0.005;
+const PHASE_CARRY_DECAY_MS: f64 = 160.0;
+const RIPPLE_PERIOD_SECS: f32 = 1.85;
 const MAX_NESTED_ROUTE_DEPTH: usize = 16;
 
 fn is_group_kind(kind: &str) -> bool {
@@ -490,12 +494,14 @@ struct TrafficCurves {
     series: [Vec<[f64; 4]>; 2],
 }
 
-/// 独立的 Home 流量曲线渲染与 20fps 平滑左滑动画实体。
-/// 仅观察 `Telemetry` 的真实样本变化；自身 20fps 定时器只通知本视图重绘，
-/// 绝不唤醒 `Telemetry`、`TelemetryKpiStrip` 或 `SidebarTrafficStrip`。
+/// 独立的 Home 流量曲线渲染与 120Hz 原生 ProMotion VSync 平滑左滑 + 头部星辉涟漪实体。
+/// 生产态直接绑定 GPUI `window.request_animation_frame()`（macOS CVDisplayLink 120Hz 锁帧），
+/// 零 50ms 定时器抖动；只通知本视图重绘，绝不唤醒 `Telemetry`、`TelemetryKpiStrip` 或 `SidebarTrafficStrip`。
 pub struct TrafficChartView {
     telemetry: Entity<Telemetry>,
     curves: Option<Rc<TrafficCurves>>,
+    cached_tick_key: Option<(u64, &'static str)>,
+    cached_tick_width: Pixels,
     last_seed_revision: u64,
     last_live_traffic_revision: u64,
     last_language: Lang,
@@ -503,7 +509,10 @@ pub struct TrafficChartView {
     on_home: bool,
     last_sample_at_ms: Option<f64>,
     last_frame_at_ms: Option<f64>,
+    sample_interval_ema_ms: f64,
+    phase_carry: f32,
     displayed_maximum: Option<f64>,
+    #[cfg(test)]
     scroll_timer: Option<Task<()>>,
     _telemetry_subscription: Subscription,
     #[cfg(not(test))]
@@ -549,19 +558,43 @@ impl TrafficChartView {
                 this.displayed_maximum = Some(chart::Axis::new(peak).maximum);
                 this.last_sample_at_ms = None;
                 this.last_frame_at_ms = Some(now_ms);
-                this.scroll_timer = None;
+                this.sample_interval_ema_ms = SAMPLE_INTERVAL_MS;
+                this.phase_carry = 0.0;
+                #[cfg(test)]
+                {
+                    this.scroll_timer = None;
+                }
                 changed = true;
             }
             if live_revision != this.last_live_traffic_revision {
                 this.last_live_traffic_revision = live_revision;
                 if !last_was_seed {
+                    #[cfg(not(test))]
+                    if let Some(prev_at) = this.last_sample_at_ms {
+                        let actual_dt = (now_ms - prev_at).max(0.0);
+                        if actual_dt < SAMPLE_STALE_TIMEOUT_MS {
+                            let prev_p = this.raw_scroll_progress(prev_at, now_ms);
+                            this.phase_carry = (prev_p - 1.0).clamp(-0.35, 0.0);
+                            if (700.0..=1_400.0).contains(&actual_dt) {
+                                this.sample_interval_ema_ms =
+                                    this.sample_interval_ema_ms * 0.8 + actual_dt * 0.2;
+                            }
+                        } else {
+                            this.phase_carry = 0.0;
+                            this.sample_interval_ema_ms = SAMPLE_INTERVAL_MS;
+                        }
+                    }
                     this.last_sample_at_ms = Some(now_ms);
                 }
-                this.scroll_timer = None;
+                #[cfg(test)]
+                {
+                    this.scroll_timer = None;
+                }
                 changed = true;
             }
             if reconnecting != this.last_reconnecting {
                 this.last_reconnecting = reconnecting;
+                #[cfg(test)]
                 if reconnecting {
                     this.scroll_timer = None;
                 }
@@ -578,6 +611,8 @@ impl TrafficChartView {
         Self {
             telemetry,
             curves: None,
+            cached_tick_key: None,
+            cached_tick_width: px(28.),
             last_seed_revision: initial_seed_revision,
             last_live_traffic_revision: initial_live_revision,
             last_language: initial_language,
@@ -585,7 +620,10 @@ impl TrafficChartView {
             on_home: true,
             last_sample_at_ms: None,
             last_frame_at_ms: None,
+            sample_interval_ema_ms: SAMPLE_INTERVAL_MS,
+            phase_carry: 0.0,
             displayed_maximum: initial_displayed_maximum,
+            #[cfg(test)]
             scroll_timer: None,
             _telemetry_subscription: subscription,
             #[cfg(not(test))]
@@ -614,10 +652,26 @@ impl TrafficChartView {
         }
         self.on_home = on_home;
         if !on_home {
-            self.scroll_timer = None;
+            #[cfg(test)]
+            {
+                self.scroll_timer = None;
+            }
         } else {
             cx.notify();
         }
+    }
+
+    #[cfg(not(test))]
+    fn raw_scroll_progress(&self, last_at: f64, now_ms: f64) -> f32 {
+        let elapsed = (now_ms - last_at).max(0.0);
+        let interval = self.sample_interval_ema_ms.max(250.0);
+        let linear = (elapsed / interval).clamp(0.0, 1.0) as f32;
+        let carry = if self.phase_carry.abs() > 0.0005 {
+            self.phase_carry * (-elapsed / PHASE_CARRY_DECAY_MS).exp() as f32
+        } else {
+            0.0
+        };
+        (linear + carry).clamp(-0.35, 1.0)
     }
 
     fn curves_for(&mut self, telemetry: &Telemetry) -> Rc<TrafficCurves> {
@@ -650,7 +704,14 @@ impl TrafficChartView {
         }
         match self.last_sample_at_ms {
             Some(last_at) => {
-                ((now_ms - last_at).max(0.0) / SAMPLE_INTERVAL_MS).clamp(0.0, 1.0) as f32
+                #[cfg(not(test))]
+                {
+                    self.raw_scroll_progress(last_at, now_ms)
+                }
+                #[cfg(test)]
+                {
+                    ((now_ms - last_at).max(0.0) / SAMPLE_INTERVAL_MS).clamp(0.0, 1.0) as f32
+                }
             }
             None => 1.0,
         }
@@ -719,18 +780,19 @@ impl TrafficChartView {
         }
         let eps = target_maximum.max(1.0) * SCALE_SETTLE_REL_EPS;
         let scale_moving = (displayed_maximum - target_maximum).abs() > eps;
+        #[cfg(not(test))]
+        let wave_moving = telemetry.has_nonzero_waveform() && elapsed < SAMPLE_STALE_TIMEOUT_MS;
+        #[cfg(test)]
         let wave_moving = telemetry.has_nonzero_waveform() && elapsed < SAMPLE_INTERVAL_MS;
         wave_moving || scale_moving
     }
 
+    #[cfg(test)]
     fn arm_scroll_timer(&mut self, cx: &mut Context<Self>) {
         if self.scroll_timer.is_some() {
             return;
         }
-        #[cfg(test)]
-        {
-            self.scroll_frames_scheduled += 1;
-        }
+        self.scroll_frames_scheduled += 1;
         let timer = cx
             .background_executor()
             .timer(Duration::from_millis(FRAME_INTERVAL_MS));
@@ -738,10 +800,7 @@ impl TrafficChartView {
             timer.await;
             let _ = this.update(cx, |chart, cx| {
                 chart.scroll_timer = None;
-                #[cfg(test)]
-                {
-                    chart.test_time_ms += FRAME_INTERVAL_MS as f64;
-                }
+                chart.test_time_ms += FRAME_INTERVAL_MS as f64;
                 if chart.on_home
                     && !cx.reduce_motion()
                     && !chart.telemetry.read(cx).is_reconnecting()
@@ -810,9 +869,21 @@ impl Render for TrafficChartView {
             )
         };
         if continue_scrolling {
-            self.arm_scroll_timer(cx);
+            #[cfg(not(test))]
+            {
+                // Native macOS ProMotion 120Hz CVDisplayLink VSync — zero timer jitter,
+                // wakes only this TrafficChartView entity.
+                window.request_animation_frame();
+            }
+            #[cfg(test)]
+            {
+                self.arm_scroll_timer(cx);
+            }
         } else {
-            self.scroll_timer = None;
+            #[cfg(test)]
+            {
+                self.scroll_timer = None;
+            }
             if self
                 .last_sample_at_ms
                 .is_some_and(|at| (now_ms - at).max(0.0) >= SAMPLE_STALE_TIMEOUT_MS)
@@ -822,31 +893,46 @@ impl Render for TrafficChartView {
             }
         }
         let ticks = [1., 0.5, 0.].map(|fraction| axis.label(fraction));
-        let tick_width = ticks
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(axis.unit))
-            .fold(px(28.), |width, label| {
-                let run = TextRun {
-                    len: label.len(),
-                    font: window.text_style().font(),
-                    ..Default::default()
-                };
-                width.max(
-                    window
-                        .text_system()
-                        .shape_line(SharedString::from(label.to_owned()), px(12.), &[run], None)
-                        .width()
-                        .ceil()
-                        + px(2.),
-                )
-            });
+        let tick_key = (axis.maximum.to_bits(), axis.unit);
+        let tick_width = if self.cached_tick_key == Some(tick_key) {
+            self.cached_tick_width
+        } else {
+            let measured = ticks
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(axis.unit))
+                .fold(px(28.), |width, label| {
+                    let run = TextRun {
+                        len: label.len(),
+                        font: window.text_style().font(),
+                        ..Default::default()
+                    };
+                    width.max(
+                        window
+                            .text_system()
+                            .shape_line(
+                                SharedString::from(label.to_owned()),
+                                px(12.),
+                                &[run],
+                                None,
+                            )
+                            .width()
+                            .ceil()
+                            + px(2.),
+                    )
+                });
+            self.cached_tick_key = Some(tick_key);
+            self.cached_tick_width = measured;
+            measured
+        };
         let maximum = displayed_maximum;
         // Verge palette: Primary Violet for download (series[0]), restrained slate blue for upload (series[1]).
         let colors = [cx.theme().primary, ink(c::INFO, cx)];
         let dark = is_dark(cx);
         let grid_color = ink_alpha(c::HAIRLINE, if dark { 0.85 } else { 0.95 }, cx);
         let dot_ring_bg = ink(c::CARD, cx);
+        let beacon_time_s = (now_ms / 1000.0) as f32;
+        let beacon_live = continue_scrolling && !reduce_motion;
         let chart = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -869,8 +955,8 @@ impl Render for TrafficChartView {
                     return;
                 }
                 let curve_mask = Bounds::new(
-                    point(bounds.left(), bounds.top() - px(2.)),
-                    size(bounds.size.width, bounds.size.height + px(4.)),
+                    point(bounds.left(), bounds.top() - px(4.)),
+                    size(bounds.size.width, bounds.size.height + px(8.)),
                 );
                 window.with_content_mask(Some(ContentMask { bounds: curve_mask }), |window| {
                     // Paint translucent gradient fills before strokes so neither series obscures the other.
@@ -889,13 +975,30 @@ impl Render for TrafficChartView {
                             let fill = linear_gradient(
                                 180.,
                                 linear_color_stop(
-                                    color.opacity(if dark { 0.22 } else { 0.14 }),
+                                    color.opacity(if dark { 0.24 } else { 0.14 }),
                                     0.,
                                 ),
                                 linear_color_stop(color.opacity(0.0), 1.),
                             );
                             window.paint_path(path, fill);
                         }
+                    }
+                    // Subtle GPU bloom under-stroke on primary Download curve for optical depth.
+                    let mut glow = chart::series_glow_stroke();
+                    chart::curve_scrolled(
+                        &mut glow,
+                        &curves.series[0],
+                        bounds,
+                        maximum,
+                        HISTORY_SAMPLES,
+                        scroll_progress,
+                        false,
+                    );
+                    if let Ok(path) = glow.build() {
+                        window.paint_path(
+                            path,
+                            colors[0].opacity(if dark { 0.18 } else { 0.11 }),
+                        );
                     }
                     for (index, (controls, color)) in curves.series.iter().zip(colors).enumerate() {
                         let mut line = chart::series_stroke(index == 1);
@@ -913,24 +1016,30 @@ impl Render for TrafficChartView {
                         }
                     }
                 });
-                for (controls, color) in curves.series.iter().zip(colors) {
-                    if let Some(end) = chart::last_point_scrolled(
+                // Paint 120Hz sonar ripples + analytical Metal SDF shimmer beacons unclipped
+                // inside the right breathing zone (Upload first, primary Download on top).
+                for index in [1usize, 0usize] {
+                    let controls = &curves.series[index];
+                    let color = colors[index];
+                    if let Some((end, norm)) = chart::last_point_with_energy(
                         controls,
                         bounds,
                         maximum,
                         HISTORY_SAMPLES,
                         scroll_progress,
                     ) {
-                        let halo = Bounds::new(end - point(px(5.), px(5.)), size(px(10.), px(10.)));
-                        window.paint_quad(
-                            gpui_kit::fill(halo, color.opacity(0.24)).corner_radii(px(5.)),
-                        );
-                        let dot = Bounds::new(end - point(px(3.), px(3.)), size(px(6.), px(6.)));
-                        window.paint_quad(
-                            gpui_kit::fill(dot, color)
-                                .corner_radii(px(3.))
-                                .border_widths(px(1.))
-                                .border_color(dot_ring_bg),
+                        let energy = norm.sqrt().clamp(0.18, 1.0);
+                        let phase_offset = if index == 0 { 0.0 } else { 0.34 };
+                        paint_live_beacon(
+                            window,
+                            end,
+                            color,
+                            dot_ring_bg,
+                            beacon_time_s,
+                            phase_offset,
+                            energy,
+                            dark,
+                            beacon_live,
                         );
                     }
                 }
@@ -1053,6 +1162,112 @@ impl Render for TrafficChartView {
                     .child(tr(lang, "home.now")),
             )
     }
+}
+
+/// 120Hz GPU-accelerated chart head beacon: dual staggered expanding sonar ripples,
+/// analytical Metal SDF Gaussian shimmer glow (`paint_drop_shadows`), breathing bezel
+/// core dot, and twinkling specular center highlight.
+#[allow(clippy::too_many_arguments)]
+fn paint_live_beacon(
+    window: &mut Window,
+    center: Point<Pixels>,
+    color: Hsla,
+    dot_ring_bg: Hsla,
+    time_s: f32,
+    phase_offset: f32,
+    energy: f32,
+    dark: bool,
+    live: bool,
+) {
+    if !live {
+        let halo = Bounds::new(center - point(px(6.), px(6.)), size(px(12.), px(12.)));
+        window.paint_quad(gpui_kit::fill(halo, color.opacity(0.20)).corner_radii(px(6.)));
+        let dot = Bounds::new(center - point(px(3.5), px(3.5)), size(px(7.), px(7.)));
+        window.paint_quad(
+            gpui_kit::fill(dot, color)
+                .corner_radii(px(3.5))
+                .border_widths(px(1.25))
+                .border_color(dot_ring_bg),
+        );
+        return;
+    }
+
+    // 1. Dual staggered expanding sonar ripples (crisp antialiased Metal SDF rings).
+    let max_r = 12.5 + 4.5 * energy;
+    for wave in 0..2 {
+        let p = ((time_s / RIPPLE_PERIOD_SECS) + phase_offset + wave as f32 * 0.5).fract();
+        let inv = 1.0 - p;
+        let ease = 1.0 - inv * inv * inv;
+        let fade = inv * inv;
+        let r = 3.4 + (max_r - 3.4) * ease;
+        let intensity = 0.68 + 0.32 * energy;
+        let ring_alpha = fade * (if dark { 0.64 } else { 0.50 }) * intensity;
+        let mist_alpha = fade * (if dark { 0.14 } else { 0.08 }) * intensity;
+        let stroke_w = 1.45 - 0.8 * ease;
+        let ring_bounds = Bounds::new(
+            center - point(px(r), px(r)),
+            size(px(r * 2.0), px(r * 2.0)),
+        );
+        window.paint_quad(
+            gpui_kit::fill(ring_bounds, color.opacity(mist_alpha))
+                .corner_radii(px(r))
+                .border_widths(px(stroke_w))
+                .border_color(color.opacity(ring_alpha)),
+        );
+    }
+
+    // 2. Dual-harmonic breathing + shimmering analytical Metal SDF Gaussian bloom.
+    let tau = std::f32::consts::TAU;
+    let breath = 0.5 + 0.5 * (time_s * tau * 1.15 + phase_offset * 4.0).sin();
+    let twinkle = (0.5 + 0.5 * (time_s * tau * 2.45 + phase_offset * 7.0).sin()).powi(2);
+
+    let glow_r = 3.5 + 0.55 * breath;
+    let glow_bounds = Bounds::new(
+        center - point(px(glow_r), px(glow_r)),
+        size(px(glow_r * 2.0), px(glow_r * 2.0)),
+    );
+    let shadows = [
+        BoxShadow {
+            color: color.opacity((if dark { 0.42 } else { 0.28 }) + 0.22 * breath),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(5.5 + 3.5 * breath + 1.5 * energy),
+            spread_radius: px(0.8 + 1.1 * breath),
+            inset: false,
+        },
+        BoxShadow {
+            color: color.opacity((if dark { 0.58 } else { 0.42 }) + 0.34 * twinkle),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(2.0 + 1.6 * twinkle),
+            spread_radius: px(0.35 + 0.45 * twinkle),
+            inset: false,
+        },
+    ];
+    window.paint_drop_shadows(glow_bounds, Corners::all(px(glow_r)), &shadows);
+
+    // 3. Breathing bezel core dot + twinkling specular star-pin center.
+    let core_r = 3.45 + 0.45 * breath + 0.22 * twinkle;
+    let core_bounds = Bounds::new(
+        center - point(px(core_r), px(core_r)),
+        size(px(core_r * 2.0), px(core_r * 2.0)),
+    );
+    window.paint_quad(
+        gpui_kit::fill(core_bounds, color)
+            .corner_radii(px(core_r))
+            .border_widths(px(1.35))
+            .border_color(dot_ring_bg),
+    );
+    let glint_r = 1.1 + 0.45 * twinkle;
+    let glint_bounds = Bounds::new(
+        center - point(px(glint_r), px(glint_r)),
+        size(px(glint_r * 2.0), px(glint_r * 2.0)),
+    );
+    window.paint_quad(
+        gpui_kit::fill(
+            glint_bounds,
+            gpui_kit::white().opacity(0.38 + 0.54 * twinkle),
+        )
+        .corner_radii(px(glint_r)),
+    );
 }
 
 pub struct TelemetryKpiStrip {

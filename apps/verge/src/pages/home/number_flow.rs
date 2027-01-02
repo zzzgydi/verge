@@ -1,20 +1,26 @@
-//! Per-digit odometer rolling transition for tabular KPI metrics (NumberFlow-inspired).
+//! Per-digit optical-blur count transition for tabular KPI metrics (NumberFlow + Metal blur).
 //!
-//! Pure state & GPUI layout/paint helper with zero timers and 0% idle CPU: callers only
-//! request animation frames while `sample(...)` reports active slots or cross-fades.
+//! Pure state & GPUI layout/paint helper with zero timers and 0% idle CPU/GPU: callers only
+//! request animation frames while `sample(...)` reports active slots or cross-fades, and
+//! hardware Metal Gaussian blur passes are only emitted for digits actively in flight.
 
 use crate::appearance;
-use cell_ui::weight;
-use gpui_kit::component::{StyledExt as _, h_flex};
+use cell_ui::{frosted, weight};
+use gpui_kit::component::h_flex;
 use gpui_kit::{
-    AnyElement, Font, Hsla, IntoElement as _, ParentElement as _, Pixels, SharedString,
-    Styled as _, TextRun, Window, div, px,
+    AnyElement, Corners, Font, Hsla, IntoElement as _, ParentElement as _, Pixels, SharedString,
+    Styled as _, TextRun, Window, canvas, div, px,
 };
 use std::collections::HashMap;
 
-pub const ROLL_DURATION_MS: f64 = 380.0;
-pub const CROSSFADE_DURATION_MS: f64 = 200.0;
-const ENTER_EXIT_SLIDE_RATIO: f32 = 0.65;
+pub const ROLL_DURATION_MS: f64 = 420.0;
+pub const CROSSFADE_DURATION_MS: f64 = 240.0;
+const ENTER_EXIT_SLIDE_RATIO: f32 = 0.48;
+const BLUR_SIGMA_MIN: f32 = 2.1;
+const BLUR_SIGMA_MAX: f32 = 3.8;
+const BLUR_SIGMA_PRESENCE: f32 = 3.4;
+const BLUR_SIGMA_CROSSFADE: f32 = 3.0;
+const BLUR_EPSILON: f32 = 0.14;
 const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// Smooth deceleration curve matching NumberFlow's brisk launch and gentle landing.
@@ -28,11 +34,27 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-/// Soft vertical edge opacity roll-off inside a single-line clip box (`0.0` at center -> `1.0`).
+/// Asymmetric optical focus-pull bell (`0.0 -> 1.0 -> 0.0`): surges rapidly with launch
+/// velocity, peaks near `t ~= 0.28`, and resolves cleanly to `0.0` by `t = 0.92` so each
+/// arriving digit snaps into razor-sharp focus right as it lands.
+pub fn blur_envelope(t: f32) -> f32 {
+    let x = (t / 0.92).clamp(0.0, 1.0);
+    if x <= 0.0 || x >= 1.0 {
+        return 0.0;
+    }
+    let warped = x.powf(0.68);
+    (std::f32::consts::PI * warped)
+        .sin()
+        .max(0.0)
+        .powf(1.25)
+        .clamp(0.0, 1.0)
+}
+
+/// Soft vertical cylindrical aperture roll-off inside a single-line clip box (`1.0` at center -> `0.0`).
 pub fn edge_fade(offset_ratio: f32) -> f32 {
     let clamped = offset_ratio.abs().clamp(0.0, 1.0);
     let smooth = clamped * clamped * (3.0 - 2.0 * clamped);
-    (1.0 - smooth).clamp(0.0, 1.0)
+    (1.0 - smooth).clamp(0.0, 1.0).powf(1.25)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +215,8 @@ struct SlotAnim {
     from_slide: f32,
     to_slide: f32,
     current_slide: f32,
+    peak_blur_sigma: f32,
+    current_blur_sigma: f32,
     presence: SlotPresence,
     started_at_ms: f64,
     duration_ms: f64,
@@ -213,6 +237,8 @@ impl SlotAnim {
             from_slide: 0.0,
             to_slide: 0.0,
             current_slide: 0.0,
+            peak_blur_sigma: 0.0,
+            current_blur_sigma: 0.0,
             presence: SlotPresence::Present,
             started_at_ms: 0.0,
             duration_ms: 0.0,
@@ -237,6 +263,8 @@ impl SlotAnim {
             from_slide: enter_slide,
             to_slide: 0.0,
             current_slide: enter_slide,
+            peak_blur_sigma: BLUR_SIGMA_PRESENCE,
+            current_blur_sigma: 0.0,
             presence: SlotPresence::Entering,
             started_at_ms: now_ms,
             duration_ms: ROLL_DURATION_MS,
@@ -256,6 +284,7 @@ struct TextCrossFade {
     started_at_ms: f64,
     duration_ms: f64,
     progress: f32,
+    blur_sigma: f32,
 }
 
 impl TextCrossFade {
@@ -266,6 +295,7 @@ impl TextCrossFade {
             started_at_ms: now_ms,
             duration_ms: CROSSFADE_DURATION_MS,
             progress: 0.0,
+            blur_sigma: 0.0,
         }
     }
 
@@ -278,9 +308,11 @@ impl TextCrossFade {
         };
         if t >= 1.0 {
             self.progress = 1.0;
+            self.blur_sigma = 0.0;
             return false;
         }
         self.progress = ease_out_cubic(t);
+        self.blur_sigma = BLUR_SIGMA_CROSSFADE * blur_envelope(t);
         true
     }
 }
@@ -496,10 +528,26 @@ impl NumberFlowState {
                     slot.presence = SlotPresence::Present;
                 }
                 if changed {
+                    let travel = (slot.to_pos - slot.from_pos).abs();
+                    let presence_delta = (slot.to_presence - slot.from_presence).abs();
+                    let travel_sigma = if travel >= 0.001 {
+                        (BLUR_SIGMA_MIN + (travel.min(6.0) - 1.0).max(0.0) * 0.34)
+                            .clamp(BLUR_SIGMA_MIN, BLUR_SIGMA_MAX)
+                    } else {
+                        0.0
+                    };
+                    let presence_sigma = if presence_delta > 0.01 {
+                        BLUR_SIGMA_PRESENCE
+                    } else {
+                        0.0
+                    };
+                    slot.peak_blur_sigma = travel_sigma.max(presence_sigma);
                     slot.started_at_ms = now_ms;
                     slot.duration_ms = ROLL_DURATION_MS;
                     slot.animating = true;
                 } else {
+                    slot.peak_blur_sigma = 0.0;
+                    slot.current_blur_sigma = 0.0;
                     slot.animating = false;
                 }
                 next_slots.push(slot);
@@ -524,6 +572,7 @@ impl NumberFlowState {
             slot.to_presence = 0.0;
             slot.from_slide = slot.current_slide;
             slot.to_slide = exit_slide;
+            slot.peak_blur_sigma = BLUR_SIGMA_PRESENCE;
             slot.presence = SlotPresence::Exiting;
             slot.started_at_ms = now_ms;
             slot.duration_ms = ROLL_DURATION_MS;
@@ -562,6 +611,8 @@ impl NumberFlowState {
                 slot.from_presence = slot.to_presence;
                 slot.current_slide = slot.to_slide;
                 slot.from_slide = slot.to_slide;
+                slot.peak_blur_sigma = 0.0;
+                slot.current_blur_sigma = 0.0;
                 slot.animating = false;
                 if slot.presence == SlotPresence::Entering {
                     slot.presence = SlotPresence::Present;
@@ -572,6 +623,7 @@ impl NumberFlowState {
                 slot.current_presence =
                     slot.from_presence + (slot.to_presence - slot.from_presence) * eased;
                 slot.current_slide = slot.from_slide + (slot.to_slide - slot.from_slide) * eased;
+                slot.current_blur_sigma = slot.peak_blur_sigma * blur_envelope(t);
                 active = true;
             }
         }
@@ -634,6 +686,14 @@ impl NumberFlowState {
     }
 
     #[cfg(test)]
+    pub(crate) fn slot_blur_sigma(&self, key: SlotKey) -> Option<f32> {
+        self.slots
+            .iter()
+            .find(|slot| slot.key == key)
+            .map(|slot| slot.current_blur_sigma)
+    }
+
+    #[cfg(test)]
     pub(crate) fn last_direction(&self) -> Option<RollDirection> {
         self.last_direction
     }
@@ -693,21 +753,24 @@ pub fn render_number_flow(
     window: &Window,
 ) -> AnyElement {
     if let Some(fade) = &state.mode_fade {
+        let slide_px = f32::from(line_height) * 0.16;
         let incoming = match &state.target {
             FlowValue::Numeric(parts) => {
                 let glyphs = GlyphMetrics::measure(&font_family, font_size, window);
                 render_numeric_row(state, parts, glyphs, line_height)
+                    .mt(px((1.0 - fade.progress) * slide_px))
                     .opacity(fade.progress)
                     .into_any_element()
             }
             FlowValue::Text(text) => div()
                 .h(line_height)
+                .mt(px((1.0 - fade.progress) * slide_px))
                 .truncate()
                 .opacity(fade.progress)
                 .child(text.clone())
                 .into_any_element(),
         };
-        return div()
+        let mut container = div()
             .relative()
             .min_w_0()
             .w_full()
@@ -723,14 +786,17 @@ pub fn render_number_flow(
             .child(
                 div()
                     .absolute()
-                    .top_0()
+                    .top(px(-fade.progress * slide_px))
                     .left_0()
                     .h(line_height)
                     .whitespace_nowrap()
                     .opacity(1.0 - fade.progress)
                     .child(fade.from.clone()),
-            )
-            .into_any_element();
+            );
+        if fade.blur_sigma > BLUR_EPSILON {
+            container = container.child(optical_blur_overlay(fade.blur_sigma));
+        }
+        return container.into_any_element();
     }
 
     match &state.target {
@@ -793,6 +859,9 @@ fn render_numeric_row(
             .flex_shrink_0()
             .overflow_hidden();
 
+        let blur_sigma = slot.current_blur_sigma;
+        let travel_scale = 0.84;
+
         match slot.key {
             SlotKey::Sign | SlotKey::Decimal => {
                 let ch = if slot.key == SlotKey::Sign { "-" } else { "." };
@@ -800,7 +869,7 @@ fn render_numeric_row(
                 cell = cell.child(
                     div()
                         .absolute()
-                        .top(px(slot.current_slide * line_h))
+                        .top(px(slot.current_slide * line_h * travel_scale))
                         .left_0()
                         .w(px(base_width))
                         .h(line_height)
@@ -820,73 +889,88 @@ fn render_numeric_row(
 
                 if frac < 0.001 {
                     let alpha = slot.current_presence * edge_fade(slot.current_slide);
-                    cell = cell.child(digit_layer(
+                    cell = push_digit_with_smear(
+                        cell,
                         DIGITS[digit_a],
-                        slot.current_slide * line_h,
+                        slot.current_slide * line_h * travel_scale,
                         base_width,
                         line_height,
                         alpha,
-                    ));
+                        blur_sigma,
+                    );
                 } else if frac > 0.999 {
                     let alpha = slot.current_presence * edge_fade(slot.current_slide);
-                    cell = cell.child(digit_layer(
+                    cell = push_digit_with_smear(
+                        cell,
                         DIGITS[digit_b],
-                        slot.current_slide * line_h,
+                        slot.current_slide * line_h * travel_scale,
                         base_width,
                         line_height,
                         alpha,
-                    ));
+                        blur_sigma,
+                    );
                 } else {
                     let offset_a = -frac + slot.current_slide;
                     let offset_b = (1.0 - frac) + slot.current_slide;
                     let alpha_a = slot.current_presence * edge_fade(offset_a);
                     let alpha_b = slot.current_presence * edge_fade(offset_b);
-                    cell = cell
-                        .child(digit_layer(
-                            DIGITS[digit_a],
-                            offset_a * line_h,
-                            base_width,
-                            line_height,
-                            alpha_a,
-                        ))
-                        .child(digit_layer(
-                            DIGITS[digit_b],
-                            offset_b * line_h,
-                            base_width,
-                            line_height,
-                            alpha_b,
-                        ));
+                    cell = push_digit_with_smear(
+                        cell,
+                        DIGITS[digit_a],
+                        offset_a * line_h * travel_scale,
+                        base_width,
+                        line_height,
+                        alpha_a,
+                        blur_sigma,
+                    );
+                    cell = push_digit_with_smear(
+                        cell,
+                        DIGITS[digit_b],
+                        offset_b * line_h * travel_scale,
+                        base_width,
+                        line_height,
+                        alpha_b,
+                        blur_sigma,
+                    );
                 }
             }
+        }
+        if blur_sigma > BLUR_EPSILON {
+            cell = cell.child(optical_blur_overlay(blur_sigma));
         }
         row = row.child(cell);
     }
 
     if let Some(fade) = &state.suffix_fade {
-        row = row.child(
-            div()
-                .relative()
-                .h(line_height)
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .child(
-                    div()
-                        .h(line_height)
-                        .whitespace_nowrap()
-                        .opacity(fade.progress)
-                        .child(fade.to.clone()),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h(line_height)
-                        .whitespace_nowrap()
-                        .opacity(1.0 - fade.progress)
-                        .child(fade.from.clone()),
-                ),
-        );
+        let slide_px = line_h * 0.14;
+        let mut suffix_box = div()
+            .relative()
+            .h(line_height)
+            .flex_shrink_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .h(line_height)
+                    .mt(px((1.0 - fade.progress) * slide_px))
+                    .whitespace_nowrap()
+                    .opacity(fade.progress)
+                    .child(fade.to.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-fade.progress * slide_px))
+                    .left_0()
+                    .h(line_height)
+                    .whitespace_nowrap()
+                    .opacity(1.0 - fade.progress)
+                    .child(fade.from.clone()),
+            );
+        if fade.blur_sigma > BLUR_EPSILON {
+            suffix_box = suffix_box.child(optical_blur_overlay(fade.blur_sigma));
+        }
+        row = row.child(suffix_box);
     } else if !parts.suffix.is_empty() {
         row = row.child(
             div()
@@ -898,6 +982,64 @@ fn render_numeric_row(
     }
 
     row
+}
+
+/// Emits the primary digit glyph plus a whisper-soft vertical directional motion smear
+/// while in flight, so the subsequent hardware Metal Gaussian pass resolves into an
+/// organic vertical optical-blur count transition rather than a flat static defocus.
+fn push_digit_with_smear(
+    mut cell: gpui_kit::Div,
+    digit: &'static str,
+    offset_y_px: f32,
+    width_px: f32,
+    line_height: Pixels,
+    opacity: f32,
+    blur_sigma: f32,
+) -> gpui_kit::Div {
+    if blur_sigma > 0.45 && opacity > 0.04 {
+        let smear = ((blur_sigma / BLUR_SIGMA_MAX).clamp(0.0, 1.0)) * 1.75;
+        let ghost_alpha = opacity * 0.20 * (blur_sigma / BLUR_SIGMA_MAX).clamp(0.0, 1.0);
+        cell = cell
+            .child(digit_layer(
+                digit,
+                offset_y_px - smear,
+                width_px,
+                line_height,
+                ghost_alpha,
+            ))
+            .child(digit_layer(
+                digit,
+                offset_y_px + smear,
+                width_px,
+                line_height,
+                ghost_alpha,
+            ));
+    }
+    cell.child(digit_layer(digit, offset_y_px, width_px, line_height, opacity))
+}
+
+/// Hardware Metal 2-pass separable Gaussian backdrop blur scoped strictly to the parent
+/// cell's `overflow_hidden()` content mask. Batched into one GPU pass group by `gpui-pre`.
+fn optical_blur_overlay(sigma: f32) -> gpui_kit::Div {
+    div().absolute().inset_0().size_full().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                if cx.reduce_motion() || frosted::reduced(cx) {
+                    return;
+                }
+                window.paint_smooth_backdrop_blur(
+                    bounds,
+                    Corners::all(px(5.)),
+                    0.6,
+                    px(sigma),
+                    0.,
+                    0.,
+                );
+            },
+        )
+        .size_full(),
+    )
 }
 
 fn digit_layer(
@@ -1110,5 +1252,29 @@ mod tests {
         assert!(!flow.is_animating());
         assert_eq!(flow.slot_pos(SlotKey::Int(1)), Some(8.0));
         assert_eq!(flow.slot_pos(SlotKey::Int(0)), Some(8.0));
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(0)), Some(0.0));
+    }
+
+    #[test]
+    fn optical_blur_peaks_in_flight_and_clears_on_arrival() {
+        assert_eq!(blur_envelope(0.0), 0.0);
+        assert!(blur_envelope(0.28) > 0.95);
+        assert_eq!(blur_envelope(0.92), 0.0);
+        assert_eq!(blur_envelope(1.0), 0.0);
+
+        let mut flow = NumberFlowState::new();
+        flow.set_target("12", Some(12.0), 0.0, true);
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(0)), Some(0.0));
+        flow.set_target("19", Some(19.0), 100.0, true);
+        assert!(flow.sample(100.0 + ROLL_DURATION_MS * 0.28, false));
+        // Stationary tens digit stays razor sharp (0.0 blur), moving ones digit blurs optically.
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(1)), Some(0.0));
+        let mid_sigma = flow.slot_blur_sigma(SlotKey::Int(0)).unwrap();
+        assert!(
+            mid_sigma >= BLUR_SIGMA_MIN && mid_sigma <= BLUR_SIGMA_MAX + 0.01,
+            "expected peak optical blur in flight, got {mid_sigma}"
+        );
+        assert!(!flow.sample(100.0 + ROLL_DURATION_MS + 1.0, false));
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(0)), Some(0.0));
     }
 }

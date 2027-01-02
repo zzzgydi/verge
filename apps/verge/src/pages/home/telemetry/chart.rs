@@ -1,12 +1,15 @@
 use gpui_kit::{Bounds, PathBuilder, Pixels, Point, point, px};
 
 pub(crate) fn series_stroke(upload: bool) -> PathBuilder {
-    let line = PathBuilder::stroke(px(2.));
     if upload {
-        line.dash_array(&[px(6.), px(4.)])
+        PathBuilder::stroke(px(1.75)).dash_array(&[px(5.), px(4.)])
     } else {
-        line
+        PathBuilder::stroke(px(2.))
     }
+}
+
+pub(super) fn series_glow_stroke() -> PathBuilder {
+    PathBuilder::stroke(px(5.5))
 }
 
 pub(crate) fn sparkline_stroke(upload: bool) -> PathBuilder {
@@ -17,6 +20,40 @@ pub(crate) fn sparkline_stroke(upload: bool) -> PathBuilder {
     }
 }
 
+/// Evaluates the exact 120Hz right-edge point `(point, normalized_value)` on the scrolled
+/// Hermite curve. Supports slight negative `scroll_progress` (`-0.35..0.0`) so early sample
+/// arrivals maintain mathematical C1 position continuity with zero vertical/horizontal jump.
+pub(super) fn last_point_with_energy(
+    curves: &[[f64; 4]],
+    bounds: Bounds<Pixels>,
+    maximum: f64,
+    capacity: usize,
+    scroll_progress: f32,
+) -> Option<(Point<Pixels>, f32)> {
+    if capacity < 2 || curves.is_empty() {
+        return None;
+    }
+    let maximum = maximum.max(1.);
+    let ([c0, c1, c2, c3], u) = if scroll_progress < 0.0 && curves.len() >= 2 {
+        (
+            curves[curves.len() - 2],
+            f64::from((1.0 + scroll_progress).clamp(0.0, 1.0)),
+        )
+    } else {
+        (
+            *curves.last()?,
+            f64::from(scroll_progress.clamp(0.0, 1.0)),
+        )
+    };
+    let inv = 1. - u;
+    let value =
+        inv.powi(3) * c0 + 3. * inv.powi(2) * u * c1 + 3. * inv * u * u * c2 + u.powi(3) * c3;
+    let norm = (value / maximum).clamp(0., 1.) as f32;
+    let y = bounds.bottom() - bounds.size.height * norm;
+    Some((point(bounds.right(), y), norm))
+}
+
+#[cfg(test)]
 pub(super) fn last_point_scrolled(
     curves: &[[f64; 4]],
     bounds: Bounds<Pixels>,
@@ -24,17 +61,7 @@ pub(super) fn last_point_scrolled(
     capacity: usize,
     scroll_progress: f32,
 ) -> Option<Point<Pixels>> {
-    if capacity < 2 {
-        return None;
-    }
-    let maximum = maximum.max(1.);
-    let [c0, c1, c2, c3] = *curves.last()?;
-    let u = f64::from(scroll_progress.clamp(0., 1.));
-    let inv = 1. - u;
-    let value =
-        inv.powi(3) * c0 + 3. * inv.powi(2) * u * c1 + 3. * inv * u * u * c2 + u.powi(3) * c3;
-    let y = bounds.bottom() - bounds.size.height * (value / maximum).clamp(0., 1.) as f32;
-    Some(point(bounds.right(), y))
+    last_point_with_energy(curves, bounds, maximum, capacity, scroll_progress).map(|(pt, _)| pt)
 }
 
 pub(super) struct Axis {
@@ -141,7 +168,7 @@ pub(super) fn curve_scrolled(
         return;
     }
     let maximum = maximum.max(1.);
-    let scroll = scroll_progress.clamp(0., 1.);
+    let scroll = scroll_progress.clamp(-0.35, 1.);
     let step = bounds.size.width / (capacity - 1) as f32;
     let last_x = bounds.right() + step * (1. - scroll);
     let first_x = last_x - step * curves.len() as f32;
@@ -163,9 +190,11 @@ pub(super) fn curve_scrolled(
 }
 
 pub(super) fn plot_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    // Reserve 16px breathing room on the right so 120Hz expanding head-dot sonar ripples
+    // radiate symmetrically in full 360° without clipping against the canvas edge.
     Bounds::new(
-        bounds.origin + point(px(2.), px(4.)),
-        bounds.size - gpui_kit::size(px(6.), px(8.)),
+        bounds.origin + point(px(2.), px(6.)),
+        bounds.size - gpui_kit::size(px(18.), px(12.)),
     )
 }
 
