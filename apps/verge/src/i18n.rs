@@ -326,14 +326,21 @@ pub fn fmt_alert_title(lang: Lang, code_debug: &str) -> String {
 
 pub(crate) const CONFIG_VALIDATION_TIMEOUT: &str = "Mihomo configuration validation timed out. Check network access and any required Geo data downloads, then retry.";
 
+pub(crate) const GEOSITE_TIMEOUT: &str = "Mihomo validation timed out while downloading GeoSite.dat. Update or import GeoSite, then retry.";
+pub(crate) const GEOIP_TIMEOUT: &str =
+    "Mihomo validation timed out while downloading GeoIP.dat. Update or import GeoIP, then retry.";
+pub(crate) const MMDB_TIMEOUT: &str = "Mihomo validation timed out while downloading the IP database. Update or import IP DB, then retry.";
+
 pub(crate) fn operation_error_message(lang: Lang, error: &crate::domain::AppError) -> &str {
     match error.code {
         // Keep the complete diagnostic if a failed rollback added details.
-        crate::domain::ErrorCode::ConfigValidationTimeout
-            if error.message == CONFIG_VALIDATION_TIMEOUT =>
-        {
-            tr(lang, "hint.config_validation_timeout")
-        }
+        crate::domain::ErrorCode::ConfigValidationTimeout => match error.message.as_str() {
+            CONFIG_VALIDATION_TIMEOUT => tr(lang, "hint.config_validation_timeout"),
+            GEOSITE_TIMEOUT => tr(lang, "hint.geosite_timeout"),
+            GEOIP_TIMEOUT => tr(lang, "hint.geoip_timeout"),
+            MMDB_TIMEOUT => tr(lang, "hint.mmdb_timeout"),
+            _ => &error.message,
+        },
         _ => &error.message,
     }
 }

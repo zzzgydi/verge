@@ -2565,6 +2565,12 @@ impl Backend {
                     summary: "Profile order saved".into(),
                 });
             }
+            AppCommand::ImportGeoData { .. } => {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Geo import requires the desktop worker",
+                ));
+            }
             AppCommand::UpdateGeoData { kind } => {
                 self.update_geo_data(*kind)?;
                 return Ok(AppCommandResult {
@@ -4870,6 +4876,7 @@ impl Backend {
             capabilities: vec![
                 crate::ipc::protocol::CLOSE_ALL_CONNECTIONS.into(),
                 crate::ipc::protocol::GEO_DATA_UPDATE.into(),
+                crate::ipc::protocol::GEO_DATA_IMPORT.into(),
                 crate::ipc::protocol::PROFILE_ORDER.into(),
                 crate::ipc::protocol::MERGE_PREVIEW.into(),
                 crate::ipc::protocol::PIN_ROUTE.into(),
@@ -5716,8 +5723,11 @@ fn run_daemon_backend(
                         summary: "Geo data updated".into(),
                     })
                 });
+                let UiRequest::Profile(request) = &envelope.request else {
+                    unreachable!("Geo updates are profile commands");
+                };
                 let response = UiResponse::Profile {
-                    request: AppCommand::UpdateGeoData { kind },
+                    request: request.clone(),
                     result,
                 };
                 command_bus.complete(
@@ -6785,8 +6795,10 @@ fn handle_daemon_request(
         );
         return None;
     }
-    if let UiRequest::Profile(AppCommand::UpdateGeoData { kind }) = &request {
-        let kind = *kind;
+    if let UiRequest::Profile(
+        command @ (AppCommand::UpdateGeoData { .. } | AppCommand::ImportGeoData { .. }),
+    ) = &request
+    {
         let prepare = command_bus
             .authorize(envelope.operation_id, envelope.context, risk)
             .and_then(|()| {
@@ -6796,7 +6808,16 @@ fn handle_daemon_request(
                         "A Geo update is already running",
                     ));
                 }
-                backend.geo_update_target(kind)
+                let (kind, local) = match command {
+                    AppCommand::ImportGeoData { source } => {
+                        let path = PathBuf::from(source);
+                        (crate::application::geodata::import_kind(&path)?, Some(path))
+                    }
+                    AppCommand::UpdateGeoData { kind } => (*kind, None),
+                    _ => unreachable!(),
+                };
+                let (asset, _) = backend.geo_update_target(kind)?;
+                Ok((kind, asset, local))
             });
         match prepare {
             Err(error) => {
@@ -6809,19 +6830,19 @@ fn handle_daemon_request(
                     ))),
                 );
             }
-            Ok((asset, _)) => {
+            Ok((kind, asset, local)) => {
                 backend.geo_job_running = true;
                 let staging = backend.config.paths().updates_dir().join("geodata");
                 let local_proxy = backend.local_proxy_url();
                 let tx = event_tx.clone();
                 std::thread::spawn(move || {
-                    let result = geo_download_fetcher(local_proxy).and_then(|mut fetcher| {
-                        crate::application::geodata::download_geo_candidate(
-                            &mut fetcher,
-                            asset,
-                            &staging,
-                        )
-                    });
+                    use crate::application::geodata;
+                    let result = match local {
+                        Some(path) => geodata::import_geo_candidate(&path, asset, &staging),
+                        None => geo_download_fetcher(local_proxy).and_then(|mut fetcher| {
+                            geodata::download_geo_candidate(&mut fetcher, asset, &staging)
+                        }),
+                    };
                     let _ = tx.send(DaemonEvent::GeoDownloaded {
                         conn_id,
                         envelope,

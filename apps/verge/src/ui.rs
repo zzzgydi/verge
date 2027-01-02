@@ -348,6 +348,7 @@ pub enum UiAction {
     },
     UpdateMihomo(String),
     UpdateGeoData(crate::domain::GeoDataKind),
+    ImportGeoData(String),
     MoveProfile {
         id: ProfileId,
         up: bool,
@@ -676,6 +677,9 @@ impl UiAction {
             }
             Self::MoveProfile { id, up } => {
                 vec![UiRequest::Profile(AppCommand::MoveProfile { id, up })]
+            }
+            Self::ImportGeoData(source) => {
+                vec![UiRequest::Profile(AppCommand::ImportGeoData { source })]
             }
             Self::UpdateGeoData(kind) => {
                 vec![UiRequest::Profile(AppCommand::UpdateGeoData { kind })]
@@ -2740,9 +2744,10 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::ExportApplicationSettings { .. }
             | AppCommand::ImportApplicationSettings { .. }
             | AppCommand::ResetApplicationSettingsScope { .. }
-            | AppCommand::ExportDiagnostics { .. }
-            | AppCommand::UpdateGeoData { .. },
+            | AppCommand::ExportDiagnostics { .. },
         ) => "application_settings_write",
+        UiRequest::Profile(AppCommand::UpdateGeoData { .. }) => "geo_download",
+        UiRequest::Profile(AppCommand::ImportGeoData { .. }) => "geo_import",
         UiRequest::Profile(AppCommand::PreviewApplicationSettingsImport { .. }) => {
             "settings_import_preview"
         }

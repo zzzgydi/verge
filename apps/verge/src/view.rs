@@ -826,12 +826,13 @@ impl MainView {
             cx.notify();
             return false;
         }
-        if matches!(action, UiAction::UpdateGeoData(_))
-            && !self
-                .state
-                .daemon_capabilities
-                .iter()
-                .any(|c| c == crate::ipc::protocol::GEO_DATA_UPDATE)
+        let geo_capability = match action {
+            UiAction::UpdateGeoData(_) => Some(crate::ipc::protocol::GEO_DATA_UPDATE),
+            UiAction::ImportGeoData(_) => Some(crate::ipc::protocol::GEO_DATA_IMPORT),
+            _ => None,
+        };
+        if let Some(required) = geo_capability
+            && !self.state.daemon_capabilities.iter().any(|c| c == required)
         {
             self.state.set_error(crate::domain::AppError::new(
                 crate::domain::ErrorCode::Conflict,

@@ -1714,7 +1714,9 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                 AppCommand::ResetApplicationSettingsScope { .. } => {
                     Some(tr(lang, "toast.settings_reset"))
                 }
-                AppCommand::UpdateGeoData { .. } => Some(tr(lang, "toast.geo_updated")),
+                AppCommand::UpdateGeoData { .. } | AppCommand::ImportGeoData { .. } => {
+                    Some(tr(lang, "toast.geo_updated"))
+                }
                 AppCommand::UpdateMihomo { .. } => Some(tr(lang, "toast.mihomo_updated")),
                 AppCommand::UpdateApplication { .. } => Some(tr(lang, "toast.app_updated")),
                 AppCommand::RestartApplication => Some(tr(lang, "toast.app_restarting")),

@@ -151,6 +151,9 @@ pub enum AppCommand {
     UpdateGeoData {
         kind: GeoDataKind,
     },
+    ImportGeoData {
+        source: String,
+    },
     CheckTailscale,
     GetCoreNetworkSettings,
     UpdateCoreNetworkSettings {
@@ -2169,6 +2172,7 @@ impl AppCommand {
             Self::UpdateCoreNetworkSettings { .. }
             | Self::UpdateSystemProxySettings { .. }
             | Self::UpdateGeoData { .. }
+            | Self::ImportGeoData { .. }
             | Self::UpdateMihomo { .. }
             | Self::InstallHelper
             | Self::UpdateApplication { .. }

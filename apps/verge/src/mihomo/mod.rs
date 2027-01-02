@@ -361,16 +361,16 @@ pub(crate) fn validate_config_file_with_timeout(
             Ok(None) => child.wait().map_err(core_io_error),
             Err(error) => {
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(error);
+                let stdout = stdout_reader.join().unwrap_or_default();
+                let stderr = stderr_reader.join().unwrap_or_default();
+                return Err(validation_failure(error, &stdout, &stderr));
             }
         };
         (Ok::<(), AppError>(()), Ok::<(), AppError>(()), status)
     };
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
-    observed?;
+    observed.map_err(|error| validation_failure(error, &stdout, &stderr))?;
     cleanup?;
     let status = status?;
     if status.success() {
@@ -383,6 +383,40 @@ pub(crate) fn validate_config_file_with_timeout(
             rejected_config_reason(&stdout, &stderr, status.code())
         ),
     ))
+}
+
+// Only expose known database labels, never the validator's URL or input.
+fn validation_failure(mut error: AppError, stdout: &[u8], stderr: &[u8]) -> AppError {
+    if error.code != ErrorCode::ConfigValidationTimeout {
+        return error;
+    }
+    for output in [stdout, stderr] {
+        let log = String::from_utf8_lossy(output);
+        for line in log.lines().rev() {
+            let message = if line.contains("Can't find GeoSite.dat, start download")
+                || line.contains("GeoSite.dat invalid, remove and download")
+            {
+                crate::i18n::GEOSITE_TIMEOUT
+            } else if line.contains("Can't find GeoIP.dat, start download")
+                || line.contains("GeoIP.dat invalid, remove and download")
+            {
+                crate::i18n::GEOIP_TIMEOUT
+            } else if line.contains("Can't find MMDB, start download")
+                || line.contains("MMDB invalid, remove and download")
+            {
+                crate::i18n::MMDB_TIMEOUT
+            } else if line.contains("Download GeoSite.dat finish")
+                || line.contains("Download GeoIP.dat finish")
+            {
+                break;
+            } else {
+                continue;
+            };
+            error.message = message.into();
+            return error;
+        }
+    }
+    error
 }
 
 // Keep the end of a verbose run, where the actual rejection usually appears.
@@ -1516,6 +1550,33 @@ rules:
         let empty =
             rejected_config_reason(b"configuration file example.yaml test failed", b"", Some(2));
         assert!(empty.contains("status 2") && !empty.contains("example.yaml"));
+    }
+
+    #[test]
+    fn geo_timeout_reports_only_the_pending_database() {
+        let timeout = AppError::new(
+            ErrorCode::ConfigValidationTimeout,
+            crate::i18n::CONFIG_VALIDATION_TIMEOUT,
+        );
+        let log = b"Can't find GeoIP.dat, start download\nDownload GeoIP.dat finish\nCan't find GeoSite.dat, start download\nhttps://example.invalid/";
+        let error = validation_failure(timeout.clone(), log, b"");
+        assert_eq!(error.message, crate::i18n::GEOSITE_TIMEOUT);
+        assert!(
+            crate::i18n::operation_error_message(crate::i18n::Lang::ZhCn, &error)
+                .contains("GeoSite")
+        );
+        assert_eq!(
+            validation_failure(
+                timeout.clone(),
+                b"Can't find GeoSite.dat, start download\nDownload GeoSite.dat finish",
+                b""
+            ),
+            timeout
+        );
+        assert_eq!(
+            validation_failure(timeout.clone(), b"", b"MMDB invalid, remove and download").message,
+            crate::i18n::MMDB_TIMEOUT
+        );
     }
 
     #[test]

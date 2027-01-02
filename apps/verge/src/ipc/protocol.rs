@@ -27,6 +27,7 @@ pub const PROTOCOL_VERSION: u32 = 13;
 
 pub const MERGE_PREVIEW: &str = "merge_preview";
 pub const PROFILE_ORDER: &str = "profile_order";
+pub const GEO_DATA_IMPORT: &str = "geo_data_import";
 pub const GEO_DATA_UPDATE: &str = "geo_data_update";
 pub const CLOSE_ALL_CONNECTIONS: &str = "close_all_connections";
 pub const PIN_ROUTE: &str = "pin_route";

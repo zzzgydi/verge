@@ -2947,6 +2947,7 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::ResetApplicationSettingsScope { .. }
             | AppCommand::ExportDiagnostics { .. }
             | AppCommand::UpdateGeoData { .. }
+            | AppCommand::ImportGeoData { .. }
             | AppCommand::UpdateMihomo { .. }
             | AppCommand::CheckUpdate { .. }
             | AppCommand::UpdateApplication { .. }

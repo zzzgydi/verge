@@ -1,10 +1,9 @@
-#[cfg(target_os="linux")]
-use gpui_kit::component::WindowExt as _;
 use super::updates::{check_button, controls};
 use crate::domain::UpdateTarget;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
+    notification::Notification,
     button::{Button, ButtonVariants as _},
     h_flex,
 };
@@ -246,12 +245,16 @@ fn build_mihomo_core_section(
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
     let mihomo_version_label = mihomo_version_label(view).map(|version| muted(version, cx));
-    let mihomo_loading = view.is_pending(&[
-        "application_settings_write",
-        "mihomo_write",
-        "tap_core_update_write",
-        "app_update_write",
-    ]);
+    let downloading = view.is_pending(&["geo_download"]);
+    let importing = view.is_pending(&["geo_import"]);
+    let mihomo_loading = downloading
+        || importing
+        || view.is_pending(&[
+            "application_settings_write",
+            "mihomo_write",
+            "tap_core_update_write",
+            "app_update_write",
+        ]);
 
     let section = SettingsSection::new()
         .id("settings-core")
@@ -285,7 +288,14 @@ fn build_mihomo_core_section(
             field()
                 .debug_id("settings-core-geo")
                 .label(tr(lang, "settings.geo"))
-                .description(tr(lang, "settings.geo.desc"))
+                .description(tr(
+                    lang,
+                    if downloading {
+                        "settings.geo.downloading"
+                    } else {
+                        "settings.geo.desc"
+                    },
+                ))
                 .keywords(&["geo", "geoip", "geosite", "mmdb", "country", "规则库"])
                 .child(
                     h_flex().gap_2().children(
@@ -309,6 +319,53 @@ fn build_mihomo_core_section(
                                 }))
                         }),
                     ),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.geo.import"))
+                .description(tr(lang, "settings.geo.import_hint"))
+                .keywords(&["geosite", "geoip", "offline", "离线"])
+                .child(
+                    Button::new("import-geo")
+                        .debug_selector(|| "import-geo".into())
+                        .label(tr(lang, "settings.system.settings_import.choose"))
+                        .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .outline()
+                        .loading(importing)
+                        .disabled(view.state.connection_notice.is_some() || mihomo_loading)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some(tr(lang, "settings.geo.import").into()),
+                            });
+                            cx.spawn(async move |view, cx| {
+                                let Ok(result) = receiver.await else { return };
+                                let _ = view.update_in(cx, |this, window, cx| match result {
+                                    Ok(Some(paths)) => {
+                                        if let Some(path) = paths.first() {
+                                            this.dispatch(
+                                                UiAction::ImportGeoData(
+                                                    path.to_string_lossy().into_owned(),
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        window.push_notification(
+                                            Notification::error(error.to_string()),
+                                            cx,
+                                        );
+                                    }
+                                });
+                            })
+                            .detach();
+                        })),
                 ),
         )
         .row(github_row(
