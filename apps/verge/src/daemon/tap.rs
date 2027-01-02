@@ -520,7 +520,7 @@ impl Backend {
         normalized.validate()?;
         let mut settings = self.settings.get().clone();
         settings.tap = normalized.clone();
-        self.persist_settings(&settings)?;
+        self.settings.update(settings)?;
         Ok(normalized)
     }
 

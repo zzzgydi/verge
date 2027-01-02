@@ -2672,12 +2672,12 @@ impl Backend {
             AppCommand::UpdateNetworkScenes { scenes } => {
                 let mut settings = self.settings.get().clone();
                 settings.network_scenes = scenes.clone();
-                self.persist_settings(&settings)?;
+                self.settings.update(settings)?;
             }
             AppCommand::UpdateTailRemoteTargets { targets } => {
                 let mut settings = self.settings.get().clone();
                 settings.tailremote_targets = targets.clone();
-                self.persist_settings(&settings)?;
+                self.settings.update(settings)?;
             }
             AppCommand::ExportApplicationSettings { destination } => {
                 let path = self.export_application_settings(destination)?;
@@ -2703,7 +2703,7 @@ impl Backend {
                 });
             }
             AppCommand::ResetApplicationSettingsScope { scope } => {
-                let mut settings = self.settings.get().clone();
+                let mut settings = self.settings_snapshot().settings;
                 settings.reset_scope(*scope);
                 let network = matches!(scope, crate::domain::SettingsScope::Network)
                     .then(crate::domain::CoreNetworkSettings::default);
@@ -3945,13 +3945,13 @@ impl Backend {
 
     /// 导入前预览:解析校验 TransferFile v3,并给出与当前设置的逐字段差异。
     fn preview_settings_import(
-        &self,
+        &mut self,
         source: &str,
     ) -> Result<crate::domain::SettingsImportPreview, AppError> {
         let bytes = self.read_settings_import(source)?;
         let automation = self.current_portable_automation();
         crate::config::portable_settings_preview(
-            self.settings.get(),
+            &self.settings_snapshot().settings,
             &self.profiles.network_settings()?,
             &self.network_test_sites,
             &self.ip_provider_settings,
@@ -3977,8 +3977,9 @@ impl Backend {
         command_context: crate::domain::CommandContext,
         validated: Option<crate::config::CandidateConfig>,
     ) -> Result<ApplicationSettings, AppError> {
+        let previous_settings = self.settings_snapshot().settings;
         let mut settings = bundle.settings;
-        settings.launch_in_tray = settings.launch_at_login && self.settings.get().launch_in_tray;
+        settings.launch_in_tray = settings.launch_at_login && previous_settings.launch_in_tray;
         settings.restore_tun_on_startup = self.settings.get().restore_tun_on_startup;
         let effective_scenes = if bundle.automation.network_scenes != settings.network_scenes
             && !bundle.automation.network_scenes.is_empty()
@@ -3997,7 +3998,6 @@ impl Backend {
                 .authorize(command_context, crate::domain::CommandRisk::PrivilegedWrite)?;
         }
         let current = self.profiles.network_settings()?;
-        let previous_settings = self.settings.get().clone();
         let previous_override = self.profiles.network_override();
         let previous_sites = self.network_test_sites.clone();
         let previous_providers = self.ip_provider_settings.clone();
@@ -8522,6 +8522,33 @@ mod tests {
             panic!("expected application settings snapshot");
         };
         snapshot.settings
+    }
+
+    #[test]
+    fn unrelated_settings_saves_leave_external_login_changes_alone() {
+        let (mut backend, dir) = test_backend("login-unrelated");
+        let state = Arc::new(std::sync::Mutex::new(FakeLoginItemState::default()));
+        backend.login_item = Box::new(FakeLoginItem {
+            state: state.clone(),
+        });
+        backend
+            .persist_settings(&ApplicationSettings {
+                launch_at_login: true,
+                ..Default::default()
+            })
+            .unwrap();
+        for mode in [LoginMode::Tray, LoginMode::Disabled] {
+            state.lock().unwrap().mode = mode;
+            backend
+                .execute_profile(AppCommand::UpdateNetworkScenes { scenes: vec![] })
+                .unwrap();
+            backend
+                .execute_profile(AppCommand::UpdateTailRemoteTargets { targets: vec![] })
+                .unwrap();
+            assert_eq!(state.lock().unwrap().mode, mode);
+        }
+        assert_eq!(state.lock().unwrap().calls, [LoginMode::Window]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -402,7 +402,7 @@ fn commit(backend: &mut Backend, plan: Plan) -> Result<AppCommandResult, AppErro
                 )
             }
             NetworkChange::Reset => {
-                let mut settings = backend.settings.get().clone();
+                let mut settings = backend.settings_snapshot().settings;
                 settings.reset_scope(crate::domain::SettingsScope::Network);
                 backend.persist_settings_with_network(
                     &settings,
