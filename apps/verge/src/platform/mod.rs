@@ -9,7 +9,7 @@ mod pac;
 #[cfg(windows)]
 mod probe_route;
 #[cfg(windows)]
-pub(crate) use probe_route::probe_outbound_interface;
+pub(crate) use probe_route::probe_routes;
 mod proxy_watch;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod tun_dns;

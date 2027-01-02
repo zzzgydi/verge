@@ -491,7 +491,7 @@ pub fn build_ephemeral_probe_yaml(
     let (listeners, ports) = reserve_ephemeral_ports(targets.len())?;
     drop(listeners);
     let (session_user, session_pass) = generate_session_credentials()?;
-    build_ephemeral_probe_yaml_with(targets, &ports, session_user, session_pass, None)
+    build_ephemeral_probe_yaml_with(targets, &ports, session_user, session_pass, |_| None)
 }
 
 fn build_ephemeral_probe_yaml_with(
@@ -499,7 +499,7 @@ fn build_ephemeral_probe_yaml_with(
     ports: &[u16],
     session_user: String,
     session_pass: String,
-    interface: Option<&str>,
+    interface_for: impl Fn(&str) -> Option<String>,
 ) -> Result<EphemeralProbePlan, AppError> {
     validate_target_batch_size(targets)?;
     if ports.len() != targets.len() {
@@ -581,6 +581,17 @@ fn build_ephemeral_probe_yaml_with(
                 );
             } else {
                 proxy_map.remove(yaml_key("dialer-proxy"));
+                // Only this hop dials the network directly. A global binding
+                // would also redirect other nodes and the probe core's DNS.
+                if !proxy_map.contains_key(yaml_key("interface-name"))
+                    && !proxy_map.contains_key(yaml_key("peers"))
+                    && let Some(server) = proxy_map
+                        .get(yaml_key("server"))
+                        .and_then(serde_yaml::Value::as_str)
+                    && let Some(name) = interface_for(server)
+                {
+                    proxy_map.insert(yaml_key("interface-name"), serde_yaml::Value::String(name));
+                }
             }
 
             let candidate_body = proxy_body_without_name(&proxy_map);
@@ -723,12 +734,6 @@ fn build_ephemeral_probe_yaml_with(
         yaml_key("mode"),
         serde_yaml::Value::String("rule".to_owned()),
     );
-    if let Some(name) = interface {
-        root.insert(
-            yaml_key("interface-name"),
-            serde_yaml::Value::String(name.to_owned()),
-        );
-    }
     root.insert(yaml_key("allow-lan"), serde_yaml::Value::Bool(false));
     root.insert(
         yaml_key("log-level"),
@@ -807,15 +812,15 @@ impl EphemeralProbeCore {
         targets: &[ProbeTargetSpec],
         startup_timeout: Duration,
     ) -> Result<Self, AppError> {
-        Self::spawn_on_interface(binary, compiled_dir, targets, startup_timeout, None)
+        Self::spawn_with_routes(binary, compiled_dir, targets, startup_timeout, |_| None)
     }
 
-    fn spawn_on_interface(
+    fn spawn_with_routes(
         binary: &Path,
         compiled_dir: &Path,
         targets: &[ProbeTargetSpec],
         startup_timeout: Duration,
-        interface: Option<&str>,
+        interface_for: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, AppError> {
         validate_target_batch_size(targets)?;
         if !binary.is_file() {
@@ -834,7 +839,7 @@ impl EphemeralProbeCore {
             &ports,
             session_user,
             session_pass,
-            interface,
+            interface_for,
         )?;
         let proxy_secrets = collect_proxy_secrets(targets);
 
@@ -1220,14 +1225,14 @@ impl ProbeWorker {
             // uplink. Resolve it after waiting for a slot, off the daemon thread.
             #[cfg(windows)]
             if let Some(device) = &self.tun_device
-                && let Some(interface) = crate::platform::probe_outbound_interface(device)
+                && let Some(routes) = crate::platform::probe_routes(device)
             {
-                return EphemeralProbeCore::spawn_on_interface(
+                return EphemeralProbeCore::spawn_with_routes(
                     binary,
                     compiled_dir,
                     chunk,
                     CORE_STARTUP_TIMEOUT,
-                    Some(&interface),
+                    |server| routes.interface_for(server),
                 );
             }
             EphemeralProbeCore::spawn(binary, compiled_dir, chunk)
@@ -2789,30 +2794,51 @@ mod tests {
     }
 
     #[test]
-    fn probe_interface_is_a_default_and_preserves_node_overrides() {
-        let mut proxy = socks5_proxy("server", "203.0.113.1", 1080, "pw", None);
-        proxy.insert(yaml_key("interface-name"), yaml_key("explicit"));
-        let targets = [ProbeTargetSpec {
-            id: "id".to_owned(),
-            target_proxy_name: "server".to_owned(),
-            proxies: vec![proxy],
+    fn binds_only_the_direct_first_hop_and_preserves_other_routes_in_the_batch() {
+        let mut explicit = socks5_proxy("explicit", "203.0.113.9", 1080, "pw", None);
+        explicit.insert(yaml_key("interface-name"), yaml_key("custom"));
+        let target = |name: &str, proxies| ProbeTargetSpec {
+            id: name.to_owned(),
+            target_proxy_name: name.to_owned(),
+            proxies,
             dns: None,
-        }];
-        for interface in [None, Some("Wi-Fi")] {
-            let plan = build_ephemeral_probe_yaml_with(
-                &targets,
-                &[12345],
-                "user".into(),
-                "pass".into(),
-                interface,
-            )
-            .unwrap();
-            let doc: serde_yaml::Value = serde_yaml::from_str(&plan.yaml).unwrap();
-            assert_eq!(doc["interface-name"].as_str(), interface);
-            assert_eq!(doc["proxies"][0]["interface-name"], "explicit");
-            assert_eq!(doc["listeners"][0]["listen"], "127.0.0.1");
-            assert_eq!(doc["rules"][0], "MATCH,REJECT");
-        }
+        };
+        let targets = [
+            target(
+                "vpn",
+                vec![socks5_proxy("vpn", "10.1.2.3", 1080, "pw", None)],
+            ),
+            target("explicit", vec![explicit]),
+            target(
+                "leaf",
+                vec![
+                    socks5_proxy("first", "203.0.113.1", 1080, "pw", None),
+                    socks5_proxy("leaf", "203.0.113.2", 1080, "pw", Some("first")),
+                ],
+            ),
+        ];
+        let plan = build_ephemeral_probe_yaml_with(
+            &targets,
+            &[12345, 12346, 12347],
+            "user".into(),
+            "pass".into(),
+            |server| match server {
+                "10.1.2.3" => None,
+                "203.0.113.1" => Some("Wi-Fi".into()),
+                _ => panic!("unexpected route lookup for {server}"),
+            },
+        )
+        .unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&plan.yaml).unwrap();
+        assert!(doc.get("interface-name").is_none());
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        assert!(proxies[0].get("interface-name").is_none());
+        assert_eq!(proxies[1]["interface-name"], "custom");
+        assert_eq!(proxies[2]["interface-name"], "Wi-Fi");
+        assert!(proxies[3].get("interface-name").is_none());
+        assert_eq!(proxies[3]["dialer-proxy"], "first");
+        assert_eq!(doc["listeners"][0]["listen"], "127.0.0.1");
+        assert_eq!(doc["rules"][0], "MATCH,REJECT");
     }
 
     struct TestDir(PathBuf);
