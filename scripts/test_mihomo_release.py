@@ -76,6 +76,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "1.19.36")
         for target in (
             "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-pc-windows-msvc",
@@ -90,6 +91,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotEqual(entry["archive_sha256"], entry["executable_sha256"])
 
     def test_platform_alias_resolution(self):
+        self.assertEqual(release.resolve_target("darwin-amd64"), "x86_64-apple-darwin")
         self.assertEqual(release.resolve_target("darwin-arm64"), "aarch64-apple-darwin")
         self.assertEqual(release.resolve_target("linux-amd64"), "x86_64-unknown-linux-gnu")
         self.assertEqual(release.resolve_target("linux-arm64"), "aarch64-unknown-linux-gnu")

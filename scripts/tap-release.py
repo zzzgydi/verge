@@ -31,6 +31,11 @@ TARGETS = {
         "asset_template": "verge-tapd-{version}-darwin-arm64.tar.gz",
         "executable": "verge-tapd",
     },
+    "x86_64-apple-darwin": {
+        "platform": "darwin-amd64",
+        "asset_template": "verge-tapd-{version}-darwin-amd64.tar.gz",
+        "executable": "verge-tapd",
+    },
     "x86_64-unknown-linux-gnu": {
         "platform": "linux-amd64",
         "asset_template": "verge-tapd-{version}-linux-amd64.tar.gz",
@@ -70,6 +75,8 @@ def resolve_target(platform_or_target=None):
     machine = platform.machine().lower()
     if system == "darwin" and machine in ("arm64", "aarch64"):
         return "aarch64-apple-darwin"
+    if system == "darwin" and machine in ("x86_64", "amd64"):
+        return "x86_64-apple-darwin"
     if system == "linux" and machine in ("x86_64", "amd64"):
         return "x86_64-unknown-linux-gnu"
     if system == "linux" and machine in ("aarch64", "arm64"):
@@ -353,7 +360,7 @@ def main():
     parser.add_argument("action", choices=("check", "update", "fetch"))
     parser.add_argument(
         "--platform",
-        help="Platform alias (darwin-arm64, linux-amd64, linux-arm64, windows-amd64, windows-arm64) or Rust target triple",
+        help="Platform alias (darwin-arm64, darwin-amd64, linux-amd64, linux-arm64, windows-amd64, windows-arm64) or Rust target triple",
     )
     parser.add_argument(
         "--output",
