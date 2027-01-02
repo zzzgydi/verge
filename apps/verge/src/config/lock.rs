@@ -436,7 +436,7 @@ pub fn reconcile_subscription_node_ids(
     Ok(next_ids)
 }
 
-/// A deterministic selector group reselection derived from a unique 1-to-1 rename.
+/// A subscription refresh can restore the same member or follow a unique rename.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SelectorReselection {
     pub group: String,

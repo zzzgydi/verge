@@ -4400,17 +4400,13 @@ impl Backend {
         Ok(())
     }
 
-    /// Snapshot current `Selector`/`select` proxy-group `now` selections from
-    /// Mihomo before applying a refreshed subscription YAML.
-    pub(crate) fn snapshot_select_group_selections(
-        &mut self,
-    ) -> std::collections::BTreeMap<String, String> {
+    fn subscription_selectors(&mut self) -> Vec<crate::domain::ProxyGroup> {
         let Some(engine) = &mut self.engine else {
-            return std::collections::BTreeMap::new();
+            return Vec::new();
         };
         let Ok(snapshot) = crate::application::RuntimeControl::proxy_groups(&mut engine.runtime)
         else {
-            return std::collections::BTreeMap::new();
+            return Vec::new();
         };
         snapshot
             .groups
@@ -4420,13 +4416,21 @@ impl Backend {
                     || group.kind.eq_ignore_ascii_case("select"))
                     && !group.name.eq_ignore_ascii_case("GLOBAL")
             })
+            .collect()
+    }
+
+    /// Snapshot manual selections before applying a refreshed subscription.
+    pub(crate) fn snapshot_select_group_selections(
+        &mut self,
+    ) -> std::collections::BTreeMap<String, String> {
+        self.subscription_selectors()
+            .into_iter()
             .filter_map(|group| group.selected.map(|selected| (group.name, selected)))
             .collect()
     }
 
-    /// After rotating `previous.yaml` -> `source.yaml` + `lock.json` and reloading
-    /// Mihomo, diff `previous.yaml` vs `source.yaml` and auto-reselect ONLY strict
-    /// 1-to-1 unique renamed proxies on affected `select` groups.
+    /// Restore selectors reset to their first member on reload. Only use a
+    /// unique 1-to-1 rename when the original member is no longer available.
     pub(crate) fn apply_subscription_refresh_reselections(
         &mut self,
         id: &ProfileId,
@@ -4460,36 +4464,38 @@ impl Backend {
             );
         }
 
-        if previous_selections.is_empty() || diff.renamed.is_empty() {
+        if previous_selections.is_empty() {
             return Vec::new();
         }
 
-        let current_group_members: std::collections::BTreeMap<String, Vec<String>> = {
-            let Some(engine) = &mut self.engine else {
-                return Vec::new();
+        let mut reselections = Vec::new();
+        let mut rename_candidates = std::collections::BTreeMap::new();
+        for group in self.subscription_selectors() {
+            let Some(previous) = previous_selections.get(&group.name) else {
+                continue;
             };
-            let Ok(snapshot) =
-                crate::application::RuntimeControl::proxy_groups(&mut engine.runtime)
-            else {
-                return Vec::new();
-            };
-            snapshot
-                .groups
-                .into_iter()
-                .filter(|group| {
-                    (group.kind.eq_ignore_ascii_case("Selector")
-                        || group.kind.eq_ignore_ascii_case("select"))
-                        && !group.name.eq_ignore_ascii_case("GLOBAL")
-                })
-                .map(|group| (group.name, group.members))
-                .collect()
-        };
-
-        let reselections = crate::config::compute_selector_reselections(
+            if group.selected.as_ref() == Some(previous) {
+                continue;
+            }
+            if !group.members.contains(previous) {
+                rename_candidates.insert(group.name, group.members);
+                continue;
+            }
+            // Even a byte-identical refresh can restart Mihomo. Avoid overwriting
+            // a different non-default selection made since the snapshot.
+            if group.selected.as_ref() == group.members.first() {
+                reselections.push(crate::config::SelectorReselection {
+                    group: group.name,
+                    previous_selected: previous.clone(),
+                    next_selected: previous.clone(),
+                });
+            }
+        }
+        reselections.extend(crate::config::compute_selector_reselections(
             previous_selections,
-            &current_group_members,
+            &rename_candidates,
             &diff,
-        );
+        ));
         let mut applied = Vec::new();
         for item in reselections {
             let select_result = {
@@ -4507,8 +4513,8 @@ impl Backend {
                     self.log_app(
                         "info",
                         format!(
-                            "auto-reselected group '{}' from '{}' to '{}' after unique subscription rename",
-                            item.group, item.previous_selected, item.next_selected
+                            "auto-reselected group '{}' to '{}' after subscription refresh",
+                            item.group, item.next_selected
                         ),
                     );
                     applied.push(item);

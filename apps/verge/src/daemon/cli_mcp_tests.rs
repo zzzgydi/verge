@@ -7409,7 +7409,7 @@ proxies:
 proxy-groups:
   - name: Proxy
     type: select
-    proxies: [JP-Remote-Refreshed, DIRECT]
+    proxies: [DIRECT, JP-Remote-Refreshed]
 rules:
   - MATCH,Proxy
 "#
@@ -7534,11 +7534,22 @@ rules:
                                 .into(),
                         )
                     } else {
-                        (
-                            "200 OK",
-                            r#"{"proxies":{"Proxy":{"type":"Selector","now":"DIRECT","all":["JP-Remote-Refreshed","DIRECT"]},"JP-Remote-Refreshed":{"type":"Socks5"},"DIRECT":{"type":"Direct"}}}"#
-                                .into(),
-                        )
+                        // Each restart falls back to DIRECT. The second refresh
+                        // starts with the selection restored by the first PUT.
+                        let now = if call_no == 3 {
+                            "JP-Remote-Refreshed"
+                        } else {
+                            "DIRECT"
+                        };
+                        let response = serde_json::json!({"proxies": {
+                            "Proxy": {"type":"Selector","now":now,"all":["DIRECT","JP-Remote-Refreshed"]},
+                            "Kept": {"type":"Selector","now":"JP-Remote-Refreshed","all":["DIRECT","JP-Remote-Refreshed"]},
+                            "GLOBAL": {"type":"Selector","now":now,"all":["DIRECT","JP-Remote-Refreshed"]},
+                            "Auto": {"type":"URLTest","now":now,"all":["DIRECT","JP-Remote-Refreshed"]},
+                            "JP-Remote-Refreshed": {"type":"Socks5"},
+                            "DIRECT": {"type":"Direct"}
+                        }});
+                        ("200 OK", response.to_string())
                     }
                 }
                 ("PUT", p) if p.starts_with("/proxies/") => {
@@ -7588,11 +7599,23 @@ rules:
             profile_id: profile_id.clone(),
             profile_name: "Remote Sub".into(),
             expected_instance_meta: expected_meta,
-            result: Ok(yaml_remote_refresh),
+            result: Ok(yaml_remote_refresh.clone()),
             reply: tx,
         },
     );
     rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(recorded_proxy_puts.lock().unwrap().len(), 1);
+
+    // 3. Refresh the identical YAML through the scheduler's commit path (#36).
+    // Only the reset manual selector should be written, even without a rename.
+    let job = backend
+        .update_scheduler
+        .claim_manual(&backend.profiles, &profile_id)
+        .unwrap();
+    backend
+        .commit_remote_profile_update(&job, Ok(yaml_remote_refresh))
+        .unwrap();
+    backend.update_scheduler.finish(&job.id);
 
     if let Some(engine) = &mut backend.engine {
         let _ = engine.supervisor.stop();
@@ -7601,13 +7624,11 @@ rules:
     server_thread.join().unwrap();
 
     let puts = recorded_proxy_puts.lock().unwrap();
-    assert_eq!(
-        puts.len(),
-        1,
-        "remote subscription refresh via MCP commit must auto-reselect unique rename"
-    );
-    assert_eq!(puts[0].0, "/proxies/Proxy");
-    assert!(puts[0].1.contains("\"JP-Remote-Refreshed\""));
+    assert_eq!(puts.len(), 2);
+    for (path, body) in puts.iter() {
+        assert_eq!(path, "/proxies/Proxy");
+        assert!(body.contains("\"JP-Remote-Refreshed\""));
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
