@@ -52,11 +52,7 @@
 <details>
 <summary><strong>macOS Gatekeeper 提示（未公证 / 本地构建版本）</strong></summary>
 
-若下载的是 Ad-hoc 签名或未公证的构建包，将 **Verge.app** 拖入 `/Applications` 后执行以下命令清除隔离属性即可打开：
-
-```bash
-xattr -cr /Applications/Verge.app
-```
+若 macOS 提示无法验证开发者，请先确认 DMG 来自本仓库的发布页，并核对 SHA-256 校验值。确认可信后，可参考 [Apple 的单应用放行说明](https://support.apple.com/zh-cn/102445)。若提示应用已损坏或含恶意软件，请勿打开。
 
 </details>
 

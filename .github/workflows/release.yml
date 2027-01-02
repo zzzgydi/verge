@@ -251,10 +251,16 @@ jobs:
             echo 'Drag Verge.app from the DMG to Applications. The ZIP is for in-app updates.'
             if [[ "$HAS_NOTARY" == true ]]; then
               echo 'Signed with Developer ID and notarized by Apple.'
-            elif [[ "$HAS_SIGNING" == true ]]; then
-              echo 'Signed with Developer ID. Apple has not notarized this build.'
             else
-              echo 'This build is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block it.'
+              if [[ "$HAS_SIGNING" == true ]]; then
+                echo 'Signed with Developer ID. Apple has not notarized this build. Gatekeeper may block it.'
+              else
+                echo 'This build is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block it.'
+              fi
+              echo
+              echo 'If macOS cannot verify the developer, first check the DMG source and SHA-256 checksum. For a trusted copy, see [Apple’s guide to opening an app on your Mac](https://support.apple.com/en-us/102445). Do not open a damaged or malicious app.'
+              echo
+              echo '若 macOS 提示无法验证开发者，请先核实 DMG 的来源和 SHA-256 校验值。确认可信后，可参考 [Apple 的单应用放行说明](https://support.apple.com/zh-cn/102445)。若提示应用已损坏或含恶意软件，请勿打开。'
             fi
             echo
             echo '## Windows and Linux (x86_64 and ARM64)'

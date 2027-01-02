@@ -52,11 +52,7 @@ Download `Verge-macos-arm64.dmg` from [GitHub Releases](https://github.com/zzzgy
 <details>
 <summary><strong>macOS Gatekeeper notice (for unnotarized / local builds)</strong></summary>
 
-For ad-hoc signed or draft builds not notarized by Apple, clear the quarantine attribute after moving **Verge.app** into `/Applications`:
-
-```bash
-xattr -cr /Applications/Verge.app
-```
+If macOS cannot verify the developer, confirm that the DMG came from this repository and verify its SHA-256 checksum. For a trusted copy, follow [Apple’s instructions for opening a specific app](https://support.apple.com/en-us/102445). If macOS reports damage or malware, do not open the app.
 
 </details>
 
