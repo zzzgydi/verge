@@ -971,6 +971,74 @@ fn profiles_topbar_deduplicates_global_entries_and_adapts_narrow_window(cx: &mut
     assert!(detail.right() <= gpui_kit::px(960.));
 }
 
+#[test]
+fn subscription_remaining_time_handles_expiry_and_partial_days() {
+    use crate::i18n::Lang;
+    let now = 1_700_000_000;
+    for (seconds, expected) in [
+        (0, "Expired"),
+        (3600, "Less than a day left"),
+        (86400, "1 day left"),
+        (172800, "2 days left"),
+    ] {
+        assert_eq!(
+            super::subscription_time_left(Lang::En, now + seconds, now),
+            expected
+        );
+    }
+    assert_eq!(
+        super::subscription_time_left(Lang::ZhCn, now - 1, now),
+        "已过期"
+    );
+}
+
+#[gpui_kit::test]
+fn subscription_usage_is_visible_in_list_and_narrow_overview_only_when_reported(
+    cx: &mut TestAppContext,
+) {
+    let (view, _rx, cx) = setup(cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let id = ProfileId::parse("quota").unwrap();
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(id.clone());
+            let mut profile = Profile::new(
+                id,
+                "Quota",
+                ProfileSource::Remote {
+                    url: "https://example.invalid/feed".into(),
+                },
+                UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap();
+            profile.subscription = crate::domain::SubscriptionUsage {
+                used_bytes: Some(300),
+                total_bytes: Some(200),
+                expires_at: Some(100),
+            };
+            v.state.profiles = vec![profile];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profile-usage-quota").is_some());
+    assert!(cx.debug_bounds("profile-usage-detail").is_some());
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(880.), gpui_kit::px(700.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profile-usage-detail").is_some());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.profiles[0].subscription = Default::default();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profile-usage-detail").is_none());
+}
+
 #[gpui_kit::test]
 fn profiles_left_pane_and_drill_in_state_machine(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));

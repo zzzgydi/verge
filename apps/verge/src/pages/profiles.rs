@@ -838,6 +838,126 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .into_any_element()
 }
 
+fn subscription_time_left(lang: Lang, expires_at: i64, now: i64) -> String {
+    let seconds = expires_at.saturating_sub(now);
+    match seconds {
+        ..=0 => tr(lang, "profiles.subscription.expired").into(),
+        1..86400 => tr(lang, "profiles.subscription.under_day").into(),
+        86400..172800 => tr(lang, "profiles.subscription.one_day").into(),
+        _ => i18n::fmt(
+            lang,
+            "profiles.subscription.days",
+            &[("days", &(seconds / 86400).to_string())],
+        ),
+    }
+}
+
+fn subscription_summary(profile: &Profile, lang: Lang, compact: bool, cx: &App) -> Option<Div> {
+    let usage = profile.subscription;
+    if !matches!(profile.source, ProfileSource::Remote { .. }) || usage.is_empty() {
+        return None;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let quota = usage.total_bytes.filter(|&n| n > 0);
+    let metered = usage.used_bytes.zip(quota);
+    let summary = match (usage.used_bytes, quota) {
+        (Some(used), Some(total)) => {
+            let amounts = format!("{} / {}", format::bytes(used), format::bytes(total));
+            Some(if compact {
+                amounts
+            } else {
+                i18n::fmt(lang, "profiles.subscription.used", &[("amount", &amounts)])
+            })
+        }
+        (Some(used), None) => Some(i18n::fmt(
+            lang,
+            "profiles.subscription.used",
+            &[("amount", &format::bytes(used))],
+        )),
+        (None, Some(total)) => Some(i18n::fmt(
+            lang,
+            "profiles.subscription.total",
+            &[("amount", &format::bytes(total))],
+        )),
+        (None, None) => None,
+    };
+    let expiry = usage.expires_at.map(|ts| {
+        let label = subscription_time_left(lang, ts, now);
+        let text = if compact {
+            label
+        } else {
+            i18n::fmt(
+                lang,
+                "profiles.subscription.expiry",
+                &[
+                    ("date", &format::updated_at(lang, ts)),
+                    ("remaining", &label),
+                ],
+            )
+        };
+        div()
+            .when(ts <= now, |d| d.text_color(cx.theme().warning))
+            .child(text)
+    });
+    let key = if compact {
+        format!("profile-usage-{}", profile.id.as_str())
+    } else {
+        "profile-usage-detail".into()
+    };
+    let mut line = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap_x_2()
+        .gap_y_1()
+        .when_some(summary, |row, text| row.child(text));
+    let mut detail = None;
+    if compact {
+        line = line.when_some(expiry, |row, item| row.child(item));
+    } else {
+        line = line.when_some(metered, |row, (used, total)| {
+            row.child(i18n::fmt(
+                lang,
+                "profiles.subscription.remaining",
+                &[("amount", &format::bytes(total.saturating_sub(used)))],
+            ))
+        });
+        detail = expiry;
+    }
+    Some(
+        v_flex()
+            .debug_selector(move || key.clone().into())
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .text_size(px(if compact { 11. } else { 12. }))
+            .text_color(cx.theme().muted_foreground)
+            .font_features(appearance::tabular_nums())
+            .when(
+                compact || usage.used_bytes.is_some() || quota.is_some(),
+                |panel| panel.child(line),
+            )
+            .when_some(metered, |panel, (used, total)| {
+                let ratio = (used as f64 / total as f64).min(1.0) as f32;
+                let color = if used >= total {
+                    cx.theme().warning
+                } else {
+                    cx.theme().primary
+                };
+                panel.child(
+                    div()
+                        .w_full()
+                        .h(px(if compact { 3. } else { 5. }))
+                        .rounded_full()
+                        .bg(cx.theme().border)
+                        .child(div().h_full().w(relative(ratio)).rounded_full().bg(color)),
+                )
+            })
+            .when_some(detail, |panel, item| panel.child(item)),
+    )
+}
+
 fn render_master_pane(
     view: &MainView,
     resolved_target: Option<&ProfileInspectTarget>,
@@ -975,6 +1095,10 @@ fn render_master_pane(
                                             )),
                                         )
                                     }),
+                            )
+                            .when_some(
+                                subscription_summary(profile, lang, true, cx),
+                                |row, usage| row.child(usage),
                             ),
                     ),
             );
@@ -1556,6 +1680,10 @@ fn render_profile_overview(
                 )
                 .child(select)
                 .child(more),
+        )
+        .when_some(
+            subscription_summary(profile, lang, false, cx),
+            |panel, usage| panel.child(usage),
         )
         .when(
             profile.consecutive_failures > 0 || profile.last_error.is_some(),
