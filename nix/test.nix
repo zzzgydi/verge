@@ -118,6 +118,10 @@ pkgs.testers.runNixOSTest {
               timeout=90,
           )
 
+      with subtest("a config change restarts the core"):
+          machine.succeed("su alice -c 'verge cli merge apply \"log-level: debug\"'")
+          machine.succeed("su alice -c 'verge cli --json status' | jq -e .core_running")
+
       with subtest("a TUN lease configures the device and DNS, and cleans up"):
           machine.succeed("systemd-run --uid=alice --unit=verge-lease ${leaseClient}")
           machine.wait_for_file("/tmp/leased", timeout=60)
