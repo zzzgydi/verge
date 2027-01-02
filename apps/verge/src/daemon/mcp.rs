@@ -4912,6 +4912,7 @@ pub(super) fn handle_commit(
                 backend.ensure_tun_recovery_idle()?;
                 let res = backend.commit_remote_profile_update(&profile_id, Ok(fetched))?;
                 tray_state.invalidate();
+                broadcast_profiles_list(backend, server);
                 let updated_at = backend
                     .profiles
                     .list()

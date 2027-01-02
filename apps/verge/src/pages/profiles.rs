@@ -927,7 +927,7 @@ fn subscription_summary(profile: &Profile, lang: Lang, compact: bool, cx: &App) 
     }
     Some(
         v_flex()
-            .debug_selector(move || key.clone().into())
+            .debug_selector(move || key)
             .w_full()
             .min_w_0()
             .gap_1()
