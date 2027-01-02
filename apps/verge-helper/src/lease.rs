@@ -1027,12 +1027,11 @@ mod tests {
                 HelperResponse::TunEnabled { .. }
             ));
             assert_eq!(*calls.lock().unwrap(), ["prepare"]);
+            // Drop before a failure response allows helper cleanup to prove ownership.
+            drop(fd);
             if scenario == "abort" {
-                drop(fd);
                 client.write_all(b"Q").unwrap();
             } else {
-                // Drop before a failure response allows helper cleanup to prove ownership.
-                drop(fd);
                 client.write_all(b"R").unwrap();
                 let ack = response(&mut client);
                 assert_eq!(

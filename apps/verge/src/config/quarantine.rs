@@ -513,7 +513,7 @@ pub(crate) fn sanitize_log_reason(raw: &str) -> String {
 
 fn strip_quoted_literals(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    let mut chars = input.chars();
     while let Some(ch) = chars.next() {
         if ch == '"' || ch == '`' {
             let delimiter = ch;
