@@ -4116,6 +4116,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn http_profile_fetcher_tls_backend_supports_tls_1_3() {
+        reqwest::blocking::Client::builder()
+            .use_rustls_tls()
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .build()
+            .expect("reqwest must build a rustls client capable of TLS 1.3 on all platforms");
+    }
+
     struct FakeArtifactFetcher {
         bytes: Vec<u8>,
     }
