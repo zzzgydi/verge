@@ -10,7 +10,7 @@
 
 Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Simplified Chinese support.
 
-[Website](https://useverge.app/en/) · [Documentation](https://useverge.app/en/docs/) · [Releases](https://github.com/zzzgydi/verge/releases) · [Security](SECURITY.md) · [简体中文](README.zh-CN.md)
+[Website](https://useverge.app/en/) · [Documentation](https://useverge.app/en/docs/) · [Releases](https://github.com/zzzgydi/verge/releases) · [Security](SECURITY.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 [![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-black?logo=apple)](https://github.com/zzzgydi/verge/releases)
 [![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-x64%20%7C%20ARM64-4b5563)](https://github.com/zzzgydi/verge/releases)
