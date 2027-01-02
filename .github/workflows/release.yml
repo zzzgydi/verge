@@ -251,10 +251,18 @@ jobs:
             echo 'Drag Verge.app from the DMG to Applications. The ZIP is for in-app updates.'
             if [[ "$HAS_NOTARY" == true ]]; then
               echo 'Signed with Developer ID and notarized by Apple.'
-            elif [[ "$HAS_SIGNING" == true ]]; then
-              echo 'Signed with Developer ID. Apple has not notarized this build.'
             else
-              echo 'This build is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block it.'
+              if [[ "$HAS_SIGNING" == true ]]; then
+                echo 'Signed with Developer ID. Apple has not notarized this build. Gatekeeper may block it.'
+              else
+                echo 'This build is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block it.'
+              fi
+              echo
+              echo 'If macOS blocks Verge after moving `Verge.app` to `/Applications`, clear the quarantine attribute:'
+              echo
+              echo '```bash'
+              echo 'xattr -cr /Applications/Verge.app'
+              echo '```'
             fi
             echo
             echo '## Windows and Linux (x86_64 and ARM64)'
