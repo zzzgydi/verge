@@ -1260,12 +1260,15 @@ pub(super) fn handle_task(
             let tun_failure_alert = format_tun_failure_alert(backend);
             let startup_config_quarantine = format_startup_config_quarantine(backend);
             thread::spawn(move || {
-                let mut core_version = None;
-                let mut mode = None;
-                if has_engine && let Ok(mut runtime) = config.build_runtime() {
-                    core_version = runtime.version().ok();
-                    mode = runtime.mode().ok().map(format_run_mode);
-                }
+                let (core_version, mode) =
+                    if has_engine && let Ok(mut runtime) = config.build_runtime() {
+                        (
+                            runtime.version().ok(),
+                            runtime.mode().ok().map(format_run_mode),
+                        )
+                    } else {
+                        (None, None)
+                    };
                 let output = McpDoctorOutput {
                     core_running: core_version.is_some() || mode.is_some(),
                     core_version,
@@ -3137,16 +3140,14 @@ pub(super) fn handle_task(
                     None,
                 )?;
                 backend.profiles.import(profile, &resolved_yaml)?;
-                let mut activated = false;
-                if activate {
-                    if let Err(err) = execute_profile_write_via_pipeline(
+                if activate
+                    && let Err(err) = execute_profile_write_via_pipeline(
                         backend,
                         AppCommand::SelectProfile { id: id.clone() },
-                    ) {
-                        let _ = backend.profiles.delete(&id);
-                        return Err(err);
-                    }
-                    activated = true;
+                    )
+                {
+                    let _ = backend.profiles.delete(&id);
+                    return Err(err);
                 }
                 backend.refresh_sensitive_values();
                 tray_state.invalidate();
@@ -3167,12 +3168,12 @@ pub(super) fn handle_task(
                 Ok(McpCreateLocalProfileOutput {
                     profile_id: id.as_str().to_owned(),
                     name: trimmed_name.to_owned(),
-                    activated,
+                    activated: activate,
                     proxy_count,
                     proxy_group_count,
                     rule_count,
                     snapshot_id,
-                    summary: if activated {
+                    summary: if activate {
                         format!("Created and activated local profile '{trimmed_name}'")
                     } else {
                         format!("Created local profile '{trimmed_name}'")

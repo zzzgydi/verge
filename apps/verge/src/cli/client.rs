@@ -217,7 +217,7 @@ impl DaemonClient {
                 | ClientMessage::ActivateWindow
                 | ClientMessage::HideWindow
                 | ClientMessage::Duplicate
-                | ClientMessage::Welcome { .. } => continue,
+                | ClientMessage::Welcome { .. } => {}
             }
         }
     }

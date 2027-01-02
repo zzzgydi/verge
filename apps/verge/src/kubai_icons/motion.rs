@@ -849,11 +849,7 @@ impl LinePlayback {
 
     /// Converges active hover/looping playback cleanly when the window loses focus.
     pub fn on_window_deactivated(&mut self, motion: &LineMotion, now_ms: f64) -> bool {
-        let mut changed = false;
-        if self.hovered {
-            self.hovered = false;
-            changed = true;
-        }
+        let mut changed = std::mem::take(&mut self.hovered);
         if self.start_ms.is_some() && self.left_ms.is_none() && now_ms.is_finite() {
             self.left_ms = Some(now_ms);
             if motion.loops() {

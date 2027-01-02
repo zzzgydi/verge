@@ -351,16 +351,17 @@ impl FileMcpStore {
         candidate
             .consumed_refresh_tokens
             .retain(|record| record.client_id != client_id);
-        let mut grant_changed = false;
-        if let Some(grant) = candidate
+        let grant_changed = if let Some(grant) = candidate
             .grants
             .iter_mut()
             .find(|grant| grant.client_id == client_id && !grant.revoked)
             && grant.scopes != next_scopes
         {
             grant.scopes = next_scopes.to_vec();
-            grant_changed = true;
-        }
+            true
+        } else {
+            false
+        };
         let changed = candidate.tokens.len() != before_tokens
             || candidate.consumed_refresh_tokens.len() != before_consumed
             || grant_changed;

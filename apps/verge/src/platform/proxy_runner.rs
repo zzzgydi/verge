@@ -30,7 +30,7 @@ fn drain(pipe: &mut (impl Read + AsRawFd), bytes: &mut Vec<u8>) -> io::Result<bo
                 bytes.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }

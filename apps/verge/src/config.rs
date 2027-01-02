@@ -570,7 +570,7 @@ pub(crate) fn sanitize_redacted_value_for_mihomo_check(
                     .collect();
                 if is_redacted_placeholder_value(val) {
                     match compact.as_str() {
-                        "tuicserver" | "ssconfig" | "vmessconfig" => continue,
+                        "tuicserver" | "ssconfig" | "vmessconfig" => {}
                         "authentication" => {
                             out.insert(
                                 key.clone(),

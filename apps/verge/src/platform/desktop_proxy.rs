@@ -847,18 +847,15 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             return Ok(());
         };
         let mut changed = false;
-        if service.web.enabled && &service.web.endpoint == old_http {
-            service.web.endpoint = new.clone();
-            changed = true;
-        }
-        if service.secure_web.enabled && &service.secure_web.endpoint == old_http {
-            service.secure_web.endpoint = new.clone();
-            changed = true;
-        }
-        let socks_target = old_socks.unwrap_or(old_http);
-        if service.socks.enabled && &service.socks.endpoint == socks_target {
-            service.socks.endpoint = new.clone();
-            changed = true;
+        for (proxy, old) in [
+            (&mut service.web, old_http),
+            (&mut service.secure_web, old_http),
+            (&mut service.socks, old_socks.unwrap_or(old_http)),
+        ] {
+            if proxy.enabled && &proxy.endpoint == old {
+                proxy.endpoint = new.clone();
+                changed = true;
+            }
         }
         if changed {
             let desired = DesktopServiceSnapshot {

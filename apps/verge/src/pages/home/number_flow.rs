@@ -132,19 +132,21 @@ impl FlowValue {
             .map(|byte| byte - b'0')
             .collect();
 
-        let mut frac_digits = Vec::new();
-        if bytes.get(cursor) == Some(&b'.') && bytes.get(cursor + 1).is_some_and(u8::is_ascii_digit)
+        let frac_digits = if bytes.get(cursor) == Some(&b'.')
+            && bytes.get(cursor + 1).is_some_and(u8::is_ascii_digit)
         {
             cursor += 1;
             let frac_start = cursor;
             while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
                 cursor += 1;
             }
-            frac_digits = bytes[frac_start..cursor]
+            bytes[frac_start..cursor]
                 .iter()
                 .map(|byte| byte - b'0')
-                .collect();
-        }
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let numeric_str = &display[..cursor];
         let suffix = display[cursor..].to_owned();

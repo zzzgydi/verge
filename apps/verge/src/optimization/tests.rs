@@ -736,7 +736,7 @@ fn local_checks_never_send_delay_requests_without_consent_and_rotate_when_allowe
             while !bytes.ends_with(b"\r\n\r\n") {
                 match stream.read_exact(&mut byte) {
                     Ok(()) => bytes.push(byte[0]),
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(error)
                         if matches!(
                             error.kind(),
@@ -1396,7 +1396,7 @@ fn check_ignores_unreachable_unused_hy2_and_flags_unreachable_rule_referenced_gr
             while !bytes.ends_with(b"\r\n\r\n") {
                 match stream.read_exact(&mut byte) {
                     Ok(()) => bytes.push(byte[0]),
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(err)
                         if matches!(
                             err.kind(),
