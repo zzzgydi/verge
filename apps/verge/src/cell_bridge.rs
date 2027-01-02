@@ -62,7 +62,6 @@ pub fn resolve_hugeicon_svg(path: &str) -> Option<&'static [u8]> {
         "icons/moon.svg" => Icon::Moon,
         "icons/monitor.svg" => Icon::Monitor,
         "icons/palette.svg" => Icon::Palette,
-        "icons/sparkles.svg" => Icon::Sparkles,
         "icons/zap.svg" | "icons/bolt.svg" => Icon::Bolt,
         "icons/bot.svg" => Icon::Bot,
         "icons/clock.svg" => Icon::Clock,

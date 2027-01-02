@@ -91,16 +91,16 @@ fn ca_trust_cell_badge(
     ca_trusted: Option<bool>,
     ca_cert_path: Option<&str>,
 ) -> (&'static str, BadgeVariant, Icon) {
+    let ca_exists = ca_cert_path.is_some_and(|p| Path::new(p).is_file());
     match ca_trusted {
         Some(true) => ("mitm.cert.trusted", BadgeVariant::Success, Icon::CheckOk),
         Some(false) => ("mitm.cert.untrusted", BadgeVariant::Danger, Icon::Alert),
-        None => {
-            if ca_cert_path.is_some_and(|p| !p.is_empty()) {
-                ("mitm.cert.unknown", BadgeVariant::Secondary, Icon::Info)
-            } else {
-                ("mitm.cert.uninitialized", BadgeVariant::Secondary, Icon::CircleDashed)
-            }
-        }
+        None if !ca_exists => (
+            "mitm.ca.auto_generate",
+            BadgeVariant::Secondary,
+            Icon::CircleDashed,
+        ),
+        None => ("mitm.cert.unknown", BadgeVariant::Secondary, Icon::Info),
     }
 }
 

@@ -345,8 +345,6 @@ icons! {
         Gauge "gauge",
         /// 网络节点/拓扑（Hugeicons globe-02）
         Network "network",
-        /// 诊断/智能优化星芒（Hugeicons sparkles）
-        Sparkles "sparkles",
         /// 主题色板（Hugeicons paint-board）
         Palette "palette",
         /// 处理器核心（Hugeicons cpu）

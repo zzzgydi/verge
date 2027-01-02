@@ -359,7 +359,7 @@ const ICON_GROUPS: [(&str, &[IconEntry]); 4] = [
         &[
             IconEntry { variant: Icon::Activity, symbol: "Icon::Activity", slug: "activity" },
             IconEntry { variant: Icon::Bolt, symbol: "Icon::Bolt", slug: "bolt" },
-            IconEntry { variant: Icon::Sparkles, symbol: "Icon::Sparkles", slug: "sparkles" },
+            IconEntry { variant: Icon::Compass, symbol: "Icon::Compass", slug: "compass" },
             IconEntry { variant: Icon::Locate, symbol: "Icon::Locate", slug: "locate" },
             IconEntry { variant: Icon::Globe, symbol: "Icon::Globe", slug: "globe" },
             IconEntry { variant: Icon::Wifi, symbol: "Icon::Wifi", slug: "wifi" },
@@ -411,7 +411,7 @@ pub fn render(
     let system_dark = is_dark(cx);
 
     let mode_items = vec![
-        SegmentItem::new("showcase", "Cell UI 展台 (12 分区)").icon(Icon::Sparkles),
+        SegmentItem::new("showcase", "Cell UI 展台 (12 分区)").icon(Icon::Apps),
         SegmentItem::new("verge", "Verge × Cell 体系").icon(Icon::Layers),
     ];
     let active_mode = if verge_tab { "verge" } else { "showcase" };
@@ -1007,7 +1007,7 @@ fn render_controls_and_radii(
                     Button::new("verge-ds-btn-primary")
                         .variant(ButtonVariant::Primary)
                         .size(ControlSize::Small)
-                        .leading(Icon::Sparkles)
+                        .leading(Icon::Activity)
                         .label("Diagnostics")
                         .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Primary", cx)),
                 )
@@ -1056,7 +1056,7 @@ fn render_controls_and_radii(
                 .child(Badge::new("Upgrade").variant(BadgeVariant::Warning).dot(true))
                 .child(Badge::new("Error").variant(BadgeVariant::Danger).dot(true))
                 .child(Badge::new("Info").variant(BadgeVariant::Info).icon(Icon::Info))
-                .child(Badge::new("Primary").variant(BadgeVariant::Primary).icon(Icon::Sparkles))
+                .child(Badge::new("Primary").variant(BadgeVariant::Primary).icon(Icon::CheckOk))
                 .child(Badge::new("Tinted").variant(BadgeVariant::Tinted).icon(Icon::Shield))
                 .child(Badge::new("Secondary").variant(BadgeVariant::Secondary).icon(Icon::Cpu))
                 .child(Badge::new("Outline").variant(BadgeVariant::Outline).icon(Icon::Wifi)),

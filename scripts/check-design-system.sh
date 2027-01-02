@@ -126,4 +126,36 @@ else
   printf '%s\n' "$LEGACY_COLOR_HITS" | head -n 40 >&2
 fi
 
+# Gate 9: Every tr(...) / i18n::fmt(...) key and known dotted i18n key in apps/verge/src/ exists in both locales.
+if python3 - <<'PY'
+import glob, json, re, sys
+en = json.load(open("apps/verge/locales/en.json", encoding="utf-8"))
+zh = json.load(open("apps/verge/locales/zh-CN.json", encoding="utf-8"))
+pat = re.compile(r'\b(?:tr|i18n::tr|i18n::fmt)\(\s*[^,]+,\s*"([^"]+)"')
+bad = []
+for path in sorted(glob.glob("apps/verge/src/**/*.rs", recursive=True)):
+    src = open(path, encoding="utf-8").read()
+    for m in pat.finditer(src):
+        k = m.group(1)
+        if k not in en or k not in zh:
+            bad.append(f"{path}:{src[:m.start()].count(chr(10))+1}: {k}")
+if bad:
+    print("\n".join(bad[:40]), file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  pass "All direct i18n tr/fmt keys exist in both en.json and zh-CN.json"
+else
+  fail "Found missing i18n keys in apps/verge/src/ (causes runtime panic in debug builds)"
+fi
+
+# Gate 10: Globally ban AI-slop sparkles icon (Icon::Sparkles / sparkles.svg).
+SPARKLES_HITS="$(grep -rnE "Icon::Sparkles|sparkles\.svg" apps/verge/src/ crates/cell-ui/src/ 2>/dev/null || true)"
+if [[ -z "$SPARKLES_HITS" && ! -f "crates/cell-ui/icons/cell-icons/sparkles.svg" ]]; then
+  pass "Zero AI-slop sparkles icons (Icon::Sparkles / sparkles.svg)"
+else
+  fail "Found banned AI-slop sparkles icon:"
+  printf '%s\n' "$SPARKLES_HITS" | head -n 20 >&2
+fi
+
 exit "$FAILED"

@@ -624,7 +624,10 @@ impl MainView {
                 ink_alpha(c::FOREGROUND, 0.75, cx)
             };
             let look = if active {
-                Look::new().fill(ink(c::SIDEBAR_SELECTED, cx))
+                Look::new()
+                    .fill(ink(c::SIDEBAR_SELECTED, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                    .shadows(cell_ui::skin::selected(cx))
             } else {
                 Look::new()
                     .hover(ink(c::HOVER, cx))

@@ -149,7 +149,10 @@ impl RenderOnce for SidebarButton {
         let focus_key = ElementId::from((self.id.clone(), "focus"));
 
         let mut look = if self.active {
-            Look::new().fill(ink(c::SIDEBAR_SELECTED, cx))
+            Look::new()
+                .fill(ink(c::SIDEBAR_SELECTED, cx))
+                .border(1., skin::hairline(cx))
+                .shadows(skin::selected(cx))
         } else if self.disabled {
             Look::new()
         } else {

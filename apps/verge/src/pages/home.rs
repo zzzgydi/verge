@@ -881,7 +881,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                                 Button::new("home-health-check")
                                     .variant(ButtonVariant::Primary)
                                     .size(ControlSize::Small)
-                                    .leading(Icon::Sparkles)
+                                    .leading(Icon::Activity)
                                     .label(tr(lang, "optimization.check"))
                                     .disabled(disconnected)
                                     .on_click(move |_, window, cx| {
