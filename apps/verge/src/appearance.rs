@@ -436,7 +436,11 @@ fn derive_accent_palette(mode: ThemeMode, accent: Option<AccentColor>) -> Accent
     const MIN_AA_TARGET: f32 = 4.65;
 
     let (r, g, b) = seed.to_rgb();
-    let (seed_l, a, b_axis) = srgb_to_oklab(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (seed_l, a, b_axis) = srgb_to_oklab(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    );
     let chroma = a.hypot(b_axis);
     let hue = b_axis.atan2(a);
     let achromatic = chroma < 0.012;

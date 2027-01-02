@@ -1110,7 +1110,7 @@ fn mcp_connections_redacts_sensitive_fields_and_enforces_combined_limit() {
                 "example.com",
                 "JP-01",
             ),
-            closed_at: Some(1_700_000_000 + i as i64),
+            closed_at: Some(1_700_000_000 + i64::from(i)),
         })
         .collect();
     let sensitive = vec!["/Users/alice".to_owned()];

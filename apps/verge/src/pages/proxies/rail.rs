@@ -185,7 +185,7 @@ impl PopoverTransition {
             } else {
                 self.from_opacity = self.opacity;
                 self.from_slide_y_px = self.slide_y_px;
-                let remaining = (1.0 - self.opacity).clamp(0.0, 1.0) as f64;
+                let remaining = f64::from((1.0 - self.opacity).clamp(0.0, 1.0));
                 self.duration_ms = (POPOVER_ENTER_DURATION_MS * remaining).max(16.0);
             }
             self.started_at_ms = now_ms;
@@ -200,7 +200,7 @@ impl PopoverTransition {
         } else {
             self.from_opacity = self.opacity;
             self.from_slide_y_px = self.slide_y_px;
-            let remaining = self.opacity.clamp(0.0, 1.0) as f64;
+            let remaining = f64::from(self.opacity.clamp(0.0, 1.0));
             self.duration_ms = (POPOVER_EXIT_DURATION_MS * remaining).max(16.0);
             self.started_at_ms = now_ms;
             self.animating = true;
@@ -303,7 +303,7 @@ impl ScalarTransition {
         } else {
             SPECTRUM_HIGHLIGHT_EXIT_MS
         };
-        self.duration_ms = (base_ms * delta as f64).max(16.0);
+        self.duration_ms = (base_ms * f64::from(delta)).max(16.0);
         self.started_at_ms = now_ms;
         self.animating = true;
         true

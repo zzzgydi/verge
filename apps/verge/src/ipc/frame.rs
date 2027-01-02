@@ -15,7 +15,7 @@ pub const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut length_bytes = [0_u8; 4];
     reader.read_exact(&mut length_bytes)?;
-    let length = u32::from_le_bytes(length_bytes) as u64;
+    let length = u64::from(u32::from_le_bytes(length_bytes));
     if length == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

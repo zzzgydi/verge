@@ -541,7 +541,7 @@ fn open_service_process_for_wait(pid: u32) -> Option<OwnedHandle> {
 }
 
 fn wait_for_process_exit(process: &OwnedHandle, timeout: Duration) -> io::Result<()> {
-    let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
     let waited = unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, timeout_ms) };
     if waited == WAIT_OBJECT_0 {
         Ok(())
