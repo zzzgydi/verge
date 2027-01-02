@@ -753,14 +753,14 @@ impl MainView {
                                 .on_click(move |_, window, cx| {
                                     let draft = save.read(cx);
                                     let mut settings = draft.settings.clone();
-                                    settings.host = draft
+                                    draft
                                         .host
                                         .read(cx)
                                         .value()
                                         .trim()
                                         .trim_start_matches('[')
                                         .trim_end_matches(']')
-                                        .to_owned();
+                                        .clone_into(&mut settings.host);
                                     let Ok(interval) =
                                         draft.interval.read(cx).value().trim().parse::<u64>()
                                     else {

@@ -359,7 +359,7 @@ impl NumberFlowState {
         let next = FlowValue::parse_with_magnitude(display, magnitude_override);
         if !self.initialized {
             self.initialized = true;
-            self.target_display = display.to_owned();
+            display.clone_into(&mut self.target_display);
             self.target = next;
             self.snap_to_target();
             return;
@@ -377,7 +377,7 @@ impl NumberFlowState {
         }
 
         if !animate {
-            self.target_display = display.to_owned();
+            display.clone_into(&mut self.target_display);
             self.target = next;
             self.snap_to_target();
             return;

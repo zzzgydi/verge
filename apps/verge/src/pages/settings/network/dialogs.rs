@@ -146,8 +146,12 @@ impl MainView {
                                     if dns {
                                         settings.dns_yaml = draft.dns.read(cx).value().to_string();
                                     } else {
-                                        settings.external_controller.address =
-                                            draft.address.read(cx).value().trim().to_owned();
+                                        draft
+                                            .address
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .clone_into(&mut settings.external_controller.address);
                                         settings.external_controller.secret =
                                             draft.secret.read(cx).value().to_string();
                                     }

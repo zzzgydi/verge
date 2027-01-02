@@ -859,7 +859,7 @@ impl CoreSupervisor {
             ));
         }
         self.stop()?;
-        self.config_path = config_path.to_owned();
+        config_path.clone_into(&mut self.config_path);
         self.start()
     }
 

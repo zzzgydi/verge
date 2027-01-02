@@ -457,7 +457,7 @@ pub fn restore_pipeline_placeholders(
                     if let Some(existing) = orig_code
                         && cand_code.trim() == redact_js_code_placeholder(existing)
                     {
-                        *cand_code = existing.clone();
+                        cand_code.clone_from(existing);
                         continue;
                     }
                     if contains_redacted_js_or_secret_placeholder(cand_code) {
@@ -830,7 +830,7 @@ fn restore_proxy_uri_placeholder(
     let cand_dest = extract_proxy_uri_destination(cand_uri);
 
     if cand_uri.as_str() == orig_redacted && (orig_dest.is_none() || orig_dest == cand_dest) {
-        *cand_uri = orig_uri.to_owned();
+        orig_uri.clone_into(cand_uri);
         return Ok(());
     }
 

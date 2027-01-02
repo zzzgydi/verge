@@ -4993,7 +4993,7 @@ pub(super) fn handle_commit(
                 && !backend.explicit_services
                 && !services.is_empty()
             {
-                backend.config.services = services.clone();
+                backend.config.services.clone_from(&services);
                 backend.system_proxy.set_managed_services(services);
             }
             backend.refresh_pac_script();
@@ -5059,7 +5059,7 @@ pub(super) fn handle_commit(
                 && !backend.explicit_services
                 && !services.is_empty()
             {
-                backend.config.services = services.clone();
+                backend.config.services.clone_from(&services);
                 backend.system_proxy.set_managed_services(services);
             }
             backend.refresh_pac_script();
@@ -6527,12 +6527,13 @@ fn handle_revert_last_change(
             let mut next = backend.settings.get().clone();
             next.theme = *previous_theme;
             next.accent_color = *previous_accent_color;
-            next.language = previous_language.clone();
+            next.language.clone_from(previous_language);
             next.log_limit = *previous_log_limit;
             next.update_channel = *previous_update_channel;
             next.auto_update_checks = *previous_auto_update_checks;
-            next.global_hotkey = previous_global_hotkey.clone();
-            next.tailremote_targets = previous_tailremote_targets.clone();
+            next.global_hotkey.clone_from(previous_global_hotkey);
+            next.tailremote_targets
+                .clone_from(previous_tailremote_targets);
             backend.settings.update(next)?;
             if &current_hotkey != previous_global_hotkey {
                 backend.queue_hotkey_sync(previous_global_hotkey.as_deref());
@@ -8193,7 +8194,7 @@ fn start_revert_system_proxy_job(
                 if let Ok(active) = probe.active_network_services()
                     && !active.is_empty()
                 {
-                    managed_services = active.clone();
+                    managed_services.clone_from(&active);
                     proxy.set_managed_services(active.clone());
                     refreshed_services = Some(active);
                 }
@@ -8284,7 +8285,7 @@ fn handle_update_system_proxy_task(
     let current_enabled = verge_system_proxy_enabled(backend);
     let mut next_settings = current_settings.clone();
     if let Some(host) = input.host {
-        next_settings.host = host.trim().to_owned();
+        host.trim().clone_into(&mut next_settings.host);
     }
     if let Some(use_default_bypass) = input.use_default_bypass {
         next_settings.use_default_bypass = use_default_bypass;
@@ -8517,7 +8518,7 @@ fn handle_update_system_proxy_task(
                 if let Ok(active) = probe.active_network_services()
                     && !active.is_empty()
                 {
-                    managed_services = active.clone();
+                    managed_services.clone_from(&active);
                     refreshed_services = Some(active);
                 }
             }
@@ -9341,7 +9342,7 @@ fn handle_update_app_settings(
         }
     }
     if let Some(language) = input.language {
-        next.language = language.trim().to_owned();
+        language.trim().clone_into(&mut next.language);
     }
     if let Some(log_limit) = input.log_limit {
         next.log_limit = log_limit;
@@ -13453,7 +13454,7 @@ pub(super) fn prepare_node_delay_batch(
         };
         match resolve_probe_target(profiles, target, None, &mut source_cache, &mut dns_resolver) {
             Ok(mut prepared) => {
-                prepared.node_ref = raw_ref.clone();
+                prepared.node_ref.clone_from(&raw_ref);
                 prepared.spec.id = raw_ref;
                 ephemeral_targets.push(prepared);
             }

@@ -855,7 +855,7 @@ impl ComposerState {
         let old_shared = !old_alias.is_empty()
             && !old_reserved
             && self.name_exists_elsewhere(&old_alias, Some(uid), None, cx);
-        self.nodes[idx].last_alias = new_alias.clone();
+        self.nodes[idx].last_alias.clone_from(&new_alias);
         if !old_alias.is_empty() && !old_reserved && !old_shared {
             self.propagate_reference_rename(&old_alias, &new_alias, Some(uid), None);
         } else if self.auto_sync_default_group {
@@ -893,7 +893,7 @@ impl ComposerState {
             }
             for member in &mut group.proxies {
                 if member == old_name {
-                    *member = new_name.to_owned();
+                    new_name.clone_into(member);
                 }
             }
         }
@@ -901,11 +901,11 @@ impl ComposerState {
             self.routing_download_proxy = Some(new_name.to_owned());
         }
         if self.routing_fallback == old_name {
-            self.routing_fallback = new_name.to_owned();
+            new_name.clone_into(&mut self.routing_fallback);
         }
         for route in &mut self.routes {
             if route.target == old_name {
-                route.target = new_name.to_owned();
+                new_name.clone_into(&mut route.target);
             }
             if route.download_proxy.as_deref() == Some(old_name) {
                 route.download_proxy = Some(new_name.to_owned());
@@ -1086,7 +1086,7 @@ impl ComposerState {
         let old_shared = !old_name.is_empty()
             && !old_reserved
             && self.name_exists_elsewhere(&old_name, None, Some(uid), cx);
-        self.groups[idx].last_name = new_name.clone();
+        self.groups[idx].last_name.clone_from(&new_name);
         if !old_name.is_empty() && !old_reserved && !old_shared {
             self.propagate_reference_rename(&old_name, &new_name, None, Some(uid));
         }
@@ -1107,7 +1107,7 @@ impl ComposerState {
         if group.group_type == normalized {
             return;
         }
-        group.group_type = normalized.clone();
+        group.group_type.clone_from(&normalized);
         if group_needs_health_check(&normalized) {
             if group.url_input.read(cx).value().trim().is_empty() {
                 group.url_input.update(cx, |input, cx| {
@@ -1292,14 +1292,14 @@ impl ComposerState {
             || node_aliases.iter().any(|n| n == DEFAULT_PRIMARY_GROUP);
         if !has_proxy && let Some(primary) = group_names.first().or_else(|| node_aliases.first()) {
             if routing.fallback == DEFAULT_PRIMARY_GROUP {
-                routing.fallback = primary.clone();
+                routing.fallback.clone_from(primary);
             }
             if routing.download_proxy.as_deref() == Some(DEFAULT_PRIMARY_GROUP) {
                 routing.download_proxy = Some(primary.clone());
             }
             for rule in &mut routing.rules {
                 if rule.target == DEFAULT_PRIMARY_GROUP {
-                    rule.target = primary.clone();
+                    rule.target.clone_from(primary);
                 }
                 if rule.download_proxy.as_deref() == Some(DEFAULT_PRIMARY_GROUP) {
                     rule.download_proxy = Some(primary.clone());

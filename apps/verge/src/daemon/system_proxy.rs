@@ -73,7 +73,7 @@ impl Backend {
         if let Ok(services) = probe.active_network_services()
             && !services.is_empty()
         {
-            self.config.services = services.clone();
+            self.config.services.clone_from(&services);
             self.system_proxy.set_managed_services(services);
         }
     }

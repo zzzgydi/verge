@@ -300,7 +300,7 @@ impl TestPageState {
             || snapshot.proxy.error.is_some();
         self.direct_outbound = has_direct.then(|| snapshot.direct.clone());
         self.proxy_outbound = has_proxy.then(|| snapshot.proxy.clone());
-        self.multi_sources = snapshot.multi_source.clone();
+        self.multi_sources.clone_from(&snapshot.multi_source);
         self.site_results.clear();
         for site_res in &snapshot.sites {
             self.site_results
@@ -592,11 +592,11 @@ impl TestPageState {
                 _ => continue,
             };
             let resolved = classify_route(&state.rules, &state.proxies, state.mode, target);
-            source.route_tag = resolved
+            resolved
                 .route_kind
                 .multi_source_tag()
                 .unwrap_or_default()
-                .to_owned();
+                .clone_into(&mut source.route_tag);
         }
     }
 
@@ -626,7 +626,7 @@ impl TestPageState {
                     .collect();
                 self.site_results
                     .retain(|id, _| builtin_ids.contains(id) || valid_ids.contains(id.as_str()));
-                self.custom_sites = ui_state.network_test_sites.clone();
+                self.custom_sites.clone_from(&ui_state.network_test_sites);
                 self.site_routes.get_mut().by_url.clear();
                 changed = true;
             }
@@ -671,7 +671,7 @@ impl TestPageState {
         {
             changed |= self.synced_once;
             self.synced_once = true;
-            self.synced_profile = ui_state.selected_profile.clone();
+            self.synced_profile.clone_from(&ui_state.selected_profile);
             self.synced_mode = ui_state.mode;
             self.synced_rules_revision = ui_state.rules_revision;
             if profile_changed {
@@ -1727,7 +1727,7 @@ impl MainView {
             window.push_notification(Notification::error("custom test site not found"), cx);
             return;
         }
-        self.state.network_test_sites = remaining.clone();
+        self.state.network_test_sites.clone_from(&remaining);
         self.test_page.update(cx, |page, cx| {
             page.custom_sites = remaining;
             page.site_routes.get_mut().by_url.clear();
@@ -1823,7 +1823,7 @@ impl MainView {
                     };
                     updated_list.push(added.clone());
                     view.update(cx, |this, cx| {
-                        this.state.network_test_sites = updated_list.clone();
+                        this.state.network_test_sites.clone_from(&updated_list);
                         this.test_page.update(cx, |page, cx| {
                             page.custom_sites = updated_list;
                             cx.notify();

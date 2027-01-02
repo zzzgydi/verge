@@ -113,8 +113,9 @@ impl FailoverTracker {
     }
 
     pub fn merge_from(&mut self, updated: &FailoverTracker) {
-        self.consecutive_failures = updated.consecutive_failures.clone();
-        self.candidate_cursor = updated.candidate_cursor.clone();
+        self.consecutive_failures
+            .clone_from(&updated.consecutive_failures);
+        self.candidate_cursor.clone_from(&updated.candidate_cursor);
         for (group, ts) in &updated.last_switch_at {
             self.last_switch_at
                 .entry(group.clone())
@@ -142,7 +143,7 @@ impl FailoverTracker {
             .entry(group.to_owned())
             .or_insert_with(|| (active_node.to_owned(), 0));
         if entry.0 != active_node {
-            entry.0 = active_node.to_owned();
+            active_node.clone_into(&mut entry.0);
             entry.1 = 1;
         } else {
             entry.1 = entry.1.saturating_add(1);

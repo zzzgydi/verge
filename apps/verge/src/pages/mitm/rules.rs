@@ -477,7 +477,8 @@ fn render_left_rail(
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.mitm_page.update(cx, |page, cx| {
-                                                        page.new_bp_stage = "request".to_owned();
+                                                        "request"
+                                                            .clone_into(&mut page.new_bp_stage);
                                                         cx.notify();
                                                     });
                                                 })),
@@ -498,7 +499,8 @@ fn render_left_rail(
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.mitm_page.update(cx, |page, cx| {
-                                                        page.new_bp_stage = "response".to_owned();
+                                                        "response"
+                                                            .clone_into(&mut page.new_bp_stage);
                                                         cx.notify();
                                                     });
                                                 })),

@@ -2524,7 +2524,7 @@ fn target_service_patch(
             next.web = desired.clone();
             next.secure_web = desired.clone();
             next.socks = desired;
-            next.bypass = bypass.clone();
+            next.bypass.clone_from(bypass);
         }
         SystemProxyTarget::Pac { url } => {
             next.web.enabled = false;

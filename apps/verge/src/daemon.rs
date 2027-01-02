@@ -479,7 +479,7 @@ impl Backend {
         } else {
             platform.active_network_services()?
         };
-        config.services = services.clone();
+        config.services.clone_from(&services);
         let mut system_proxy = PlatformSystemProxy::new(platform, services)?;
         if system_proxy.recovery_pending() {
             system_proxy.recover_stale_on_startup()?;
@@ -1171,7 +1171,7 @@ impl Backend {
                     &name,
                     &url,
                 )?;
-                self.network_test_sites = custom_sites.clone();
+                self.network_test_sites.clone_from(&custom_sites);
                 Ok(NetworkTestCommandOutput::CustomSiteAdded {
                     added,
                     custom_sites,
@@ -1182,7 +1182,7 @@ impl Backend {
                     &paths.network_test_sites_file(),
                     &site_id,
                 )?;
-                self.network_test_sites = custom_sites.clone();
+                self.network_test_sites.clone_from(&custom_sites);
                 Ok(NetworkTestCommandOutput::CustomSiteRemoved {
                     site_id,
                     custom_sites,
@@ -2658,9 +2658,11 @@ impl Backend {
                 // Proxy preferences and network scenes have their own commands; general settings saves must not overwrite them.
                 let previous = self.settings.get().clone();
                 let mut settings = settings.clone();
-                settings.system_proxy = previous.system_proxy.clone();
-                settings.network_scenes = previous.network_scenes.clone();
-                settings.tailremote_targets = previous.tailremote_targets.clone();
+                settings.system_proxy.clone_from(&previous.system_proxy);
+                settings.network_scenes.clone_from(&previous.network_scenes);
+                settings
+                    .tailremote_targets
+                    .clone_from(&previous.tailremote_targets);
                 settings.tap = previous.tap.clone();
                 self.persist_settings(&settings)?;
                 if settings == previous
@@ -2680,12 +2682,12 @@ impl Backend {
             }
             AppCommand::UpdateNetworkScenes { scenes } => {
                 let mut settings = self.settings.get().clone();
-                settings.network_scenes = scenes.clone();
+                settings.network_scenes.clone_from(scenes);
                 self.settings.update(settings)?;
             }
             AppCommand::UpdateTailRemoteTargets { targets } => {
                 let mut settings = self.settings.get().clone();
-                settings.tailremote_targets = targets.clone();
+                settings.tailremote_targets.clone_from(targets);
                 self.settings.update(settings)?;
             }
             AppCommand::ExportApplicationSettings { destination } => {
@@ -4003,7 +4005,7 @@ impl Backend {
         } else {
             settings.network_scenes.clone()
         };
-        settings.network_scenes = effective_scenes.clone();
+        settings.network_scenes.clone_from(&effective_scenes);
         if effective_scenes != self.settings.get().network_scenes
             && effective_scenes
                 .iter()
@@ -4030,7 +4032,7 @@ impl Backend {
                 &paths.network_test_sites_file(),
                 &bundle.test_sites,
             )?;
-            self.network_test_sites = bundle.test_sites.clone();
+            self.network_test_sites.clone_from(&bundle.test_sites);
 
             crate::config::network_test::save_ip_provider_settings_to(
                 &paths.ip_provider_file(),
@@ -4327,7 +4329,7 @@ impl Backend {
             }
         };
         self.config.binary = managed_binary;
-        self.config.manifest = candidate.manifest.clone();
+        self.config.manifest.clone_from(&candidate.manifest);
         let activate = if restart {
             self.start_selected_with_candidate(validated)
         } else {
@@ -4736,7 +4738,8 @@ impl Backend {
                 }
             }
         }
-        self.last_active_connections = snapshot.connections.clone();
+        self.last_active_connections
+            .clone_from(&snapshot.connections);
     }
 
     fn sensitive_values(&self) -> Vec<String> {

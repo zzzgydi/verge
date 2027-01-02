@@ -1385,7 +1385,7 @@ fn flush_active_form_if_modified(
         state.expanded_step_id = Some(next_id);
         state.sync_replaced_original_after_apply(&original_id, &next_step);
         if let Some(form) = state.active_form.as_mut() {
-            form.original_id = next_step.id.clone();
+            form.original_id.clone_from(&next_step.id);
             form.initial_step = next_step;
         }
         cx.notify();
@@ -3725,7 +3725,7 @@ fn render_step_form(
                                                 &next_step,
                                             );
                                             if let Some(form) = state.active_form.as_mut() {
-                                                form.original_id = next_step.id.clone();
+                                                form.original_id.clone_from(&next_step.id);
                                                 form.initial_step = next_step;
                                             }
                                             cx.notify();
