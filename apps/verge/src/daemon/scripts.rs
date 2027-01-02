@@ -287,14 +287,12 @@ impl Backend {
                                     "Script is empty",
                                 ));
                             }
-                            if previous_state.published.as_deref() == Some(src.as_str()) {
-                                // Enabling an already-published script without altering any draft.
-                                self.profiles.set_script_enabled(scope, true)?;
-                            } else {
+                            // Preserve any draft when re-enabling the published script.
+                            if previous_state.published.as_deref() != Some(src.as_str()) {
                                 let saved = self.profiles.save_draft(scope, src)?;
-                                let _ = self.profiles.publish_draft(scope, &saved.revision)?;
-                                self.profiles.set_script_enabled(scope, true)?;
+                                self.profiles.publish_draft(scope, &saved.revision)?;
                             }
+                            self.profiles.set_script_enabled(scope, true)?;
                         }
                     }
                     self.apply_profile_changes(scope, &mut runtime)

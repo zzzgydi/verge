@@ -18,6 +18,9 @@ needless_collect = "deny"
 option_as_ref_cloned = "deny"
 redundant_clone = "deny"
 or_fun_call = "deny"
+branches_sharing_code = "deny"
+iter_on_single_items = "deny"
+unused_peekable = "deny"
 
 # Work around Cargo resolving disabled optional gpui-fast deps (icu_properties ^2.4)
 # against boa_engine 0.22 (icu_properties ~2.3) while verge uses the default official

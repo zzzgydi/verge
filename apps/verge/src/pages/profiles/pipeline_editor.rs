@@ -2437,11 +2437,10 @@ fn render_step_row(
                                 ui_state.update(cx, |state, cx| {
                                     if state.expanded_step_id.as_deref() == Some(step_id.as_str()) {
                                         state.expanded_step_id = None;
-                                        state.clear_active_form();
                                     } else {
                                         state.expanded_step_id = Some(step_id.clone());
-                                        state.clear_active_form();
                                     }
+                                    state.clear_active_form();
                                     state.step_error = None;
                                     cx.notify();
                                 });

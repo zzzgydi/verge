@@ -629,7 +629,7 @@ mod tests {
             .subscriptions
             .lock()
             .unwrap()
-            .insert(7, [RealtimeTopic::Traffic].into_iter().collect());
+            .insert(7, HashSet::from([RealtimeTopic::Traffic]));
         let batch = broadcast_batch_for(&server, &[traffic.clone(), logs], 7);
         assert_eq!(batch, vec![traffic]);
         server.shutdown();
