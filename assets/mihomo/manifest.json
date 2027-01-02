@@ -32,6 +32,12 @@
       "download_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-arm64-v1.19.36.zip",
       "archive_sha256": "814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed",
       "executable_sha256": "f1ba16dab497f398c0117555eaffce0f63aee952353fa731ebee71c7f82572fd"
+    },
+    "x86_64-apple-darwin": {
+      "asset": "mihomo-darwin-amd64-compatible-v1.19.36.gz",
+      "download_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-darwin-amd64-compatible-v1.19.36.gz",
+      "archive_sha256": "36cd7990fe964a73fc17d0cfa7faf95e29e2d4cdfbd7c810bdb395f3e34c3f63",
+      "executable_sha256": "4bdfa50e6260f0a72618efc580674a3d9367bc81ee3d5ebba0ed02a4c400537f"
     }
   }
 }

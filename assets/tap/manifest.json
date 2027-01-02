@@ -32,6 +32,12 @@
       "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.1/verge-tapd-0.1.1-windows-arm64.zip",
       "archive_sha256": "a6755e11a03aaf25ecb78236de2ef9ec63a748e059633f3a402045e11df8f5c4",
       "executable_sha256": "eff07aeead685856fa477c32042045114ea36b1270465333d409efc58098b3f4"
+    },
+    "x86_64-apple-darwin": {
+      "asset": "verge-tapd-0.1.1-darwin-amd64.tar.gz",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.1/verge-tapd-0.1.1-darwin-amd64.tar.gz",
+      "archive_sha256": "1975807b91f66f5a13df403b366d14626674a1f0e0c7ee13133cc6c57ba86826",
+      "executable_sha256": "5332d4a86b612e2bde4f2cfb9f645e70a9400c9f8378280e05422a6b91e905fc"
     }
   }
 }

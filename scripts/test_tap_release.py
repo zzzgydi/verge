@@ -44,6 +44,7 @@ class TapReleaseTests(unittest.TestCase):
         self.assertEqual(manifest["release_url"], f"{release.REPOSITORY}/releases/tag/{tag}")
         expected_targets = (
             "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-pc-windows-msvc",
@@ -66,6 +67,7 @@ class TapReleaseTests(unittest.TestCase):
                 release.fetch_sidecar(manifest, "linux-amd64", output_path=cached, env_override="")
 
     def test_platform_alias_resolution(self):
+        self.assertEqual(release.resolve_target("darwin-amd64"), "x86_64-apple-darwin")
         self.assertEqual(release.resolve_target("darwin-arm64"), "aarch64-apple-darwin")
         self.assertEqual(release.resolve_target("linux-amd64"), "x86_64-unknown-linux-gnu")
         self.assertEqual(release.resolve_target("linux-arm64"), "aarch64-unknown-linux-gnu")

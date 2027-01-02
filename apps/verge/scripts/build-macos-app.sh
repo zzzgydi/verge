@@ -13,18 +13,19 @@ case "$dist_dir" in
     *) echo "VERGE_DIST_DIR must be an absolute path" >&2; exit 1 ;;
 esac
 
-if [ "$target_arch" != "arm64" ]; then
-    echo "macOS packaging currently supports Apple Silicon (arm64) only; found $target_arch" >&2
-    exit 1
-fi
+case "$target_arch" in
+    arm64) arch=arm64; target=aarch64-apple-darwin ;;
+    x86_64) arch=x86_64; target=x86_64-apple-darwin ;;
+    *) echo "Unsupported macOS architecture: $target_arch" >&2; exit 1 ;;
+esac
 
 python3 "$repo_dir/scripts/mihomo-release.py" check
 mihomo_bin=$("$repo_dir/scripts/ensure-mihomo.sh")
 python3 "$repo_dir/scripts/tap-release.py" check
-tapd_bin=$("$repo_dir/scripts/ensure-tapd.sh" --platform darwin-arm64)
+tapd_bin=$("$repo_dir/scripts/ensure-tapd.sh" --platform "$target")
 
 manifest="$repo_dir/assets/mihomo/manifest.json"
-expected=$(/usr/bin/plutil -extract targets.aarch64-apple-darwin.executable_sha256 raw "$manifest")
+expected=$(/usr/bin/plutil -extract "targets.$target.executable_sha256" raw "$manifest")
 actual=$(/usr/bin/shasum -a 256 "$mihomo_bin" | /usr/bin/awk '{print $1}')
 if [ "$actual" != "$expected" ]; then
     echo "Mihomo executable SHA-256 does not match the pinned manifest" >&2
@@ -111,10 +112,10 @@ if [ "$actual" != "$expected" ]; then
     exit 1
 fi
 
-archive="$dist_dir/Verge-macos-arm64.zip"
+archive="$dist_dir/Verge-macos-$arch.zip"
 /bin/rm -f "$archive"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$bundle" "$archive"
-(cd "$dist_dir" && /usr/bin/shasum -a 256 Verge-macos-arm64.zip > Verge-macos-arm64.zip.sha256)
+(cd "$dist_dir" && /usr/bin/shasum -a 256 Verge-macos-$arch.zip > Verge-macos-$arch.zip.sha256)
 
 echo "$bundle"
 echo "$archive"

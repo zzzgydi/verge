@@ -47,7 +47,8 @@ fi
 staging=$(mktemp -d "$dist_dir/.verge-dmg.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 trap 'exit 1' HUP INT TERM
-name=Verge-macos-arm64.dmg
+arch=$(uname -m)
+name=Verge-macos-$arch.dmg
 PYTHONPATH="$deps" "$python" -B "$script_dir/dmg.py" "$bundle" "$staging/$name"
 mv "$staging/$name" "$dist_dir/$name"
 (cd "$dist_dir" && shasum -a 256 "$name" > "$name.sha256")

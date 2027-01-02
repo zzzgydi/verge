@@ -25,6 +25,9 @@ use super::ArtifactFetcher;
 /// GitHub Releases 最新 release 的 API 地址（发布仓库 zzzgydi/verge）。
 #[cfg(test)]
 pub const APP_RELEASE_API_URL: &str = "https://api.github.com/repos/zzzgydi/verge/releases/latest";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const APP_ASSET_NAME: &str = "Verge-macos-x86_64.zip";
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 /// macOS arm64 更新资产名（zip 内含顶层 `Verge.app`）。
 pub const APP_ASSET_NAME: &str = "Verge-macos-arm64.zip";
 /// zip 内目标 bundle 名。
@@ -112,7 +115,7 @@ struct ReleaseAssetJson {
     browser_download_url: String,
 }
 
-/// 解析 GitHub `releases/latest` 响应并选出 macOS arm64 资产与其摘要。
+/// 解析 GitHub `releases/latest` 响应并选出当前架构的 macOS 资产与其摘要。
 #[cfg(test)]
 pub fn parse_latest_release(json: &[u8]) -> Result<AppUpdateRelease, AppError> {
     let release: ReleaseJson = serde_json::from_slice(json).map_err(|error| {
@@ -703,8 +706,8 @@ mod tests {
                     "browser_download_url": format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{APP_ASSET_NAME}.sha256"),
                 },
                 {
-                    "name": "Verge-macos-x86_64.zip",
-                    "browser_download_url": format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/Verge-macos-x86_64.zip"),
+                    "name": "Verge-macos-other.zip",
+                    "browser_download_url": format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/Verge-macos-other.zip"),
                 }
             ]
         })
@@ -744,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_release_selects_arm64_asset_and_its_sidecar() {
+    fn latest_release_selects_native_asset_and_its_sidecar() {
         let release = parse_latest_release(&release_json("v0.2.0", false, false)).unwrap();
         assert_eq!(release.version.to_string(), "0.2.0");
         assert!(release.asset_url.ends_with(APP_ASSET_NAME));
@@ -794,7 +797,7 @@ mod tests {
         let digest = "a".repeat(64);
         assert_eq!(
             parse_sha256_sidecar(&format!(
-                "{}  Verge-macos-arm64.zip\n",
+                "{}  {APP_ASSET_NAME}\n",
                 digest.to_uppercase()
             ))
             .unwrap(),
