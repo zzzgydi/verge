@@ -413,7 +413,7 @@ pub(crate) fn classify_macos_route_add_output(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn validate_macos_interface_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 16
@@ -423,7 +423,7 @@ pub(crate) fn validate_macos_interface_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn validate_macos_gateway(gateway: &str, ipv6: bool) -> bool {
     if gateway.is_empty()
         || gateway.starts_with('-')
@@ -454,7 +454,7 @@ pub(crate) fn validate_macos_gateway(gateway: &str, ipv6: bool) -> bool {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn valid_uplink(interface: &str, gateway: &str, ipv6: bool) -> bool {
     !interface.starts_with("utun")
         && !interface.starts_with("lo")
