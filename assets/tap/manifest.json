@@ -1,37 +1,37 @@
 {
   "schema_version": 1,
-  "version": "0.1.0",
-  "release_url": "https://github.com/zzzgydi/verge-tap/releases/tag/v0.1.0",
+  "version": "0.1.1",
+  "release_url": "https://github.com/zzzgydi/verge-tap/releases/tag/v0.1.1",
   "targets": {
     "aarch64-apple-darwin": {
-      "asset": "verge-tapd-0.1.0-darwin-arm64.tar.gz",
-      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-darwin-arm64.tar.gz",
-      "archive_sha256": "3fc35117f1e3e6a056bb3467b2f13437b3714fdb3b5e8fc4f85342d6a37979fe",
-      "executable_sha256": "1a5f67d650a6bee40a40ed1768548be872636bdf2fc6edacaddb53ff12db93f4"
+      "asset": "verge-tapd-0.1.1-darwin-arm64.tar.gz",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.1/verge-tapd-0.1.1-darwin-arm64.tar.gz",
+      "archive_sha256": "21135cb7ec6991c6c1ef199772e690441da5d7d1b07c6527d3ecb1a97a797292",
+      "executable_sha256": "b91280d2dd15f17e6b709b92611d554977b2f047f16ff84050f28719a3d41ecf"
     },
     "x86_64-unknown-linux-gnu": {
-      "asset": "verge-tapd-0.1.0-linux-amd64.tar.gz",
-      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-linux-amd64.tar.gz",
-      "archive_sha256": "680654dc1cd10b2366547337f3af3ba50e98ae567714b2fd5e28268374338274",
-      "executable_sha256": "9331ef8e179a03a3f04c4902c09ef022f5f618e706f911962869ca1cdfcf2367"
+      "asset": "verge-tapd-0.1.1-linux-amd64.tar.gz",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.1/verge-tapd-0.1.1-linux-amd64.tar.gz",
+      "archive_sha256": "10367a9da31b99098bf6c8e9332b2f600f264b7f5ba46442f5254dcf9af297e8",
+      "executable_sha256": "f5a7356c0f1026f24dfc4f6f6349800f2b27530d0e79c37b5472c883b2940b7e"
     },
     "aarch64-unknown-linux-gnu": {
-      "asset": "verge-tapd-0.1.0-linux-arm64.tar.gz",
-      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-linux-arm64.tar.gz",
-      "archive_sha256": "f8627bd2ad3e18dba5e88f95a8f231dc7a0fa83c27d69bb9139721d1d1deeb13",
-      "executable_sha256": "8207e6d24ecb9de7b60d304b18337c5d3b433ef26ff50d2d89805ce0f027d9a7"
+      "asset": "verge-tapd-0.1.1-linux-arm64.tar.gz",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.1/verge-tapd-0.1.1-linux-arm64.tar.gz",
+      "archive_sha256": "0e90ff89c8aa0021584e1bbbf44006f037169d4c326cd33c56d87e48d023ac42",
+      "executable_sha256": "5e334a3f04c0457f9a7319d7de343643c62af39dd1661e3438405c0b35119dee"
     },
     "x86_64-pc-windows-msvc": {
-      "asset": "verge-tapd-0.1.0-windows-amd64.zip",
-      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-windows-amd64.zip",
-      "archive_sha256": "c223ab0b6695f02a7a069cdbdd46cabf8525dc40735886f63f9875e7395db5f8",
-      "executable_sha256": "2cb65d89138d79afa071982ceb230cb0b063b93cf1d782bdd55169eefc780a01"
+      "asset": "verge-tapd-0.1.1-windows-amd64.zip",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.1/verge-tapd-0.1.1-windows-amd64.zip",
+      "archive_sha256": "15377d2b7181b162f662cf638e9066be1a25958d26ded6906dbfa06c80426472",
+      "executable_sha256": "b0d3fb8b004bd8229780b15060005e3a4a47a8d86632645178a93e52b1b1cba8"
     },
     "aarch64-pc-windows-msvc": {
-      "asset": "verge-tapd-0.1.0-windows-arm64.zip",
-      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-windows-arm64.zip",
-      "archive_sha256": "4b964660553f81be5452ced95c3870a929f7c2a32610c1573b4f4882f4676008",
-      "executable_sha256": "f220fea2818032a03fc336b91fc4b23471504a5d4c8773fc6e09ce40485ffc58"
+      "asset": "verge-tapd-0.1.1-windows-arm64.zip",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.1/verge-tapd-0.1.1-windows-arm64.zip",
+      "archive_sha256": "a6755e11a03aaf25ecb78236de2ef9ec63a748e059633f3a402045e11df8f5c4",
+      "executable_sha256": "eff07aeead685856fa477c32042045114ea36b1270465333d409efc58098b3f4"
     }
   }
 }

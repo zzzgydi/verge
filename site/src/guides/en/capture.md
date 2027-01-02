@@ -24,6 +24,8 @@ Send the request again. Filter the flow list by domain and select the request to
 
 If an app rejects the certificate, stop capture or add its domain to the bypass list. Bypassed HTTPS traffic stays encrypted.
 
+When a client connects to an IP address and sends a domain name in the TLS handshake (SNI), Verge Tap 0.1.1 and later forward the encrypted connection unchanged. These requests stay out of the flow list and skip rewrite rules even in full capture mode. If you still see a certificate name mismatch, check the active Verge Tap version under **Settings → Cores**.
+
 ## When you’re done
 
 Click **Stop Capture** and check that the app connects normally. Clear stored flows you no longer need. If you’re finished debugging HTTPS, remove or untrust the root certificate in the system certificate manager.
