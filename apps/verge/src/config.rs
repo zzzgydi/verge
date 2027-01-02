@@ -50,6 +50,7 @@ pub use pipeline::{
     AGENT_ALLOWED_PIPELINE_KEYS, DANGEROUS_AGENT_INBOUND_CONTROL_KEYS, PINNED_ROUTES_STEP_ID,
     PROTECTED_AGENT_NETWORK_KEYS, PipelineConfig, PipelineOp, PipelineStep, RESERVED_PIPELINE_KEYS,
 };
+use std::fmt::Write as _;
 mod scripts;
 pub use scripts::ScriptState;
 mod tailscale;
@@ -368,7 +369,7 @@ pub(crate) fn redact_dns_url(raw: &str) -> Option<String> {
     }
     let mut out = format!("{}://{host}", parsed.scheme());
     if let Some(port) = parsed.port() {
-        out.push_str(&format!(":{port}"));
+        write!(out, ":{port}").unwrap();
     }
     if !standard_path {
         out.push_str("/[REDACTED]");
@@ -3973,11 +3974,13 @@ impl FileProfileStore {
                 ),
             ] {
                 if changed && let Err(failure) = restore_optional_bytes(path, backup) {
-                    error.message.push_str(&format!(
+                    write!(
+                        error.message,
                         " (failed to restore {}: {})",
                         path.display(),
                         failure.message
-                    ));
+                    )
+                    .unwrap();
                 }
             }
             return Err(error);
@@ -4118,9 +4121,11 @@ impl FileProfileStore {
                 }
             }
             if let Err(cleanup) = fs::remove_dir_all(&profile_dir) {
-                error
-                    .message
-                    .push_str(&format!(" (failed to clean up profile '{key}': {cleanup})"));
+                write!(
+                    error.message,
+                    " (failed to clean up profile '{key}': {cleanup})"
+                )
+                .unwrap();
             }
             return Err(error);
         }

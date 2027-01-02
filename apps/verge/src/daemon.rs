@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::{
     env, fs,
     net::{SocketAddr, TcpListener},
@@ -4098,9 +4099,12 @@ impl Backend {
                 .update_core_network(previous)
                 .and_then(|()| self.profiles.set_network_override(previous_override))
             {
-                error
-                    .message
-                    .push_str(&format!("; network recovery failed: {}", restore.message));
+                write!(
+                    error.message,
+                    "; network recovery failed: {}",
+                    restore.message
+                )
+                .unwrap();
             }
             return Err(error);
         }
@@ -4261,9 +4265,7 @@ impl Backend {
                 if let crate::application::RecoveryStatus::Failed { error: recovery } =
                     failure.recovery
                 {
-                    error
-                        .message
-                        .push_str(&format!("; Geo recovery failed: {}", recovery.message));
+                    write!(error.message, "; Geo recovery failed: {}", recovery.message).unwrap();
                 }
                 error
             })

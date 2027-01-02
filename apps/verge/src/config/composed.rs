@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -1257,11 +1258,13 @@ impl FileProfileStore {
                 if let Err(failure) =
                     super::restore_optional_bytes(&composed_path, old_recipe_bytes.as_deref())
                 {
-                    error.message.push_str(&format!(
+                    write!(
+                        error.message,
                         " (failed to restore {}: {})",
                         composed_path.display(),
                         failure.message
-                    ));
+                    )
+                    .unwrap();
                 }
                 Err(error)
             }
@@ -1318,11 +1321,13 @@ impl FileProfileStore {
                     .map_err(super::storage_error)
             {
                 if let Err(rollback_err) = self.delete(&id) {
-                    error.message.push_str(&format!(
+                    write!(
+                        error.message,
                         " (failed to roll back new composed profile '{}': {})",
                         id.as_str(),
                         rollback_err.message
-                    ));
+                    )
+                    .unwrap();
                 }
                 return Err(error);
             }

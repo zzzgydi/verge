@@ -1766,6 +1766,7 @@ fd7a:115c:a1e0::/48                     link#25                         UCS     
         }
 
         fn read(&mut self, ipv6: bool, _: Instant) -> Result<String, HelperFailure> {
+            use std::fmt::Write as _;
             let mut table = if ipv6 {
                 self.global_v6.to_owned()
             } else {
@@ -1773,10 +1774,12 @@ fd7a:115c:a1e0::/48                     link#25                         UCS     
             };
             for row in &self.rows {
                 if row.ipv6 == ipv6 {
-                    table.push_str(&format!(
-                        "{} {} UGScI {}\n",
+                    writeln!(
+                        table,
+                        "{} {} UGScI {}",
                         row.prefix, row.gateway, row.interface
-                    ));
+                    )
+                    .unwrap();
                 }
             }
             Ok(table)
