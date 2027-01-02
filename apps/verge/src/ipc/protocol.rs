@@ -37,6 +37,7 @@ pub const MCP_HTTP_V1: &str = "mcp_http_v1";
 pub const TAP_MITM_V1: &str = "tap_mitm_v1";
 pub const TUN_STARTUP: &str = "tun_startup";
 pub const TUN_RECOVERY_V1: &str = "tun_recovery_v1";
+pub const DNS_INSPECT_V1: &str = "dns_inspect_v1";
 
 #[cfg(test)]
 mod compatibility_tests;

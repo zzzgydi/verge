@@ -3,10 +3,10 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::domain::{
-    AppCommand, AppCommandOutput, AppError, Connection, ErrorCode, HelperStatus, LogEvent,
-    MergePreviewDiff, NetworkSettings, ProfileId, ProxySnapshot, RuleEntry, RuleExplanation,
-    RunMode, RuntimeCommand, RuntimeCommandOutput, RuntimeConfigAudit, SystemProxyState,
-    explain_rule, parse_pin_rule_spec,
+    AppCommand, AppCommandOutput, AppError, Connection, DomainDnsExplanation, EffectiveDnsSnapshot,
+    ErrorCode, HelperStatus, LogEvent, MergePreviewDiff, NetworkSettings, ProfileId, ProxySnapshot,
+    RuleEntry, RuleExplanation, RunMode, RuntimeCommand, RuntimeCommandOutput, RuntimeConfigAudit,
+    SystemProxyState, explain_dns_for_domain, explain_rule, parse_pin_rule_spec,
 };
 use crate::optimization::{FailoverEvent, FailoverPolicy, LocalSummary, Report};
 
@@ -105,6 +105,13 @@ pub struct DoctorOutput {
     pub local_summary: Option<LocalSummary>,
     pub static_config_audit: Option<RuntimeConfigAudit>,
     pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ExplainDnsOutput {
+    pub snapshot: EffectiveDnsSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<DomainDnsExplanation>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -492,6 +499,41 @@ pub fn run_explain_rule(
     crate::domain::parse_explain_target(target)?;
     let rules = fetch_rules(client)?;
     explain_rule(&rules, target)
+}
+
+pub fn run_explain_dns(
+    client: &mut DaemonClient,
+    target: Option<&str>,
+) -> Result<ExplainDnsOutput, AppError> {
+    if let Some(target) = target {
+        crate::domain::parse_explain_target(target)?;
+    }
+    if !client
+        .initial()
+        .capabilities
+        .iter()
+        .any(|cap| cap == crate::ipc::protocol::DNS_INSPECT_V1)
+    {
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            "running Verge daemon does not support effective DNS inspection (missing dns_inspect_v1 capability); restart the daemon to upgrade",
+        ));
+    }
+    let result = client.profile_read(AppCommand::InspectEffectiveDns)?;
+    let AppCommandOutput::EffectiveDns(snapshot) = result.output else {
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            "daemon returned unexpected output for effective DNS inspection",
+        ));
+    };
+    let snapshot = *snapshot;
+    let explanation = target
+        .map(|domain| explain_dns_for_domain(&snapshot, domain))
+        .transpose()?;
+    Ok(ExplainDnsOutput {
+        snapshot,
+        explanation,
+    })
 }
 
 pub fn run_set_mode(client: &mut DaemonClient, mode: RunMode) -> Result<ModeOutput, AppError> {

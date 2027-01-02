@@ -52,6 +52,12 @@ mod rule_explain;
 pub use rule_explain::{
     ExplainTargetKind, RuleExplanation, explain_rule, parse_explain_target, parse_pin_rule_spec,
 };
+mod dns_inspect;
+pub use dns_inspect::{
+    DnsPolicyEntry, DnsPolicyMatch, DnsSourceLayer, DnsSourcedEntry, DomainDnsExplanation,
+    EffectiveDnsSnapshot, FakeIpFilterMatch, FakeIpFilterMode, FakeIpVerdict,
+    explain_dns_for_domain,
+};
 mod mcp;
 pub use crate::tap::{
     TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapScopeMode, TapSessionStatus,
@@ -309,6 +315,7 @@ pub enum AppCommand {
         id: ProfileId,
     },
     GetRuntimeConfigYaml,
+    InspectEffectiveDns,
     RevealRuntimeConfig,
     AuditRuntimeConfig,
     GetRecentLogs {
@@ -733,6 +740,7 @@ pub enum AppCommandOutput {
         yaml: String,
     },
     RuntimeConfigYaml(RuntimeConfigSnapshot),
+    EffectiveDns(Box<EffectiveDnsSnapshot>),
     PinnedRule {
         rule: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2135,6 +2143,7 @@ impl AppCommand {
             | Self::PreviewPinConnectionRule { .. }
             | Self::GetMergedProfileYaml { .. }
             | Self::GetRuntimeConfigYaml
+            | Self::InspectEffectiveDns
             | Self::RevealRuntimeConfig
             | Self::AuditRuntimeConfig
             | Self::GetRecentLogs { .. }

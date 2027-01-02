@@ -10,6 +10,7 @@ pub use mcp::{
     validate_registered_client_bounds,
 };
 pub mod composed;
+mod dns_inspect;
 pub mod lock;
 pub mod metrics;
 mod network;

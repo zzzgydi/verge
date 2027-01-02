@@ -265,7 +265,9 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     );
     section = section.row(super::system_proxy::render_row(view, cx));
     if !view.state.desktop_capabilities.system_proxy_supported {
-        section = section.notice(super::system_proxy::render_unsupported_desktop_card(view, cx));
+        section = section.notice(super::system_proxy::render_unsupported_desktop_card(
+            view, cx,
+        ));
     }
     if let Some(network) = &view.state.network_settings {
         let dev = crate::identity::AppChannel::current().is_dev();
@@ -566,7 +568,17 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             .debug_id("settings-network-dns")
             .label(tr(lang, "network.dns"))
             .description(tr(lang, "network.dns.desc"))
-            .keywords(&["dns", "override", "解析"])
+            .keywords(&[
+                "dns",
+                "override",
+                "nameserver",
+                "fake-ip",
+                "policy",
+                "effective",
+                "解析",
+                "生效",
+                "来源",
+            ])
             .child(
                 h_flex()
                     .justify_end()

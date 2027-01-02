@@ -5247,6 +5247,119 @@ fn cancelling_network_save_clears_its_request_marker(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn dns_dialog_effective_tab_renders_provenance_yaml_and_live_domain_lookup(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        AppCommand, AppCommandOutput, AppCommandResult, CoreNetworkSettings, DnsPolicyEntry,
+        DnsSourceLayer, DnsSourcedEntry, EffectiveDnsSnapshot, FakeIpFilterMode, ProfileId,
+    };
+    use crate::ui::{UiRequest, UiResponse};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::DNS_INSPECT_V1.into());
+            view.state.core_network_settings = Some(CoreNetworkSettings::default());
+            view.open_core_network_dialog(true, window, cx);
+        })
+    });
+    cx.run_until_parked();
+
+    assert!(
+        rx.try_iter()
+            .any(|env| env.request == UiRequest::Profile(AppCommand::InspectEffectiveDns))
+    );
+
+    let snapshot = EffectiveDnsSnapshot {
+        profile_id: Some(ProfileId::parse("daily").unwrap()),
+        profile_name: Some("Daily".into()),
+        dns_override_active: true,
+        dns_enabled: true,
+        dns_enabled_source: DnsSourceLayer::GlobalDnsOverride,
+        effective_source: DnsSourceLayer::GlobalDnsOverride,
+        enhanced_mode: Some("fake-ip".into()),
+        enhanced_mode_source: DnsSourceLayer::GlobalDnsOverride,
+        fake_ip_range: Some("198.18.0.1/16".into()),
+        fake_ip_range_source: DnsSourceLayer::GlobalDnsOverride,
+        fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
+        fake_ip_filter_mode_source: DnsSourceLayer::Default,
+        nameserver: vec![DnsSourcedEntry {
+            value: "https://dns.cloudflare.com/dns-query".into(),
+            source: DnsSourceLayer::GlobalDnsOverride,
+        }],
+        nameserver_policy: vec![DnsPolicyEntry {
+            pattern: "+.ts.net".into(),
+            servers: vec!["tailscale://Verge-Tailscale".into()],
+            source: DnsSourceLayer::TailscaleMagicDns,
+        }],
+        fake_ip_filter: vec![DnsSourcedEntry {
+            value: "*.lan".into(),
+            source: DnsSourceLayer::GlobalDnsOverride,
+        }],
+        effective_yaml: "enable: true\nenhanced-mode: fake-ip\n".into(),
+        credentials_redacted: false,
+        ..Default::default()
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.apply_response(UiResponse::Profile {
+                request: AppCommand::InspectEffectiveDns,
+                result: Ok(AppCommandResult {
+                    output: AppCommandOutput::EffectiveDns(Box::new(snapshot)),
+                    summary: "Effective DNS configuration inspected".into(),
+                }),
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    for _ in 0..10 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+
+    assert!(cx.debug_bounds("dialog-dns-enabled").is_some());
+    let effective_tab = cx.debug_bounds("dns-tab-effective").unwrap();
+    cx.simulate_click(effective_tab.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dns-effective-view").is_some());
+    assert!(cx.debug_bounds("dns-domain-lookup").is_some());
+    assert!(cx.debug_bounds("dns-domain-lookup-result").is_none());
+
+    let toggle_yaml = cx.debug_bounds("dns-effective-toggle-yaml").unwrap();
+    cx.simulate_click(toggle_yaml.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dns-effective-yaml-block").is_some());
+
+    let lookup = cx.debug_bounds("dns-domain-lookup").unwrap();
+    cx.simulate_click(lookup.center(), gpui_kit::Modifiers::default());
+    cx.simulate_keystrokes("w w w . g s t a t i c . c o m");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dns-domain-lookup-result").is_some());
+
+    let override_tab = cx.debug_bounds("dns-tab-override").unwrap();
+    cx.simulate_click(override_tab.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dialog-dns-enabled").is_some());
+}
+
+#[gpui_kit::test]
 fn settings_automation_tab_toggles_failover_and_opens_scene_dialog(cx: &mut TestAppContext) {
     use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot};
     use crate::ui::UiRequest;

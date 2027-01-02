@@ -15,9 +15,9 @@ use crate::domain::{AppError, ErrorCode, RunMode};
 use client::{DaemonClient, resolve_socket_path};
 use ops::{
     AddRuleOutput, ConnectionsOutput, DEFAULT_CONNECTIONS_LIMIT, DEFAULT_LOGS_LIMIT,
-    DEFAULT_RULES_LIMIT, DelayTestOutput, DoctorOutput, LogsOutput, MergeApplyOutput,
-    MergePreviewOutput, ModeOutput, ProxiesOutput, RulesOutput, SelectOutput, StatusOutput,
-    parse_run_mode,
+    DEFAULT_RULES_LIMIT, DelayTestOutput, DoctorOutput, ExplainDnsOutput, LogsOutput,
+    MergeApplyOutput, MergePreviewOutput, ModeOutput, ProxiesOutput, RulesOutput, SelectOutput,
+    StatusOutput, parse_run_mode,
 };
 
 const MAX_MERGE_INPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -62,6 +62,9 @@ pub enum CliCommand {
     },
     ExplainRule {
         target: String,
+    },
+    ExplainDns {
+        target: Option<String>,
     },
     Mode {
         mode: RunMode,
@@ -147,6 +150,10 @@ pub fn execute_invocation(invocation: &CliInvocation, mut out: impl Write) -> Re
         CliCommand::ExplainRule { target } => {
             let output = ops::run_explain_rule(&mut client, target)?;
             render_output(&mut out, invocation.json, &output, format_explain_rule)?;
+        }
+        CliCommand::ExplainDns { target } => {
+            let output = ops::run_explain_dns(&mut client, target.as_deref())?;
+            render_output(&mut out, invocation.json, &output, format_explain_dns)?;
         }
         CliCommand::Mode { mode } => {
             let output = ops::run_set_mode(&mut client, *mode)?;
@@ -256,6 +263,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliInvocation, AppError> {
             }
             CliCommand::ExplainRule {
                 target: tail[0].clone(),
+            }
+        }
+        "explain-dns" => {
+            if tail.len() > 1 {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "usage: verge-gpui cli explain-dns [domain|url|ip]",
+                ));
+            }
+            CliCommand::ExplainDns {
+                target: tail.first().cloned(),
             }
         }
         "mode" => {
@@ -827,6 +845,207 @@ fn format_explain_rule(explanation: &crate::domain::RuleExplanation) -> String {
     out
 }
 
+fn format_dns_source_layer(layer: crate::domain::DnsSourceLayer) -> &'static str {
+    use crate::domain::DnsSourceLayer;
+    match layer {
+        DnsSourceLayer::Profile => "profile",
+        DnsSourceLayer::GlobalPipeline => "global-pipeline",
+        DnsSourceLayer::ProfilePipeline => "profile-pipeline",
+        DnsSourceLayer::GlobalScript => "global-script",
+        DnsSourceLayer::ProfileScript => "profile-script",
+        DnsSourceLayer::GlobalDnsOverride => "global-dns-override",
+        DnsSourceLayer::TailscaleMagicDns => "tailscale-magic-dns",
+        DnsSourceLayer::Default => "default",
+    }
+}
+
+fn format_fake_ip_verdict(verdict: crate::domain::FakeIpVerdict) -> &'static str {
+    use crate::domain::FakeIpVerdict;
+    match verdict {
+        FakeIpVerdict::DnsDisabled => "dns-disabled",
+        FakeIpVerdict::NotFakeIpMode => "not-fake-ip-mode",
+        FakeIpVerdict::RawIpNoDns => "raw-ip (no DNS lookup)",
+        FakeIpVerdict::FakeIp => "fake-ip",
+        FakeIpVerdict::RealIp => "real-ip (bypassed)",
+        FakeIpVerdict::FakeIpUnlessDynamicFilter => "fake-ip (unless dynamic filter matches)",
+        FakeIpVerdict::RealIpUnlessDynamicFilter => "real-ip (unless dynamic filter matches)",
+        FakeIpVerdict::RuleModeDynamic => "rule-mode (evaluated dynamically by Mihomo)",
+    }
+}
+
+fn format_explain_dns(output: &ExplainDnsOutput) -> String {
+    use std::fmt::Write as _;
+    let snap = &output.snapshot;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "DNS: {} [source: {}]",
+        if snap.dns_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        format_dns_source_layer(snap.dns_enabled_source)
+    );
+    if let Some(ref name) = snap.profile_name {
+        let id = snap
+            .profile_id
+            .as_ref()
+            .map(crate::domain::ProfileId::as_str)
+            .unwrap_or("-");
+        let _ = writeln!(out, "Profile: {name} ({id})");
+    }
+    let _ = writeln!(
+        out,
+        "Effective Source: {} (global override: {})",
+        format_dns_source_layer(snap.effective_source),
+        if snap.dns_override_active {
+            "on"
+        } else {
+            "off"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "Mode: {} [{}]",
+        snap.enhanced_mode.as_deref().unwrap_or("default"),
+        format_dns_source_layer(snap.enhanced_mode_source)
+    );
+    if let Some(ref range) = snap.fake_ip_range {
+        let _ = writeln!(
+            out,
+            "Fake-IP Range: {range} [{}]",
+            format_dns_source_layer(snap.fake_ip_range_source)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Fake-IP Filter Mode: {} [{}]",
+        snap.fake_ip_filter_mode.as_str(),
+        format_dns_source_layer(snap.fake_ip_filter_mode_source)
+    );
+
+    if let Some(ref exp) = output.explanation {
+        let _ = writeln!(
+            out,
+            "\nDomain Lookup: {} ({:?})",
+            exp.normalized_target, exp.target_kind
+        );
+        let _ = writeln!(
+            out,
+            "  Fake-IP: {}",
+            format_fake_ip_verdict(exp.fake_ip_verdict)
+        );
+        if let Some(ref hit) = exp.matched_fake_ip_filter {
+            let _ = writeln!(
+                out,
+                "  Matched fake-ip-filter: {} [{}]",
+                hit.pattern,
+                format_dns_source_layer(hit.source)
+            );
+        }
+        if !exp.skipped_dynamic_filters.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Dynamic filters not evaluated locally: {}",
+                exp.skipped_dynamic_filters.join(", ")
+            );
+        }
+        if let Some(ref policy) = exp.matched_policy {
+            let _ = writeln!(
+                out,
+                "  Matched nameserver-policy: {} (clause: {}) -> {} [{}]",
+                policy.pattern,
+                policy.matched_clause,
+                policy.servers.join(", "),
+                format_dns_source_layer(policy.source)
+            );
+        } else if !exp.upstream_servers.is_empty() {
+            let _ = writeln!(out, "  Upstream nameserver (default):");
+            for server in &exp.upstream_servers {
+                let _ = writeln!(
+                    out,
+                    "    - {} [{}]",
+                    server.value,
+                    format_dns_source_layer(server.source)
+                );
+            }
+            if !exp.fallback_servers.is_empty() {
+                let _ = writeln!(out, "  Fallback nameserver:");
+                for server in &exp.fallback_servers {
+                    let _ = writeln!(
+                        out,
+                        "    - {} [{}]",
+                        server.value,
+                        format_dns_source_layer(server.source)
+                    );
+                }
+            }
+        }
+        if !exp.skipped_dynamic_policies.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Dynamic policies not evaluated locally: {}",
+                exp.skipped_dynamic_policies.join(", ")
+            );
+        }
+    }
+
+    for (label, entries) in [
+        ("Nameserver", &snap.nameserver),
+        ("Fallback", &snap.fallback),
+        ("Default Nameserver", &snap.default_nameserver),
+        ("Proxy Server Nameserver", &snap.proxy_server_nameserver),
+        ("Direct Nameserver", &snap.direct_nameserver),
+    ] {
+        if !entries.is_empty() {
+            let _ = writeln!(out, "\n{label} ({}):", entries.len());
+            for entry in entries {
+                let _ = writeln!(
+                    out,
+                    "  - {} [{}]",
+                    entry.value,
+                    format_dns_source_layer(entry.source)
+                );
+            }
+        }
+    }
+    if !snap.nameserver_policy.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nNameserver Policy ({}):",
+            snap.nameserver_policy.len()
+        );
+        for entry in &snap.nameserver_policy {
+            let _ = writeln!(
+                out,
+                "  - {}: {} [{}]",
+                entry.pattern,
+                entry.servers.join(", "),
+                format_dns_source_layer(entry.source)
+            );
+        }
+    }
+    if !snap.fake_ip_filter.is_empty() {
+        let _ = writeln!(out, "\nFake-IP Filter ({}):", snap.fake_ip_filter.len());
+        for entry in &snap.fake_ip_filter {
+            let _ = writeln!(
+                out,
+                "  - {} [{}]",
+                entry.value,
+                format_dns_source_layer(entry.source)
+            );
+        }
+    }
+    if snap.credentials_redacted {
+        let _ = writeln!(
+            out,
+            "\nNote: sensitive URL credentials/tokens were redacted."
+        );
+    }
+    out
+}
+
 fn format_mode(mode: &ModeOutput) -> String {
     format!("Mode set to {:?} ({})\n", mode.mode, mode.summary)
 }
@@ -904,6 +1123,7 @@ Read-Only Commands:\n\
   doctor                 Local Network Doctor findings, static audit, failover history\n\
   delay-test <node>      Measure node latency (--url <url> --timeout-ms <ms>)\n\
   explain-rule <target>  Simulate local rule match for a domain, URL, or IP\n\
+  explain-dns [target]   Inspect effective DNS config, sources, and domain lookup\n\
   merge preview <src>    Preview merged YAML (<yaml> | --file <path> | -)\n\
 \n\
 Controlled Write Commands (validated with automatic rollback):\n\
@@ -997,6 +1217,18 @@ mod tests {
                 input: MergeInput::File(PathBuf::from("/tmp/m.yaml")),
             }
         );
+
+        let parsed = parse_cli_args(&s(&["explain-dns"])).unwrap();
+        assert_eq!(parsed.command, CliCommand::ExplainDns { target: None });
+
+        let parsed = parse_cli_args(&s(&["--json", "explain-dns", "www.gstatic.com"])).unwrap();
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.command,
+            CliCommand::ExplainDns {
+                target: Some("www.gstatic.com".into()),
+            }
+        );
     }
 
     #[test]
@@ -1006,6 +1238,42 @@ mod tests {
         assert!(parse_cli_args(&s(&["select", "only-group"])).is_err());
         assert!(parse_cli_args(&s(&["connections", "--limit", "abc"])).is_err());
         assert!(parse_cli_args(&s(&["merge", "apply"])).is_err());
+        assert!(parse_cli_args(&s(&["explain-dns", "a.com", "b.com"])).is_err());
+
+        let snapshot = crate::domain::EffectiveDnsSnapshot {
+            dns_enabled: true,
+            dns_enabled_source: crate::domain::DnsSourceLayer::GlobalDnsOverride,
+            effective_source: crate::domain::DnsSourceLayer::GlobalDnsOverride,
+            dns_override_active: true,
+            enhanced_mode: Some("fake-ip".into()),
+            enhanced_mode_source: crate::domain::DnsSourceLayer::GlobalDnsOverride,
+            nameserver: vec![crate::domain::DnsSourcedEntry {
+                value: "https://dns.cloudflare.com/dns-query".into(),
+                source: crate::domain::DnsSourceLayer::GlobalDnsOverride,
+            }],
+            nameserver_policy: vec![crate::domain::DnsPolicyEntry {
+                pattern: "+.cn".into(),
+                servers: vec!["223.5.5.5".into()],
+                source: crate::domain::DnsSourceLayer::Profile,
+            }],
+            fake_ip_filter: vec![crate::domain::DnsSourcedEntry {
+                value: "*.lan".into(),
+                source: crate::domain::DnsSourceLayer::GlobalDnsOverride,
+            }],
+            credentials_redacted: true,
+            ..Default::default()
+        };
+        let explanation = crate::domain::explain_dns_for_domain(&snapshot, "printer.lan").unwrap();
+        let output = ExplainDnsOutput {
+            snapshot,
+            explanation: Some(explanation),
+        };
+        let human = format_explain_dns(&output);
+        assert!(human.contains("DNS: enabled [source: global-dns-override]"));
+        assert!(human.contains("Domain Lookup: printer.lan"));
+        assert!(human.contains("Fake-IP: real-ip (bypassed)"));
+        assert!(human.contains("Matched fake-ip-filter: *.lan [global-dns-override]"));
+        assert!(human.contains("sensitive URL credentials/tokens were redacted"));
 
         let status = StatusOutput {
             core_running: true,

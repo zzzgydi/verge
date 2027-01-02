@@ -1028,3 +1028,79 @@ fn startup_config_quarantine_notice_remains_additive_in_v13() {
         dismiss_cmd
     );
 }
+
+#[test]
+fn effective_dns_inspection_is_additive_and_capability_gated_in_v13() {
+    use crate::domain::{
+        AppCommand, AppCommandOutput, DnsPolicyEntry, DnsSourceLayer, DnsSourcedEntry,
+        EffectiveDnsSnapshot, FakeIpFilterMode, ProfileId,
+    };
+
+    // 1. Legacy v13 snapshots omit `dns_inspect_v1` in capabilities.
+    let legacy_snapshot: InitialSnapshot = serde_json::from_value(json!({
+        "capabilities": [TAP_MITM_V1, TUN_RECOVERY_V1],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    }))
+    .unwrap();
+    assert!(
+        !legacy_snapshot
+            .capabilities
+            .iter()
+            .any(|c| c == DNS_INSPECT_V1)
+    );
+
+    // 2. InspectEffectiveDns command round-trips cleanly on the wire.
+    let cmd = AppCommand::InspectEffectiveDns;
+    let cmd_wire = serde_json::to_value(&cmd).unwrap();
+    assert_eq!(serde_json::from_value::<AppCommand>(cmd_wire).unwrap(), cmd);
+
+    // 3. Minimal EffectiveDnsSnapshot JSON deserializes with safe defaults for optional fields.
+    let minimal: EffectiveDnsSnapshot = serde_json::from_value(json!({})).unwrap();
+    assert!(!minimal.dns_enabled);
+    assert_eq!(minimal.effective_source, DnsSourceLayer::Default);
+    assert_eq!(minimal.fake_ip_filter_mode, FakeIpFilterMode::Blacklist);
+
+    // 4. Populated AppCommandOutput::EffectiveDns round-trips losslessly.
+    let populated = EffectiveDnsSnapshot {
+        profile_id: Some(ProfileId::parse("daily").unwrap()),
+        profile_name: Some("Daily".into()),
+        dns_override_active: true,
+        dns_enabled: true,
+        dns_enabled_source: DnsSourceLayer::GlobalDnsOverride,
+        effective_source: DnsSourceLayer::GlobalDnsOverride,
+        enhanced_mode: Some("fake-ip".into()),
+        enhanced_mode_source: DnsSourceLayer::GlobalDnsOverride,
+        fake_ip_range: Some("198.18.0.1/16".into()),
+        fake_ip_range_source: DnsSourceLayer::GlobalDnsOverride,
+        fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
+        fake_ip_filter_mode_source: DnsSourceLayer::Default,
+        nameserver: vec![DnsSourcedEntry {
+            value: "223.5.5.5".into(),
+            source: DnsSourceLayer::GlobalDnsOverride,
+        }],
+        nameserver_policy: vec![DnsPolicyEntry {
+            pattern: "+.ts.net".into(),
+            servers: vec!["tailscale://Verge-Tailscale".into()],
+            source: DnsSourceLayer::TailscaleMagicDns,
+        }],
+        fake_ip_filter: vec![DnsSourcedEntry {
+            value: "*.lan".into(),
+            source: DnsSourceLayer::GlobalDnsOverride,
+        }],
+        effective_yaml: "enable: true\n".into(),
+        credentials_redacted: false,
+        ..Default::default()
+    };
+    let output = AppCommandOutput::EffectiveDns(Box::new(populated));
+    let wire = serde_json::to_value(&output).unwrap();
+    assert_eq!(
+        serde_json::from_value::<AppCommandOutput>(wire).unwrap(),
+        output
+    );
+}

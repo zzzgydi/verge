@@ -38,7 +38,7 @@ On Windows the buttons and tray menu copy a PowerShell command. For Git Bash, ho
 Start with **System Proxy** for browsers and other apps that respect system settings. Consider TUN for apps that ignore these settings or need UDP. TUN changes system routing, so choose a time when a brief interruption is acceptable.
 
 1. In **Settings → System**, install, upgrade or repair the helper as prompted. This requires separate system authorization. Then open **Settings → Network**.
-2. Enable Mihomo DNS. You can omit `fake-ip-range`. If you set it explicitly, use `198.18.0.1/16`. Builds after v0.2.1-beta.2 also accept `198.18.0.1/15`. The built-in DNS override template also works.
+2. Enable Mihomo DNS. You can omit `fake-ip-range`. If you set it explicitly, use `198.18.0.1/16`. Builds after v0.2.1-beta.2 also accept `198.18.0.1/15`. The built-in DNS override template also works. Open the DNS dialog under **Settings → Network** and switch to **Effective DNS** to inspect merged upstreams, `nameserver-policy`, `fake-ip-filter`, their config sources, and per-domain resolution (or run `verge-gpui cli explain-dns [domain]`).
 3. Enable **TUN Mode**. You can usually turn off System Proxy to avoid overlapping routes. Reopen the app and check **Connections**.
 
 TUN starts off by default. Enable **Restore TUN on startup** under **Settings → Network** to resume TUN with the same profile after a normal exit. Check for warnings, since traffic may go direct if recovery fails. On macOS you can also toggle TUN from the status menu. During an in-app update, Verge tries to restore TUN if it was active. Check its status afterward. Turn TUN off before changing IPv6 settings.
