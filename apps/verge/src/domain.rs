@@ -1570,15 +1570,13 @@ pub struct ProxySnapshot {
 
 impl ProxySnapshot {
     pub fn delay_provider(&self, proxy: &str) -> Result<Option<&str>, AppError> {
-        self.proxies
+        // Provider-only node details may be absent when their name is ambiguous
+        // across providers. Returning `None` lets the controller resolve the
+        // provider by probing /providers/proxies, instead of failing outright.
+        Ok(self
+            .proxies
             .get(proxy)
-            .map(|details| details.provider.as_deref())
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::ProxyDelayFailed,
-                    format!("Proxy '{proxy}' is missing or its provider is ambiguous"),
-                )
-            })
+            .and_then(|details| details.provider.as_deref()))
     }
 }
 
