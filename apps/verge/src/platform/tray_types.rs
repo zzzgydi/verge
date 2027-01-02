@@ -78,8 +78,6 @@ pub struct TrayMenuState {
 pub struct TraySnapshot {
     pub menu: Arc<TrayMenuState>,
     pub indicator: TrayIndicator,
-    pub upload_bytes_per_second: u64,
-    pub download_bytes_per_second: u64,
     pub completed_system_proxy_request: u64,
 }
 

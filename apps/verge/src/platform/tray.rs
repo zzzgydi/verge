@@ -582,6 +582,7 @@ pub struct TrayService {
     icons: RefCell<IconCache>,
     indicator: Cell<TrayIndicator>,
     tap_indicator: Cell<TapIndicator>,
+    tooltip_state: Cell<Option<(TapIndicator, Lang)>>,
     animation_generation: Cell<u64>,
     commands: RefCell<HashMap<String, TrayCommand>>,
     state: RefCell<Option<Arc<TrayMenuState>>>,
@@ -776,6 +777,7 @@ impl TrayService {
             icons: RefCell::new(icons),
             indicator: Cell::new(TrayIndicator::None),
             tap_indicator: Cell::new(TapIndicator::Off),
+            tooltip_state: Cell::new(None),
             animation_generation: Cell::new(0),
             commands: RefCell::default(),
             state: RefCell::new(None),
@@ -837,8 +839,12 @@ impl TrayService {
                 item.set_checked(*checked);
             }
         }
-        self.button
-            .setToolTip(Some(&NSString::from_str(&tray_tooltip(snapshot, tap))));
+        // Re-registering a tooltip on every snapshot can make AppKit show it at the cursor.
+        let lang = Lang::from_code(&snapshot.menu.language);
+        if self.tooltip_state.replace(Some((tap, lang))) != Some((tap, lang)) {
+            self.button
+                .setToolTip(Some(&NSString::from_str(&tray_tooltip(lang, tap))));
+        }
         Ok(())
     }
 
@@ -1188,33 +1194,16 @@ fn render_icon(
     Ok(image)
 }
 
-fn tray_tooltip(snapshot: &TraySnapshot, tap: TapIndicator) -> String {
+fn tray_tooltip(lang: Lang, tap: TapIndicator) -> String {
     let name = crate::identity::AppChannel::current().name();
-    let up = format_bytes(snapshot.upload_bytes_per_second);
-    let down = format_bytes(snapshot.download_bytes_per_second);
-    let lang = Lang::from_code(&snapshot.menu.language);
-    match tap {
-        TapIndicator::Off => format!("{name} · ↑ {up}/s   ↓ {down}/s"),
-        TapIndicator::Running => format!(
-            "{name} · {} {} · ↑ {up}/s   ↓ {down}/s",
-            tr(lang, "tray.mitm"),
-            tr(lang, "mitm.status.running"),
-        ),
-        TapIndicator::Paused => format!(
-            "{name} · {} {} · ↑ {up}/s   ↓ {down}/s",
-            tr(lang, "tray.mitm"),
-            tr(lang, "mitm.status.paused"),
-        ),
-    }
+    let status = match tap {
+        TapIndicator::Off => return name.to_owned(),
+        TapIndicator::Running => "mitm.status.running",
+        TapIndicator::Paused => "mitm.status.paused",
+    };
+    format!("{name} — {} {}", tr(lang, "tray.mitm"), tr(lang, status))
 }
 
-fn format_bytes(bytes: u64) -> String {
-    match bytes {
-        1_048_576.. => format!("{:.1} MiB", bytes as f64 / 1_048_576.),
-        1024.. => format!("{:.1} KiB", bytes as f64 / 1024.),
-        _ => format!("{bytes} B"),
-    }
-}
 fn tray_error(error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorCode::PlatformFailed, error.to_string())
 }
@@ -1514,7 +1503,6 @@ mod tests {
                 ..
             } if *enabled == !crate::identity::AppChannel::current().is_dev()
         ));
-        assert_eq!(format_bytes(2048), "2.0 KiB");
     }
     #[test]
     fn tray_uses_embedded_locale() {
@@ -1731,7 +1719,10 @@ mod tests {
     fn tap_indicator_and_tooltip_reflect_running_and_paused_states() {
         let mut snapshot = TraySnapshot::default();
         assert_eq!(TapIndicator::from_menu(&snapshot.menu), TapIndicator::Off);
-        assert!(!tray_tooltip(&snapshot, TapIndicator::Off).contains("MitM"));
+        assert_eq!(
+            tray_tooltip(Lang::En, TapIndicator::Off),
+            crate::identity::AppChannel::current().name()
+        );
 
         Arc::make_mut(&mut snapshot.menu).language = "zh-CN".into();
         Arc::make_mut(&mut snapshot.menu).mitm_running = true;
@@ -1739,13 +1730,13 @@ mod tests {
             TapIndicator::from_menu(&snapshot.menu),
             TapIndicator::Running
         );
-        assert!(tray_tooltip(&snapshot, TapIndicator::Running).contains("抓包 运行中"));
+        assert!(tray_tooltip(Lang::ZhCn, TapIndicator::Running).contains("抓包 运行中"));
 
         Arc::make_mut(&mut snapshot.menu).mitm_paused = true;
         assert_eq!(
             TapIndicator::from_menu(&snapshot.menu),
             TapIndicator::Paused
         );
-        assert!(tray_tooltip(&snapshot, TapIndicator::Paused).contains("抓包 已暂停"));
+        assert!(tray_tooltip(Lang::ZhCn, TapIndicator::Paused).contains("抓包 已暂停"));
     }
 }

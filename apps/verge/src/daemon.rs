@@ -364,8 +364,6 @@ struct Backend {
     quit_requested: bool,
     startup_updates_pending: bool,
     last_update_poll: Instant,
-    /// 最近一次流量事件，用于守护进程托盘速度文字的更新。
-    last_traffic: Option<TrafficEvent>,
     /// 后台持续维护的 60 秒流量滑动窗口，用于 GUI 开窗首帧即满曲线。
     traffic_history: std::collections::VecDeque<TrafficEvent>,
     /// 当前内核会话的峰值上传/下载速率（B/s）。
@@ -549,7 +547,6 @@ impl Backend {
             quit_requested: false,
             startup_updates_pending: true,
             last_update_poll: Instant::now(),
-            last_traffic: None,
             traffic_history: std::collections::VecDeque::with_capacity(TRAFFIC_HISTORY_CAP),
             traffic_peak_up: 0,
             traffic_peak_down: 0,
@@ -4685,7 +4682,6 @@ impl Backend {
     }
 
     fn reset_core_telemetry(&mut self) {
-        self.last_traffic = None;
         self.traffic_history.clear();
         self.traffic_peak_up = 0;
         self.traffic_peak_down = 0;
@@ -4700,8 +4696,7 @@ impl Backend {
         if self.traffic_history.len() == TRAFFIC_HISTORY_CAP {
             self.traffic_history.pop_front();
         }
-        self.traffic_history.push_back(traffic.clone());
-        self.last_traffic = Some(traffic);
+        self.traffic_history.push_back(traffic);
     }
 
     fn record_connections_snapshot(&mut self, snapshot: &ConnectionSnapshot) {

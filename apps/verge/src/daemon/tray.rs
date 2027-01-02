@@ -245,12 +245,6 @@ impl TrayState {
             }
             self.menu_dirty = false;
         }
-        // Only the macOS status item displays traffic rates.
-        let traffic = if cfg!(target_os = "macos") {
-            backend.last_traffic.as_ref()
-        } else {
-            None
-        };
         let snapshot = TraySnapshot {
             menu: self.menu.clone(),
             indicator: TrayIndicator::from_state(
@@ -263,8 +257,6 @@ impl TrayState {
                         .as_ref()
                         .is_some_and(crate::platform::TunLease::connected),
             ),
-            upload_bytes_per_second: traffic.map_or(0, |t| t.up),
-            download_bytes_per_second: traffic.map_or(0, |t| t.down),
             completed_system_proxy_request: self.completed_system_proxy_request,
         };
         if self.last_sent.as_ref() != Some(&snapshot) {
@@ -693,21 +685,13 @@ mod tests {
     }
 
     #[test]
-    fn traffic_changes_only_trigger_tray_updates_on_macos() {
+    fn traffic_changes_do_not_refresh_the_native_tray() {
         let (mut backend, directory) = super::super::tests::test_backend("tray-traffic");
         let mut state = TrayState::new();
         state.publish(&backend, |_| {});
-        backend.last_traffic = Some(TrafficEvent { up: 10, down: 20 });
-        let mut update = None;
-        state.publish(&backend, |snapshot| update = Some(snapshot));
-        #[cfg(target_os = "macos")]
-        {
-            let snapshot = update.unwrap();
-            assert_eq!(snapshot.upload_bytes_per_second, 10);
-            assert_eq!(snapshot.download_bytes_per_second, 20);
-        }
-        #[cfg(not(target_os = "macos"))]
-        assert!(update.is_none());
+        backend.record_traffic_sample(TrafficEvent { up: 10, down: 20 });
+        state.publish(&backend, |_| panic!("traffic alone refreshed the tray"));
+        assert_eq!(backend.traffic_history.back().unwrap().down, 20);
 
         drop(backend);
         let _ = fs::remove_dir_all(directory);
