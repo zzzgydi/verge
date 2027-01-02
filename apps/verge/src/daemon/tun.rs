@@ -455,9 +455,8 @@ fn wait_for_recovered_tun(engine: &mut Engine, cancel: &AtomicBool) -> Result<()
                 "TUN-managed Mihomo core exited before becoming healthy",
             ));
         }
-        let last_error = match engine.supervisor.health(Duration::from_millis(250)) {
-            Ok(_) => break,
-            Err(err) => err,
+        let Err(last_error) = engine.supervisor.health(Duration::from_millis(250)) else {
+            break;
         };
         if Instant::now() >= deadline {
             return Err(last_error);
@@ -1345,11 +1344,7 @@ impl Backend {
                 }
             }
         };
-        let system_proxy_enabled = self
-            .system_proxy
-            .state()
-            .ok()
-            .is_some_and(|s| s.unified_enabled());
+        let system_proxy_enabled = self.system_proxy.state().is_ok_and(|s| s.unified_enabled());
         let fallback_status = match fallback_error {
             None => "restored_non_tun".to_owned(),
             Some(err) => format!("failed({err})"),

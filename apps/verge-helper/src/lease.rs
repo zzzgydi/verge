@@ -440,8 +440,7 @@ pub(crate) fn validate_macos_gateway(gateway: &str, ipv6: bool) -> bool {
     if !ipv6 {
         gateway
             .parse::<Ipv4Addr>()
-            .ok()
-            .is_some_and(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+            .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
     } else {
         let (addr_str, zone) = match gateway.split_once('%') {
             Some((addr, zone)) => (addr, Some(zone)),
@@ -454,8 +453,7 @@ pub(crate) fn validate_macos_gateway(gateway: &str, ipv6: bool) -> bool {
         }
         addr_str
             .parse::<Ipv6Addr>()
-            .ok()
-            .is_some_and(|ip| !ip.is_unspecified() && !ip.is_multicast())
+            .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_multicast())
     }
 }
 

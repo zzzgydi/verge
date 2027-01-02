@@ -79,9 +79,7 @@ pub(crate) fn is_empty_merge_yaml(yaml: &str) -> bool {
     !trimmed
         .lines()
         .any(|line| line.trim_start().starts_with('#'))
-        && crate::config::parse_merge_yaml(yaml)
-            .ok()
-            .is_some_and(|config| config.steps.is_empty())
+        && crate::config::parse_merge_yaml(yaml).is_ok_and(|config| config.steps.is_empty())
 }
 
 pub(crate) fn merge_editor_display_yaml(lang: Lang, yaml: &str) -> String {

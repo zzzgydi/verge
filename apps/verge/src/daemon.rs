@@ -5612,9 +5612,8 @@ fn run_daemon_backend(
         } else {
             None
         };
-        let event = match next.map(Ok).unwrap_or_else(|| event_rx.recv()) {
-            Ok(event) => event,
-            Err(_) => break,
+        let Ok(event) = next.map(Ok).unwrap_or_else(|| event_rx.recv()) else {
+            break;
         };
         let serialized = backend.proxy_job_running
             || backend.tun_recovery_in_flight()

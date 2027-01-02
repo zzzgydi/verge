@@ -1113,12 +1113,7 @@ pub fn classify_route(
         .map(|(host, _)| host)
         .unwrap_or_else(|_| site_host(target));
 
-    if normalized.ends_with(".ts.net")
-        || normalized
-            .parse::<Ipv4Addr>()
-            .ok()
-            .is_some_and(is_tailnet_ip)
-    {
+    if normalized.ends_with(".ts.net") || normalized.parse::<Ipv4Addr>().is_ok_and(is_tailnet_ip) {
         return ResolvedRoute {
             normalized_target: normalized,
             matched_rule: format!("TAILSCALE → {TAILSCALE_PROXY}"),
@@ -1712,7 +1707,7 @@ mod tests {
 
     #[test]
     fn extracts_nested_json_dot_paths_and_array_indices() {
-        let root: serde_json::Value = serde_json::json!({
+        let root = serde_json::json!({
             "data": {
                 "ip": "203.0.113.9",
                 "asn": 13335,

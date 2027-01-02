@@ -13,6 +13,10 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/zzzgydi/verge"
 
 [workspace.lints.clippy]
+manual_is_variant_and = "deny"
+manual_let_else = "deny"
+redundant_type_annotations = "deny"
+unnecessary_semicolon = "deny"
 format_collect = "deny"
 needless_collect = "deny"
 option_as_ref_cloned = "deny"
