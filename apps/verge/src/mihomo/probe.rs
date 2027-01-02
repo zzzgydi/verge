@@ -78,18 +78,16 @@ const RESERVED_BUILTIN_NAMES: [&str; 6] = [
 ];
 
 const BASELINE_DEFAULT_NAMESERVERS: [&str; 3] = ["system", "223.5.5.5", "119.29.29.29"];
-const BASELINE_PROXY_SERVER_NAMESERVERS: [&str; 3] = [
-    "system",
-    "https://223.5.5.5/dns-query",
-    "https://doh.pub/dns-query",
-];
+const PROBE_DOH: &str = "https://223.5.5.5/dns-query";
+const BASELINE_PROXY_SERVER_NAMESERVERS: [&str; 3] =
+    ["system", PROBE_DOH, "https://doh.pub/dns-query"];
 
 /// Minimal sanitized proxy-server-bootstrap DNS and static `hosts` subset
 /// inherited from a profile (or global DNS override) for resolving proxy server
 /// domains inside an isolated [`EphemeralProbeCore`].
 ///
 /// Rendering always enforces hard isolation invariants (`enhanced-mode: redir-host`,
-/// `dns.ipv6: false`, `nameserver: ["system"]`, no `dns.listen`, no
+/// `dns.ipv6: false`, no `dns.listen`, no
 /// `respect-rules`, no `fallback-filter`, `geodata-mode: false`, and
 /// `rules: ["MATCH,REJECT"]`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -532,6 +530,7 @@ fn build_ephemeral_probe_yaml_with(
         ));
     }
 
+    let mut bound_hostname = false;
     let mut merged_proxies: Vec<serde_yaml::Value> = Vec::new();
     let mut merged_by_name: BTreeMap<String, serde_yaml::Mapping> = BTreeMap::new();
     let mut listeners: Vec<serde_yaml::Value> = Vec::with_capacity(targets.len());
@@ -583,13 +582,20 @@ fn build_ephemeral_probe_yaml_with(
                 proxy_map.remove(yaml_key("dialer-proxy"));
                 // Only this hop dials the network directly. A global binding
                 // would also redirect other nodes and the probe core's DNS.
-                if !proxy_map.contains_key(yaml_key("interface-name"))
+                if proxy_map
+                    .get(yaml_key("interface-name"))
+                    .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
                     && !proxy_map.contains_key(yaml_key("peers"))
                     && let Some(server) = proxy_map
                         .get(yaml_key("server"))
                         .and_then(serde_yaml::Value::as_str)
                     && let Some(name) = interface_for(server)
                 {
+                    bound_hostname |= server
+                        .trim()
+                        .trim_matches(['[', ']'])
+                        .parse::<IpAddr>()
+                        .is_err();
                     proxy_map.insert(yaml_key("interface-name"), serde_yaml::Value::String(name));
                 }
             }
@@ -676,7 +682,22 @@ fn build_ephemeral_probe_yaml_with(
     }
 
     let batch_dns = merge_batch_dns_config(targets);
-    let effective_dns = effective_probe_dns(batch_dns.as_ref());
+    let mut effective_dns = effective_probe_dns(batch_dns.as_ref());
+    // A Windows TUN can intercept port 53 and answer with fake IPs that
+    // cannot be dialed on the physical adapter. Use IP-based DoH to bootstrap
+    // bound hostnames while retaining custom resolvers, policies and hosts.
+    let nameserver = if bound_hostname {
+        effective_dns
+            .default_nameserver
+            .retain(|s| !BASELINE_DEFAULT_NAMESERVERS.contains(&s.as_str()));
+        push_unique_dns_entry(&mut effective_dns.default_nameserver, PROBE_DOH.to_owned());
+        effective_dns
+            .proxy_server_nameserver
+            .retain(|s| !BASELINE_DEFAULT_NAMESERVERS.contains(&s.as_str()));
+        PROBE_DOH
+    } else {
+        "system"
+    };
     let yaml_owned_strings = |items: &[String]| {
         serde_yaml::Value::Sequence(
             items
@@ -726,7 +747,7 @@ fn build_ephemeral_probe_yaml_with(
     }
     dns.insert(
         yaml_key("nameserver"),
-        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("system".to_owned())]),
+        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(nameserver.to_owned())]),
     );
 
     let mut root = serde_yaml::Mapping::new();
@@ -2786,6 +2807,51 @@ mod tests {
         assert_eq!(
             endpoint.delay_proxy_url("http://example.org", false),
             endpoint.proxy_url
+        );
+    }
+
+    #[test]
+    fn bound_hostname_avoids_tun_intercepted_dns_without_replacing_profile_policy() {
+        let mut proxy = socks5_proxy("entry", "node.example", 1080, "pw", None);
+        proxy.insert(yaml_key("interface-name"), yaml_key(""));
+        let target = ProbeTargetSpec {
+            id: "entry".into(),
+            target_proxy_name: "entry".into(),
+            proxies: vec![proxy],
+            dns: Some(ProbeDnsConfig {
+                proxy_server_nameserver_policy: vec![(
+                    "+.private.example".into(),
+                    vec!["tls://192.0.2.1".into()],
+                )],
+                ..Default::default()
+            }),
+        };
+        let plan = build_ephemeral_probe_yaml_with(
+            &[target],
+            &[12345],
+            "user".into(),
+            "pass".into(),
+            |_| Some("Wi-Fi".into()),
+        )
+        .unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&plan.yaml).unwrap();
+        assert_eq!(doc["proxies"][0]["interface-name"], "Wi-Fi");
+        for key in [
+            "default-nameserver",
+            "nameserver",
+            "proxy-server-nameserver",
+        ] {
+            let servers = doc["dns"][key].as_sequence().unwrap();
+            assert!(servers.iter().any(|v| v == PROBE_DOH));
+            assert!(
+                servers
+                    .iter()
+                    .all(|v| v.as_str().unwrap().starts_with("https://"))
+            );
+        }
+        assert_eq!(
+            doc["dns"]["proxy-server-nameserver-policy"]["+.private.example"],
+            "tls://192.0.2.1"
         );
     }
 
