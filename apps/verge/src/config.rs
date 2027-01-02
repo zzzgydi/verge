@@ -3766,7 +3766,7 @@ impl FileProfileStore {
         candidate: CandidateConfig,
         now: i64,
     ) -> Result<(), AppError> {
-        self.commit_candidate_with_snapshot(candidate, now)
+        self.commit_candidate_with_snapshot(candidate, now, None)
             .map(|_| ())
     }
 
@@ -3774,9 +3774,10 @@ impl FileProfileStore {
         &mut self,
         candidate: CandidateConfig,
         now: i64,
+        subscription: Option<crate::domain::SubscriptionUsage>,
     ) -> Result<ProfileSourceSnapshot, AppError> {
         let yaml = fs::read_to_string(candidate.path()).map_err(storage_error)?;
-        self.replace_yaml_with_snapshot(candidate.id(), &yaml, now)
+        self.replace_yaml_with_snapshot(candidate.id(), &yaml, now, subscription)
     }
 
     fn collect_pool_lock_node_ids(
@@ -4134,7 +4135,8 @@ impl FileProfileStore {
     }
 
     pub fn replace_yaml(&mut self, id: &ProfileId, yaml: &str, now: i64) -> Result<(), AppError> {
-        self.replace_yaml_with_snapshot(id, yaml, now).map(|_| ())
+        self.replace_yaml_with_snapshot(id, yaml, now, None)
+            .map(|_| ())
     }
 
     pub(crate) fn replace_yaml_with_snapshot(
@@ -4142,12 +4144,18 @@ impl FileProfileStore {
         id: &ProfileId,
         yaml: &str,
         now: i64,
+        subscription: Option<crate::domain::SubscriptionUsage>,
     ) -> Result<ProfileSourceSnapshot, AppError> {
         validate_yaml(yaml)?;
         let index = self.profile_index(id)?;
         let next_update_at = next_run(&self.manifest.profiles[index].update_policy, now)?;
         let (_, snapshot) =
             self.commit_profile_source_update_with_snapshot(id, yaml, now, true, |profile| {
+                // Local YAML edits keep the last sample. A refresh replaces it,
+                // including when the server has stopped reporting usage.
+                if let Some(usage) = subscription {
+                    profile.subscription = usage;
+                }
                 profile.updated_at = now;
                 profile.next_update_at = next_update_at;
                 profile.consecutive_failures = 0;

@@ -15,8 +15,8 @@ use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, CommandActor, CommandContext,
     CommandRisk, ConnectionSnapshot, ErrorCode, NetworkSettings, Profile, ProfileId, ProviderKind,
     ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode,
-    RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, SystemProxyCommand,
-    SystemProxyCommandResult, SystemProxyState,
+    RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, SubscriptionUsage,
+    SystemProxyCommand, SystemProxyCommandResult, SystemProxyState,
 };
 use crate::mihomo::{
     ControllerTransport, CoreSupervisor, MihomoClient, RealtimeOptions, RealtimeSubscription,
@@ -1238,6 +1238,21 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         yaml: &str,
         now: i64,
     ) -> Result<ApplyProfileResult, CommandFailure> {
+        let (candidate, runtime_candidate) = self.validate_profile_yaml(id, yaml)?;
+        self.commit_validated_yaml(candidate, runtime_candidate, now, None)
+    }
+
+    fn validate_profile_yaml(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+    ) -> Result<
+        (
+            crate::config::CandidateConfig,
+            Option<crate::config::CandidateConfig>,
+        ),
+        CommandFailure,
+    > {
         let candidate = self
             .profiles
             .prepare_candidate(id, yaml)
@@ -1262,7 +1277,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
                     .map_or_else(|| candidate.path(), |candidate| candidate.path()),
             )
             .map_err(no_recovery)?;
-        self.commit_validated_yaml(candidate, runtime_candidate, now)
+        Ok((candidate, runtime_candidate))
     }
 
     pub(crate) fn commit_validated_yaml(
@@ -1270,6 +1285,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         candidate: crate::config::CandidateConfig,
         runtime_candidate: Option<crate::config::CandidateConfig>,
         now: i64,
+        subscription: Option<SubscriptionUsage>,
     ) -> Result<ApplyProfileResult, CommandFailure> {
         let previous_selected = self.profiles.selected().cloned();
         let profile_id = candidate.id().clone();
@@ -1290,7 +1306,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         {
             // Still rotate the source, update the lock and advance the schedule.
             self.profiles
-                .commit_candidate(candidate, now)
+                .commit_candidate_with_snapshot(candidate, now, subscription)
                 .map_err(no_recovery)?;
             return Ok(ApplyProfileResult {
                 selected: profile_id,
@@ -1299,7 +1315,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         }
         let previous_source = self
             .profiles
-            .commit_candidate_with_snapshot(candidate, now)
+            .commit_candidate_with_snapshot(candidate, now, subscription)
             .map_err(no_recovery)?;
 
         let active_path = match runtime_candidate {
@@ -1423,37 +1439,25 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         yaml: &str,
         now: i64,
     ) -> Result<(), CommandFailure> {
+        self.update_profile_source(id, yaml, now, None)
+    }
+
+    pub(crate) fn update_profile_source(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+        now: i64,
+        subscription: Option<SubscriptionUsage>,
+    ) -> Result<(), CommandFailure> {
+        let (candidate, runtime_candidate) = self.validate_profile_yaml(id, yaml)?;
         if self.profiles.selected() == Some(id) {
-            self.apply_profile_yaml(id, yaml, now)?;
-            return Ok(());
+            self.commit_validated_yaml(candidate, runtime_candidate, now, subscription)?;
+        } else {
+            self.profiles
+                .commit_candidate_with_snapshot(candidate, now, subscription)
+                .map_err(no_recovery)?;
         }
-        let candidate = self
-            .profiles
-            .prepare_candidate(id, yaml)
-            .map_err(no_recovery)?;
-        let runtime_candidate = self
-            .runtime_credentials
-            .as_ref()
-            .map(|credentials| {
-                self.profiles.prepare_runtime_candidate(
-                    id,
-                    yaml,
-                    credentials.controller,
-                    &credentials.secret,
-                )
-            })
-            .transpose()
-            .map_err(no_recovery)?;
-        self.core
-            .validate_candidate(
-                runtime_candidate
-                    .as_ref()
-                    .map_or_else(|| candidate.path(), |candidate| candidate.path()),
-            )
-            .map_err(no_recovery)?;
-        self.profiles
-            .commit_candidate(candidate, now)
-            .map_err(no_recovery)
+        Ok(())
     }
 
     /// 更新全局 Merge 配置。存在激活配置时,与 UpdateProfileYaml 走相同的
@@ -1779,9 +1783,55 @@ pub struct ProfileCommandHandler<'a, C> {
     runtime_credentials: Option<RuntimeCredentials>,
 }
 
+#[derive(Debug)]
+pub struct FetchedProfile {
+    pub yaml: String,
+    pub subscription: SubscriptionUsage,
+}
+
+#[cfg(test)]
+impl From<&str> for FetchedProfile {
+    fn from(yaml: &str) -> Self {
+        Self {
+            yaml: yaml.to_owned(),
+            subscription: SubscriptionUsage::default(),
+        }
+    }
+}
+
+fn subscription_usage(headers: &reqwest::header::HeaderMap) -> SubscriptionUsage {
+    let mut upload = None;
+    let mut download = None;
+    let mut usage = SubscriptionUsage::default();
+    for header in headers.get_all("subscription-userinfo") {
+        let Ok(value) = header.to_str() else { continue };
+        for field in value.split(';') {
+            let Some((name, value)) = field.split_once('=') else {
+                continue;
+            };
+            let Ok(n) = value.trim().parse::<u64>() else {
+                continue;
+            };
+            match name.trim().to_ascii_lowercase().as_str() {
+                "upload" => upload = Some(n),
+                "download" => download = Some(n),
+                "total" if n > 0 => usage.total_bytes = Some(n),
+                // The header uses Unix seconds. Ignore zero and out-of-range dates.
+                "expire" if (1..=253_402_300_799).contains(&n) => usage.expires_at = Some(n as i64),
+                _ => {}
+            }
+        }
+    }
+    // Avoid inventing a total if one counter is malformed or absent.
+    usage.used_bytes = upload
+        .zip(download)
+        .and_then(|(up, down)| up.checked_add(down));
+    usage
+}
+
 pub trait ProfileFetcher {
     /// 拉取订阅内容。`user_agent` 覆盖客户端默认 UA（None 用默认值）。
-    fn fetch(&mut self, url: &str, user_agent: Option<&str>) -> Result<String, AppError>;
+    fn fetch(&mut self, url: &str, user_agent: Option<&str>) -> Result<FetchedProfile, AppError>;
 }
 
 pub const DEFAULT_PROFILE_USER_AGENT: &str = "clash-verge/v2.2.3 mihomo/1.19";
@@ -1847,7 +1897,7 @@ impl ReqwestProfileFetcher {
 }
 
 impl ProfileFetcher for ReqwestProfileFetcher {
-    fn fetch(&mut self, url: &str, user_agent: Option<&str>) -> Result<String, AppError> {
+    fn fetch(&mut self, url: &str, user_agent: Option<&str>) -> Result<FetchedProfile, AppError> {
         let parsed = reqwest::Url::parse(url)
             .map_err(|_| AppError::new(ErrorCode::InvalidInput, "订阅链接格式无效"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -1943,7 +1993,10 @@ impl ProfileFetcher for ReqwestProfileFetcher {
         })?;
         let body = text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned();
         validate_fetched_profile_body(&body)?;
-        Ok(body)
+        Ok(FetchedProfile {
+            yaml: body,
+            subscription: subscription_usage(response.headers()),
+        })
     }
 }
 
@@ -2862,7 +2915,12 @@ impl<'a, C: CoreControl, F: ProfileFetcher> ProfileUpdateCoordinator<'a, C, F> {
     fn run_job(&mut self, job: ProfileUpdateJob, now: i64) -> Result<(), CommandFailure> {
         let fetched = self.fetcher.fetch(&job.url, job.user_agent.as_deref());
         let result = match fetched {
-            Ok(yaml) => self.config().update_profile_yaml(&job.id, &yaml, now),
+            Ok(fetched) => self.config().update_profile_source(
+                &job.id,
+                &fetched.yaml,
+                now,
+                Some(fetched.subscription),
+            ),
             Err(cause) => Err(no_recovery(cause)),
         };
         let persistence_error = result.as_ref().err().and_then(|failure| {
@@ -3752,11 +3810,15 @@ mod tests {
     }
 
     struct FakeFetcher {
-        responses: VecDeque<Result<String, AppError>>,
+        responses: VecDeque<Result<FetchedProfile, AppError>>,
     }
 
     impl ProfileFetcher for FakeFetcher {
-        fn fetch(&mut self, _url: &str, _user_agent: Option<&str>) -> Result<String, AppError> {
+        fn fetch(
+            &mut self,
+            _url: &str,
+            _user_agent: Option<&str>,
+        ) -> Result<FetchedProfile, AppError> {
             self.responses.pop_front().unwrap()
         }
     }
@@ -3830,7 +3892,10 @@ mod tests {
     fn http_profile_fetcher_enforces_protocol_and_size_limit() {
         let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(2), 64).unwrap();
         assert_eq!(
-            fetcher.fetch(&serve_once("mode: rule\n"), None).unwrap(),
+            fetcher
+                .fetch(&serve_once("mode: rule\n"), None)
+                .unwrap()
+                .yaml,
             "mode: rule\n"
         );
         assert_eq!(
@@ -3874,6 +3939,50 @@ mod tests {
     }
 
     #[test]
+    fn fetch_subscription_usage_ignores_unknown_invalid_and_overflowing_fields() {
+        let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(2), 1024).unwrap();
+        for (headers, used_bytes, total_bytes, expires_at) in [
+            (
+                "Subscription-Userinfo: Download=40; upload = 2; TOTAL=100; expire=1800000000; unknown=8\r\n",
+                Some(42),
+                Some(100),
+                Some(1800000000),
+            ),
+            (
+                "subscription-userinfo: upload=0; download=0; total=0; expire=0\r\n",
+                Some(0),
+                None,
+                None,
+            ),
+            (
+                "Subscription-Userinfo: upload=18446744073709551615; download=1; total=30; expire=1800000000000\r\n",
+                None,
+                Some(30),
+                None,
+            ),
+            (
+                "Subscription-Userinfo: upload=bad; download=3; total=-1; expire=1800000000\r\n",
+                None,
+                None,
+                Some(1800000000),
+            ),
+            ("", None, None, None),
+        ] {
+            let (url, _) = serve_custom_response("200 OK", headers, b"mode: rule\n".to_vec());
+            let fetch = fetcher.fetch(&url, None).unwrap();
+            assert_eq!(fetch.yaml, "mode: rule\n");
+            assert_eq!(
+                fetch.subscription,
+                SubscriptionUsage {
+                    used_bytes,
+                    total_bytes,
+                    expires_at
+                }
+            );
+        }
+    }
+
+    #[test]
     fn http_profile_fetcher_sends_clash_mihomo_headers_and_supports_custom_ua() {
         let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(2), 1024).unwrap();
 
@@ -3882,14 +3991,17 @@ mod tests {
             "Content-Type: text/yaml; charset=utf-8\r\n",
             b"\xEF\xBB\xBFmode: rule\n".to_vec(),
         );
-        assert_eq!(fetcher.fetch(&url, None).unwrap(), "mode: rule\n");
+        assert_eq!(fetcher.fetch(&url, None).unwrap().yaml, "mode: rule\n");
         let req = rx.recv().unwrap().to_ascii_lowercase();
         assert!(req.contains("user-agent: clash-verge/v2.2.3 mihomo/1.19"));
         assert!(req.contains("accept: application/yaml"));
 
         let (url, rx) = serve_custom_response("200 OK", "", b"mode: global\n".to_vec());
         assert_eq!(
-            fetcher.fetch(&url, Some("  CustomClash/3.0  ")).unwrap(),
+            fetcher
+                .fetch(&url, Some("  CustomClash/3.0  "))
+                .unwrap()
+                .yaml,
             "mode: global\n"
         );
         let req = rx.recv().unwrap().to_ascii_lowercase();
@@ -3975,7 +4087,7 @@ mod tests {
             b"mode: rule\nproxies: []\n".to_vec(),
         );
         assert_eq!(
-            fetcher.fetch(&url, None).unwrap(),
+            fetcher.fetch(&url, None).unwrap().yaml,
             "mode: rule\nproxies: []\n"
         );
 
@@ -4001,7 +4113,7 @@ mod tests {
         let (url, _) = serve_custom_response("200 OK", "Content-Encoding: gzip\r\n", compressed);
         let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(2), 4096).unwrap();
         assert_eq!(
-            fetcher.fetch(&url, None).unwrap(),
+            fetcher.fetch(&url, None).unwrap().yaml,
             "mode: rule\nproxies: []\n"
         );
     }
@@ -5266,7 +5378,13 @@ proxies:
         core.health.push_back(Ok(()));
         let mut scheduler = UpdateScheduler::default();
         let mut fetcher = FakeFetcher {
-            responses: VecDeque::from([Ok(sub_v2.into())]),
+            responses: VecDeque::from([Ok(FetchedProfile {
+                yaml: sub_v2.to_owned(),
+                subscription: SubscriptionUsage {
+                    total_bytes: Some(4096),
+                    ..Default::default()
+                },
+            })]),
         };
         let err = ProfileUpdateCoordinator::new(
             &mut store,
@@ -5278,6 +5396,15 @@ proxies:
         .update_manual(&sub_id, 2_000)
         .unwrap_err();
         assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert!(
+            store
+                .list()
+                .iter()
+                .find(|p| p.id == sub_id)
+                .unwrap()
+                .subscription
+                .is_empty()
+        );
         assert_eq!(store.selected(), Some(&sub_id));
         assert_eq!(store.yaml(&sub_id).unwrap(), sub_v1);
         assert_eq!(fs::read(&lock_path).unwrap(), orig_lock_bytes);

@@ -488,7 +488,7 @@ pub(super) enum DaemonMcpCommit {
         profile_id: ProfileId,
         profile_name: String,
         expected_instance_meta: Option<(u64, i64)>,
-        result: Result<String, AppError>,
+        result: Result<crate::application::FetchedProfile, AppError>,
         reply: oneshot::Sender<Result<McpUpdateProfileOutput, AppError>>,
     },
     ApplyGeoData {
@@ -4895,7 +4895,7 @@ pub(super) fn handle_commit(
         } => {
             backend.update_scheduler.finish(&profile_id);
             let result = (|| {
-                let yaml = fetched?;
+                let fetched = fetched?;
                 backend.mcp.shared_state().revalidate_write(&auth)?;
                 if backend.profiles.profile_instance_meta(&profile_id) != expected_instance_meta {
                     return Err(AppError::new(
@@ -4905,25 +4905,12 @@ pub(super) fn handle_commit(
                 }
                 backend
                     .profiles
-                    .validate_agent_profile_yaml_update(&profile_id, &yaml)?;
-                let changes_runtime =
-                    backend.profiles.selected() == Some(&profile_id) && backend.engine.is_some();
-                let previous_selections = if changes_runtime {
-                    backend.snapshot_select_group_selections()
-                } else {
-                    Default::default()
-                };
-                let res = execute_profile_write_via_pipeline(
-                    backend,
-                    AppCommand::UpdateProfileYaml {
-                        id: profile_id.clone(),
-                        yaml,
-                    },
-                )?;
-                if changes_runtime {
-                    backend
-                        .apply_subscription_refresh_reselections(&profile_id, &previous_selections);
+                    .validate_agent_profile_yaml_update(&profile_id, &fetched.yaml)?;
+                if backend.optimization.verifying() {
+                    return Err(crate::optimization::error("optimization.verifying"));
                 }
+                backend.ensure_tun_recovery_idle()?;
+                let res = backend.commit_remote_profile_update(&profile_id, Ok(fetched))?;
                 tray_state.invalidate();
                 let updated_at = backend
                     .profiles

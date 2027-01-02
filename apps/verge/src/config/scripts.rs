@@ -1057,6 +1057,9 @@ impl FileProfileStore {
         };
         let mut profile = Profile::new(id.clone(), name.trim(), source, policy, now, user_agent)?;
         profile.updated_at = previous.updated_at;
+        if profile.source == previous.source {
+            profile.subscription = previous.subscription;
+        }
         self.protect_compilation(id)?;
         self.manifest.profiles[index] = profile;
         if let Err(e) = self.save_manifest() {

@@ -6110,6 +6110,7 @@ rules:
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -6582,6 +6583,7 @@ rules:
                 updated_at: 200,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -6955,6 +6957,7 @@ rules:
                 updated_at: 1000,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -7194,6 +7197,7 @@ fn mcp_undo_node_pool_blocks_removing_referenced_node_across_enabled_and_disable
                 updated_at: 1000,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -7428,6 +7432,7 @@ rules:
                 updated_at: 1000,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -7599,12 +7604,30 @@ rules:
             profile_id: profile_id.clone(),
             profile_name: "Remote Sub".into(),
             expected_instance_meta: expected_meta,
-            result: Ok(yaml_remote_refresh.clone()),
+            result: Ok(crate::application::FetchedProfile {
+                yaml: yaml_remote_refresh.clone(),
+                subscription: crate::domain::SubscriptionUsage {
+                    total_bytes: Some(900),
+                    ..Default::default()
+                },
+            }),
             reply: tx,
         },
     );
     rx.blocking_recv().unwrap().unwrap();
     assert_eq!(recorded_proxy_puts.lock().unwrap().len(), 1);
+
+    assert_eq!(
+        backend
+            .profiles
+            .list()
+            .iter()
+            .find(|p| p.id == profile_id)
+            .unwrap()
+            .subscription
+            .total_bytes,
+        Some(900)
+    );
 
     // No restart means no post-refresh write, even if a user switches nodes.
     let job = backend
@@ -7612,8 +7635,18 @@ rules:
         .claim_manual(&backend.profiles, &profile_id)
         .unwrap();
     backend
-        .commit_remote_profile_update(&job, Ok(yaml_remote_refresh.clone()))
+        .commit_remote_profile_update(&job.id, Ok(yaml_remote_refresh.as_str().into()))
         .unwrap();
+    assert!(
+        backend
+            .profiles
+            .list()
+            .iter()
+            .find(|p| p.id == profile_id)
+            .unwrap()
+            .subscription
+            .is_empty()
+    );
     backend.update_scheduler.finish(&job.id);
     assert_eq!(recorded_proxy_puts.lock().unwrap().len(), 1);
     assert_eq!(
@@ -7628,7 +7661,7 @@ rules:
         .claim_manual(&backend.profiles, &profile_id)
         .unwrap();
     backend
-        .commit_remote_profile_update(&job, Ok(yaml_remote_refresh))
+        .commit_remote_profile_update(&job.id, Ok(yaml_remote_refresh.as_str().into()))
         .unwrap();
     backend.update_scheduler.finish(&job.id);
 
@@ -7866,6 +7899,7 @@ fn phase4_composed_profile_gui_commands_end_to_end() {
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -8099,6 +8133,7 @@ fn phase4_pipeline_config_gui_commands_end_to_end() {
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -8359,6 +8394,7 @@ fn node_probe_ip_validation_metrics_enrichment_stale_revision_and_delete_cleanup
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -8885,6 +8921,7 @@ fn prepare_node_probe_batch_resolves_compiled_dialer_chains_sub_refs_and_clamps_
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -9077,6 +9114,7 @@ fn prepare_route_disambiguates_aliases_isolates_multi_relay_metrics_and_detects_
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -10107,6 +10145,7 @@ rules:
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -10427,6 +10466,7 @@ rules:
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },
@@ -10447,6 +10487,7 @@ rules:
                 updated_at: 100,
                 next_update_at: None,
                 consecutive_failures: 0,
+                subscription: Default::default(),
                 last_error: None,
                 user_agent: None,
             },

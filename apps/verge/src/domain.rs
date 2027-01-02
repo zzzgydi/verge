@@ -583,6 +583,20 @@ pub enum UpdatePolicy {
     Interval { seconds: u64 },
 }
 
+/// Last successful subscription response. Never store the raw header.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionUsage {
+    pub used_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub expires_at: Option<i64>,
+}
+
+impl SubscriptionUsage {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub id: ProfileId,
@@ -593,6 +607,8 @@ pub struct Profile {
     pub next_update_at: Option<i64>,
     #[serde(default)]
     pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "SubscriptionUsage::is_empty")]
+    pub subscription: SubscriptionUsage,
     #[serde(default)]
     pub last_error: Option<String>,
     /// 订阅下载请求的自定义 User-Agent；None 使用默认 UA。
@@ -649,6 +665,7 @@ impl Profile {
             updated_at: now,
             next_update_at,
             consecutive_failures: 0,
+            subscription: SubscriptionUsage::default(),
             last_error: None,
             user_agent,
         })

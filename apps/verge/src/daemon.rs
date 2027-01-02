@@ -13,8 +13,8 @@ use std::{
 use crate::application::app_update::APP_EXECUTABLE_NAME;
 use crate::application::signed_update;
 use crate::application::{
-    ApplicationLifecycle, CommandBus, ConfigCommandHandler, MergeChange, MergeTarget,
-    MihomoRuntime, PlatformSystemProxy, ProfileCommandHandler, ProfileFetcher,
+    ApplicationLifecycle, CommandBus, ConfigCommandHandler, FetchedProfile, MergeChange,
+    MergeTarget, MihomoRuntime, PlatformSystemProxy, ProfileCommandHandler, ProfileFetcher,
     ProfileUpdateCoordinator, ReqwestArtifactFetcher, ReqwestProfileFetcher, RuntimeCommandHandler,
     RuntimeCredentials, SupervisorControl, SystemProxyCommandHandler, SystemProxyControl,
     download_mihomo_candidate,
@@ -871,12 +871,12 @@ impl Backend {
     /// 在守护主循环串行提交后台拉取完成的远程订阅内容，确保配置校验、写盘与重载原子一致。
     fn commit_remote_profile_update(
         &mut self,
-        job: &ProfileUpdateJob,
-        fetched: Result<String, AppError>,
+        id: &ProfileId,
+        fetched: Result<FetchedProfile, AppError>,
     ) -> Result<AppCommandResult, AppError> {
         let now = unix_timestamp()?;
         let previous_digest = self.profiles.preview_digest().ok();
-        let changes_runtime = self.profiles.selected() == Some(&job.id);
+        let changes_runtime = self.profiles.selected() == Some(id);
         if changes_runtime {
             self.ensure_tun_recovery_idle()?;
         }
@@ -886,7 +886,7 @@ impl Backend {
             Default::default()
         };
         let update_result: Result<(), AppError> = match fetched {
-            Ok(yaml) => {
+            Ok(fetched) => {
                 if let Some(engine) = &mut self.engine {
                     let mut core =
                         SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
@@ -899,17 +899,26 @@ impl Backend {
                         &mut core,
                         credentials,
                     )
-                    .update_profile_yaml(&job.id, &yaml, now)
+                    .update_profile_source(id, &fetched.yaml, now, Some(fetched.subscription))
                     .map_err(|failure| failure.cause)
                 } else {
-                    self.validate_offline_yaml(&job.id, &yaml)
-                        .and_then(|()| self.profiles.replace_yaml(&job.id, &yaml, now))
+                    self.validate_offline_yaml(id, &fetched.yaml)
+                        .and_then(|()| {
+                            self.profiles
+                                .replace_yaml_with_snapshot(
+                                    id,
+                                    &fetched.yaml,
+                                    now,
+                                    Some(fetched.subscription),
+                                )
+                                .map(|_| ())
+                        })
                 }
             }
             Err(cause) => Err(cause),
         };
         if let Err(cause) = update_result {
-            if let Err(persistence) = self.profiles.mark_update_failed(&job.id, now, &cause) {
+            if let Err(persistence) = self.profiles.mark_update_failed(id, now, &cause) {
                 return Err(AppError::new(
                     cause.code,
                     format!(
@@ -924,7 +933,7 @@ impl Backend {
             self.optimization.invalidate();
         }
         if changes_runtime {
-            self.apply_subscription_refresh_reselections(&job.id, &previous_selections);
+            self.apply_subscription_refresh_reselections(id, &previous_selections);
             self.synchronize_owned_proxy()?;
         }
         self.refresh_sensitive_values();
@@ -3131,8 +3140,8 @@ impl Backend {
                 update_policy,
                 user_agent,
             } => {
-                let yaml = self.profile_fetcher.fetch(url, user_agent.as_deref())?;
-                let profile = Profile::new(
+                let fetched = self.profile_fetcher.fetch(url, user_agent.as_deref())?;
+                let mut profile = Profile::new(
                     id.clone(),
                     name,
                     crate::domain::ProfileSource::Remote { url: url.clone() },
@@ -3140,7 +3149,8 @@ impl Backend {
                     now,
                     user_agent.clone(),
                 )?;
-                self.profiles.import(profile, &yaml)?;
+                profile.subscription = fetched.subscription;
+                self.profiles.import(profile, &fetched.yaml)?;
             }
             AppCommand::DeleteProfile { id } if self.profiles.selected() != Some(id) => {
                 self.profiles.delete(id)?;
@@ -3433,11 +3443,16 @@ impl Backend {
                         "Not a subscription profile",
                     ));
                 };
-                let yaml = self
+                let fetched = self
                     .profile_fetcher
                     .fetch(url, profile.user_agent.as_deref())?;
-                self.validate_offline_yaml(id, &yaml)?;
-                self.profiles.replace_yaml(id, &yaml, now)?;
+                self.validate_offline_yaml(id, &fetched.yaml)?;
+                self.profiles.replace_yaml_with_snapshot(
+                    id,
+                    &fetched.yaml,
+                    now,
+                    Some(fetched.subscription),
+                )?;
             }
             AppCommand::UpdateRemoteProfile { id } => {
                 let previous_selections = if changes_runtime {
@@ -5952,7 +5967,7 @@ fn run_daemon_backend(
                         let commit = if backend.optimization.verifying() {
                             Err(crate::optimization::error("optimization.verifying"))
                         } else {
-                            backend.commit_remote_profile_update(&job, result)
+                            backend.commit_remote_profile_update(&job.id, result)
                         };
                         if commit.is_ok() {
                             tray_state.invalidate();
@@ -5976,7 +5991,7 @@ fn run_daemon_backend(
                         let commit = if backend.optimization.verifying() {
                             Err(crate::optimization::error("optimization.verifying"))
                         } else {
-                            backend.commit_remote_profile_update(&job, result)
+                            backend.commit_remote_profile_update(&job.id, result)
                         };
                         if commit.is_ok() {
                             tray_state.invalidate();
@@ -5987,7 +6002,7 @@ fn run_daemon_backend(
                         if backend.optimization.verifying() {
                             continue;
                         }
-                        match backend.commit_remote_profile_update(&job, result) {
+                        match backend.commit_remote_profile_update(&job.id, result) {
                             Ok(_) => {
                                 tray_state.invalidate();
                                 tray::send_response(
@@ -6025,9 +6040,9 @@ fn run_daemon_backend(
                 let commit = if backend.optimization.verifying() {
                     Err(crate::optimization::error("optimization.verifying"))
                 } else {
-                    result.and_then(|yaml| {
+                    result.and_then(|fetched| {
                         let now = unix_timestamp()?;
-                        let profile = Profile::new(
+                        let mut profile = Profile::new(
                             id.clone(),
                             &name,
                             crate::domain::ProfileSource::Remote { url: url.clone() },
@@ -6035,7 +6050,8 @@ fn run_daemon_backend(
                             now,
                             user_agent.clone(),
                         )?;
-                        backend.profiles.import(profile, &yaml)?;
+                        profile.subscription = fetched.subscription;
+                        backend.profiles.import(profile, &fetched.yaml)?;
                         backend.optimization.invalidate();
                         backend.refresh_sensitive_values();
                         Ok(AppCommandResult {
@@ -7731,7 +7747,7 @@ enum DaemonEvent {
     RemoteProfileFetched {
         origin: ProfileFetchOrigin,
         job: ProfileUpdateJob,
-        result: Result<String, AppError>,
+        result: Result<FetchedProfile, AppError>,
     },
     RemoteProfileImported {
         conn_id: u64,
@@ -7741,7 +7757,7 @@ enum DaemonEvent {
         url: String,
         update_policy: crate::domain::UpdatePolicy,
         user_agent: Option<String>,
-        result: Result<String, AppError>,
+        result: Result<FetchedProfile, AppError>,
     },
     Ipc(IpcServerEvent),
     WorkerDone {
@@ -10271,8 +10287,18 @@ mod tests {
             .update_scheduler
             .claim_manual(&backend.profiles, &id)
             .unwrap();
-        let ok = backend
-            .commit_remote_profile_update(&job, Ok("mixed-port: 7891\nmode: global\n".into()));
+        let subscription = crate::domain::SubscriptionUsage {
+            used_bytes: Some(42),
+            total_bytes: Some(100),
+            expires_at: Some(1_800_000_000),
+        };
+        let ok = backend.commit_remote_profile_update(
+            &job.id,
+            Ok(FetchedProfile {
+                yaml: "mixed-port: 7891\nmode: global\n".into(),
+                subscription,
+            }),
+        );
         backend.update_scheduler.finish(&job.id);
         assert!(ok.is_ok());
         assert!(backend.profiles.yaml(&id).unwrap().contains("7891"));
@@ -10283,7 +10309,7 @@ mod tests {
             .unwrap();
         let err = backend
             .commit_remote_profile_update(
-                &job,
+                &job.id,
                 Err(AppError::new(ErrorCode::CoreUnavailable, "timeout")),
             )
             .unwrap_err();
@@ -10297,6 +10323,35 @@ mod tests {
             .unwrap();
         assert_eq!(updated.consecutive_failures, 1);
         assert_eq!(updated.last_error.as_deref(), Some("timeout"));
+
+        assert_eq!(updated.subscription, subscription);
+        let mut reopened = FileProfileStore::open(&data_dir).unwrap();
+        assert_eq!(reopened.list()[0].subscription, subscription);
+        let source = reopened.list()[0].source.clone();
+        reopened
+            .update_details(
+                &id,
+                "Renamed".into(),
+                source,
+                crate::domain::UpdatePolicy::Manual,
+                None,
+                200,
+            )
+            .unwrap();
+        assert_eq!(reopened.list()[0].subscription, subscription);
+        reopened
+            .update_details(
+                &id,
+                "Replaced".into(),
+                ProfileSource::Remote {
+                    url: "https://other.example.invalid/feed".into(),
+                },
+                crate::domain::UpdatePolicy::Manual,
+                None,
+                300,
+            )
+            .unwrap();
+        assert!(reopened.list()[0].subscription.is_empty());
 
         let _ = fs::remove_dir_all(data_dir);
     }

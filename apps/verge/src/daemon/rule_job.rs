@@ -381,7 +381,7 @@ fn commit(backend: &mut Backend, plan: Plan) -> Result<AppCommandResult, AppErro
                     &mut core,
                     credentials,
                 )
-                .commit_validated_yaml(source, Some(runtime), now)
+                .commit_validated_yaml(source, Some(runtime), now, None)
                 .map_err(|e| e.cause)?;
             }
         }
