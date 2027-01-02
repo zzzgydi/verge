@@ -29,3 +29,8 @@ __pycache__/
 target/
 dist/
 .cache/
+
+# Nix and direnv
+/.direnv/
+/result
+/result-*
