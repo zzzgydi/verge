@@ -5527,7 +5527,7 @@ fn verge_node_upsert_tool_schema_documents_yaml_batch_and_exposes_batch_output_f
     assert!(out_props["node_id"].is_object());
     assert!(out_props["node_ids"].is_object());
     assert!(out_props["count"].is_object());
-    assert_eq!(out_props["node"], json!(true));
+    assert_eq!(out_props["node"], json!({}));
     assert!(out_props["nodes"].is_object());
 
     let call_resp = post_mcp(
