@@ -388,6 +388,7 @@ pub(super) fn render(
                         ],
                         policy.failure_threshold.to_string(),
                     )
+                    .glass(true)
                     .disabled(busy)
                     .on_change(cx.listener(move |this, val: &SharedString, _, cx| {
                         if let Ok(threshold) = val.as_ref().parse::<u8>() {
@@ -419,6 +420,7 @@ pub(super) fn render(
                         ],
                         policy.cooldown_secs.to_string(),
                     )
+                    .glass(true)
                     .disabled(busy)
                     .on_change(cx.listener(move |this, val: &SharedString, _, cx| {
                         if let Ok(secs) = val.as_ref().parse::<u64>() {

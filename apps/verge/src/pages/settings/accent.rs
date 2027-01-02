@@ -144,6 +144,7 @@ fn panel(
                 ],
                 if tab == 0 { "palette" } else { "hsl" },
             )
+            .glass(true)
             .full_width()
             .tone(ink(c::POPOVER, cx))
             .on_change(move |value, _, cx| {

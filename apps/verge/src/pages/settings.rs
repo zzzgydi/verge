@@ -685,6 +685,7 @@ fn build_general_section(
                         lang_items,
                         settings.language.clone(),
                     )
+                    .glass(true)
                     .on_change(cx.listener(move |this, val: &SharedString, _, cx| {
                         let mut updated = lang_settings.clone();
                         updated.language = val.to_string();

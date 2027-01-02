@@ -192,13 +192,14 @@ pub(super) fn cell_switch_box(debug_id: impl Into<SharedString>, switch: CellSwi
         .child(switch)
 }
 
-/// Wraps a Cell `Segmented` control with a `debug_selector`.
+/// Wraps a Cell `Segmented` control with a `debug_selector`, applying the Liquid Glass
+/// capsule track so the active thumb stays crisp against `c::MUTED` Settings cards.
 pub(super) fn cell_segmented_box(debug_id: impl Into<SharedString>, seg: Segmented) -> Div {
     let debug_id = debug_id.into();
     div()
         .fixed_box()
         .debug_selector(move || debug_id.to_string())
-        .child(seg)
+        .child(seg.glass(true))
 }
 
 /// Cell squircle monospace value chip (`c::CARD` fill + `c::HAIRLINE` border + tabular `Google Sans Code`).

@@ -610,6 +610,7 @@ impl MainView {
                                 ],
                                 if grant_write { "rw" } else { "ro" },
                             )
+                            .glass(true)
                             .disabled(!global_read_write)
                             .on_change(move |val, _, cx| {
                                 let next_write = val.as_ref() == "rw" && global_read_write;
