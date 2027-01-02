@@ -40,7 +40,7 @@ impl MainView {
         let interval = cx.new(|cx| {
             InputState::new(window, cx).default_value(match profile.update_policy {
                 UpdatePolicy::Interval { seconds } => seconds.to_string(),
-                _ => String::new(),
+                UpdatePolicy::Manual => String::new(),
             })
         });
         let ua = cx.new(|cx| {

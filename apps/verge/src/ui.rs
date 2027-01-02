@@ -2175,13 +2175,13 @@ impl UiState {
                     AppCommand::UpdateProfileYaml { id, .. }
                         | AppCommand::UpdateProfileMergeConfig { id, .. }
                         | AppCommand::SetProfileMergeEnabled { id, .. }
-                        | AppCommand::UpdateRemoteProfile { id, .. }
+                        | AppCommand::UpdateRemoteProfile { id }
                         if self.selected_profile.as_ref() == Some(id)
                 ) {
                     self.clear_all_delay_caches();
                 }
                 if let AppCommand::UpdateProfileYaml { id, .. }
-                | AppCommand::UpdateRemoteProfile { id, .. }
+                | AppCommand::UpdateRemoteProfile { id }
                 | AppCommand::DeleteProfile { id } = request
                 {
                     self.clear_node_delay_prefix(&format!("sub:{}:", id.as_str()));
