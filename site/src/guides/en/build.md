@@ -14,9 +14,9 @@ cd verge
 
 All platforms require **Rust `1.100+`** (`stable` toolchain with `rustfmt` and `clippy`) and **Python 3**. The build scripts download the pinned `verge-mihomo` and `verge-tapd` binaries for your platform and verify their SHA-256 digests.
 
-## macOS (Apple Silicon, macOS 15+)
+## macOS (Apple Silicon or Intel, macOS 15+)
 
-You need an Apple Silicon Mac running macOS 15 or newer, Xcode Command Line Tools, Rust `1.100+`, Python 3.11+ with pip, and `jq`. The first DMG build downloads and verifies the pinned packaging tools.
+The native `<arch>` is `arm64` on Apple Silicon and `x86_64` on Intel. You need a Mac running macOS 15 or newer, Xcode Command Line Tools, Rust `1.100+`, Python 3.11+ with pip, and `jq`. The first DMG build downloads and verifies the pinned packaging tools.
 
 ```bash
 xcode-select --install
@@ -32,8 +32,8 @@ make release
 The build writes to `dist/` by default. Set `VERGE_DIST_DIR` to use a different absolute path.
 
 - `Verge.app` bundles Mihomo, the helper and Verge Tap. Local builds use ad hoc signing by default.
-- `Verge-macos-arm64.dmg` is the installer. Open it and drag Verge into Applications.
-- `Verge-macos-arm64.zip` is for in-app updates. Both the DMG and ZIP have a matching `.sha256` file.
+- `Verge-macos-<arch>.dmg` is the installer. Open it and drag Verge into Applications.
+- `Verge-macos-<arch>.zip` is for in-app updates. Both the DMG and ZIP have a matching `.sha256` file.
 
 For UI development, `make dev` launches a separate copy with its own data. It cannot change the system proxy, enable TUN or update the app. Run `make dev-stop` when finished.
 

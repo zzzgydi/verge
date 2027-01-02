@@ -41,7 +41,7 @@ def retry_job(run):
     jobs = get(f"{path}/attempts/{attempt}/jobs?per_page=100")["jobs"]
     for job in jobs:
         if (
-            job["name"] != "macOS (arm64)"
+            job["name"] not in ("macOS (arm64)", "macOS (x86_64)")
             or job["conclusion"] != "cancelled"
             or job["runner_id"]
             or job["steps"] != []

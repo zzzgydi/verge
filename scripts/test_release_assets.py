@@ -37,7 +37,10 @@ class ReleaseAssetsTests(unittest.TestCase):
     def test_core_excludes_optional_and_unknown_files(self):
         (self.source / "beta.json").write_text("unexpected")
         release.collect_core(self.source, self.destination)
-        self.assertEqual(len(list(self.destination.iterdir())), 16)
+        self.assertEqual(len(list(self.destination.iterdir())), 20)
+        for arch in release.ARCHES:
+            for suffix in ("dmg", "zip"):
+                release.verified_pair(self.destination, f"Verge-macos-{arch}.{suffix}")
         self.assertFalse((self.destination / "beta.json").exists())
 
     def test_required_installer_missing(self):

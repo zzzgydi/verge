@@ -9,7 +9,7 @@ This guide covers building Verge from source, running an isolated development in
 The default desktop build uses the native C/C++ toolchain for `aws-lc-rs`. The supported native targets need no separate CMake installation for the update verifier. The Ubuntu dependency installer already includes CMake.
 
 ### macOS (Primary)
-- **macOS 15+** (Apple Silicon for `.app` / `.dmg` packaging)
+- **macOS 15+** (Apple Silicon or Intel)
 - **Xcode Command Line Tools**
 - **Rust `1.100+`** with `rustfmt` and `clippy`. The workspace selects `stable`. The macOS build and test scripts honor `RUSTUP_TOOLCHAIN` and otherwise prefer an installed `1.100.1` toolchain.
 - **Python 3** and **`jq`** for development. DMG packaging requires Python 3.11+ with pip. The packaging script checks `python3` on your PATH first, then looks for an installed interpreter via `uv` or Homebrew.
@@ -83,17 +83,17 @@ Dev builds block changes to the system proxy and PAC settings, TUN activation, h
 
 ## Building Release Artifacts
 
-### macOS (`arm64`)
+### macOS (`arm64` or `x86_64`)
 
 ```bash
 make release
 ```
 
-The build writes these files to `dist/` or `$VERGE_DIST_DIR`.
+The build writes these files to `dist/` or `$VERGE_DIST_DIR`. The native `<arch>` is `arm64` on Apple Silicon and `x86_64` on Intel.
 
 - `Verge.app` — Standalone application bundle with pinned `verge-mihomo`, `verge-helper`, and `verge-tapd`
-- `Verge-macos-arm64.dmg` & `.sha256` — Drag-to-install DMG with the same Finder layout locally and in CI. The first build installs hash-pinned Python wheels from `scripts/dmg-requirements.txt` into `.cache/`. Packaging mounts the image read-only to verify the background, icon positions, Applications link and app contents.
-- `Verge-macos-arm64.zip` & `.sha256` — In-app updater archive
+- `Verge-macos-<arch>.dmg` & `.sha256` — Drag-to-install DMG with the same Finder layout locally and in CI. The first build installs hash-pinned Python wheels from `scripts/dmg-requirements.txt` into `.cache/`. Packaging mounts the image read-only to verify the background, icon positions, Applications link and app contents.
+- `Verge-macos-<arch>.zip` & `.sha256` — In-app updater archive
 
 To sign locally with an installed Developer ID identity, set `VERGE_CODESIGN_IDENTITY` for the build.
 

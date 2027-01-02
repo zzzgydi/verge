@@ -14,9 +14,9 @@ cd verge
 
 所有平台都需要 **Rust `1.100+`**（`stable` 工具链，包含 `rustfmt` 和 `clippy`）和 **Python 3**。构建脚本会自动下载对应平台的 `verge-mihomo` 和 `verge-tapd`，并校验 SHA-256。
 
-## macOS（Apple Silicon，macOS 15+）
+## macOS（Apple Silicon 或 Intel，macOS 15+）
 
-需要 Apple Silicon 芯片的 Mac、macOS 15 或更高版本、Xcode Command Line Tools、Rust `1.100+`、Python 3.11+（含 pip）和 `jq`。首次制作 DMG 会下载并校验固定版本的打包工具。
+构建使用本机架构，文件名中的 `<arch>` 在 Apple 芯片上为 `arm64`，在 Intel 芯片上为 `x86_64`。需要 macOS 15 或更高版本、Xcode Command Line Tools、Rust `1.100+`、Python 3.11+（含 pip）和 `jq`。首次制作 DMG 会下载并校验固定版本的打包工具。
 
 ```bash
 xcode-select --install
@@ -34,8 +34,8 @@ make release
 产物默认写入 `dist/`，也可以用 `VERGE_DIST_DIR` 指定其他绝对路径。
 
 - `Verge.app` 内置 Mihomo、Helper 和 Verge Tap，默认使用 ad hoc 签名。
-- `Verge-macos-arm64.dmg` 用于拖拽安装。打开后将应用拖入「应用程序」。
-- `Verge-macos-arm64.zip` 供应用内更新使用。DMG 和 ZIP 都有对应的 `.sha256` 文件。
+- `Verge-macos-<arch>.dmg` 用于拖拽安装。打开后将应用拖入「应用程序」。
+- `Verge-macos-<arch>.zip` 供应用内更新使用。DMG 和 ZIP 都有对应的 `.sha256` 文件。
 
 只想调试界面时，可以用 `make dev` 启动数据独立的开发版。它不能更改系统代理、启用 TUN 或更新应用。结束调试时运行 `make dev-stop`。
 

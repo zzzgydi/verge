@@ -44,10 +44,18 @@ jobs:
           python3 -m unittest scripts/test_*.py
 
   macos:
-    name: macOS (arm64)
+    name: macOS (${{ matrix.arch }})
     needs: preflight
     if: needs.preflight.outputs.scope == 'full'
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     env:
       CARGO_TERM_COLOR: always
       VERGE_UPDATE_MLDSA65_PUBLIC_KEY: ${{ vars.VERGE_UPDATE_MLDSA65_PUBLIC_KEY }}
@@ -68,6 +76,7 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+          test "$(uname -m)" = "${{ matrix.arch }}"
 
       - name: Cache Cargo dependencies and build artifacts
         uses: actions/cache@v6
@@ -77,9 +86,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ matrix.arch }}-cargo-
 
       - name: Verify headless DMG layout
         run: |
@@ -90,7 +99,7 @@ jobs:
           echo 'fn main() {}' | rustc - -o "$app/Contents/MacOS/verge-gpui"
           codesign --force --sign - "$app"
           ./scripts/build-dmg.sh
-          (cd "$VERGE_DIST_DIR" && shasum -a 256 -c Verge-macos-arm64.dmg.sha256)
+          (cd "$VERGE_DIST_DIR" && shasum -a 256 -c Verge-macos-${{ matrix.arch }}.dmg.sha256)
 
       - name: Run Rust workspace tests and clippy
         run: ./scripts/check-rust-workspaces.sh

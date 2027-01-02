@@ -43,9 +43,9 @@
 
 当前 Windows 版本尚未使用 Authenticode 签名。安装前请阅读[代码签名政策（Code signing policy）](docs/code-signing.zh-CN.md)和[桌面客户端隐私政策](docs/desktop-privacy.zh-CN.md)。
 
-### macOS（主力支持 — Apple Silicon，macOS 15+）
+### macOS 15+
 
-前往 [GitHub Releases](https://github.com/zzzgydi/verge/releases) 下载 `Verge-macos-arm64.dmg`，将 **Verge.app** 拖入 `/Applications` 后启动。
+前往 [GitHub Releases](https://github.com/zzzgydi/verge/releases)，Apple 芯片请选择 `Verge-macos-arm64.dmg`，Intel 芯片请选择 `Verge-macos-x86_64.dmg`。v0.2.1-beta.3 及之前的版本仅提供 Apple 芯片安装包。将 **Verge.app** 拖入 `/Applications` 后启动。
 
 > 如需自行编译，请参见[从源码构建](https://useverge.app/docs/build/)（`make release`）。
 

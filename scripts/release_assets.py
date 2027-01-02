@@ -13,8 +13,7 @@ import tomllib
 
 ARCHES = ("x86_64", "arm64")
 CORE = (
-    "Verge-macos-arm64.dmg",
-    "Verge-macos-arm64.zip",
+    *(f"Verge-macos-{arch}.{ext}" for arch in ARCHES for ext in ("dmg", "zip")),
     *(f"Verge-windows-{arch}{suffix}" for arch in ARCHES for suffix in (".zip", "-setup.exe")),
     *(f"Verge-linux-{arch}.tar.gz" for arch in ARCHES),
 )

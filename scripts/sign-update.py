@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 NUMBER = r"(?:0|[1-9][0-9]*)"
 TAG = re.compile(rf"v({NUMBER})\.({NUMBER})\.({NUMBER})(?:-(beta|rc)\.{NUMBER})?")
 ASSET = re.compile(
-    r"Verge-(?:macos-arm64\.(?:zip|dmg)"
+    r"Verge-(?:macos-(?:arm64|x86_64)\.(?:zip|dmg)"
     r"|windows-(?:x86_64|arm64)(?:\.zip|-setup\.exe)"
     r"|linux-(?:x86_64|arm64)\.(?:tar\.gz|AppImage|deb|rpm|pkg\.tar\.zst))"
 )

@@ -49,7 +49,7 @@ Configure the [Release workflow](../.github/workflows/release.yml) before buildi
 
 Desktop builds embed the repository variable at compile time. Keep the seed out of build jobs, logs and artifacts. Branch pushes and manual **Release** dry runs do not receive it. The [signer](../scripts/sign-update.py) checks that the public key derived from the seed matches the configured verification key.
 
-Restrict the `release` environment to `v*` tags and require maintainer approval. The tag must match the version in `apps/verge/Cargo.toml` with a leading `v`. After approval, the release job checks eight required downloads and their SHA-256 files before creating an unpublished draft.
+Restrict the `release` environment to `v*` tags and require maintainer approval. The tag must match the version in `apps/verge/Cargo.toml` with a leading `v`. After approval, the release job checks ten required downloads and their SHA-256 files before creating an unpublished draft.
 
 | Tag | Draft type | Update metadata |
 | --- | --- | --- |

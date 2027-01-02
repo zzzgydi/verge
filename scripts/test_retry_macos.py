@@ -31,6 +31,10 @@ class RetryTests(unittest.TestCase):
             self.run_info["run_attempt"] = attempt
             self.assertEqual(retry_macos.retry_job(self.run_info), expected)
 
+    def test_retries_an_unassigned_intel_runner(self):
+        self.job["name"] = "macOS (x86_64)"
+        self.assertEqual(retry_macos.retry_job(self.run_info), 20)
+
     def test_no_retry_for_other_cancellations_or_failures(self):
         for changes in ({"name": "Linux"}, {"steps": [{}]}, {"runner_id": 5}, {"conclusion": "failure"}):
             with self.subTest(changes=changes), patch.dict(self.job, changes):
