@@ -2199,15 +2199,13 @@ pub fn probe_multi_source(
     mode: Option<RunMode>,
 ) -> Vec<MultiSourceProbe> {
     std::thread::scope(|scope| {
-        let handles: Vec<(&'static str, _)> = MULTI_SOURCE_NAMES
-            .iter()
-            .map(|&name| {
-                let handle = scope.spawn(move || {
-                    probe_single_multi_source(name, proxy_url, core_running, rules, proxies, mode)
-                });
-                (name, handle)
-            })
-            .collect();
+        // Spawn every probe before joining any of them.
+        let handles = MULTI_SOURCE_NAMES.map(|name| {
+            let handle = scope.spawn(move || {
+                probe_single_multi_source(name, proxy_url, core_running, rules, proxies, mode)
+            });
+            (name, handle)
+        });
 
         handles
             .into_iter()

@@ -761,10 +761,7 @@ pub(super) fn check_with_targets(
         } else if mode == RunMode::Direct {
             finding(&mut report, "direct_mode", Severity::Notice, "");
         } else {
-            let active_yaml = runtime_yaml
-                .as_ref()
-                .cloned()
-                .or_else(|| load_active_yaml(&context.profiles));
+            let active_yaml = runtime_yaml.or_else(|| load_active_yaml(&context.profiles));
             let nodes =
                 active_probe_nodes(&proxies, mode, active_yaml.as_ref(), explicit_target_groups);
             if nodes.is_empty() {

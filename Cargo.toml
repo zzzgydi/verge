@@ -13,6 +13,8 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/zzzgydi/verge"
 
 [workspace.lints.clippy]
+needless_collect = "deny"
+option_as_ref_cloned = "deny"
 redundant_clone = "deny"
 
 # Work around Cargo resolving disabled optional gpui-fast deps (icu_properties ^2.4)

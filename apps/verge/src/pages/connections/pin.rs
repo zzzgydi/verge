@@ -196,7 +196,7 @@ impl MainView {
             let preview = snapshot.preview_rule().unwrap_or_default();
             let request = snapshot.current_request();
 
-            let kinds: Vec<(PinMatchKind, &'static str, &'static str, String)> = [
+            let kinds = [
                 (
                     PinMatchKind::DomainSuffix,
                     "pin-route-kind-domain_suffix",
@@ -217,8 +217,7 @@ impl MainView {
                 ),
             ]
             .into_iter()
-            .filter_map(|(kind, id, label_key, pattern)| Some((kind, id, label_key, pattern?)))
-            .collect();
+            .filter_map(|(kind, id, label_key, pattern)| Some((kind, id, label_key, pattern?)));
 
             let scope_hint_key = "connections.pin_route.scope_profile";
             let scope_hint_selector = "pin-route-scope-profile";
@@ -246,8 +245,8 @@ impl MainView {
                                         .text_color(cx.theme().foreground)
                                         .child(tr(lang, "connections.pin_route.match_type")),
                                 )
-                                .child(h_flex().gap_1p5().flex_wrap().children(
-                                    kinds.into_iter().map(|(kind, id, label_key, pattern)| {
+                                .child(h_flex().gap_1p5().flex_wrap().children(kinds.map(
+                                    |(kind, id, label_key, pattern)| {
                                         let active = selected_kind == kind;
                                         let state_handle = dialog_state.clone();
                                         Button::new(id)
@@ -268,8 +267,8 @@ impl MainView {
                                                     cx.notify();
                                                 });
                                             })
-                                    }),
-                                )),
+                                    },
+                                ))),
                         )
                         .child(
                             v_flex()
