@@ -392,11 +392,7 @@ fn prepare_tun_lease(
 }
 
 #[cfg(windows)]
-fn wait_for_elevated_tun(
-    engine: &mut Engine,
-    device: &str,
-    cancel: Option<&AtomicBool>,
-) -> Result<(), AppError> {
+fn wait_for_elevated_tun(engine: &mut Engine, cancel: Option<&AtomicBool>) -> Result<(), AppError> {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut last_tun_error: Option<AppError> = None;
     loop {
@@ -414,16 +410,10 @@ fn wait_for_elevated_tun(
             ));
         }
         if engine.runtime.version().is_ok() {
-            // On Windows, Mihomo starts its REST controller before Wintun finishes
-            // binding the TUN adapter (~300ms); wait for both TUN readiness and
-            // proxy port PID ownership (against the helper-managed core PID) before
-            // checking the runtime baseline.
-            match engine.runtime.verify_tun(device) {
-                Ok(()) => match engine.supervisor.health(Duration::from_millis(250)) {
-                    Ok(_) => break,
-                    Err(err) if err.code == ErrorCode::Conflict => return Err(err),
-                    Err(err) => last_tun_error = Some(err),
-                },
+            // The supervisor checks both proxy port ownership and the managed TUN.
+            match engine.supervisor.health(Duration::from_millis(250)) {
+                Ok(_) => break,
+                Err(err) if err.code == ErrorCode::Conflict => return Err(err),
                 Err(err) => last_tun_error = Some(err),
             }
         }
@@ -489,7 +479,7 @@ fn apply_tun_lease(
     let candidate = profiles.commit_runtime_candidate(staged)?;
     core.apply_config(&candidate)?;
     #[cfg(windows)]
-    wait_for_elevated_tun(engine, &lease.device, cancel)?;
+    wait_for_elevated_tun(engine, cancel)?;
     #[cfg(unix)]
     if let Some(cancel) = cancel {
         wait_for_recovered_tun(engine, cancel)?;
@@ -2273,6 +2263,106 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
         let _ = fs::remove_file(&backend.config.helper_socket);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reload_waits_for_tun_before_returning_to_the_recovery_poll() {
+        use crate::platform::TunLease;
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpStream;
+
+        let (mut backend, dir) = super::super::tests::test_backend("windows-tun-reload");
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let controller = TcpListener::bind("127.0.0.1:0").unwrap();
+        backend.config.controller = controller.local_addr().unwrap();
+        let path = dir.join("runtime.yaml");
+        fs::write(
+            &path,
+            format!("mixed-port: {port}\ntun: {{enable: true, device: Verge}}\n"),
+        )
+        .unwrap();
+        let mut supervisor = CoreSupervisor::new(
+            MihomoConfig {
+                binary: std::env::current_exe().unwrap(),
+                working_dir: dir.clone(),
+                controller: backend.config.controller,
+                secret: backend.config.secret.clone(),
+                max_restarts: 0,
+                restart_backoff: Duration::ZERO,
+                stop_timeout: Duration::ZERO,
+                log_capacity: 8,
+            },
+            path,
+        )
+        .unwrap();
+        supervisor.set_test_managed_tun("Verge");
+        backend.tun_lease = Some(TunLease::managed_marker("Verge"));
+
+        // The proxy listener and /version are ready throughout. Publish the
+        // leased adapter on the third /configs read, then simulate a real loss.
+        let ready = Arc::new(AtomicBool::new(false));
+        let published = ready.clone();
+        let server = std::thread::spawn(move || {
+            let mut reads = 0;
+            loop {
+                let (mut stream, _) = controller.accept().unwrap();
+                let mut request = BufReader::new(&stream).lines();
+                let Some(line) = request.next() else { break };
+                let line = line.unwrap();
+                for header in request {
+                    if header.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let body = match line.split_whitespace().nth(1) {
+                    Some("/version") => r#"{"version":"1.19.36"}"#,
+                    Some("/configs") => {
+                        reads += 1;
+                        match reads {
+                            2 => r#"{"tun":{"enable":true,"device":"Other"}}"#,
+                            3 | 4 => {
+                                published.store(true, Ordering::Release);
+                                r#"{"tun":{"enable":true,"device":"Verge"}}"#
+                            }
+                            _ => r#"{"tun":{"enable":false,"device":"Verge"}}"#,
+                        }
+                    }
+                    _ => r#"{}"#,
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        SupervisorControl::new(&mut supervisor, Duration::from_secs(3))
+            .health()
+            .unwrap();
+        backend.engine = Some(Engine {
+            supervisor,
+            runtime: backend.config.build_runtime().unwrap(),
+        });
+        let ready_at_return = ready.load(Ordering::Acquire);
+        let first = backend.poll_at(Instant::now()).unwrap();
+        let second = backend.poll_at(Instant::now()).unwrap();
+        drop(TcpStream::connect(backend.config.controller).unwrap());
+        server.join().unwrap();
+        let reason = backend.tun_recovery.as_ref().map(|r| r.reason);
+        backend.cancel_tun_recovery();
+        drop(backend);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(first, TunPollAction::None);
+        assert!(
+            ready_at_return,
+            "reload completed before the leased device was ready"
+        );
+        assert_eq!(second, TunPollAction::RecoveryScheduled);
+        assert_eq!(reason, Some(TunFailureReason::StateVerificationFailed));
     }
 
     #[test]

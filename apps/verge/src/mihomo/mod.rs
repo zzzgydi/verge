@@ -804,6 +804,12 @@ impl CoreSupervisor {
         self.state = SupervisorState::Running { pid };
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn set_test_managed_tun(&mut self, device: &str) {
+        self.set_test_running_pid(std::process::id());
+        self.managed_lease = Some(crate::platform::TunLease::managed_marker(device));
+    }
+
     fn includes_watchdog_children(&self) -> bool {
         #[cfg(unix)]
         {
@@ -953,6 +959,15 @@ impl CoreSupervisor {
         }
         let health = probe_health(self.config.controller, &self.config.secret, timeout)?;
         self.verify_configured_proxy_listener(self.health_config()?.listener.as_ref())?;
+        // On Windows REST and the proxy port can be ready before Wintun.
+        // Keep managed reloads in the caller's bounded health retry loop
+        // until the leased adapter is visible to the runtime poll as well.
+        #[cfg(windows)]
+        if let Some(lease) = &self.managed_lease {
+            let transport =
+                TcpControllerTransport::new(self.config.controller, &self.config.secret, timeout)?;
+            MihomoClient::new(transport).verify_tun(&lease.device)?;
+        }
         Ok(health)
     }
 
