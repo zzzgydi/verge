@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{collections::HashMap, net::IpAddr};
 
 use ipnet::IpNet;
 use windows_sys::Win32::{
@@ -31,7 +31,7 @@ pub(crate) fn probe_routes(tun_device: &str) -> Option<ProbeRoutes> {
     Some(snapshot)
 }
 
-fn interface_info(index: u32, family: ADDRESS_FAMILY) -> Option<(String, u32)> {
+fn interface_info(index: u32, family: ADDRESS_FAMILY) -> Option<(String, Option<u32>)> {
     let mut adapter = MIB_IF_ROW2 {
         InterfaceIndex: index,
         ..Default::default()
@@ -46,12 +46,14 @@ fn interface_info(index: u32, family: ADDRESS_FAMILY) -> Option<(String, u32)> {
         || adapter.Type == IF_TYPE_SOFTWARE_LOOPBACK
         || unsafe { GetIpInterfaceEntry(&raw mut ip) } != 0
         || !ip.Connected
-        || ip.DisableDefaultRoutes
     {
         return None;
     }
     let end = adapter.Alias.iter().position(|&ch| ch == 0)?;
-    Some((String::from_utf16(&adapter.Alias[..end]).ok()?, ip.Metric))
+    Some((
+        String::from_utf16(&adapter.Alias[..end]).ok()?,
+        (!ip.DisableDefaultRoutes).then_some(ip.Metric),
+    ))
 }
 
 pub(crate) struct ProbeRoutes {
@@ -61,7 +63,7 @@ pub(crate) struct ProbeRoutes {
 
 #[derive(Default)]
 struct FamilyRoutes {
-    tun: Option<u32>,
+    has_tun_default: bool,
     // Combined metric, interface index and adapter name.
     best: Option<(u64, u32, String)>,
     specific: Vec<(u32, IpNet)>,
@@ -71,12 +73,13 @@ impl ProbeRoutes {
     fn new(
         routes: &[MIB_IPFORWARD_ROW2],
         tun_device: &str,
-        lookup: impl Fn(u32, ADDRESS_FAMILY) -> Option<(String, u32)>,
+        lookup: impl Fn(u32, ADDRESS_FAMILY) -> Option<(String, Option<u32>)>,
     ) -> Self {
         let mut snapshot = Self {
             v4: FamilyRoutes::default(),
             v6: FamilyRoutes::default(),
         };
+        let mut interfaces = HashMap::new();
         for route in routes {
             if route.Loopback || (!route.Immortal && route.ValidLifetime == 0) {
                 continue;
@@ -99,6 +102,21 @@ impl ProbeRoutes {
                 }
             };
             let index = route.InterfaceIndex;
+            let Some((name, metric)) = interfaces
+                .entry((index, family))
+                .or_insert_with(|| lookup(index, family))
+                .as_ref()
+            else {
+                continue;
+            };
+            // The TUN can have connected routes in both families even if only
+            // one family has a default route. Neither subnet is a competing VPN.
+            if name.eq_ignore_ascii_case(tun_device) {
+                if dest.PrefixLength == 0 && metric.is_some() {
+                    table.has_tun_default = true;
+                }
+                continue;
+            }
             // Even VPN adapters with DisableDefaultRoutes can own subnet and host
             // routes. Collect them before filtering eligible default gateways.
             if dest.PrefixLength != 0 {
@@ -111,13 +129,14 @@ impl ProbeRoutes {
                 }
                 continue;
             }
-            let Some((name, metric)) = lookup(index, family) else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case(tun_device) {
-                table.tun = Some(index);
-            } else if !name.is_empty() {
-                let candidate = (u64::from(route.Metric) + u64::from(metric), index, name);
+            if let Some(metric) = *metric
+                && !name.is_empty()
+            {
+                let candidate = (
+                    u64::from(route.Metric) + u64::from(metric),
+                    index,
+                    name.clone(),
+                );
                 if table.best.as_ref().is_none_or(|best| candidate < *best) {
                     table.best = Some(candidate);
                 }
@@ -139,7 +158,9 @@ impl ProbeRoutes {
             }
             let table = if ip.is_ipv4() { &self.v4 } else { &self.v6 };
             let (_, index, name) = table.best.as_ref()?;
-            table.tun?;
+            if !table.has_tun_default {
+                return None;
+            }
             return (!table.conflicts(*index, Some(ip))).then(|| name.clone());
         }
 
@@ -153,7 +174,9 @@ impl ProbeRoutes {
         } else {
             &self.v6
         };
-        table.tun?;
+        if !table.has_tun_default {
+            return None;
+        }
         let (_, index, name) = table.best.as_ref()?;
         if self
             .v6
@@ -172,9 +195,6 @@ impl ProbeRoutes {
 impl FamilyRoutes {
     fn conflicts(&self, index: u32, ip: Option<IpAddr>) -> bool {
         self.specific.iter().any(|(other, net)| {
-            if Some(*other) == self.tun {
-                return false;
-            }
             // Keep the split-default safeguard and leave more-specific routes
             // on other adapters to Windows. Link-local IPv6 routes are present
             // on every adapter and need a scope, so ignore them for DNS names.
@@ -203,11 +223,12 @@ mod tests {
         row
     }
 
-    fn lookup(index: u32, _: ADDRESS_FAMILY) -> Option<(String, u32)> {
+    fn lookup(index: u32, _: ADDRESS_FAMILY) -> Option<(String, Option<u32>)> {
         match index {
-            1 => Some(("VERGE".into(), 1)),
-            2 => Some(("Wi-Fi".into(), 40)),
-            3 => Some(("以太网".into(), 10)),
+            1 => Some(("VERGE".into(), Some(1))),
+            2 => Some(("Wi-Fi".into(), Some(40))),
+            3 => Some(("以太网".into(), Some(10))),
+            4 => Some(("VPN".into(), None)),
             _ => None,
         }
     }
@@ -259,6 +280,28 @@ mod tests {
         }
         routes[2].ValidLifetime = 0;
         assert_eq!(interface(&routes, "vpn.example").as_deref(), Some("Wi-Fi"));
+    }
+
+    #[test]
+    fn own_ipv6_subnet_and_disconnected_routes_do_not_block_ipv4_hostname_probes() {
+        let mut routes = [
+            route(1, AF_INET, 0),
+            route(2, AF_INET, 1),
+            route(1, AF_INET6, 0),
+            route(5, AF_INET, 0),
+        ];
+        routes[2].DestinationPrefix.PrefixLength = 126;
+        routes[2].DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte = "fdfe:dcba:9876::"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        routes[3].DestinationPrefix.PrefixLength = 8;
+        assert_eq!(
+            interface(&routes, "public.example").as_deref(),
+            Some("Wi-Fi")
+        );
+        routes[2].InterfaceIndex = 4;
+        assert_eq!(interface(&routes, "public.example"), None);
     }
 
     #[test]
