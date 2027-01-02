@@ -112,10 +112,13 @@ render time by `cell_ui::theme::ink(tone, cx)`. Never hard-code RGB literals in 
   - **5×5 LED Matrix `Lamp`**: Pure-GPUI CrommaCode `surface::lamp` port
     (`LampState::{Running, Waiting, Error, Done}`) for traffic-light status tabs and
     live sidebar indicators, with zero-CPU static `Done`/`Error` frames.
-  - **Unified Window Header & Sidebar**: 48px CrommaCode top header centering macOS
-    traffic lights at `(17, 17)` with a clean `SidebarOpen` toggle immediately to their
-    right; collapsed 64px sidebar renders active selections as 40×36 rounded-rectangle
-    squircles (`radius::CONTROL`), never circles.
+  - **Platform Window Chrome & Sidebar**: macOS renders zero top header bar (frameless
+    traffic lights at `(12, 12)` over a `38pt` safe drag strip); expanded sidebar shows
+    only the Verge logo + wordmark at rest (collapse icon fades in on row hover), while
+    collapsed `76px` sidebar swaps the logo slot for a centered `44×36` rounded-rect
+    `SidebarOpen` button and renders active selections as `44×36` squircles
+    (`radius::CONTROL`), never circles. Windows / Linux CSD uses the unified `48px`
+    CrommaCode `TitleBar` header.
   - **Segmented**: Liquid Glass capsule track (`Segmented::new(...).glass(true)`) or
     transparent pill bar with spring-driven 4-axis thumb.
   - **Badges**: Unified capsule `Badge` (`Primary`, `Tinted`, `Secondary`, `Outline`,

@@ -2651,11 +2651,19 @@ impl Render for MainView {
             }
         };
         let window_inset = crate::appearance::metrics::WINDOW_INSET;
+        let desktop_titlebar = uses_desktop_titlebar(window);
         #[cfg(target_os = "linux")]
         let corner_radii = gpui_kit::component::window_corner_radii(window, cx);
-        let window_header = self.window_header(window, cx);
+        let desktop_header = desktop_titlebar.then(|| self.desktop_header(window, cx));
         let sidebar = self.sidebar(window, cx);
         let runtime_notices = self.render_runtime_notices(cx);
+        let top_drag = (!desktop_titlebar).then(|| {
+            pages::components::window_drag_region("window-top-drag", window, cx)
+                .debug_selector(|| "window-top-drag".into())
+                .w_full()
+                .h(px(window_inset))
+                .flex_shrink_0()
+        });
         let cell_window_bg = ink(c::WINDOW, cx);
         let cell_content_bg = ink(c::BACKGROUND, cx);
         let cell_hairline = ink(c::HAIRLINE, cx);
@@ -2670,6 +2678,7 @@ impl Render for MainView {
             .h_full()
             .pr(px(window_inset))
             .pb(px(window_inset))
+            .when_some(top_drag, |this, drag| this.child(drag))
             .child(
                 cell_ui::SurfaceExt::surface(
                     v_flex()
@@ -2883,7 +2892,7 @@ impl Render for MainView {
             })
             .type_style(style::BASE)
             .text_color(cell_fg)
-            .child(window_header)
+            .when_some(desktop_header, |this, header| this.child(header))
             .child(
                 h_flex()
                     .flex_1()

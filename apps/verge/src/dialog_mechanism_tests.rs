@@ -4021,19 +4021,13 @@ fn sidebar_navigation_and_collapsed_alignment(cx: &mut TestAppContext) {
     let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
     let profiles = cx.debug_bounds("nav-Profiles").unwrap();
     let home = cx.debug_bounds("nav-Home").unwrap();
-    let sidebar = cx.debug_bounds("verge-sidebar").unwrap();
-    let header = cx.debug_bounds("window-header").unwrap();
     assert!(cx.debug_bounds("theme-toggle").is_none());
     let traffic = cx
         .debug_bounds("sidebar-traffic")
         .expect("non-Home sidebar must render live traffic strip");
     assert!(
-        toggle.bottom() <= header.bottom() + gpui_kit::px(0.5),
-        "sidebar toggle {toggle:?} must sit inside top window header {header:?}"
-    );
-    assert!(
-        (sidebar.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
-        "sidebar {sidebar:?}, menu {profiles:?}"
+        (toggle.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
+        "toggle {toggle:?}, menu {profiles:?}"
     );
     assert!(
         (traffic.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
@@ -4152,32 +4146,28 @@ fn sidebar_theme_toggle_and_traffic_light_safe_area_hold_in_both_states(cx: &mut
         cx.run_until_parked();
 
         let sidebar = cx.debug_bounds("verge-sidebar").unwrap();
-        let header = cx.debug_bounds("window-header").unwrap();
+        let drag = cx.debug_bounds("sidebar-window-drag").unwrap();
         let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
         let settings = cx.debug_bounds("nav-Settings").unwrap();
         let pane = cx.debug_bounds("content-pane").unwrap();
 
         assert_eq!(sidebar.size.width, px(expected_width));
-        assert_eq!(
-            pane.top(),
-            header.bottom(),
-            "content-pane top {:?} must align flush beneath window header bottom {:?}",
-            pane.top(),
-            header.bottom()
-        );
-        assert_eq!(
-            sidebar.top(),
-            header.bottom(),
-            "sidebar top {:?} must align flush beneath window header bottom {:?}",
-            sidebar.top(),
-            header.bottom()
+        let expected_top = if cfg!(target_os = "windows") {
+            px(crate::appearance::metrics::DESKTOP_TITLEBAR_HEIGHT)
+        } else {
+            px(8.)
+        };
+        assert_eq!(pane.top(), expected_top);
+        assert!(
+            pane.left() >= px(68.),
+            "content-pane left {:?} must clear macOS traffic lights (~68px) when collapsed={collapsed}",
+            pane.left()
         );
         if cfg!(target_os = "macos") {
-            let spacer = cx.debug_bounds("window-header-lights-spacer").unwrap();
-            assert_eq!(header.size.height, px(MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT));
+            assert_eq!(drag.size.height, px(MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT));
             assert!(
-                toggle.left() >= spacer.right() - px(0.5),
-                "sidebar-toggle {toggle:?} must sit right of macOS traffic lights spacer {spacer:?}"
+                toggle.top() >= drag.bottom(),
+                "sidebar-toggle {toggle:?} must sit below macOS traffic-light safe area {drag:?}"
             );
         }
         assert!(
