@@ -1057,6 +1057,8 @@
   "health.history_local_alerts": "{count} 项本地异常",
   "home.listen_port": "监听端口",
   "tray.copy_env": "复制环境变量",
+  "tray.copy_env_powershell": "复制环境变量（PowerShell）",
+  "proxy_env.copy_windows": "复制 PowerShell 代理环境变量（Shift + 单击复制 Bash 命令）",
   "proxy_env.copy": "复制代理环境变量",
   "proxy_env.copied": "代理环境变量已复制到剪贴板",
   "proxy_env.unavailable": "当前无可用代理端口",

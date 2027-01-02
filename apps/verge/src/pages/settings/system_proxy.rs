@@ -359,26 +359,14 @@ pub(super) fn render_unsupported_desktop_card(
                                     Button::new("settings-unsupported-copy-env")
                                         .debug_selector(|| "settings-unsupported-copy-env".into())
                                         .label(tr(lang, "proxy.unsupported_desktop.copy_command"))
+                                        .tooltip(super::network::proxy_env_copy_hint(lang))
                                         .icon(IconName::Copy)
                                         .small()
                                         .h(control_height)
                                         .outline()
                                         .disabled(disabled)
                                         .when(!disabled, |b| b.cursor_pointer())
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(cmd) = proxy_env.clone() {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    cmd,
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success(tr(
-                                                        lang,
-                                                        "proxy_env.copied",
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        })
+                                        .on_click(cx.listener(super::network::copy_proxy_env))
                                 }),
                         ),
                 )
