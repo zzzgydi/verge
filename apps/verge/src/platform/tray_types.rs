@@ -25,7 +25,14 @@ impl TrayIndicator {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TrayCommand {
     ShowMainWindow,
-    SetSystemProxy { enabled: bool, request_id: u64 },
+    SetSystemProxy {
+        enabled: bool,
+        request_id: u64,
+    },
+    #[cfg(target_os = "macos")]
+    SetTun {
+        enabled: bool,
+    },
     CopyProxyEnv,
     SetMode(RunMode),
     SelectProfile(ProfileId),
@@ -53,6 +60,8 @@ pub struct TrayMenuState {
     pub language: String,
     pub system_proxy_enabled: bool,
     pub can_enable_system_proxy: bool,
+    #[cfg(target_os = "macos")]
+    pub tun_enabled: Option<bool>,
     pub proxy_env_command: Option<String>,
     pub mode: Option<RunMode>,
     pub profiles: Vec<(ProfileId, String)>,
@@ -78,6 +87,7 @@ pub struct TraySnapshot {
 impl TrayMenuState {
     pub(super) fn same_structure(&self, other: &Self) -> bool {
         self.language == other.language
+            && self.tun_enabled == other.tun_enabled
             && self.mode == other.mode
             && self.profiles == other.profiles
             && self.selected_profile == other.selected_profile

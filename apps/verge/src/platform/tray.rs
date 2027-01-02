@@ -452,6 +452,14 @@ fn menu_entries(state: &TrayMenuState) -> Vec<Entry> {
             state.system_proxy_enabled,
             can_change_proxy(state),
         ),
+        Entry::check(
+            tr(lang, "settings.network.tun"),
+            TrayCommand::SetTun {
+                enabled: state.tun_enabled != Some(true),
+            },
+            state.tun_enabled == Some(true),
+            state.tun_enabled.is_some(),
+        ),
         Entry::action(
             tr(lang, "tray.copy_env"),
             TrayCommand::CopyProxyEnv,
@@ -1521,6 +1529,25 @@ mod tests {
     }
 
     #[test]
+    fn tun_menu_tracks_verified_state_and_sends_explicit_intent() {
+        for current in [None, Some(false), Some(true)] {
+            let state = TrayMenuState {
+                tun_enabled: current,
+                ..Default::default()
+            };
+            assert!(matches!(&menu_entries(&state)[9],
+                Entry::Item { command: Some(TrayCommand::SetTun { enabled: target }),
+                    checked: Some(checked), enabled, .. }
+                    if *enabled == current.is_some() && *checked == (current == Some(true)) && *target != *checked
+            ));
+            assert_eq!(
+                state.same_structure(&TrayMenuState::default()),
+                current.is_none()
+            );
+        }
+    }
+
+    #[test]
     fn copy_proxy_env_item_tracks_port_availability_and_locale() {
         let mut state = TrayMenuState {
             language: "en".into(),
@@ -1528,7 +1555,7 @@ mod tests {
         };
         let initial = state.clone();
         assert!(matches!(
-            &menu_entries(&state)[9],
+            &menu_entries(&state)[10],
             Entry::Item {
                 label,
                 command: Some(TrayCommand::CopyProxyEnv),
@@ -1543,7 +1570,7 @@ mod tests {
         );
         assert!(state.same_structure(&initial));
         assert!(matches!(
-            &menu_entries(&state)[9],
+            &menu_entries(&state)[10],
             Entry::Item {
                 label,
                 command: Some(TrayCommand::CopyProxyEnv),
@@ -1554,7 +1581,7 @@ mod tests {
 
         state.language = "zh-CN".into();
         assert!(matches!(
-            &menu_entries(&state)[9],
+            &menu_entries(&state)[10],
             Entry::Item {
                 label,
                 command: Some(TrayCommand::CopyProxyEnv),

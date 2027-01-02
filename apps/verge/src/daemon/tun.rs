@@ -1420,6 +1420,27 @@ impl Backend {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn tun_toggle_settings(
+        &mut self,
+        enabled: bool,
+    ) -> Result<NetworkSettings, AppError> {
+        // The existing disable path must also work with an unreachable controller.
+        let mut settings = if !enabled && self.tun_lease.is_some() {
+            self.tun_session
+                .as_ref()
+                .map(|s| s.settings.clone())
+                .unwrap_or_default()
+        } else {
+            let Some(engine) = &mut self.engine else {
+                return Err(self.runtime_unavailable());
+            };
+            engine.runtime.network_settings()?
+        };
+        settings.tun_enabled = enabled;
+        Ok(settings)
+    }
+
     pub(super) fn set_tun_network(
         &mut self,
         settings: &NetworkSettings,

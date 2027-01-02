@@ -175,6 +175,15 @@ impl TrayState {
     }
 
     pub(super) fn publish(&mut self, backend: &Backend, send: impl FnOnce(TraySnapshot)) {
+        #[cfg(target_os = "macos")]
+        let tun_enabled = {
+            let state = (!backend.config.channel.is_dev()
+                && backend.engine.is_some()
+                && !backend.tun_recovery_active())
+            .then_some(backend.tun_lease.is_some());
+            self.menu_dirty |= self.menu.tun_enabled != state;
+            state
+        };
         let mitm_running = backend.tap.is_running_snapshot();
         let mitm_paused = backend.tap.is_paused();
         if self.menu.mitm_running != mitm_running || self.menu.mitm_paused != mitm_paused {
@@ -184,6 +193,8 @@ impl TrayState {
             let selected_profile = backend.profiles.selected().cloned();
             let runtime = backend.runtime_settings_snapshot();
             let menu = TrayMenuState {
+                #[cfg(target_os = "macos")]
+                tun_enabled,
                 language: backend.settings.get().language.clone(),
                 system_proxy_enabled: self
                     .system_proxy
@@ -398,6 +409,18 @@ pub(super) fn execute_inner(
                 return Err(AppError::new(ErrorCode::PlatformFailed, error.to_string()));
             }
             return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        TrayCommand::SetTun { enabled } => {
+            backend.ensure_tun_recovery_idle()?;
+            if backend.config.channel.is_dev() {
+                return Err(crate::identity::dev_restriction());
+            }
+            if enabled == backend.tun_lease.is_some() {
+                return Ok(None);
+            }
+            let settings = backend.tun_toggle_settings(enabled)?;
+            UiRequest::Runtime(RuntimeCommand::SetNetworkSettings { settings })
         }
         TrayCommand::SetSystemProxy { enabled, .. } => {
             UiRequest::SystemProxy(SystemProxyCommand::SetEnabled { enabled })
