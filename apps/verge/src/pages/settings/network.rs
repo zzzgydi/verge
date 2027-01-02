@@ -1,5 +1,8 @@
 mod dialogs;
-use super::components::{SettingRow, SettingsSection, field, v_form};
+use super::components::{
+    SettingRow, SettingsSection, cell_button_box, cell_button_tip, cell_mono_chip,
+    cell_notice_banner, cell_switch_box, field, v_form,
+};
 use crate::{
     domain::{CoreNetworkSettings, HelperStatus, RuntimeSettings},
     format,
@@ -7,16 +10,18 @@ use crate::{
     ui::UiAction,
     view::MainView,
 };
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::{Input, InputState, NumberInput},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    notification::Notification,
-    switch::Switch,
+use cell_ui::palette as c;
+use cell_ui::tokens::space;
+use cell_ui::{
+    Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Select, SelectItem,
+    SelectVariant, Switch, SwitchSize, TwExt as _,
 };
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _, h_flex,
+    input::{InputState, NumberInput},
+    notification::Notification,
+};
+use gpui_kit::*;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 pub(crate) struct NetworkForm {
@@ -175,22 +180,18 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             ])
             .child(
                 h_flex()
-                    .w_full()
                     .justify_end()
                     .items_center()
-                    .gap_2()
-                    .child(
+                    .flex_wrap()
+                    .gap_n(space::_8)
+                    .child(cell_button_tip(
+                        "copy-proxy-env-tip",
+                        Some("copy-proxy-env"),
+                        proxy_env_tooltip,
                         Button::new("copy-proxy-env")
-                            .debug_selector(|| "copy-proxy-env".to_string())
-                            .small()
-                            .w(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .icon(IconName::Copy)
-                            .accessibility_label(tr(lang, "proxy_env.copy"))
-                            .tooltip(proxy_env_tooltip)
-                            .outline()
+                            .variant(ButtonVariant::Icon)
+                            .icon(Icon::Copy)
                             .disabled(copy_env_disabled)
-                            .when(!copy_env_disabled, |b| b.cursor_pointer())
                             .on_click(move |_, window, cx| {
                                 if let Some(command) = proxy_env.clone() {
                                     cx.write_to_clipboard(ClipboardItem::new_string(command));
@@ -200,19 +201,19 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                                     );
                                 }
                             }),
+                    ))
+                    .child(
+                        div()
+                            .w(px(92.))
+                            .flex_shrink_0()
+                            .child(CellInput::new(&view.network_form.port).size(ControlSize::Small).disabled(busy)),
                     )
-                    .child(div().w(px(84.)).flex_shrink_0().child(gpui_kit::Styled::h(
-                        Input::new(&view.network_form.port).small().disabled(busy),
-                        px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT),
-                    )))
                     .child(
                         Button::new("save-core-port")
-                            .small()
-                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .label(tr(lang, "common.save"))
-                            .outline()
                             .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let value = this.network_form.port.read(cx).value();
                                 match value.trim().parse::<u16>().ok().filter(|p| *p > 0) {
@@ -314,50 +315,51 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 ),
             }
         };
-        let mut control = h_flex().justify_end().items_center().gap_3().child(
-            Button::new("settings-tun-configure")
-                .debug_selector(|| "settings-tun-configure".into())
-                .accessibility_label(tr(lang, "settings.network.tun.settings.title"))
-                .tooltip(tr(lang, "settings.network.tun.settings.title"))
-                .icon(IconName::Settings)
-                .ghost()
-                .small()
-                .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                .disabled(busy)
-                .when(!busy, |b| b.cursor_pointer())
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)),
-                ),
+        let mut control = h_flex()
+            .justify_end()
+            .items_center()
+            .flex_wrap()
+            .gap_n(space::_8)
+            .child(
+                cell_button_tip(
+                "settings-tun-configure-tip",
+                Some("settings-tun-configure"),
+                tr(lang, "settings.network.tun.settings.title"),
+                Button::new("settings-tun-configure")
+                    .variant(ButtonVariant::Icon)
+                    .icon(Icon::Sliders)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_tun_settings_dialog(window, cx)
+                    })),
+            ),
         );
         if let Some((button_id, label_key)) = helper_action {
-            control = control.child(
+            control = control.child(cell_button_box(
+                button_id,
                 Button::new(button_id)
-                    .debug_selector(move || button_id.to_owned())
+                    .variant(ButtonVariant::Secondary)
+                    .size(ControlSize::Small)
                     .label(tr(lang, label_key))
-                    .small()
-                    .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .outline()
-                    .loading(helper_busy)
                     .disabled(busy || helper_busy)
-                    .when(!busy && !helper_busy, |b| b.cursor_pointer())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(UiAction::InstallHelper, cx);
                     })),
-            );
+            ));
         }
         if !blocks_tun || network.tun_enabled {
-            control = control.child(
-                div().debug_selector(|| "switch-tun".into()).child(
-                    Switch::new("switch-tun")
-                        .accessibility_label(tr(lang, "settings.network.tun"))
-                        .checked(network.tun_enabled)
-                        .disabled(dev || tun_busy)
-                        .when(!dev && !tun_busy, |s| s.cursor_pointer())
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.request_tun_toggle(*checked, window, cx);
-                        })),
-                ),
-            );
+            let tun_owner = cx.entity();
+            control = control.child(cell_switch_box(
+                "switch-tun",
+                Switch::new("switch-tun", network.tun_enabled)
+                    .size(SwitchSize::Medium)
+                    .disabled(dev || tun_busy)
+                    .on_change(move |checked, window, cx| {
+                        tun_owner.update(cx, |this, cx| {
+                            this.request_tun_toggle(checked, window, cx);
+                        });
+                    }),
+            ));
         }
         section = section.row(
             field()
@@ -386,80 +388,66 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             .iter()
             .any(|c| c == crate::ipc::protocol::TUN_STARTUP)
     {
+        let restore_owner = cx.entity();
         section = section.row(
             field()
                 .label(tr(lang, "settings.network.tun.restore"))
                 .description(tr(lang, "settings.network.tun.restore.desc"))
                 .keywords(&["tun", "startup", "restore", "启动", "恢复"])
                 .child(
-                    Switch::new("restore-tun-on-startup")
-                        .accessibility_label(tr(lang, "settings.network.tun.restore"))
-                        .checked(snapshot.settings.restore_tun_on_startup)
-                        .disabled(
-                            crate::identity::AppChannel::current().is_dev()
-                                || view.is_pending(&["application_settings_write"]),
-                        )
-                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                    Switch::new(
+                        "restore-tun-on-startup",
+                        snapshot.settings.restore_tun_on_startup,
+                    )
+                    .size(SwitchSize::Medium)
+                    .disabled(
+                        crate::identity::AppChannel::current().is_dev()
+                            || view.is_pending(&["application_settings_write"]),
+                    )
+                    .on_change(move |enabled, _, cx| {
+                        restore_owner.update(cx, |this, cx| {
                             if let Some(snapshot) = &this.state.application_settings {
                                 let mut settings = snapshot.settings.clone();
-                                settings.restore_tun_on_startup = *enabled;
+                                settings.restore_tun_on_startup = enabled;
                                 this.dispatch(UiAction::UpdateSettings(settings), cx);
                             }
-                        })),
+                        });
+                    }),
                 ),
         );
     }
     if let Some(warning) = view.tun_dns_notice() {
-        section = section.persistent_notice(
-            div()
-                .debug_selector(|| "tun-dns-warning".into())
-                .p_3()
-                .rounded_md()
-                .bg(cx.theme().warning.opacity(0.1))
-                .text_sm()
-                .text_color(cx.theme().foreground)
-                .child(warning),
-        );
+        section = section.persistent_notice(cell_notice_banner(
+            "tun-dns-warning",
+            c::WARNING,
+            Some(Icon::TriangleAlert),
+            warning,
+            cx,
+        ));
     }
-    let mut lan_controls = h_flex().justify_end().items_center().gap_2();
+    let mut lan_controls = h_flex()
+        .justify_end()
+        .items_center()
+        .flex_wrap()
+        .gap_n(space::_8);
     if settings.allow_lan {
         let lan_address = format_lan_proxy_address(detect_local_lan_ipv4(), settings.mixed_port);
         let copy_lan_address = lan_address.clone();
-        let control_height = px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT);
-        let mono = cx.theme().mono_font_family.clone();
-        let pill_bg = cx.theme().muted;
-        let pill_border = cx.theme().border.opacity(0.8);
-        let pill_fg = cx.theme().foreground;
         lan_controls = lan_controls
-            .child(
-                div()
-                    .debug_selector(|| "network-lan-address".into())
-                    .min_w_0()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(pill_bg)
-                    .border_1()
-                    .border_color(pill_border)
-                    .font_features(crate::appearance::tabular_nums())
-                    .child(
-                        crate::pages::selectable_text("network-lan-address-text", lan_address)
-                            .font_family(mono)
-                            .text_xs()
-                            .text_color(pill_fg),
-                    ),
-            )
-            .child(
+            .child(cell_mono_chip(
+                Some("network-lan-address"),
+                "network-lan-address-text",
+                lan_address,
+                false,
+                cx,
+            ))
+            .child(cell_button_tip(
+                "copy-lan-address-tip",
+                Some("copy-lan-address"),
+                tr(lang, "common.copy"),
                 Button::new("copy-lan-address")
-                    .debug_selector(|| "copy-lan-address".into())
-                    .small()
-                    .w(control_height)
-                    .h(control_height)
-                    .outline()
-                    .cursor_pointer()
-                    .icon(IconName::Copy)
-                    .accessibility_label(tr(lang, "common.copy"))
-                    .tooltip(tr(lang, "common.copy"))
+                    .variant(ButtonVariant::Icon)
+                    .icon(Icon::Copy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_lan_address.clone()));
                         window.push_notification(
@@ -467,20 +455,21 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                             cx,
                         );
                     })),
-            );
+            ));
     }
+    let lan_owner = cx.entity();
     lan_controls = lan_controls.child(
-        Switch::new("allow-lan")
-            .accessibility_label(tr(lang, "network.lan"))
-            .checked(settings.allow_lan)
+        Switch::new("allow-lan", settings.allow_lan)
+            .size(SwitchSize::Medium)
             .disabled(busy)
-            .when(!busy, |s| s.cursor_pointer())
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                if let Some(mut settings) = this.state.core_network_settings.clone() {
-                    settings.allow_lan = *checked;
-                    this.dispatch(UiAction::UpdateCoreNetworkSettings(settings), cx);
-                }
-            })),
+            .on_change(move |checked, _, cx| {
+                lan_owner.update(cx, |this, cx| {
+                    if let Some(mut settings) = this.state.core_network_settings.clone() {
+                        settings.allow_lan = checked;
+                        this.dispatch(UiAction::UpdateCoreNetworkSettings(settings), cx);
+                    }
+                });
+            }),
     );
     section = section.row(
         field()
@@ -506,6 +495,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             settings.unified_delay,
         ),
     ] {
+        let toggle_owner = cx.entity();
         section = section.row(
             field()
                 .label(if title == "IPv6" {
@@ -517,32 +507,30 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 .keywords(keywords)
                 .child(
                     h_flex().justify_end().child(
-                        Switch::new(id)
-                            .accessibility_label(if title == "IPv6" {
-                                title
-                            } else {
-                                tr(lang, title)
-                            })
-                            .checked(value)
+                        Switch::new(id, value)
+                            .size(SwitchSize::Medium)
                             .disabled(busy)
-                            .when(!busy, |s| s.cursor_pointer())
-                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                if let Some(mut settings) = this.state.core_network_settings.clone()
-                                {
-                                    match id {
-                                        "ipv6" => settings.ipv6 = *checked,
-                                        _ => settings.unified_delay = *checked,
+                            .on_change(move |checked, _, cx| {
+                                toggle_owner.update(cx, |this, cx| {
+                                    if let Some(mut settings) =
+                                        this.state.core_network_settings.clone()
+                                    {
+                                        match id {
+                                            "ipv6" => settings.ipv6 = checked,
+                                            _ => settings.unified_delay = checked,
+                                        }
+                                        this.dispatch(
+                                            UiAction::UpdateCoreNetworkSettings(settings),
+                                            cx,
+                                        );
                                     }
-                                    this.dispatch(
-                                        UiAction::UpdateCoreNetworkSettings(settings),
-                                        cx,
-                                    );
-                                }
-                            })),
+                                });
+                            }),
                     ),
                 ),
         );
     }
+    let dns_owner = cx.entity();
     section = section.row(
         field()
             .debug_id("settings-network-dns")
@@ -553,42 +541,45 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 h_flex()
                     .justify_end()
                     .items_center()
-                    .gap_3()
-                    .child(
+                    .gap_n(space::_8)
+                    .child(cell_button_tip(
+                        "dns-options-tip",
+                        None,
+                        tr(lang, "network.dns.title"),
                         Button::new("dns-options")
-                            .accessibility_label(tr(lang, "network.dns.title"))
-                            .tooltip(tr(lang, "network.dns.title"))
-                            .icon(IconName::Settings)
-                            .ghost()
-                            .small()
-                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .variant(ButtonVariant::Icon)
+                            .icon(Icon::Settings)
                             .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_core_network_dialog(true, window, cx)
                             })),
-                    )
+                    ))
                     .child(
-                        Switch::new("dns-override")
-                            .accessibility_label(tr(lang, "network.dns"))
-                            .checked(settings.dns_override)
+                        Switch::new("dns-override", settings.dns_override)
+                            .size(SwitchSize::Medium)
                             .disabled(busy)
-                            .when(!busy, |s| s.cursor_pointer())
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(mut settings) = this.state.core_network_settings.clone()
-                                {
-                                    settings.dns_override = *checked;
-                                    this.dispatch(
-                                        UiAction::UpdateCoreNetworkSettings(settings),
-                                        cx,
-                                    );
-                                }
-                            })),
+                            .on_change(move |checked, _, cx| {
+                                dns_owner.update(cx, |this, cx| {
+                                    if let Some(mut settings) =
+                                        this.state.core_network_settings.clone()
+                                    {
+                                        settings.dns_override = checked;
+                                        this.dispatch(
+                                            UiAction::UpdateCoreNetworkSettings(settings),
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
                     ),
             ),
     );
     let owner = cx.entity();
     let current_log_level = settings.log_level.clone();
+    let log_level_items: Vec<SelectItem> = ["silent", "error", "warning", "info", "debug"]
+        .into_iter()
+        .map(|level| SelectItem::new(level, level))
+        .collect();
     section = section.row(
         field()
             .debug_id("settings-network-log-level")
@@ -597,39 +588,25 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             .keywords(&["log", "level", "日志"])
             .child(
                 h_flex().justify_end().child(
-                    Button::new("core-log-level")
-                        .small()
-                        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
-                        .dropdown_caret(true)
-                        .label(settings.log_level.clone())
-                        .disabled(busy)
-                        .when(!busy, |b| b.cursor_pointer())
-                        .dropdown_menu(move |menu, _, _| {
-                            let mut menu = menu;
-                            for level in ["silent", "error", "warning", "info", "debug"] {
-                                let owner = owner.clone();
-                                let checked = current_log_level == level;
-                                menu =
-                                    menu.item(PopupMenuItem::new(level).checked(checked).on_click(
-                                        move |_, _, cx| {
-                                            owner.update(cx, |this, cx| {
-                                                if let Some(mut settings) =
-                                                    this.state.core_network_settings.clone()
-                                                {
-                                                    settings.log_level = level.into();
-                                                    this.dispatch(
-                                                        UiAction::UpdateCoreNetworkSettings(
-                                                            settings,
-                                                        ),
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        },
-                                    ));
-                            }
-                            menu
+                    Select::new("core-log-level", log_level_items, current_log_level)
+                        .variant(SelectVariant::Pill)
+                        .size(ControlSize::Small)
+                        .width(140.)
+                        .on_change(move |level, _, cx| {
+                            owner.update(cx, |this, cx| {
+                                if this.is_pending(&["core_network_write"]) {
+                                    return;
+                                }
+                                if let Some(mut settings) =
+                                    this.state.core_network_settings.clone()
+                                {
+                                    settings.log_level = level.to_string();
+                                    this.dispatch(
+                                        UiAction::UpdateCoreNetworkSettings(settings),
+                                        cx,
+                                    );
+                                }
+                            });
                         }),
                 ),
             ),
@@ -650,19 +627,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             .child(
                 h_flex().justify_end().child(
                     Button::new("external-controller-options")
-                        .small()
-                        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .accessibility_label(controller_label.clone())
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(controller_label)
-                                .child(Icon::new(IconName::ChevronRight).xsmall()),
-                        )
-                        .ghost()
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Small)
+                        .leading(Icon::Settings)
+                        .label(controller_label)
                         .disabled(busy)
-                        .when(!busy, |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_core_network_dialog(false, window, cx)
                         })),
@@ -673,23 +642,28 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
 }
 
 mod tun_dialog {
-    use super::super::components::{field, segmented_group, segmented_option, v_form};
+    use super::super::components::{
+        ScrollEdgeMode, ScrollEdgeOverlay, cell_button_box, cell_segmented_box, cell_switch_box,
+        field, v_form,
+    };
     use crate::{
-        appearance::metrics,
         domain::{CoreNetworkSettings, HelperStatus},
         i18n::{self, Lang, tr},
-        pages::components::status_pill,
         ui::UiAction,
         view::MainView,
     };
+    use cell_ui::palette as c;
+    use cell_ui::theme::ink;
+    use cell_ui::tokens::{radius, space, style as ts};
+    use cell_ui::{
+        Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Input as CellInput, Look,
+        SegmentItem, Segmented, Switch, SwitchSize, TwExt as _, TwSurfaceExt as _,
+    };
     use gpui_kit::component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
-        button::{Button, ButtonVariants as _},
-        h_flex,
-        input::{Input, InputState, Textarea, TextareaState},
+        WindowExt as _, h_flex,
+        input::{InputState, Textarea, TextareaState},
         notification::Notification,
         scroll::ScrollableElement as _,
-        switch::Switch,
         v_flex,
     };
     use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -709,7 +683,7 @@ mod tun_dialog {
             .collect()
     }
 
-    fn helper_status_badge(status: Option<&HelperStatus>, lang: Lang, cx: &App) -> (Hsla, String) {
+    fn helper_status_badge(status: Option<&HelperStatus>, lang: Lang) -> (BadgeVariant, String) {
         match status {
             Some(HelperStatus::Ready {
                 protocol_version,
@@ -718,9 +692,9 @@ mod tun_dialog {
                 upgrade_available,
             }) => (
                 if *upgrade_available {
-                    cx.theme().info
+                    BadgeVariant::Warning
                 } else {
-                    cx.theme().success
+                    BadgeVariant::Success
                 },
                 i18n::fmt_helper_ready_status(
                     lang,
@@ -733,15 +707,15 @@ mod tun_dialog {
             Some(HelperStatus::Incompatible {
                 reason, message, ..
             }) => (
-                cx.theme().warning,
+                BadgeVariant::Danger,
                 i18n::fmt_helper_incompatible(lang, *reason, message),
             ),
             Some(HelperStatus::NotInstalled) => (
-                cx.theme().muted_foreground,
+                BadgeVariant::Secondary,
                 tr(lang, "settings.helper.not_installed").into(),
             ),
             None => (
-                cx.theme().muted_foreground,
+                BadgeVariant::Secondary,
                 tr(lang, "common.unknown").into(),
             ),
         }
@@ -781,8 +755,15 @@ mod tun_dialog {
             });
             let owner = cx.entity();
             let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
-            window.open_dialog(cx, move |dialog, _, cx| {
+            window.open_dialog(cx, move |dialog, window, cx| {
                 let _observation = &observation;
+                let scroll_handle = window
+                    .use_keyed_state("tun-settings-dialog-scroll-handle", cx, |_, _| {
+                        ScrollHandle::new()
+                    })
+                    .read(cx)
+                    .clone();
+                let popover_bg = ink(c::POPOVER, cx);
                 let (dev, helper_platform_supported, helper_status, helper_busy, save_busy) = {
                     let view = owner.read(cx);
                     (
@@ -816,8 +797,8 @@ mod tun_dialog {
                         ..
                     }) => None,
                 };
-                let (badge_color, badge_label) =
-                    helper_status_badge(helper_status.as_ref(), lang, cx);
+                let (badge_variant, badge_label) =
+                    helper_status_badge(helper_status.as_ref(), lang);
                 let helper_note = if dev {
                     tr(lang, "dev.system_read_only").to_owned()
                 } else if !helper_platform_supported {
@@ -870,54 +851,41 @@ mod tun_dialog {
                 let helper_card = v_flex()
                     .debug_selector(|| "tun-dialog-helper-section".into())
                     .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py(px(10.))
-                    .mb_2()
-                    .rounded_lg()
-                    .bg(cx.theme().muted)
-                    .border_1()
-                    .border_color(cx.theme().border)
+                    .gap_n(space::_8)
+                    .pxy(space::_14, space::_12)
+                    .mb_n(space::_8)
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .flex_wrap()
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_n(space::_8)
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(cx.theme().foreground)
+                                            .type_style(ts::BASE)
+                                            .fg(cx)
                                             .child(tr(lang, "settings.system.helper")),
                                     )
-                                    .child(status_pill(badge_color, badge_label, cx)),
+                                    .child(Badge::new(badge_label).variant(badge_variant)),
                             )
                             .when(helper_platform_supported, |row| {
                                 row.child(
                                     h_flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_n(space::_8)
                                         .when_some(helper_primary_action, |actions, label_key| {
-                                            actions.child(
+                                            actions.child(cell_button_box(
+                                                "tun-dialog-install-helper",
                                                 Button::new("tun-dialog-install-helper")
-                                                    .debug_selector(|| {
-                                                        "tun-dialog-install-helper".into()
-                                                    })
+                                                    .variant(ButtonVariant::Secondary)
+                                                    .size(ControlSize::Small)
                                                     .label(tr(lang, label_key))
-                                                    .small()
-                                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                                    .outline()
-                                                    .loading(helper_busy)
                                                     .disabled(dev || helper_busy)
-                                                    .when(!dev && !helper_busy, |b| {
-                                                        b.cursor_pointer()
-                                                    })
                                                     .on_click(move |_, _, cx| {
                                                         install_owner.update(cx, |this, cx| {
                                                             this.dispatch(
@@ -926,25 +894,19 @@ mod tun_dialog {
                                                             );
                                                         });
                                                     }),
-                                            )
+                                            ))
                                         })
                                         .when(!dev && helper_installed, |actions| {
-                                            actions.child(
+                                            actions.child(cell_button_box(
+                                                "tun-dialog-uninstall-helper",
                                                 Button::new("tun-dialog-uninstall-helper")
-                                                    .debug_selector(|| {
-                                                        "tun-dialog-uninstall-helper".into()
-                                                    })
+                                                    .variant(ButtonVariant::Danger)
+                                                    .size(ControlSize::Small)
                                                     .label(tr(
                                                         lang,
                                                         "settings.network.tun.helper.uninstall",
                                                     ))
-                                                    .small()
-                                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                                    .outline()
-                                                    .danger()
-                                                    .loading(helper_busy)
                                                     .disabled(helper_busy)
-                                                    .when(!helper_busy, |b| b.cursor_pointer())
                                                     .on_click(move |_, window, cx| {
                                                         uninstall_owner.update(cx, |this, cx| {
                                                             this.confirm_uninstall_helper(
@@ -952,61 +914,52 @@ mod tun_dialog {
                                                             );
                                                         });
                                                     }),
-                                            )
+                                            ))
                                         }),
                                 )
                             }),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .type_style(ts::NOTE)
+                            .muted_fg(cx)
                             .child(helper_note),
-                    );
+                    )
+                    .squircle_look(radius::CARD, Look::new().fill(ink(c::MUTED, cx)));
 
-                let stack_control = segmented_group(cx)
-                    .id("tun-stack-group")
-                    .debug_selector(|| "tun-stack-group".into())
-                    .flex_shrink_0()
-                    .children(
-                        [
-                            (
-                                "tun-stack-mixed",
-                                "mixed",
-                                "settings.network.tun.stack.mixed",
-                            ),
-                            (
-                                "tun-stack-system",
+                let stack_draft = draft.clone();
+                let stack_control = cell_segmented_box(
+                    "tun-stack-group",
+                    Segmented::new(
+                        "tun-stack-group",
+                        vec![
+                            SegmentItem::new("mixed", tr(lang, "settings.network.tun.stack.mixed")),
+                            SegmentItem::new(
                                 "system",
-                                "settings.network.tun.stack.system",
+                                tr(lang, "settings.network.tun.stack.system"),
                             ),
-                            (
-                                "tun-stack-gvisor",
+                            SegmentItem::new(
                                 "gvisor",
-                                "settings.network.tun.stack.gvisor",
+                                tr(lang, "settings.network.tun.stack.gvisor"),
                             ),
-                        ]
-                        .map(|(id, stack_name, label_key)| {
-                            let stack_draft = draft.clone();
-                            let active = current_stack == stack_name;
-                            segmented_option(id, tr(lang, label_key), active, cx)
-                                .debug_selector(move || id.into())
-                                .disabled(save_busy)
-                                .when(!save_busy, |b| b.cursor_pointer())
-                                .on_click(move |_, _, cx| {
-                                    stack_draft.update(cx, |draft, cx| {
-                                        draft.settings.tun.set_stack_name(stack_name);
-                                        cx.notify();
-                                    });
-                                })
-                        }),
-                    );
+                        ],
+                        current_stack,
+                    )
+                    .disabled(save_busy)
+                    .on_change(move |stack_name, _, cx| {
+                        let stack = stack_name.to_string();
+                        stack_draft.update(cx, |draft, cx| {
+                            draft.settings.tun.set_stack_name(&stack);
+                            cx.notify();
+                        });
+                    }),
+                );
 
                 let mut content = v_form()
-                    .pl(px(4.))
-                    .pr(px(18.))
-                    .pt(px(2.))
-                    .pb(px(28.))
+                    .pl_n(space::_4)
+                    .pr_n(space::_20)
+                    .pt_n(space::_2)
+                    .pb_n(space::_28)
                     .child(helper_card)
                     .child(
                         field()
@@ -1020,9 +973,11 @@ mod tun_dialog {
                             .description(tr(lang, "settings.network.tun.mtu.desc"))
                             .child(
                                 h_flex().justify_end().items_center().child(
-                                    div()
-                                        .w(px(110.))
-                                        .child(Input::new(&mtu_input).small().disabled(save_busy)),
+                                    div().w(px(110.)).child(
+                                        CellInput::new(&mtu_input)
+                                            .size(ControlSize::Small)
+                                            .disabled(save_busy),
+                                    ),
                                 ),
                             ),
                     );
@@ -1059,41 +1014,35 @@ mod tun_dialog {
                             .label(tr(lang, label_key))
                             .description(tr(lang, desc_key))
                             .child(
-                                h_flex().justify_end().child(
-                                    div().debug_selector(move || id.into()).child(
-                                        Switch::new(id)
-                                            .accessibility_label(tr(lang, label_key))
-                                            .checked(checked)
-                                            .disabled(save_busy)
-                                            .when(!save_busy, |s| s.cursor_pointer())
-                                            .on_click(move |value: &bool, _, cx| {
-                                                toggle_draft.update(cx, |draft, cx| {
-                                                    match id {
-                                                        "tun-dialog-strict-route" => {
-                                                            draft.settings.tun.strict_route =
-                                                                *value;
-                                                        }
-                                                        "tun-dialog-auto-detect-interface" => {
-                                                            draft
-                                                                .settings
-                                                                .tun
-                                                                .auto_detect_interface = *value;
-                                                        }
-                                                        "tun-dialog-endpoint-independent-nat" => {
-                                                            draft
-                                                                .settings
-                                                                .tun
-                                                                .endpoint_independent_nat = *value;
-                                                        }
-                                                        _ => {
-                                                            draft.settings.tun.gso = *value;
-                                                        }
+                                h_flex().justify_end().child(cell_switch_box(
+                                    id,
+                                    Switch::new(id, checked)
+                                        .size(SwitchSize::Small)
+                                        .disabled(save_busy)
+                                        .on_change(move |value, _, cx| {
+                                            toggle_draft.update(cx, |draft, cx| {
+                                                match id {
+                                                    "tun-dialog-strict-route" => {
+                                                        draft.settings.tun.strict_route = value;
                                                     }
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    ),
-                                ),
+                                                    "tun-dialog-auto-detect-interface" => {
+                                                        draft.settings.tun.auto_detect_interface =
+                                                            value;
+                                                    }
+                                                    "tun-dialog-endpoint-independent-nat" => {
+                                                        draft
+                                                            .settings
+                                                            .tun
+                                                            .endpoint_independent_nat = value;
+                                                    }
+                                                    _ => {
+                                                        draft.settings.tun.gso = value;
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                )),
                             ),
                     );
                 }
@@ -1107,25 +1056,26 @@ mod tun_dialog {
                                 h_flex()
                                     .justify_end()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_n(space::_8)
                                     .child(div().w(px(96.)).child(
-                                        Input::new(&udp_timeout_input).small().disabled(save_busy),
+                                        CellInput::new(&udp_timeout_input)
+                                            .size(ControlSize::Small)
+                                            .disabled(save_busy),
                                     ))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .type_style(ts::BASE)
+                                            .muted_fg(cx)
                                             .child(tr(lang, "proxy.seconds")),
                                     ),
                             ),
                     )
                     .child(
                         div()
-                            .pt_2()
-                            .pb_1()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
+                            .pt_n(space::_10)
+                            .pb_n(space::_4)
+                            .type_style(ts::BASE)
+                            .fg(cx)
                             .child(tr(lang, "settings.network.tun.dns_hijack")),
                     )
                     .child(
@@ -1135,9 +1085,9 @@ mod tun_dialog {
                     )
                     .child(
                         div()
-                            .pt_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .pt_n(space::_8)
+                            .type_style(ts::NOTE)
+                            .muted_fg(cx)
                             .child(tr(lang, "settings.network.tun.dns_hijack.desc")),
                     );
 
@@ -1151,29 +1101,36 @@ mod tun_dialog {
                     })
                     .title(tr(lang, "settings.network.tun.settings.title"))
                     .width(px(640.))
-                    .child(
+                    .child(ScrollEdgeOverlay::new(
                         div()
                             .id("tun-settings-dialog-scroll")
                             .debug_selector(|| "tun-settings-dialog-scroll".into())
+                            .relative()
+                            .w_full()
                             .h(px(480.))
                             .min_h_0()
                             .overflow_hidden()
                             .child(
                                 v_flex()
-                                    .size_full()
-                                    .overflow_y_scrollbar()
                                     .id("tun-settings-dialog-scroll-body")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll_handle)
                                     .child(content),
-                            ),
-                    )
+                            )
+                            .vertical_scrollbar(&scroll_handle),
+                        scroll_handle,
+                        ScrollEdgeMode::ListRims(popover_bg),
+                    ))
                     .footer(
                         h_flex()
                             .justify_end()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .child(
                                 Button::new("tun-dialog-cancel")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
                                     .label(tr(lang, "common.cancel"))
-                                    .cursor_pointer()
                                     .on_click(move |_, window, cx| {
                                         cancel_owner.update(cx, |this, _| {
                                             this.network_form.pending_dialog = None
@@ -1181,14 +1138,13 @@ mod tun_dialog {
                                         window.close_dialog(cx);
                                     }),
                             )
-                            .child(
+                            .child(cell_button_box(
+                                "tun-dialog-save",
                                 Button::new("tun-dialog-save")
-                                    .debug_selector(|| "tun-dialog-save".into())
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ControlSize::Small)
                                     .label(tr(lang, "common.save"))
-                                    .primary()
-                                    .loading(save_busy)
                                     .disabled(save_busy)
-                                    .when(!save_busy, |b| b.cursor_pointer())
                                     .on_click(move |_, window, cx| {
                                         let draft = save.read(cx);
                                         let mut tun = draft.settings.tun.clone();
@@ -1262,7 +1218,7 @@ mod tun_dialog {
                                                 .zip(focus);
                                         });
                                     }),
-                            ),
+                            )),
                     )
             });
             cx.notify();

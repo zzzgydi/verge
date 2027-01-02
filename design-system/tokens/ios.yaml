@@ -1,0 +1,179 @@
+# [INPUT]: 依赖 common.yaml 的原子阶与动效三档锚，small.yaml 的小端阶。
+# [OUTPUT]: 提供 iOS 一端独有的令牌：交互与页面几何在共享小端令牌之上解析。
+# [POS]: 令牌源里 iOS 一端的覆盖层：路径已存在即覆写 iOS 的值，否则是只出到 iOS 的新叶。页面底与输入面已统一归 small.yaml。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# mobile 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+mobile:
+  number:
+    # 抽屉段名上方的间隔。
+    railSectionTop: *space10
+    fieldPrefixTint: 0.6
+    # 资料页「灰标签 + 值」行里标签与值的间隔。
+    profileInfoLabelGap: 0
+    # 个人主页（X 版式）：右侧大头像骑在横幅线，右列签名与信息行，其下帖子。
+    profileAvatar: '{avatarSize.large}'
+    profileNameBottom: *space10
+    profileInfoRatio: 0.62
+    profileBioTop: *space12
+    profileMetaTop: *space8
+    profileFactGap: *space6
+    profileFactIcon: *iconSmallSm
+    profileFactIconGap: *space4
+    # 无封面时横幅放大头像正中的这一份。
+    profileBannerCrop: 0.7
+    # 个人主页头部与帖子流之间的波浪分隔线（CCWaveDivider）。
+    profileWaveAmplitude: 3
+    profileWaveLength: 28
+    profileWaveWidth: *stroke1_5
+
+# bubble 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+bubble:
+  number:
+    metaInset: *space4
+  seconds:
+    # 尾巴移交的时长。归组与时间行的间隔在 architecture/truth/timing。
+    morph: 0.3
+
+# chat 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chat:
+  number:
+    imagePlaceholderScale: 1
+  seconds:
+    # 输入交互的时长。
+    inputMorph: 0.4
+  motion:
+    # iOS 26+ 键盘弹簧（CCMotion.swift #available(iOS 26.0, *) 读取）
+    keyboard26: '{spring.sidebar}'
+
+# chatBar 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chatBar:
+  number:
+    barIcon: *iconSmallXl
+    # 胶囊里文字的前缘缩进，「+」的边长、离胶囊边的距离与图标。
+    barTextInset: 18
+    barPlus: *size36
+    barPlusInset: *space6
+    barPlusIcon: *iconSmallLg
+    # 多行编辑卡的圆角。
+    editRadius: *smallXl
+    # 多行编辑卡：水平内距、工具钮与发送钮。
+    editPadH: *space14
+    editTool: *size36
+    editSend: *size40
+    holdSlabRim: *stroke1
+
+# subpage 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+subpage:
+  number:
+    # 软边止于返回钮底再往下 edgeBelow。
+    edgeBelow: 2
+
+# home 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+home:
+  number:
+    # 会话行的名字到预览：小端的行框已含行距，不再另加；ios.yaml 与 android.yaml 各写一次，两处同值由 parity-gate 核对。
+    rowNamePreviewGap: 0
+    # 行下细线的线宽，落屏取整到物理像素。
+    rowLine: *stroke0_5
+    segThumbInset: 3
+    headerBlurExtra: *space16
+    # 搜索栏闲时磨砂的淡染浓度
+    searchFrostTint: *opacity0_6
+    navShadowAlpha: *opacity0_12
+    navShadowRadius: *blur16
+    navBackThreshold: 0.3
+    navBackVelocity: 500
+    # 下拉刷新时页头标的画法；拉到哪里刷新、哪里进二楼归内核的 PullIntent。
+    refreshGhostAlphaLight: 0.22
+    refreshGhostAlphaDark: 0.24
+    refreshWipeFeather: 0.16
+    refreshSheenWidth: 0.22
+    refreshFollowDy: 4
+    refreshArmPulseScale: 1.06
+  seconds:
+    refreshRefill: *motionLow
+    refreshShimmer: 0.58
+    refreshShimmerCycle: 0.7
+    refreshShimmerDelay: 0.18
+    refreshMinDisplay: 0.9
+
+# edgeBlur 段里只 iOS 读的叶。
+edgeBlur:
+  number:
+    # 固定页签行之下渐进模糊下延的距离。页签下的内容静止时从模糊的尽头起。
+    tabsTail: *space24
+
+# discover 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+discover:
+  number:
+    mapChipSize: '{fontSize.time}'
+    composerChipIcon: *iconSmallMd
+
+# menu 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+menu:
+  number:
+    # 媒体行标题与副行之间。
+    mediaLineGap: 1
+
+# send 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+send:
+  seconds:
+    overlayDelay: 0.14
+    overlayFade: 0.14
+    listDelay: 0.12
+    listFade: 0.1
+    textIn: 0.08
+    hold: 0.6
+
+# sheet 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+sheet:
+  number:
+    # 内容滚过 headerFade 时页头轻模糊的上限
+    headerBlur: *opacity0_96
+  seconds:
+    appClose: *motionBase
+    appGlyphSwap: *motionLow
+
+# glass 段里只 iOS 读的叶：Linear 交互脉冲与滚动光源停滚判定时长。
+glass:
+  seconds:
+    linearPulse: 0.255
+    linearScrollLightIdle: 0.15
+
+# browser 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+browser:
+  number:
+    errorIcon: 64
+
+# minimized 段里只 iOS 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+minimized:
+  seconds:
+    # 动效：曲线 home.ease.floor，时长按 CCFloorMotion；淡变取 low 档
+    move: *motionBase
+    fade: *motionLow
+
+# outerRail 段：iPhone Duo 外屏与展开态共用竖栏（只出 iOS，CellOuterRailTokens）
+outerRail:
+  number:
+    statusAxisInset: *space48  # Duo 状态圈圆心到屏幕外沿，内外屏同轴
+    outerStatusHeight: 174  # 外屏竖持首帧的状态区
+    innerStatusHeight: 124  # 内屏横持首帧的状态区
+    capsuleWidth: *size48
+    capsuleInset: *space2
+    tabStep: 50
+    tabStepCompact: 38
+    selectionHeight: 58  # 选中块上下各伸出热区 4pt
+    statusGap: *size44
+    controlGap: *space12
+    pairHeight: 102
+    bottomMargin: *space24
+    # 普通桌面竖栏
+    deskCapsuleWidth: *size56
+    deskCapsuleInset: *space4
+    deskStep: *size52
+    deskBottomMargin: *space14
+    innerCorner: 55  # 展开屏幕在窗口尚未报告有效圆角时的半径
+    actionGap: *space8
+    occlusionGap: *space8
+    compactThreshold: 430

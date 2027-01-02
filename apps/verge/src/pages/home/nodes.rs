@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance;
 use crate::domain::{
     ProxySnapshot, TailscaleOutboundMode, TailscaleSettings, tailscale_outbound_mode,
 };
@@ -240,13 +241,12 @@ impl NodeSummary {
     }
 
     pub(crate) fn tiers(&self, cx: &App) -> [(&'static str, usize, Hsla); 5] {
-        let colors = appearance::delay_bar_colors(cx);
         [
-            ("home.nodes_low", self.low, colors.low),
-            ("home.nodes_slow", self.slow, colors.slow),
-            ("home.nodes_high", self.high, colors.high),
-            ("home.nodes_failed", self.failed, colors.failed),
-            ("home.nodes_untested", self.untested, colors.untested),
+            ("home.nodes_low", self.low, ink(c::SUCCESS, cx)),
+            ("home.nodes_slow", self.slow, ink(c::WARNING, cx)),
+            ("home.nodes_high", self.high, ink(c::PRIMARY, cx)),
+            ("home.nodes_failed", self.failed, ink(c::DESTRUCTIVE, cx)),
+            ("home.nodes_untested", self.untested, ink(c::GLYPH_OFF, cx)),
         ]
     }
 
@@ -332,7 +332,6 @@ pub(super) fn render_pillar(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
     let total = summary.total();
     let pinned = view.home_overlay.is_pinned(HomePopoverKind::Latency);
     let highlight_t = view.home_overlay.pillar_highlight();
@@ -345,8 +344,8 @@ pub(super) fn render_pillar(
         .map(|(_, count, color)| (count, color))
         .collect();
     let seg_count = active_segments.len();
-    let idle_border = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
-    let active_border = cx.theme().primary.opacity(if dark { 0.85 } else { 0.75 });
+    let idle_border = ink(c::HAIRLINE_SUBTLE, cx);
+    let active_border = ink_alpha(c::PRIMARY, if is_dark(cx) { 0.46 } else { 0.44 }, cx);
 
     let bounds_cell = view.home_overlay.trigger_bounds(HomePopoverKind::Latency);
     let bounds_tracker = canvas(
@@ -363,12 +362,12 @@ pub(super) fn render_pillar(
             .debug_selector(|| "home-latency-capsule".into())
             .w(px(geom.capsule_width))
             .h_full()
-            .p(px(1.))
+            .p_n(space::_2)
             .rounded(px(geom.capsule_radius))
-            .bg(cx.theme().muted)
+            .bg_muted(cx)
             .border_1()
             .border_color(lerp_hsla(idle_border, active_border, highlight_t))
-            .gap(px(1.5))
+            .gap_n(space::_2)
             .when(total > 0 && seg_count > 0, |bar| {
                 bar.children(active_segments.into_iter().enumerate().map(
                     |(index, (count, color))| {
@@ -390,22 +389,26 @@ pub(super) fn render_pillar(
                 ))
             });
 
-    let halo = div()
+    let halo_base = div()
         .w(px(geom.halo_width))
         .h_full()
-        .p(px(2.))
-        .rounded(px(geom.halo_radius))
+        .p_n(space::_2)
         .flex()
         .items_center()
         .justify_center()
-        .when(highlight_t > 0.001, |wrap| {
-            wrap.bg(cx.theme().accent.opacity(highlight_t))
-                .shadow(scale_shadows(
-                    appearance::elevated_pill_shadows(cx),
-                    highlight_t,
-                ))
-        })
         .child(capsule);
+    let halo = if highlight_t > 0.001 {
+        halo_base
+            .squircle_look(
+                geom.halo_radius,
+                Look::new()
+                    .fill(ink_alpha(c::ACCENT, highlight_t, cx))
+                    .shadows(skin::shadows_at(skin::raised(cx), highlight_t)),
+            )
+            .into_any_element()
+    } else {
+        halo_base.into_any_element()
+    };
 
     div()
         .id("home-latency-pillar")
@@ -415,7 +418,7 @@ pub(super) fn render_pillar(
         .flex_1()
         .min_h(px(72.))
         .w_full()
-        .py(px(2.))
+        .py_n(space::_2)
         .items_center()
         .justify_center()
         .cursor_pointer()
@@ -464,10 +467,9 @@ fn render_popover(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     let total = summary.total();
     let tiers = summary.tiers(cx);
-    let hairline = cx.theme().border.opacity(if dark { 0.8 } else { 0.9 });
 
     let active_tiers: Vec<(usize, Hsla)> = tiers
         .iter()
@@ -481,8 +483,8 @@ fn render_popover(
         .w_full()
         .h(px(GRADIENT_BAR_HEIGHT))
         .rounded(px(bar_radius))
-        .bg(cx.theme().muted)
-        .gap(px(1.5))
+        .bg_muted(cx)
+        .gap_n(space::_2)
         .when(total > 0 && active_tier_count > 0, |bar| {
             bar.children(
                 active_tiers
@@ -508,7 +510,7 @@ fn render_popover(
 
     let tier_rows =
         v_flex()
-            .gap(px(8.))
+            .gap_n(space::_8)
             .children(tiers.into_iter().map(|(label_key, count, color)| {
                 let pct = summary.percent(count);
                 let fraction = if total == 0 {
@@ -517,19 +519,18 @@ fn render_popover(
                     count as f32 / total as f32
                 };
                 v_flex()
-                    .gap(px(4.))
+                    .gap_n(space::_4)
                     .child(
                         h_flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .line_height(px(16.))
+                            .gap_n(space::_8)
+                            .type_style(style::LABEL)
                             .child(
                                 h_flex()
                                     .min_w_0()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_n(space::_6)
                                     .child(
                                         div()
                                             .size(px(7.))
@@ -537,29 +538,31 @@ fn render_popover(
                                             .rounded(px(3.5))
                                             .bg(color),
                                     )
-                                    .child(
-                                        div()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tr(lang, label_key)),
-                                    ),
+                                    .child(cell_bridge::fade_text(
+                                        tr(lang, label_key),
+                                        style::LABEL,
+                                        false,
+                                        ink(c::MUTED_FOREGROUND, cx),
+                                        cx,
+                                    )),
                             )
                             .child(
                                 h_flex()
                                     .flex_shrink_0()
                                     .items_center()
-                                    .gap_2()
-                                    .font_features(appearance::tabular_nums())
+                                    .gap_n(space::_8)
                                     .child(
                                         div()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
+                                            .type_style(style::LABEL.tabular())
+                                            .fg(cx)
                                             .child(count.to_string()),
                                     )
                                     .child(
                                         div()
-                                            .w(px(32.))
+                                            .w_n(32.)
                                             .text_right()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .type_style(style::LABEL.tabular())
+                                            .muted_fg(cx)
                                             .child(format!("{pct}%")),
                                     ),
                             ),
@@ -569,7 +572,7 @@ fn render_popover(
                             .w_full()
                             .h(px(TIER_TRACK_HEIGHT))
                             .rounded(px(TIER_TRACK_HEIGHT / 2.0))
-                            .bg(cx.theme().muted)
+                            .bg_muted(cx)
                             .when(count > 0, |track| {
                                 track.child(
                                     div()
@@ -588,12 +591,42 @@ fn render_popover(
     let allows_hover = view
         .home_overlay
         .allows_popover_hover(HomePopoverKind::Latency);
+    let glyph_fg = ink(c::GLYPH, cx);
+    let fg_ink = ink(c::FOREGROUND, cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+    let card_tone = ink(c::CARD, cx);
+    let view_nodes_btn = click_row("home-view-nodes", space::_4)
+        .debug_selector(|| "home-view-nodes".into())
+        .h_n(24.)
+        .px_n(space::_6)
+        .type_style(style::LABEL)
+        .muted_fg(cx)
+        .aria_label(tr(lang, "proxies.title"))
+        .tooltip(tip(tr(lang, "proxies.title")))
+        .child(cell_bridge::fade_text(
+            tr(lang, "home.all_proxies"),
+            style::LABEL,
+            false,
+            muted_fg,
+            cx,
+        ))
+        .child(Icon::ChevronRight.el(I::XS, glyph_fg))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.home_overlay.dismiss_all();
+            this.navigate(Page::Proxies, cx);
+        }))
+        .capsule_look(
+            Look::new()
+                .hover(ink(c::ACCENT, cx))
+                .press(ink(c::ACCENT_PRESSED, cx)),
+        );
+    let close_view = cx.entity().downgrade();
 
     // Transparent right hover bridge overlaps the rail edge so moving the pointer
     // from the vertical pillar onto the popover never triggers an accidental leave.
     div()
         .id("home-latency-popover-bridge")
-        .pr(px(12.))
+        .pr_n(space::_12)
         .when(allows_hover, |bridge| {
             bridge.on_hover(cx.listener(|this, hovered, window, cx| {
                 if window.is_window_active() {
@@ -619,95 +652,90 @@ fn render_popover(
                 .relative()
                 .left(px(popover_frame.slide_x_px))
                 .opacity(popover_frame.opacity)
-                .w(px(308.))
-                .p(px(14.))
-                .gap(px(10.))
-                .rounded(px(metrics::PANEL_RADIUS))
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().border)
-                .shadow(appearance::panel_shadows(cx))
+                .w_n(308.)
+                .px_n(0.)
+                .py_n(space::_14)
+                .gap_n(space::_10)
+                .squircle_look(radius::CARD, skin::floating(cx))
                 .child(
                     h_flex()
+                        .px_n(space::_14)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             h_flex()
                                 .min_w_0()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
+                                .child(cell_bridge::fade_text(
+                                    tr(lang, "home.latency_gradient"),
+                                    style::BASE,
+                                    false,
+                                    fg_ink,
+                                    cx,
+                                ))
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(cx.theme().popover_foreground)
-                                        .child(tr(lang, "home.latency_gradient")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(cx.theme().muted)
-                                        .text_size(px(11.))
-                                        .line_height(px(14.))
-                                        .font_medium()
-                                        .font_features(appearance::tabular_nums())
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(total.to_string()),
+                                    Badge::new(total.to_string()).variant(BadgeVariant::Secondary),
                                 ),
                         )
-                        .child(
-                            Button::new("home-view-nodes")
-                                .debug_selector(|| "home-view-nodes".into())
-                                .xsmall()
-                                .ghost()
-                                .h(px(20.))
-                                .cursor_pointer()
-                                .label(tr(lang, "home.all_proxies"))
-                                .child(Icon::new(IconName::ChevronRight).xsmall())
-                                .accessibility_label(tr(lang, "proxies.title"))
-                                .tooltip(tr(lang, "proxies.title"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.home_overlay.dismiss_all();
-                                    this.navigate(Page::Proxies, cx);
-                                })),
-                        ),
+                        .child(view_nodes_btn),
                 )
-                .child(gradient_bar)
-                .child(tier_rows)
+                .child(div().w_full().px_n(space::_14).child(gradient_bar))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(super::ScrollEdgeOverlay::list_rims(
+                            tier_rows
+                                .id("home-latency-tiers")
+                                .w_full()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .track_scroll(&view.home_overlay.latency_scroll)
+                                .px_n(space::_14),
+                            view.home_overlay.latency_scroll.clone(),
+                            card_tone,
+                        )),
+                )
+                .child(cell_bridge::cell_list_divider(cx))
                 .child(
                     h_flex()
-                        .pt(px(10.))
-                        .border_t_1()
-                        .border_color(hairline)
+                        .px_n(space::_14)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(test_all_button)
                         .when(pinned, |row| {
                             row.child(
-                                Button::new("home-latency-close")
+                                div()
                                     .debug_selector(|| "home-latency-close".into())
-                                    .small()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label(tr(lang, "home.collapse"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.home_overlay.close_animated(cx);
-                                        cx.notify();
-                                    })),
+                                    .child(
+                                        Button::new("home-latency-close")
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ControlSize::Small)
+                                            .label(tr(lang, "home.collapse"))
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(view) = close_view.upgrade() {
+                                                    view.update(cx, |this, cx| {
+                                                        this.home_overlay.close_animated(cx);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }),
+                                    ),
                             )
                         })
                         .when(!pinned, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "home.pillar_pin_hint")),
-                            )
+                            row.child(cell_bridge::fade_text(
+                                tr(lang, "home.pillar_pin_hint"),
+                                style::CAPTION,
+                                false,
+                                muted_fg,
+                                cx,
+                            ))
                         }),
                 ),
         )
@@ -719,9 +747,7 @@ fn render_popover_test_all_button(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement + use<> {
     let lang = view.lang();
-    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::HomePopoverTestAll,
-    );
+    let weak = cx.entity().downgrade();
     match batch_state {
         BatchTestState::RunningCancellable { done, total } => {
             let label = crate::i18n::fmt(
@@ -729,21 +755,20 @@ fn render_popover_test_all_button(
                 "proxies.testing_progress",
                 &[("done", &done.to_string()), ("total", &total.to_string())],
             );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("home-popover-test-all")
-                    .debug_selector(|| "home-popover-test-all".into())
-                    .small()
-                    .danger()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_all_node_tests(cx))),
-                view.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::CircleStop,
-                px(14.),
-                Some(label.into()),
-                false,
-                false,
-            )
+            div()
+                .debug_selector(|| "home-popover-test-all".into())
+                .child(
+                    Button::new("home-popover-test-all")
+                        .variant(ButtonVariant::Danger)
+                        .size(ControlSize::Small)
+                        .leading(Icon::ToolKill)
+                        .label(label)
+                        .on_click(move |_, _, cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |this, cx| this.cancel_all_node_tests(cx));
+                            }
+                        }),
+                )
         }
         BatchTestState::RunningFinishing { done, total } => {
             let label = crate::i18n::fmt(
@@ -751,49 +776,49 @@ fn render_popover_test_all_button(
                 "home.testing_finishing",
                 &[("done", &done.to_string()), ("total", &total.to_string())],
             );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("home-popover-test-all")
-                    .debug_selector(|| "home-popover-test-all".into())
-                    .small()
-                    .outline(),
-                view.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(14.),
-                Some(label.into()),
-                true,
-                true,
-            )
+            div()
+                .debug_selector(|| "home-popover-test-all".into())
+                .child(
+                    Button::new("home-popover-test-all")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .icon_slot(cell_ui::motion::spinner(
+                            "home-popover-test-spin",
+                            I::SM,
+                            ink(c::GLYPH, cx),
+                        ))
+                        .label(label)
+                        .disabled(true),
+                )
         }
-        BatchTestState::Disabled { reason } => crate::kubai_icons::attach_kubai_button_icon(
-            Button::new("home-popover-test-all")
+        BatchTestState::Disabled { reason } => div().child(
+            div()
+                .id("home-popover-test-all-wrap")
                 .debug_selector(|| "home-popover-test-all".into())
-                .small()
-                .primary()
-                .tooltip(tr(lang, reason)),
-            view.kubai_icons.clone(),
-            slot,
-            crate::kubai_icons::KubaiLineIcon::Zap,
-            px(14.),
-            Some(tr(lang, "home.test_all_nodes").into()),
-            true,
-            false,
+                .tooltip(tip(tr(lang, reason)))
+                .child(
+                    Button::new("home-popover-test-all")
+                        .variant(ButtonVariant::Primary)
+                        .size(ControlSize::Small)
+                        .leading(Icon::Bolt)
+                        .label(tr(lang, "home.test_all_nodes"))
+                        .disabled(true),
+                ),
         ),
-        BatchTestState::Idle => crate::kubai_icons::attach_kubai_button_icon(
-            Button::new("home-popover-test-all")
-                .debug_selector(|| "home-popover-test-all".into())
-                .small()
-                .primary()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.test_all_nodes(cx))),
-            view.kubai_icons.clone(),
-            slot,
-            crate::kubai_icons::KubaiLineIcon::Zap,
-            px(14.),
-            Some(tr(lang, "home.test_all_nodes").into()),
-            false,
-            false,
-        ),
+        BatchTestState::Idle => div()
+            .debug_selector(|| "home-popover-test-all".into())
+            .child(
+                Button::new("home-popover-test-all")
+                    .variant(ButtonVariant::Primary)
+                    .size(ControlSize::Small)
+                    .leading(Icon::Bolt)
+                    .label(tr(lang, "home.test_all_nodes"))
+                    .on_click(move |_, _, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |this, cx| this.test_all_nodes(cx));
+                        }
+                    }),
+            ),
     }
 }
 

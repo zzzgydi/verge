@@ -6,29 +6,37 @@ mod rules;
 mod tests;
 mod timing;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha, is_dark};
+use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::typeface;
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon,
+    SegmentItem, Segmented, SurfaceExt, TwExt, TwSurfaceExt,
+};
 use futures::StreamExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _,
+    WindowExt as _,
     alert::Alert,
-    button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState, TextareaState},
     notification::Notification,
-    scroll::ScrollableElement as _,
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::components::{PageHeader, full_bleed_topbar, status_pill};
-use crate::appearance::{self, metrics};
+use super::components::{PageHeader, full_bleed_topbar};
+use crate::appearance::metrics;
+use crate::cell_bridge;
 use crate::domain::{MitmUiPrefs, TapCaptureConfig, TapScopeMode, TapSessionStatus};
 use crate::i18n::{self, Lang, tr};
 use crate::tap::{
@@ -43,7 +51,8 @@ pub(super) const MAX_FLOWS: usize = 500;
 pub(super) const BODY_CHUNK_LIMIT: usize = 65_536;
 pub(super) const WS_FRAMES_PAGE_LIMIT: usize = 100;
 const MAX_LIVE_SSE_EVENTS: usize = 2_000;
-const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(33);
+const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(8);
+const IDLE_CONTENT_BOTTOM_PAD: f32 = 56.0;
 pub(crate) const MIN_STORAGE_MB: u32 = 16;
 pub(crate) const MAX_STORAGE_MB: u32 = 10_240;
 
@@ -132,8 +141,12 @@ pub struct MitmPageState {
     pub capture_count: i64,
 
     pub flows: Vec<TapFlowSummary>,
+    flow_pos_by_id: HashMap<i64, usize>,
     routing_times: std::cell::RefCell<routing::FlowTimestamps>,
     flows_ui: flows::FlowsUiState,
+    pub(super) idle_scroll: ScrollHandle,
+    pub(super) routing_scroll: ScrollHandle,
+    pub(super) rules_rail_scroll: ScrollHandle,
     pub flow_kind: FlowKindFilter,
     pub flow_search: Entity<InputState>,
     pub selected_flow_id: Option<i64>,
@@ -320,8 +333,12 @@ impl MitmPageState {
             capture_count: 0,
 
             flows: Vec::new(),
+            flow_pos_by_id: HashMap::new(),
             routing_times: Default::default(),
             flows_ui: flows::FlowsUiState::default(),
+            idle_scroll: ScrollHandle::new(),
+            routing_scroll: ScrollHandle::new(),
+            rules_rail_scroll: ScrollHandle::new(),
             flow_kind: FlowKindFilter::All,
             flow_search,
             selected_flow_id: None,
@@ -634,6 +651,7 @@ impl MitmPageState {
         self.flow_activity_seq = 0;
         self.capture_count = 0;
         self.flows.clear();
+        self.flow_pos_by_id.clear();
         self.routing_times.get_mut().clear();
         self.selected_flow_id = None;
         self.pending_locate_flow_id = None;
@@ -802,6 +820,40 @@ impl MitmPageState {
         }));
     }
 
+    fn rebuild_flow_pos_index(&mut self) {
+        self.flow_pos_by_id.clear();
+        self.flow_pos_by_id.reserve(self.flows.len());
+        for (idx, flow) in self.flows.iter().enumerate() {
+            self.flow_pos_by_id.insert(flow.id, idx);
+        }
+    }
+
+    fn ensure_flow_pos_index(&mut self) {
+        if self.flow_pos_by_id.len() != self.flows.len() {
+            self.rebuild_flow_pos_index();
+        }
+    }
+
+    fn flow_pos(&mut self, flow_id: i64) -> Option<usize> {
+        self.ensure_flow_pos_index();
+        if let Some(&idx) = self.flow_pos_by_id.get(&flow_id)
+            && self.flows.get(idx).is_some_and(|flow| flow.id == flow_id)
+        {
+            return Some(idx);
+        }
+        None
+    }
+
+    pub(super) fn flow_by_id(&self, flow_id: i64) -> Option<&TapFlowSummary> {
+        if let Some(&idx) = self.flow_pos_by_id.get(&flow_id)
+            && let Some(flow) = self.flows.get(idx)
+            && flow.id == flow_id
+        {
+            return Some(flow);
+        }
+        self.flows.iter().find(|flow| flow.id == flow_id)
+    }
+
     fn flush_stream_redraw(&mut self, cx: &mut Context<Self>) {
         self.stream_redraw_task = None;
         self.next_stream_redraw = Some(cx.background_executor().now() + STREAM_REDRAW_INTERVAL);
@@ -848,8 +900,10 @@ impl MitmPageState {
                 }
                 self.flows.clear();
                 tap::merge_flows(&mut self.flows, flows, MAX_FLOWS);
+                self.rebuild_flow_pos_index();
+                self.flows_ui.on_bootstrap_flows();
                 if let Some(id) = self.selected_flow_id {
-                    if self.flows.iter().any(|row| row.id == id)
+                    if self.flow_by_id(id).is_some()
                         || self.pending_locate_flow_id == Some(id)
                     {
                         self.fetch_flow_detail(id, cx);
@@ -895,17 +949,30 @@ impl MitmPageState {
         match event {
             TapStreamEvent::Flow(summary) => {
                 let flow_id = summary.id;
-                if self
-                    .flows
-                    .iter()
-                    .any(|row| row.id == flow_id && row.commit_seq >= summary.commit_seq)
-                {
-                    return;
-                }
                 let active = summary.diagnostics.capture_active == Some(true);
-                self.last_commit_seq = self.last_commit_seq.max(summary.commit_seq);
-                self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
-                tap::merge_flows(&mut self.flows, std::iter::once(summary), MAX_FLOWS);
+                if let Some(idx) = self.flow_pos(flow_id) {
+                    if self.flows[idx].commit_seq >= summary.commit_seq {
+                        return;
+                    }
+                    self.last_commit_seq = self.last_commit_seq.max(summary.commit_seq);
+                    self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
+                    self.flows[idx] = summary;
+                } else {
+                    self.last_commit_seq = self.last_commit_seq.max(summary.commit_seq);
+                    self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
+                    if self.flows.first().is_none_or(|first| flow_id > first.id) {
+                        self.flows.insert(0, summary);
+                        if self.flows.len() > MAX_FLOWS {
+                            self.flows.truncate(MAX_FLOWS);
+                        }
+                    } else {
+                        tap::merge_flows(&mut self.flows, std::iter::once(summary), MAX_FLOWS);
+                    }
+                    self.rebuild_flow_pos_index();
+                    if self.flow_pos_by_id.contains_key(&flow_id) {
+                        self.flows_ui.record_arrival(flow_id);
+                    }
+                }
                 self.capture_count = self.capture_count.max(self.flows.len() as i64);
                 if self.selected_flow_id == Some(flow_id) {
                     if self.detail_loading {
@@ -919,8 +986,8 @@ impl MitmPageState {
             TapStreamEvent::Sse(update) => {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
                 self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
-                if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
-                    flow.apply_live_update(&update, false);
+                if let Some(idx) = self.flow_pos(update.flow_id) {
+                    self.flows[idx].apply_live_update(&update, false);
                 }
                 if self.selected_flow_id == Some(update.flow_id) && self.detail_loading {
                     self.detail_dirty = true;
@@ -937,8 +1004,8 @@ impl MitmPageState {
             TapStreamEvent::Ws(update) => {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
                 self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
-                if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
-                    flow.apply_live_update(&update, true);
+                if let Some(idx) = self.flow_pos(update.flow_id) {
+                    self.flows[idx].apply_live_update(&update, true);
                 }
                 if self.selected_flow_id == Some(update.flow_id) {
                     self.detail_dirty |= self.detail_loading;
@@ -1010,14 +1077,10 @@ impl MitmPageState {
         }
         self.selected_flow_id = Some(flow_id);
         let is_sse = self
-            .flows
-            .iter()
-            .find(|flow| flow.id == flow_id)
+            .flow_by_id(flow_id)
             .is_some_and(|flow| flow.is_sse || flow.sse_event_count > 0);
         let is_ws = self
-            .flows
-            .iter()
-            .find(|flow| flow.id == flow_id)
+            .flow_by_id(flow_id)
             .is_some_and(|flow| flow.is_websocket || flow.ws_frame_count > 0);
         if (self.inspector_tab == InspectorTab::Sse && !is_sse)
             || (self.inspector_tab == InspectorTab::Ws && !is_ws)
@@ -1038,9 +1101,7 @@ impl MitmPageState {
             return;
         };
         let is_ws = self
-            .flows
-            .iter()
-            .find(|flow| flow.id == flow_id)
+            .flow_by_id(flow_id)
             .is_some_and(|flow| flow.is_websocket || flow.ws_frame_count > 0);
         self.detail_gen = self.detail_gen.wrapping_add(1);
         let expected_gen = self.detail_gen;
@@ -1332,6 +1393,7 @@ impl MitmPageState {
                 if result.is_ok() {
                     state.flow_activity_seq = 0;
                     state.flows.clear();
+                    state.flow_pos_by_id.clear();
                     state.routing_times.get_mut().clear();
                     state.capture_count = 0;
                     state.selected_flow_id = None;
@@ -1595,7 +1657,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         });
     }
 
-    let hairline = cx.theme().border;
+    let hairline = ink(c::HAIRLINE, cx);
     let running = view.state.tap_status.running;
     let active_tab = view.mitm_page.read(cx).active_tab;
 
@@ -1603,7 +1665,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         MitmTab::Routing => routing::render(view, cx),
         MitmTab::Flows => {
             if running {
-                flows::render(view, cx)
+                flows::render(view, window, cx)
             } else {
                 render_stopped_flows(view, cx)
             }
@@ -1645,170 +1707,206 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
     let current_tab = page_state.active_tab;
     let paused = page_state.is_paused(tap_status);
 
-    let (status_color, status_label) = if running {
+    let (status_variant, status_label) = if running {
         if paused {
-            (cx.theme().warning, tr(lang, "mitm.status.paused"))
+            (BadgeVariant::Outline, tr(lang, "mitm.status.paused"))
         } else {
-            (cx.theme().success, tr(lang, "mitm.status.running"))
+            (BadgeVariant::Primary, tr(lang, "mitm.status.running"))
         }
     } else {
-        (cx.theme().muted_foreground, tr(lang, "mitm.status.stopped"))
+        (BadgeVariant::Secondary, tr(lang, "mitm.status.stopped"))
     };
-    let status_badge =
-        status_pill(status_color, status_label, cx).debug_selector(|| "mitm-status-badge".into());
+    let status_badge = div()
+        .debug_selector(|| "mitm-status-badge".into())
+        .flex_shrink_0()
+        .child(
+            Badge::new(status_label)
+                .variant(status_variant)
+                .dot(running && !paused),
+        );
 
-    let tabs = h_flex()
+    let tab_key = |tab: MitmTab| -> &'static str {
+        match tab {
+            MitmTab::Routing => "routing",
+            MitmTab::Flows => "flows",
+            MitmTab::Rules => "rules",
+        }
+    };
+    let tab_items: Vec<SegmentItem> = TABS
+        .into_iter()
+        .map(|tab| {
+            let label = match tab {
+                MitmTab::Routing => tr(lang, "mitm.tab.routing"),
+                MitmTab::Flows => tr(lang, "mitm.tab.flows"),
+                MitmTab::Rules => tr(lang, "mitm.tab.rules"),
+            };
+            SegmentItem::new(tab_key(tab), label)
+        })
+        .collect();
+    let tab_entity = cx.entity();
+    let tabs = div()
         .id("mitm-tab-group")
         .debug_selector(|| "mitm-tab-group".into())
+        .relative()
         .flex_shrink_0()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(TABS.map(|tab| {
-            let active = current_tab == tab;
-            let (id, label) = match tab {
-                MitmTab::Routing => ("mitm-tab-routing", tr(lang, "mitm.tab.routing")),
-                MitmTab::Flows => ("mitm-tab-flows", tr(lang, "mitm.tab.flows")),
-                MitmTab::Rules => ("mitm-tab-rules", tr(lang, "mitm.tab.rules")),
-            };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .cursor_pointer()
-                .xsmall()
-                .label(label)
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .when(!active, |button| {
-                    button.text_color(cx.theme().muted_foreground)
-                })
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut switched_to_routing = false;
-                    let mut should_load_rules = false;
-                    this.mitm_page.update(cx, |page, cx| {
-                        if page.active_tab != tab {
-                            page.active_tab = tab;
-                            switched_to_routing = tab == MitmTab::Routing;
-                            should_load_rules = tab == MitmTab::Rules
-                                && (!page.rules_loaded || !page.is_rules_dirty(cx))
-                                && !page.has_pending_rules_request();
-                            cx.notify();
+        .w(px(240.))
+        .child(
+            Segmented::new("mitm-tab-segmented", tab_items, tab_key(current_tab))
+                .glass(true)
+                .full_width()
+                .on_change(move |value, _, cx| {
+                    let tab = match value.as_ref() {
+                        "flows" => MitmTab::Flows,
+                        "rules" => MitmTab::Rules,
+                        _ => MitmTab::Routing,
+                    };
+                    tab_entity.update(cx, |this, cx| {
+                        let mut switched_to_routing = false;
+                        let mut should_load_rules = false;
+                        this.mitm_page.update(cx, |page, cx| {
+                            if page.active_tab != tab {
+                                page.active_tab = tab;
+                                switched_to_routing = tab == MitmTab::Routing;
+                                should_load_rules = tab == MitmTab::Rules
+                                    && (!page.rules_loaded || !page.is_rules_dirty(cx))
+                                    && !page.has_pending_rules_request();
+                                cx.notify();
+                            }
+                        });
+                        if should_load_rules {
+                            this.load_mitm_rules(cx);
+                        }
+                        if switched_to_routing
+                            && this.state.rules.is_empty()
+                            && this.state.core_status == CoreStatus::Running
+                        {
+                            this.dispatch(UiAction::RefreshRules, cx);
                         }
                     });
-                    if should_load_rules {
-                        this.load_mitm_rules(cx);
-                    }
-                    if switched_to_routing
-                        && this.state.rules.is_empty()
-                        && this.state.core_status == CoreStatus::Running
-                    {
-                        this.dispatch(UiAction::RefreshRules, cx);
-                    }
-                }))
-        }));
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(TABS.map(|tab| {
+                    let id = match tab {
+                        MitmTab::Routing => "mitm-tab-routing",
+                        MitmTab::Flows => "mitm-tab-flows",
+                        MitmTab::Rules => "mitm-tab-rules",
+                    };
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        );
 
+    let power_entity = cx.entity();
     let power_btn = if running {
-        Button::new("mitm-stop-btn")
+        div()
             .debug_selector(|| "mitm-stop-btn".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .danger()
-            .loading(busy)
-            .disabled(busy)
-            .when(!busy, |btn| btn.cursor_pointer())
-            .icon(IconName::Square)
-            .label(tr(lang, "mitm.action.stop_short"))
-            .tooltip(tr(lang, "mitm.action.stop"))
-            .accessibility_label(tr(lang, "mitm.action.stop"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dispatch(UiAction::StopTap, cx);
-            }))
+            .flex_shrink_0()
+            .child(
+                CellButton::new("mitm-stop-btn")
+                    .variant(ButtonVariant::Danger)
+                    .size(ControlSize::Small)
+                    .disabled(busy)
+                    .leading(if busy {
+                        CellIcon::Spinner
+                    } else {
+                        CellIcon::ToolKill
+                    })
+                    .label(tr(lang, "mitm.action.stop_short"))
+                    .on_click(move |_, _, cx| {
+                        power_entity.update(cx, |this, cx| {
+                            this.dispatch(UiAction::StopTap, cx);
+                        });
+                    }),
+            )
             .into_any_element()
     } else {
-        Button::new("mitm-start-btn")
+        div()
             .debug_selector(|| "mitm-start-btn".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .primary()
-            .loading(busy)
-            .disabled(busy || !tap_status.binary_available)
-            .when(!busy && tap_status.binary_available, |btn| {
-                btn.cursor_pointer()
-            })
-            .icon(IconName::Play)
-            .label(tr(lang, "mitm.action.start"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.start_mitm_capture(window, cx);
-            }))
+            .flex_shrink_0()
+            .child(
+                CellButton::new("mitm-start-btn")
+                    .variant(ButtonVariant::Primary)
+                    .size(ControlSize::Small)
+                    .disabled(busy || !tap_status.binary_available)
+                    .leading(if busy {
+                        CellIcon::Spinner
+                    } else {
+                        CellIcon::Play
+                    })
+                    .label(tr(lang, "mitm.action.start"))
+                    .on_click(move |_, window, cx| {
+                        power_entity.update(cx, |this, cx| {
+                            this.start_mitm_capture(window, cx);
+                        });
+                    }),
+            )
             .into_any_element()
     };
 
     let title_suffix = h_flex()
         .flex_shrink_0()
         .items_center()
-        .gap_2p5()
+        .gap_n(space::_10)
         .child(tabs)
         .child(status_badge);
 
+    let settings_entity = cx.entity();
     let mut header = PageHeader::new(tr(lang, "mitm.title"))
         .title_suffix(title_suffix)
         .child(
-            Button::new("mitm-open-settings")
+            div()
                 .debug_selector(|| "mitm-open-settings".into())
-                .ghost()
-                .cursor_pointer()
-                .small()
-                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .icon(IconName::Settings2)
-                .accessibility_label(tr(lang, "mitm.action.settings"))
-                .tooltip(tr(lang, "mitm.action.settings"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_mitm_settings(cx);
-                })),
+                .flex_shrink_0()
+                .child(
+                    CellButton::new("mitm-open-settings")
+                        .variant(ButtonVariant::Icon)
+                        .icon(CellIcon::Sliders)
+                        .on_click(move |_, _, cx| {
+                            settings_entity.update(cx, |this, cx| {
+                                this.open_mitm_settings(cx);
+                            });
+                        }),
+                ),
         );
     if running {
+        let pause_entity = cx.entity();
         header = header.child(
-            Button::new("mitm-pause-toggle")
+            div()
                 .debug_selector(|| "mitm-pause-toggle".into())
-                .small()
-                .cursor_pointer()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .outline()
-                .icon(if paused {
-                    IconName::Play
-                } else {
-                    IconName::Pause
-                })
-                .label(tr(
-                    lang,
-                    if paused {
-                        "mitm.action.resume"
-                    } else {
-                        "mitm.action.pause"
-                    },
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mitm_page.update(cx, |page, cx| {
-                        page.toggle_pause(!paused, cx);
-                    });
-                })),
+                .flex_shrink_0()
+                .child(
+                    CellButton::new("mitm-pause-toggle")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .leading(if paused {
+                            CellIcon::Play
+                        } else {
+                            CellIcon::Pause
+                        })
+                        .label(tr(
+                            lang,
+                            if paused {
+                                "mitm.action.resume"
+                            } else {
+                                "mitm.action.pause"
+                            },
+                        ))
+                        .on_click(move |_, _, cx| {
+                            pause_entity.update(cx, |this, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.toggle_pause(!paused, cx);
+                                });
+                            });
+                        }),
+                ),
         );
     }
     header = header.child(power_btn);
@@ -1903,19 +2001,23 @@ fn render_diagnosis_banner(
     let instance_id = tap_status.instance_id.clone()?;
     let takeover_id = instance_id.clone();
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     let busy = view.state.tap_busy;
-    let mono = cx.theme().mono_font_family.clone();
 
     let owner = if diagnosis.owner.trim().is_empty() {
         tr(lang, "common.unknown")
     } else {
         diagnosis.owner.as_str()
     };
-    let accent = if diagnosis.taken_over {
-        cx.theme().chart_2
+    let accent_tone = if diagnosis.taken_over {
+        c::INFO
     } else {
-        cx.theme().warning
+        c::WARNING
+    };
+    let badge_variant = if diagnosis.taken_over {
+        BadgeVariant::Info
+    } else {
+        BadgeVariant::Warning
     };
     let badge_label = tr(
         lang,
@@ -1950,6 +2052,8 @@ fn render_diagnosis_banner(
         .as_deref()
         .filter(|id| !id.is_empty())
         .map(|id| format!("[{}]", short_instance_id(id)));
+    let take_over_entity = cx.entity();
+    let stop_entity = cx.entity();
 
     Some(
         h_flex()
@@ -1958,11 +2062,11 @@ fn render_diagnosis_banner(
             .w_full()
             .flex_shrink_0()
             .px(px(metrics::PAGE_INSET))
-            .py(px(8.))
-            .gap_3()
+            .py_n(space::_8)
+            .gap_n(space::_12)
             .items_center()
             .justify_between()
-            .bg(accent.opacity(if dark { 0.12 } else { 0.08 }))
+            .bg(ink_alpha(accent_tone, if dark { 0.14 } else { 0.08 }, cx))
             .border_b_1()
             .border_color(hairline)
             .child(
@@ -1971,83 +2075,84 @@ fn render_diagnosis_banner(
                     .min_w_0()
                     .items_center()
                     .flex_wrap()
-                    .gap_2()
+                    .gap_n(space::_8)
                     .child(
-                        semantic_pill(badge_label, accent, cx)
-                            .debug_selector(|| "mitm-diagnosis-badge".into()),
+                        div()
+                            .debug_selector(|| "mitm-diagnosis-badge".into())
+                            .flex_shrink_0()
+                            .child(Badge::new(badge_label).variant(badge_variant)),
                     )
                     .when_some(instance_tag, |row, tag| {
                         row.child(
                             div()
                                 .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(cx.theme().muted)
-                                .border_1()
-                                .border_color(cx.theme().border.opacity(0.7))
-                                .font_family(mono.clone())
-                                .text_size(px(10.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tag),
+                                .child(Badge::new(tag).variant(BadgeVariant::Secondary)),
                         )
                     })
+                    .child(cell_bridge::fade_text(
+                        meta_text,
+                        style::LABEL,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ))
                     .child(
                         div()
                             .min_w_0()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
-                            .child(meta_text),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(cx.theme().muted)
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .font_family(mono)
-                            .text_size(px(10.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(scope_summary),
+                            .px_n(space::_6)
+                            .py_n(space::_2)
+                            .rounded(px(radius::SM))
+                            .bg_muted(cx)
+                            .child(cell_bridge::fade_text(
+                                scope_summary,
+                                style::CAPTION,
+                                true,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )),
                     ),
             )
             .child(
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_1p5()
+                    .gap_n(space::_6)
                     .when(!diagnosis.taken_over, |actions| {
                         actions.child(
-                            Button::new("mitm-diagnosis-take-over")
+                            div()
                                 .debug_selector(|| "mitm-diagnosis-take-over".into())
-                                .xsmall()
-                                .outline()
-                                .disabled(busy)
-                                .when(!busy, |btn| btn.cursor_pointer())
-                                .label(tr(lang, "mitm.diagnosis.take_over"))
-                                .tooltip(tr(lang, "mitm.diagnosis.take_over_tooltip"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch(UiAction::TakeOverTap(takeover_id.clone()), cx);
-                                })),
+                                .child(
+                                    CellButton::new("mitm-diagnosis-take-over")
+                                        .variant(ButtonVariant::Secondary)
+                                        .size(ControlSize::Small)
+                                        .disabled(busy)
+                                        .label(tr(lang, "mitm.diagnosis.take_over"))
+                                        .on_click(move |_, _, cx| {
+                                            let id = takeover_id.clone();
+                                            take_over_entity.update(cx, |this, cx| {
+                                                this.dispatch(UiAction::TakeOverTap(id), cx);
+                                            });
+                                        }),
+                                ),
                         )
                     })
                     .child(
-                        Button::new("mitm-diagnosis-stop")
+                        div()
                             .debug_selector(|| "mitm-diagnosis-stop".into())
-                            .xsmall()
-                            .danger()
-                            .disabled(busy)
-                            .when(!busy, |btn| btn.cursor_pointer())
-                            .icon(IconName::Square)
-                            .label(tr(lang, "mitm.action.stop_short"))
-                            .tooltip(tr(lang, "mitm.action.stop"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch(UiAction::StopTapInstance(instance_id.clone()), cx);
-                            })),
+                            .child(
+                                CellButton::new("mitm-diagnosis-stop")
+                                    .variant(ButtonVariant::Danger)
+                                    .size(ControlSize::Small)
+                                    .disabled(busy)
+                                    .leading(CellIcon::ToolKill)
+                                    .label(tr(lang, "mitm.action.stop_short"))
+                                    .on_click(move |_, _, cx| {
+                                        let id = instance_id.clone();
+                                        stop_entity.update(cx, |this, cx| {
+                                            this.dispatch(UiAction::StopTapInstance(id), cx);
+                                        });
+                                    }),
+                            ),
                     ),
             )
             .into_any_element(),
@@ -2056,7 +2161,6 @@ fn render_diagnosis_banner(
 
 fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
     let tap_status = &view.state.tap_status;
     let busy = view.state.tap_busy;
     let config = tap_status.active_config();
@@ -2081,12 +2185,8 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
         TapScopeMode::AllHttp => tr(lang, "mitm.scope.mode_all").to_owned(),
     };
 
-    let (ca_label, ca_color) = ca_trust_badge(
-        lang,
-        tap_status.ca_trusted,
-        tap_status.ca_cert_path.as_deref(),
-        cx,
-    );
+    let (ca_label, ca_variant) =
+        ca_trust_badge(lang, tap_status.ca_trusted, tap_status.ca_cert_path.as_deref());
 
     let mut target_chips: Vec<String> = config.domains.iter().take(4).cloned().collect();
     if target_chips.len() < 4 {
@@ -2099,258 +2199,370 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
         );
     }
 
+    let idle_scroll = view.mitm_page.read(cx).idle_scroll.clone();
+    let idle_bg = cx.theme().background;
+    let idle_start_entity = cx.entity();
+    let idle_settings_entity = cx.entity();
+
+    let mut summary_rows: Vec<AnyElement> = Vec::with_capacity(3);
+    summary_rows.push(
+        h_flex()
+            .w_full()
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .items_center()
+            .justify_between()
+            .gap_n(space::_12)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .type_style(style::LABEL)
+                    .muted_fg(cx)
+                    .child(tr(lang, "mitm.scope.mode_label")),
+            )
+            .child(cell_bridge::fade_text(
+                scope_summary,
+                style::LABEL,
+                false,
+                ink(c::FOREGROUND, cx),
+                cx,
+            ))
+            .into_any_element(),
+    );
+    if !target_chips.is_empty() {
+        summary_rows.push(
+            h_flex()
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_12)
+                .items_center()
+                .justify_between()
+                .gap_n(space::_12)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .type_style(style::LABEL)
+                        .muted_fg(cx)
+                        .child(tr(lang, "mitm.idle.targets_label")),
+                )
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_n(space::_4)
+                        .children(target_chips.into_iter().map(|chip| {
+                            div()
+                                .max_w(px(220.))
+                                .px_n(space::_6)
+                                .py_n(space::_2)
+                                .squircle_look(
+                                    radius::SM,
+                                    cell_ui::Look::new().fill(ink(c::MUTED, cx)).clip(),
+                                )
+                                .child(cell_bridge::fade_text(
+                                    chip,
+                                    style::CAPTION,
+                                    true,
+                                    ink(c::FOREGROUND, cx),
+                                    cx,
+                                ))
+                        })),
+                )
+                .into_any_element(),
+        );
+    }
+    summary_rows.push(
+        h_flex()
+            .w_full()
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .items_center()
+            .justify_between()
+            .gap_n(space::_12)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .type_style(style::LABEL)
+                    .muted_fg(cx)
+                    .child(tr(lang, "mitm.cert.title")),
+            )
+            .child(Badge::new(ca_label).variant(ca_variant))
+            .into_any_element(),
+    );
+
     div()
-        .id("mitm-idle-scroll")
-        .debug_selector(|| "mitm-idle-scroll".into())
+        .relative()
         .flex_1()
         .min_h_0()
         .size_full()
-        .overflow_y_scrollbar()
-        .child(
-            v_flex()
-                .debug_selector(|| "mitm-idle-center".into())
-                .w_full()
-                .min_h_full()
-                .items_center()
-                .justify_center()
-                .px(px(metrics::PAGE_INSET))
-                .pt(px(24.))
-                .pb(px(56.))
+        .overflow_hidden()
+        .child(ScrollRims::vertical(
+            div()
+                .id("mitm-idle-scroll")
+                .debug_selector(|| "mitm-idle-scroll".into())
+                .size_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&idle_scroll)
                 .child(
                     v_flex()
-                        .debug_selector(|| "mitm-idle-content".into())
+                        .debug_selector(|| "mitm-idle-center".into())
                         .w_full()
+                        .min_h_full()
                         .items_center()
-                        .gap_4()
-                        .child(
-                            div()
-                                .size(px(52.))
-                                .rounded(px(14.))
-                                .bg(appearance::emblem_surface(cx))
-                                .border_1()
-                                .border_color(cx.theme().list_active_border.opacity(if dark {
-                                    0.4
-                                } else {
-                                    0.55
-                                }))
-                                .shadow(appearance::panel_shadows(cx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Inspector)
-                                        .size_6()
-                                        .text_color(cx.theme().primary),
-                                ),
-                        )
+                        .justify_center()
+                        .px(px(metrics::PAGE_INSET))
+                        .pt_n(space::_24)
+                        .pb_n(IDLE_CONTENT_BOTTOM_PAD)
                         .child(
                             v_flex()
+                                .debug_selector(|| "mitm-idle-content".into())
+                                .w_full()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_16)
                                 .child(
                                     div()
-                                        .text_base()
-                                        .font_semibold()
-                                        .child(tr(lang, "mitm.idle.title")),
+                                        .sq(52.)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hairline_card(radius::CARD, c::CARD, cx)
+                                        .child(CellIcon::Inspect.el(I::_2XL, ink(c::FOREGROUND, cx))),
                                 )
                                 .child(
-                                    div()
-                                        .max_w(px(480.))
-                                        .text_sm()
-                                        .text_center()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(tr(lang, "mitm.idle.desc")),
-                                ),
-                        )
-                        .when(!tap_status.binary_available, |col| {
-                            col.child(
-                                div().w_full().max_w(px(480.)).child(
-                                    Alert::warning(
-                                        "mitm-binary-missing",
-                                        tr(lang, "mitm.idle.binary_missing_desc"),
-                                    )
-                                    .title(tr(lang, "mitm.idle.binary_missing_title")),
-                                ),
-                            )
-                        })
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .max_w(px(480.))
-                                .rounded(px(metrics::PANEL_RADIUS))
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().group_box)
-                                .overflow_hidden()
-                                .child(
-                                    h_flex()
-                                        .px(px(14.))
-                                        .py(px(10.))
-                                        .border_b_1()
-                                        .border_color(cx.theme().border.opacity(0.7))
+                                    v_flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap_3()
+                                        .gap_n(space::_6)
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(tr(lang, "mitm.scope.mode_label")),
+                                                .type_style(style::HEAD)
+                                                .fg(cx)
+                                                .child(tr(lang, "mitm.idle.title")),
                                         )
                                         .child(
-                                            div().text_xs().font_semibold().child(scope_summary),
+                                            div()
+                                                .max_w(px(480.))
+                                                .type_style(style::CHAT)
+                                                .text_center()
+                                                .muted_fg(cx)
+                                                .child(tr(lang, "mitm.idle.desc")),
                                         ),
                                 )
-                                .when(!target_chips.is_empty(), |box_el| {
-                                    let mono = cx.theme().mono_font_family.clone();
-                                    box_el.child(
-                                        h_flex()
-                                            .px(px(14.))
-                                            .py(px(9.))
-                                            .border_b_1()
-                                            .border_color(cx.theme().border.opacity(0.7))
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(tr(lang, "mitm.idle.targets_label")),
+                                .when(!tap_status.binary_available, |col| {
+                                    col.child(
+                                        div().w_full().max_w(px(480.)).child(
+                                            Alert::warning(
+                                                "mitm-binary-missing",
+                                                tr(lang, "mitm.idle.binary_missing_desc"),
                                             )
-                                            .child(
-                                                h_flex()
-                                                    .flex_wrap()
-                                                    .justify_end()
-                                                    .gap_1()
-                                                    .children(target_chips.into_iter().map(
-                                                        |chip| {
-                                                            div()
-                                                                .px(px(6.))
-                                                                .py(px(1.))
-                                                                .rounded(px(5.))
-                                                                .bg(cx.theme().muted)
-                                                                .border_1()
-                                                                .border_color(
-                                                                    cx.theme().border.opacity(0.7),
-                                                                )
-                                                                .font_family(mono.clone())
-                                                                .text_size(px(11.))
-                                                                .child(chip)
-                                                        },
-                                                    )),
-                                            ),
+                                            .title(tr(lang, "mitm.idle.binary_missing_title")),
+                                        ),
                                     )
                                 })
                                 .child(
-                                    h_flex()
-                                        .px(px(14.))
-                                        .py(px(10.))
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(tr(lang, "mitm.cert.title")),
-                                        )
-                                        .child(semantic_pill(ca_label, ca_color, cx)),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2p5()
-                                .child(
-                                    Button::new("mitm-idle-start")
-                                        .debug_selector(|| "mitm-idle-start".into())
-                                        .primary()
-                                        .small()
-                                        .h(px(metrics::CONTROL))
-                                        .px_4()
-                                        .loading(busy)
-                                        .disabled(busy || !tap_status.binary_available)
-                                        .when(!busy && tap_status.binary_available, |btn| {
-                                            btn.cursor_pointer()
-                                        })
-                                        .icon(IconName::Play)
-                                        .label(tr(lang, "mitm.action.start"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.start_mitm_capture(window, cx);
-                                        })),
+                                    div().w_full().max_w(px(480.)).child(
+                                        cell_bridge::cell_list_group(None, None, summary_rows, cx),
+                                    ),
                                 )
                                 .child(
-                                    Button::new("mitm-idle-settings")
-                                        .debug_selector(|| "mitm-idle-settings".into())
-                                        .outline()
-                                        .cursor_pointer()
-                                        .small()
-                                        .h(px(metrics::CONTROL))
-                                        .px_3()
-                                        .icon(IconName::Settings2)
-                                        .label(tr(lang, "mitm.action.settings"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_mitm_settings(cx);
-                                        })),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_n(space::_10)
+                                        .child(
+                                            div()
+                                                .debug_selector(|| "mitm-idle-start".into())
+                                                .child(
+                                                    CellButton::new("mitm-idle-start")
+                                                        .variant(ButtonVariant::Primary)
+                                                        .size(ControlSize::Medium)
+                                                        .disabled(busy || !tap_status.binary_available)
+                                                        .leading(if busy {
+                                                            CellIcon::Spinner
+                                                        } else {
+                                                            CellIcon::Play
+                                                        })
+                                                        .label(tr(lang, "mitm.action.start"))
+                                                        .on_click(move |_, window, cx| {
+                                                            idle_start_entity.update(cx, |this, cx| {
+                                                                this.start_mitm_capture(window, cx);
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector(|| "mitm-idle-settings".into())
+                                                .child(
+                                                    CellButton::new("mitm-idle-settings")
+                                                        .variant(ButtonVariant::Secondary)
+                                                        .size(ControlSize::Medium)
+                                                        .leading(CellIcon::Sliders)
+                                                        .label(tr(lang, "mitm.action.settings"))
+                                                        .on_click(move |_, _, cx| {
+                                                            idle_settings_entity.update(cx, |this, cx| {
+                                                                this.open_mitm_settings(cx);
+                                                            });
+                                                        }),
+                                                ),
+                                        ),
                                 ),
                         ),
                 ),
-        )
+            idle_scroll.clone(),
+            idle_bg,
+        ))
+        .child(Scrollbar::vertical(&idle_scroll))
         .into_any_element()
+}
+
+/// Outer-viewport progressive blur rim wrapper tracking live `ScrollHandle` offsets post-prepaint
+/// in the same frame (zero per-row blur passes, zero idle frame burn).
+pub(super) struct ScrollRims {
+    child: AnyElement,
+    handle: ScrollHandle,
+    tone: Hsla,
+    page_frost: bool,
+}
+
+impl ScrollRims {
+    pub(super) fn vertical(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            tone,
+            page_frost: false,
+        }
+    }
+
+    pub(super) fn page_frost(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            tone,
+            page_frost: true,
+        }
+    }
+}
+
+impl IntoElement for ScrollRims {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ScrollRims {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.child.prepaint(window, cx);
+        let scrolled = (-f32::from(self.handle.offset().y)).max(0.);
+        let max = f32::from(self.handle.max_offset().y).max(0.);
+        let rest = (max - scrolled).max(0.);
+        if scrolled <= 0.5 && rest <= 0.5 {
+            return None;
+        }
+        let edge = if self.page_frost {
+            div()
+                .absolute()
+                .inset_0()
+                .when(scrolled > 0.5, |d| {
+                    d.child(cell_bridge::top_frost(self.tone, scrolled, cx))
+                })
+                .when(rest > 0.5, |d| {
+                    d.child(cell_bridge::list_rims(self.tone, 0., rest, cx))
+                })
+        } else {
+            cell_bridge::list_rims(self.tone, scrolled, rest, cx)
+        };
+        let mut overlay = div().size_full().child(edge).into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        Some(overlay)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        if let Some(overlay) = overlay {
+            overlay.paint(window, cx);
+        }
+    }
 }
 
 pub(super) fn section_bar(cx: &App) -> Div {
     h_flex()
         .w_full()
         .px(px(metrics::PAGE_INSET))
-        .py(px(7.))
-        .bg(cx.theme().muted)
+        .py_n(space::_6)
+        .bg_muted(cx)
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(ink(c::HAIRLINE, cx))
         .items_center()
         .justify_between()
-        .gap_2()
-        .text_xs()
-        .font_semibold()
+        .gap_n(space::_8)
+        .type_style(style::LABEL)
+        .fg(cx)
 }
 
-pub(crate) fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_semibold()
-        .bg(color.opacity(if dark { 0.16 } else { 0.11 }))
-        .text_color(color)
-        .child(label.into())
-}
-
-pub(super) fn method_color(method: &str, cx: &App) -> Hsla {
+pub(super) fn method_badge_variant(method: &str) -> BadgeVariant {
     match method.to_ascii_uppercase().as_str() {
-        "GET" | "HEAD" => cx.theme().chart_2,
-        "POST" => cx.theme().primary,
-        "PUT" | "PATCH" => cx.theme().warning,
-        "DELETE" => cx.theme().danger,
-        _ => cx.theme().muted_foreground,
+        "GET" | "HEAD" => BadgeVariant::Info,
+        "POST" => BadgeVariant::Tinted,
+        "PUT" | "PATCH" => BadgeVariant::Warning,
+        "DELETE" => BadgeVariant::Danger,
+        _ => BadgeVariant::Secondary,
     }
 }
 
 pub(super) fn status_color(status: i32, cx: &App) -> Hsla {
     match status {
-        101 => cx.theme().chart_2,
-        200..=299 => cx.theme().success,
-        300..=399 => cx.theme().chart_2,
-        400..=599 | 0 => cx.theme().danger,
-        _ => cx.theme().muted_foreground,
+        101 => ink(c::INFO, cx),
+        200..=299 => ink(c::SUCCESS, cx),
+        300..=399 => ink(c::INFO, cx),
+        400..=599 | 0 => ink(c::DESTRUCTIVE, cx),
+        _ => ink(c::MUTED_FOREGROUND, cx),
     }
 }
 
@@ -2390,15 +2602,14 @@ pub(crate) fn ca_trust_badge(
     lang: Lang,
     ca_trusted: Option<bool>,
     ca_cert_path: Option<&str>,
-    cx: &App,
-) -> (&'static str, Hsla) {
+) -> (&'static str, BadgeVariant) {
     let label = tr(lang, ca_trust_badge_key(ca_trusted, ca_cert_path));
-    let color = match ca_trusted {
-        Some(true) => cx.theme().success,
-        Some(false) => cx.theme().warning,
-        None => cx.theme().muted_foreground,
+    let variant = match ca_trusted {
+        Some(true) => BadgeVariant::Success,
+        Some(false) => BadgeVariant::Warning,
+        None => BadgeVariant::Secondary,
     };
-    (label, color)
+    (label, variant)
 }
 
 pub(crate) fn validate_storage_mb(raw: &str) -> Option<u32> {

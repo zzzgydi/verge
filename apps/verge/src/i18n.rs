@@ -20,7 +20,7 @@ impl Lang {
         }
     }
 
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::ZhCn => "zh-CN",
             Self::En => "en",

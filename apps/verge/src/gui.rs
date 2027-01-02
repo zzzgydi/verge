@@ -15,6 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::assets::Assets;
+use cell_ui::{TwExt as _, tokens::style};
 
 use crate::domain::{
     AppCommand, AppCommandOutput, CommandActor, CommandApproval, CommandContext, CommandRisk,
@@ -29,8 +30,8 @@ use crate::platform::{
 use crate::tap::{TapCommand, TapCommandOutput, TapCoreUpdateStatus, sidecar::TAP_GITHUB_URL};
 use crate::ui::{Page, UiAction, UiRequest, UiResponse};
 use crate::view::{
-    GoToConnections, GoToHome, GoToLogs, GoToMitm, GoToProfiles, GoToProxies, GoToRules,
-    GoToSettings, GoToTest, MainView, RefreshPage,
+    GoToConnections, GoToDesignSystem, GoToHome, GoToLogs, GoToMitm, GoToProfiles, GoToProxies,
+    GoToRules, GoToSettings, GoToTest, MainView, RefreshPage,
 };
 
 #[cfg(test)]
@@ -279,23 +280,20 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_semibold()
+                                    .type_style(style::HEAD)
                                     .text_color(cx.theme().foreground)
                                     .child(app_name),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .font_features(crate::appearance::tabular_nums())
+                                    .type_style(style::LABEL.tabular())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(version_text),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_style(style::NOTE)
                             .text_center()
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "about.tagline")),
@@ -313,7 +311,7 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(tr(lang, "about.author")),
                             )
@@ -326,8 +324,7 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                                         h_flex()
                                             .items_center()
                                             .gap_1()
-                                            .text_xs()
-                                            .font_medium()
+                                            .type_style(style::LABEL)
                                             .child("zzzgydi")
                                             .child(Icon::new(IconName::ExternalLink).xsmall()),
                                     )
@@ -343,13 +340,13 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(tr(lang, "about.license")),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().foreground)
                                     .child(tr(lang, "about.license_value")),
                             ),
@@ -422,6 +419,7 @@ actions!(
 
 pub(crate) fn set_app_menus(lang: Lang, cx: &mut App) {
     cx.set_global(CurrentAppLang(lang));
+    cell_ui::theme::set_language(lang.code(), cx);
     cx.set_menus([
         Menu::new(crate::identity::AppChannel::current().name()).items([
             MenuItem::action(tr(lang, "menu.about"), AboutVerge),
@@ -467,6 +465,7 @@ pub(crate) fn set_app_menus(lang: Lang, cx: &mut App) {
             MenuItem::action(tr(lang, "mitm.title"), GoToMitm),
             MenuItem::action(tr(lang, "logs.title"), GoToLogs),
             MenuItem::action(tr(lang, "settings.title"), GoToSettings),
+            MenuItem::action(tr(lang, "nav.design_system"), GoToDesignSystem),
             MenuItem::separator(),
             MenuItem::action(tr(lang, "menu.view.toggle_sidebar"), ToggleSidebar),
         ]),
@@ -515,6 +514,135 @@ pub(crate) fn quit_request() -> crate::ui::UiRequestEnvelope {
     }
 }
 
+/// 独立设计系统预览窗口（`--design-system`）：不依赖守护进程，直接落位 `Page::DesignSystem`。
+fn run_design_system_window() {
+    let (request_tx, request_rx) =
+        std::sync::mpsc::sync_channel::<crate::ui::UiRequestEnvelope>(64);
+    std::thread::spawn(move || {
+        while request_rx.recv().is_ok() {}
+    });
+
+    let application = gpui_kit::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .with_assets(Assets);
+    application.on_reopen(|cx| {
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, cx| foreground_window(window, cx));
+        }
+    });
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        if let Err(err) = cell_ui::install_fonts(cx) {
+            eprintln!("[verge] [warn] failed to install Cell fonts: {err}");
+        }
+        cell_ui::install_access(cx);
+        configure_notification_layer(cx);
+        sync_system_reduce_motion(cx);
+        set_app_menus(startup_dialog_lang(None), cx);
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", QuitVerge, None),
+            KeyBinding::new("cmd-h", HideVerge, None),
+            KeyBinding::new("cmd-alt-h", HideOtherApps, None),
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([KeyBinding::new("ctrl-q", QuitVerge, None)]);
+        cx.on_action(|_: &HideVerge, cx| cx.hide());
+        cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &OpenProjectPage, _| open_external_url(VERGE_GITHUB_URL));
+        cx.on_action(|_: &OpenTapProjectPage, _| open_external_url(TAP_GITHUB_URL));
+        cx.on_action(|_: &OpenDataDirectory, _| open_data_directory());
+        cx.on_action(|_: &QuitVerge, cx| cx.quit());
+        bind_window_actions(cx);
+        let modifier = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let refresh_key = if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
+        cx.bind_keys(crate::view::navigation::key_bindings(modifier));
+        cx.bind_keys([KeyBinding::new(refresh_key, RefreshPage, Some("Verge"))]);
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(1100.), px(720.)), cx)),
+            window_min_size: Some(size(px(960.), px(640.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(crate::identity::AppChannel::current().name().into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_X),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_Y),
+                )),
+            }),
+            #[cfg(target_os = "linux")]
+            app_id: Some(if crate::identity::AppChannel::current().is_dev() {
+                "com.zzzgydi.verge.dev".to_owned()
+            } else {
+                "com.zzzgydi.verge".to_owned()
+            }),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(WindowDecorations::Client),
+            #[cfg(target_os = "linux")]
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+        let open_window = gpui_kit::open_window(window_options, cx, |window, cx| {
+            window.set_window_title(crate::identity::AppChannel::current().name());
+            configure_windows_window_chrome(
+                window,
+                gpui_kit::component::theme::ThemeMode::from(window.appearance()).is_dark(),
+            );
+            let view = cx.new(|cx| MainView::new(request_tx, window, cx));
+            view.update(cx, |view, cx| {
+                #[cfg(target_os = "macos")]
+                cx.observe_window_activation(window, |_, window, _| {
+                    if window.is_window_active() {
+                        crate::platform::finish_gui_window_activation();
+                    }
+                })
+                .detach();
+                #[cfg(target_os = "macos")]
+                cx.observe_window_bounds(window, |_, _, cx| {
+                    if cx.has_global::<MainWindowRef>() {
+                        let main = cx.global_mut::<MainWindowRef>();
+                        if let Some(drag) = &mut main.drag
+                            && drag.moved(&mut main.full_screen_host)
+                        {
+                            cx.activate(true);
+                        }
+                    }
+                })
+                .detach();
+                view.state.page = Page::DesignSystem;
+                view.sync_theme(window, cx);
+                cx.notify();
+            });
+            view
+        });
+        cx.spawn(async move |cx| {
+            let (handle, view) = open_window.expect("failed to open Verge Design System window");
+            let view_ref = view.downgrade();
+            let _ = handle.update(cx, |_, window, cx| {
+                cx.set_global(MainWindowRef {
+                    window: window.window_handle(),
+                    view: view_ref,
+                    #[cfg(target_os = "macos")]
+                    full_screen_host: None,
+                    #[cfg(target_os = "macos")]
+                    drag: None,
+                });
+                foreground_window(window, cx);
+            });
+        })
+        .detach();
+    });
+}
+
 pub fn run() {
     if std::env::args().any(|arg| arg == "--dev-stop") {
         if let Err(error) = crate::daemon::stop_dev_daemon() {
@@ -526,6 +654,10 @@ pub fn run() {
     // 守护进程分叉：同一可执行文件以 --daemon 参数启动，由 GUI 进程拉起或登录项调用。
     if std::env::args().any(|argument| argument == "--daemon") {
         return crate::daemon::run_daemon();
+    }
+    // 设计系统独立预览模式：无需守护进程，直接打开内置 DesignSystem 页。
+    if std::env::args().any(|argument| argument == "--design-system") {
+        return run_design_system_window();
     }
     let data_directory = match crate::daemon::data_directory() {
         Ok(directory) => directory,
@@ -584,6 +716,10 @@ pub fn run() {
     });
     application.run(|cx| {
         gpui_kit::init(cx);
+        if let Err(err) = cell_ui::install_fonts(cx) {
+            eprintln!("[verge] [warn] failed to install Cell fonts: {err}");
+        }
+        cell_ui::install_access(cx);
         configure_notification_layer(cx);
         sync_system_reduce_motion(cx);
         set_app_menus(Lang::En, cx);
@@ -631,14 +767,14 @@ pub fn run() {
         cx.bind_keys([KeyBinding::new(refresh_key, RefreshPage, Some("Verge"))]);
         let mut notifier = MacNotifier::new(ProcessRunner);
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(720.)), cx)),
+            window_bounds: Some(WindowBounds::centered(size(px(1100.), px(720.)), cx)),
             window_min_size: Some(size(px(960.), px(640.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(crate::identity::AppChannel::current().name().into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(
-                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
-                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_X),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_Y),
                 )),
             }),
             #[cfg(target_os = "linux")]
@@ -686,7 +822,7 @@ pub fn run() {
         });
         cx.spawn(async move |cx| {
             let weak_view = {
-                let (handle, view) = open_window.await.expect("failed to open Verge window");
+                let (handle, view) = open_window.expect("failed to open Verge window");
                 let view_ref = view.downgrade();
                 // Activate after AppKit has finished creating and registering the window.
                 let _ = handle.update(cx, |_, window, cx| {

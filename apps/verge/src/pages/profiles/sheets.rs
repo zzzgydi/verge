@@ -6,18 +6,24 @@ use crate::{
     format,
     i18n::{self, Lang, tr},
     mcp::backend::McpNodePoolEntry,
-    pages::components::{status_pill, tag_pill},
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::{MainView, RuntimeSheetMeta, SheetState},
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink};
+use cell_ui::tokens::{radius, role::line, space, style};
+use cell_ui::{
+    Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
-    input::{Editor, EditorState, Input, InputState},
+    input::{Editor, EditorState, InputState},
     notification::Notification,
     tooltip::Tooltip,
     v_flex,
@@ -92,20 +98,21 @@ pub(crate) fn merge_editor_display_yaml(lang: Lang, yaml: &str) -> String {
     }
 }
 
-pub(super) fn inline_back_button(lang: Lang, cx: &mut Context<MainView>) -> Button {
-    Button::new("profiles-back-overview")
+pub(super) fn inline_back_button(lang: Lang, cx: &mut Context<MainView>) -> impl IntoElement {
+    let tip = tr(lang, "common.back");
+    div()
+        .id("profiles-back-overview-wrap")
+        .flex_none()
         .debug_selector(|| "profiles-back-overview".into())
-        .icon(IconName::ArrowLeft)
-        .accessibility_label(tr(lang, "common.back"))
-        .tooltip(tr(lang, "common.back"))
-        .small()
-        .w(px(appearance::metrics::COMPACT_CONTROL))
-        .h(px(appearance::metrics::COMPACT_CONTROL))
-        .ghost()
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.return_to_profile_overview(cx);
-        }))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(
+            CellButton::new("profiles-back-overview")
+                .variant(CellButtonVariant::Icon)
+                .icon(CellIcon::ArrowLeft)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.return_to_profile_overview(cx);
+                })),
+        )
 }
 
 impl MainView {
@@ -165,8 +172,7 @@ impl MainView {
 
         window.open_dialog(cx, move |dialog, window, cx| {
             let _observation = &observation;
-            let mono = cx.theme().mono_font_family.clone();
-            let border = cx.theme().border;
+            let _ = (cx.theme().mono_font_family.as_ref(), cx.theme().border);
             let (
                 loading,
                 load_error,
@@ -213,7 +219,7 @@ impl MainView {
                         .gap_3()
                         .child(if is_manual {
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "profiles.nodepool.edit.manual_hint"))
                                 .into_any_element()
@@ -229,7 +235,7 @@ impl MainView {
                         .child(
                             v_form()
                                 .columns(2)
-                                .gap_x(px(12.))
+                                .gap_x_n(space::_12)
                                 .child(
                                     field()
                                         .label(tr(lang, "profiles.nodepool.edit.name_label"))
@@ -237,9 +243,7 @@ impl MainView {
                                             div()
                                                 .debug_selector(|| "nodepool-yaml-name".into())
                                                 .child(
-                                                    Input::new(&name_input)
-                                                        .small()
-                                                        .readonly(locked),
+                                                    CellInput::new(&name_input).disabled(locked),
                                                 ),
                                         ),
                                 )
@@ -250,9 +254,7 @@ impl MainView {
                                             div()
                                                 .debug_selector(|| "nodepool-yaml-tags".into())
                                                 .child(
-                                                    Input::new(&tags_input)
-                                                        .small()
-                                                        .readonly(locked),
+                                                    CellInput::new(&tags_input).disabled(locked),
                                                 ),
                                         ),
                                 ),
@@ -269,8 +271,7 @@ impl MainView {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_medium()
+                                                .type_style(style::LABEL)
                                                 .text_color(cx.theme().foreground)
                                                 .child(tr(
                                                     lang,
@@ -278,24 +279,24 @@ impl MainView {
                                                 )),
                                         )
                                         .child(
-                                            Button::new("nodepool-yaml-copy")
+                                            div()
+                                                .flex_none()
                                                 .debug_selector(|| "nodepool-yaml-copy".into())
-                                                .ghost()
-                                                .xsmall()
-                                                .h(px(24.))
-                                                .px(px(8.))
-                                                .icon(IconName::Copy)
-                                                .label(tr(lang, "common.copy"))
-                                                .disabled(locked)
-                                                .when(!locked, |b| b.cursor_pointer())
-                                                .on_click(move |_, window, cx| {
-                                                    copy_editor_value(
-                                                        lang,
-                                                        &editor_for_copy,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
+                                                .child(
+                                                    CellButton::new("nodepool-yaml-copy")
+                                                        .variant(CellButtonVariant::Ghost)
+                                                        .leading(CellIcon::Copy)
+                                                        .label(tr(lang, "common.copy"))
+                                                        .disabled(locked)
+                                                        .on_click(move |_, window, cx| {
+                                                            copy_editor_value(
+                                                                lang,
+                                                                &editor_for_copy,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -303,13 +304,20 @@ impl MainView {
                                         .debug_selector(|| "nodepool-yaml-editor".into())
                                         .w_full()
                                         .h(px(300.))
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(border)
                                         .overflow_hidden()
-                                        .font_family(mono)
-                                        .text_xs()
-                                        .child(Editor::new(&editor).readonly(locked).h_full()),
+                                        .mono()
+                                        .type_style(style::LABEL)
+                                        .child(Editor::new(&editor).readonly(locked).h_full())
+                                        .squircle_look(
+                                            radius::CARD,
+                                            Look::new()
+                                                .fill(ink(c::CARD, cx))
+                                                .border(
+                                                    line::HAIRLINE,
+                                                    ink(c::HAIRLINE_SUBTLE, cx),
+                                                )
+                                                .clip(),
+                                        ),
                                 ),
                         ),
                 )
@@ -568,7 +576,7 @@ impl MainView {
                         .flex_1()
                         .min_h_0()
                         .font_family(mono)
-                        .text_xs()
+                        .type_style(style::LABEL)
                         .child(Editor::new(&editor).h_full()),
                 )
                 .footer(
@@ -677,10 +685,10 @@ impl MainView {
             dialog
                 .title(tr(lang, "profiles.rules_unavailable"))
                 .width(rems(34.).to_pixels(window.rem_size()))
-                .child(div().text_sm().child(message.clone()))
+                .child(div().type_style(style::BODY).child(message.clone()))
                 .child(
                     div()
-                        .text_sm()
+                        .type_style(style::BODY)
                         .child(tr(lang, "profiles.rules_pending_note")),
                 )
                 .footer(
@@ -865,7 +873,7 @@ impl MainView {
                             .title(tr(lang, "profiles.action.preview_composition"))
                             .width(rems(40.).to_pixels(window.rem_size()))
                             .when(!detail.is_empty(), |d| {
-                                d.child(div().text_sm().child(detail.clone()))
+                                d.child(div().type_style(style::BODY).child(detail.clone()))
                             })
                             .child(
                                 div()
@@ -1422,13 +1430,13 @@ impl MainView {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_style(style::NOTE)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(tr(lang, "sheet.merge.desc")),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_style(style::LABEL)
                                         .font_family(mono.clone())
                                         .text_color(cx.theme().muted_foreground)
                                         .child(tr(lang, "sheet.merge.example_hint")),
@@ -1439,7 +1447,7 @@ impl MainView {
                                 .flex_1()
                                 .min_h_0()
                                 .font_family(mono)
-                                .text_xs()
+                                .type_style(style::LABEL)
                                 .child(Editor::new(&editor).h_full()),
                         ),
                 )
@@ -1813,7 +1821,7 @@ impl MainView {
                         .flex_1()
                         .min_h_0()
                         .font_family(mono)
-                        .text_xs()
+                        .type_style(style::LABEL)
                         .child(Editor::new(&editor).readonly(true).h_full()),
                 )
                 .footer(
@@ -1862,7 +1870,7 @@ impl MainView {
                                 el.child(
                                     div()
                                         .debug_selector(|| "merge-preview-disabled-note".into())
-                                        .text_xs()
+                                        .type_style(style::NOTE)
                                         .text_color(muted)
                                         .child(tr(lang, "sheet.merge.preview_note_disabled")),
                                 )
@@ -1999,86 +2007,86 @@ pub(super) fn render_inline_yaml(
                 .w_full()
                 .flex_shrink_0()
                 .px(px(appearance::metrics::PAGE_INSET))
-                .py(px(10.))
+                .py_n(space::_10)
                 .gap_3()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .bg(cx.theme().group_box)
+                .bg_card(cx)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(inline_back_button(lang, cx))
                         .child(div().w(px(1.)).h(px(16.)).bg(hairline))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .truncate()
-                                .child(tr(lang, "profiles.action.yaml_title")),
-                        ),
+                        .child(crate::cell_bridge::fade_text(
+                            tr(lang, "profiles.action.yaml_title"),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        )),
                 )
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .items_center()
                         .when(dirty, |row| {
                             row.child(
-                                Button::new("profiles-discard-draft")
+                                div()
+                                    .flex_none()
                                     .debug_selector(|| "profiles-discard-draft".into())
-                                    .label(tr(lang, "profiles.discard_draft"))
-                                    .small()
-                                    .h(px(appearance::metrics::COMPACT_CONTROL))
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.discard_inline_draft(
-                                            super::ProfileDraftKey::Yaml(discard_id.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                    .child(
+                                        CellButton::new("profiles-discard-draft")
+                                            .variant(CellButtonVariant::Ghost)
+                                            .label(tr(lang, "profiles.discard_draft"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.discard_inline_draft(
+                                                    super::ProfileDraftKey::Yaml(discard_id.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             )
                         })
                         .child(
-                            Button::new("copy-yaml")
+                            CellButton::new("copy-yaml")
+                                .variant(CellButtonVariant::Ghost)
+                                .leading(CellIcon::Copy)
                                 .label(tr(lang, "common.copy"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .ghost()
                                 .disabled(loading)
-                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click(move |_, window, cx| {
                                     copy_editor_value(lang, &copy_editor, window, cx);
                                 }),
                         )
                         .child(
-                            Button::new("save-yaml")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "save-yaml".into())
-                                .label(tr(lang, "sheet.yaml.save"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .primary()
-                                .disabled(loading)
-                                .when(!loading, |b| b.cursor_pointer())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_save_yaml(save_id.clone(), window, cx);
-                                })),
+                                .child(
+                                    CellButton::new("save-yaml")
+                                        .variant(CellButtonVariant::Primary)
+                                        .label(tr(lang, "sheet.yaml.save"))
+                                        .disabled(loading)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_save_yaml(save_id.clone(), window, cx);
+                                        })),
+                                ),
                         ),
                 ),
         )
         .when_some(overwrite_hint, |el, key| {
             el.child(
                 div()
-                    .px(px(appearance::metrics::PAGE_INSET))
-                    .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .px_n(space::_20)
+                    .py_n(space::_4)
+                    .type_style(style::LABEL)
+                    .muted_fg(cx)
                     .child(tr(lang, key)),
             )
         })
@@ -2087,8 +2095,8 @@ pub(super) fn render_inline_yaml(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
+                .mono()
+                .type_style(style::LABEL)
                 .child(
                     Editor::new(&editor)
                         .bordered(false)
@@ -2121,38 +2129,39 @@ pub(super) fn render_inline_merged(
                 .w_full()
                 .flex_shrink_0()
                 .px(px(appearance::metrics::PAGE_INSET))
-                .py(px(10.))
+                .py_n(space::_10)
                 .gap_3()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .bg(cx.theme().group_box)
+                .bg_card(cx)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(inline_back_button(lang, cx))
                         .child(div().w(px(1.)).h(px(16.)).bg(hairline))
+                        .child(crate::cell_bridge::fade_text(
+                            tr(lang, "profiles.action.merged_title"),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
                         .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .truncate()
-                                .child(tr(lang, "profiles.action.merged_title")),
-                        )
-                        .child(tag_pill(tr(lang, "profiles.readonly"), false, cx)),
+                            CellBadge::new(tr(lang, "profiles.readonly"))
+                                .variant(CellBadgeVariant::Outline),
+                        ),
                 )
                 .child(
-                    Button::new("copy-merged")
+                    CellButton::new("copy-merged")
+                        .variant(CellButtonVariant::Ghost)
+                        .leading(CellIcon::Copy)
                         .label(tr(lang, "common.copy"))
-                        .small()
-                        .h(px(appearance::metrics::COMPACT_CONTROL))
-                        .ghost()
                         .disabled(loading)
-                        .when(!loading, |b| b.cursor_pointer())
                         .on_click(move |_, window, cx| {
                             copy_editor_value(lang, &copy_editor, window, cx);
                         }),
@@ -2163,8 +2172,8 @@ pub(super) fn render_inline_merged(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
+                .mono()
+                .type_style(style::LABEL)
                 .child(
                     Editor::new(&editor)
                         .bordered(false)
@@ -2222,32 +2231,35 @@ pub(super) fn render_inline_runtime(
                 .w_full()
                 .flex_shrink_0()
                 .px(px(appearance::metrics::PAGE_INSET))
-                .py(px(10.))
+                .py_n(space::_10)
                 .gap_3()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .bg(cx.theme().group_box)
+                .bg_card(cx)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_2()
+                        .gap_n(space::_8)
+                        .child(crate::cell_bridge::fade_text(
+                            tr(lang, "sheet.runtime.title"),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
                         .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .truncate()
-                                .child(tr(lang, "sheet.runtime.title")),
+                            CellBadge::new(tr(lang, "profiles.readonly"))
+                                .variant(CellBadgeVariant::Outline),
                         )
-                        .child(tag_pill(tr(lang, "profiles.readonly"), false, cx))
                         .when_some(meta.as_ref(), |row, meta| {
-                            let status_color = if meta.core_running {
-                                cx.theme().success
+                            let status_variant = if meta.core_running {
+                                CellBadgeVariant::Success
                             } else {
-                                cx.theme().muted_foreground
+                                CellBadgeVariant::Secondary
                             };
                             let status_label = tr(
                                 lang,
@@ -2257,46 +2269,44 @@ pub(super) fn render_inline_runtime(
                                     "sheet.runtime.stopped"
                                 },
                             );
-                            row.child(status_pill(status_color, status_label, cx))
+                            row.child(
+                                CellBadge::new(status_label)
+                                    .variant(status_variant)
+                                    .dot(true),
+                            )
                         }),
                 )
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .items_center()
                         .child(
-                            Button::new("reveal-runtime-config")
+                            CellButton::new("reveal-runtime-config")
+                                .variant(CellButtonVariant::Ghost)
+                                .leading(CellIcon::Folder)
                                 .label(tr(lang, "sheet.runtime.reveal"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .ghost()
                                 .disabled(loading || !has_file)
-                                .when(!(loading || !has_file), |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dispatch(UiAction::RevealRuntimeConfig, cx);
                                 })),
                         )
                         .child(
-                            Button::new("refresh-runtime-config")
+                            CellButton::new("refresh-runtime-config")
+                                .variant(CellButtonVariant::Ghost)
+                                .leading(CellIcon::RotateCw)
                                 .label(tr(lang, "common.refresh"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .ghost()
                                 .disabled(loading)
-                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh_runtime_sheet(window, cx);
                                 })),
                         )
                         .child(
-                            Button::new("copy-runtime-config")
+                            CellButton::new("copy-runtime-config")
+                                .variant(CellButtonVariant::Primary)
+                                .leading(CellIcon::Copy)
                                 .label(tr(lang, "common.copy"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .primary()
                                 .disabled(loading || !has_file)
-                                .when(!(loading || !has_file), |b| b.cursor_pointer())
                                 .on_click(move |_, window, cx| {
                                     copy_editor_value(lang, &copy_editor, window, cx);
                                 }),
@@ -2317,24 +2327,34 @@ pub(super) fn render_inline_runtime(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(20.))
-                    .py(px(8.))
-                    .gap_1()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .gap_n(space::_6)
+                    .bg_card(cx)
                     .border_b_1()
-                    .border_color(hairline)
+                    .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                     .child(
                         h_flex()
-                            .gap_3()
+                            .w_full()
+                            .min_w_0()
+                            .gap_n(space::_12)
+                            .items_center()
                             .flex_wrap()
-                            .text_xs()
-                            .child(div().font_medium().child(format!(
-                                "{}: {profile_text}",
-                                tr(lang, "sheet.runtime.active_profile")
-                            )))
+                            .child(crate::cell_bridge::fade_text(
+                                format!(
+                                    "{}: {profile_text}",
+                                    tr(lang, "sheet.runtime.active_profile")
+                                ),
+                                style::LABEL,
+                                false,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            ))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .type_style(style::LABEL.tabular())
                                     .text_color(cx.theme().muted_foreground)
-                                    .font_features(appearance::tabular_nums())
                                     .child(format!(
                                         "{}: {updated_text}",
                                         tr(lang, "sheet.runtime.generated_at")
@@ -2344,19 +2364,23 @@ pub(super) fn render_inline_runtime(
                     .child(
                         div()
                             .id("runtime-meta-path")
-                            .text_xs()
-                            .font_family(mono.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
+                            .w_full()
+                            .min_w_0()
                             .tooltip(move |window, cx| {
                                 Tooltip::new(path_tip.clone()).build(window, cx)
                             })
-                            .child(meta.path),
+                            .child(crate::cell_bridge::fade_text_tail(
+                                meta.path,
+                                style::LABEL,
+                                true,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )),
                     )
                     .when(meta.secret_redacted, |box_el| {
                         box_el.child(
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "sheet.runtime.redacted_note")),
                         )
@@ -2371,11 +2395,11 @@ pub(super) fn render_inline_runtime(
                     .items_center()
                     .justify_center()
                     .px(px(appearance::metrics::PAGE_INSET))
-                    .py(px(16.))
+                    .py_n(space::_16)
                     .child(
                         div()
                             .max_w(px(420.))
-                            .text_sm()
+                            .type_style(style::BODY)
                             .text_center()
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "sheet.runtime.not_generated")),
@@ -2389,7 +2413,7 @@ pub(super) fn render_inline_runtime(
                     .min_h_0()
                     .w_full()
                     .font_family(mono)
-                    .text_xs()
+                    .type_style(style::LABEL)
                     .child(
                         Editor::new(&editor)
                             .bordered(false)

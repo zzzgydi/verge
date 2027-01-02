@@ -2,10 +2,6 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, SharedString};
 
-use crate::kubai_icons::{
-    DEFAULT_STROKE_WIDTH, KUBAI_ASSET_PATHS, build_static_svg, resolve_asset_path,
-};
-
 pub struct Assets;
 
 const SITE_ICON_ASSETS: &[(&str, &[u8])] = &[
@@ -50,34 +46,20 @@ impl AssetSource for Assets {
                 "../../../assets/branding/logo.svg"
             ))));
         }
-        if path == "icons/github.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../../../assets/icons/github.svg"
-            ))));
-        }
         if let Some((_, bytes)) = SITE_ICON_ASSETS
             .iter()
             .find(|(asset_path, _)| *asset_path == path)
         {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
-        if let Some((icon, variant)) = resolve_asset_path(path) {
-            let svg = build_static_svg(icon.def(), variant, DEFAULT_STROKE_WIDTH);
-            return Ok(Some(Cow::Owned(svg.into_bytes())));
+        if let Some(bytes) = crate::cell_bridge::resolve_hugeicon_svg(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::Assets.load(path)
+        cell_ui::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        let mut assets = gpui_kit::assets::Assets.list(path)?;
-        for &kubai_path in KUBAI_ASSET_PATHS {
-            if kubai_path.starts_with(path) {
-                let shared: SharedString = kubai_path.into();
-                if !assets.contains(&shared) {
-                    assets.push(shared);
-                }
-            }
-        }
+        let mut assets = cell_ui::Assets.list(path)?;
         for &(site_path, _) in SITE_ICON_ASSETS {
             if site_path.starts_with(path) {
                 let shared: SharedString = site_path.into();
@@ -87,7 +69,10 @@ impl AssetSource for Assets {
             }
         }
         if "branding/logo.svg".starts_with(path) {
-            assets.push("branding/logo.svg".into());
+            let shared: SharedString = "branding/logo.svg".into();
+            if !assets.contains(&shared) {
+                assets.push(shared);
+            }
         }
         Ok(assets)
     }
@@ -102,25 +87,17 @@ mod tests {
     use gpui_kit::component::IconName;
     use gpui_kit::{DevicePixels, Size, SvgRenderer, SvgSize};
 
-    fn assert_kubai_static_icon(renderer: &SvgRenderer, path: &str) {
-        assert!(
-            resolve_asset_path(path).is_some(),
-            "icon path must resolve to Kubai Line (no Lucide fallback): {path}"
-        );
-        let bytes = Assets
-            .load(path)
-            .expect("asset load should not error")
-            .unwrap_or_else(|| panic!("missing icon asset: {path}"));
+    fn assert_svg_rasterizes(renderer: &SvgRenderer, path: &str, bytes: &[u8]) {
         assert!(
             bytes.windows(4).any(|window| window == b"<svg"),
             "icon asset is not svg: {path}"
         );
         assert!(
             bytes.windows(12).any(|window| window == b"currentColor"),
-            "Kubai static icon must use currentColor: {path}"
+            "icon asset must use currentColor: {path}"
         );
         let parsed = renderer
-            .parse_svg(&bytes)
+            .parse_svg(bytes)
             .unwrap_or_else(|err| panic!("usvg failed to parse {path}: {err}"));
         let rendered = renderer
             .render_parsed(
@@ -135,147 +112,127 @@ mod tests {
             .0
             .iter()
             .any(|px| px[3] > 0);
-        assert!(
-            non_empty,
-            "Kubai static icon rasterized to empty pixels: {path}"
-        );
+        assert!(non_empty, "icon rasterized to empty pixels: {path}");
     }
 
     #[test]
-    fn all_referenced_icons_load_kubai_svg_and_rasterize() {
+    fn mapped_verge_and_cell_icons_load_hugeicons_svg_and_rasterize() {
         let renderer = SvgRenderer::new(Arc::new(Assets));
 
-        let extra_icons = [
-            AssetIcon::ArrowRight,
-            AssetIcon::ArrowUpDown,
-            AssetIcon::ChevronsDownUp,
-            AssetIcon::ChevronsUpDown,
-            AssetIcon::CircleAlert,
-            AssetIcon::CircleStop,
-            AssetIcon::Clock,
-            AssetIcon::EyeOff,
-            AssetIcon::Gauge,
-            AssetIcon::Layers,
-            AssetIcon::LayoutList,
-            AssetIcon::LocateFixed,
-            AssetIcon::Play,
-            AssetIcon::RefreshCw,
-            AssetIcon::SignalHigh,
-            AssetIcon::SignalLow,
-            AssetIcon::SignalMedium,
-            AssetIcon::Table2,
-            AssetIcon::Trash,
-            AssetIcon::Zap,
+        // Legacy gpui-kit / Verge icon paths that map directly through `resolve_hugeicon_svg`.
+        let mapped_paths = [
+            AssetIcon::ArrowRight.path(),
+            AssetIcon::ArrowUpDown.path(),
+            AssetIcon::ChevronsDownUp.path(),
+            AssetIcon::ChevronsUpDown.path(),
+            AssetIcon::CircleAlert.path(),
+            AssetIcon::CircleStop.path(),
+            AssetIcon::Clock.path(),
+            AssetIcon::EyeOff.path(),
+            AssetIcon::Gauge.path(),
+            AssetIcon::Layers.path(),
+            AssetIcon::LayoutList.path(),
+            AssetIcon::LocateFixed.path(),
+            AssetIcon::Play.path(),
+            AssetIcon::RefreshCw.path(),
+            AssetIcon::Table2.path(),
+            AssetIcon::Trash.path(),
+            AssetIcon::Zap.path(),
+            IconName::BookOpen.path(),
+            IconName::Bot.path(),
+            IconName::Check.path(),
+            IconName::ChevronDown.path(),
+            IconName::ChevronLeft.path(),
+            IconName::ChevronRight.path(),
+            IconName::ChevronUp.path(),
+            IconName::CircleCheck.path(),
+            IconName::CircleX.path(),
+            IconName::Close.path(),
+            IconName::Copy.path(),
+            IconName::ExternalLink.path(),
+            IconName::Eye.path(),
+            IconName::File.path(),
+            IconName::FileText.path(),
+            IconName::Github.path(),
+            IconName::Globe.path(),
+            IconName::Inbox.path(),
+            IconName::Info.path(),
+            IconName::Inspector.path(),
+            IconName::LayoutDashboard.path(),
+            IconName::Loader.path(),
+            IconName::Maximize.path(),
+            IconName::Minimize.path(),
+            IconName::Minus.path(),
+            IconName::Moon.path(),
+            IconName::Network.path(),
+            IconName::Palette.path(),
+            IconName::PanelLeft.path(),
+            IconName::PanelLeftClose.path(),
+            IconName::PanelLeftOpen.path(),
+            IconName::Pause.path(),
+            IconName::Plus.path(),
+            IconName::RotateCw.path(),
+            IconName::Search.path(),
+            IconName::Settings.path(),
+            IconName::Settings2.path(),
+            IconName::SquareTerminal.path(),
+            IconName::Star.path(),
+            IconName::Sun.path(),
+            IconName::TriangleAlert.path(),
+            IconName::User.path(),
         ];
-        for icon in extra_icons {
-            let path = icon.path();
-            assert_kubai_static_icon(&renderer, path.as_ref());
+        for path in mapped_paths {
+            let expected = crate::cell_bridge::resolve_hugeicon_svg(path.as_ref())
+                .unwrap_or_else(|| panic!("expected Hugeicon mapping for {path}"));
+            let loaded = Assets
+                .load(path.as_ref())
+                .expect("asset load should not error")
+                .unwrap_or_else(|| panic!("missing icon asset: {path}"));
+            assert_eq!(loaded.as_ref(), expected);
+            assert_svg_rasterizes(&renderer, path.as_ref(), loaded.as_ref());
         }
 
-        let component_icons = [
-            IconName::ArrowDown,
-            IconName::ArrowLeft,
-            IconName::ArrowRight,
-            IconName::ArrowUp,
-            IconName::Asterisk,
-            IconName::Ban,
-            IconName::BookOpen,
-            IconName::Bot,
-            IconName::Calendar,
-            IconName::CaseSensitive,
-            IconName::Check,
-            IconName::ChevronDown,
-            IconName::ChevronLeft,
-            IconName::ChevronRight,
-            IconName::ChevronUp,
-            IconName::ChevronsUpDown,
-            IconName::CircleCheck,
-            IconName::CircleX,
-            IconName::Close,
-            IconName::Copy,
-            IconName::Ellipsis,
-            IconName::ExternalLink,
-            IconName::Eye,
-            IconName::EyeOff,
-            IconName::File,
-            IconName::FileText,
-            IconName::Github,
-            IconName::Globe,
-            IconName::Inbox,
-            IconName::Info,
-            IconName::Inspector,
-            IconName::LayoutDashboard,
-            IconName::Loader,
-            IconName::LoaderCircle,
-            IconName::Maximize,
-            IconName::Mic,
-            IconName::Minimize,
-            IconName::Minus,
-            IconName::Moon,
-            IconName::Network,
-            IconName::Palette,
-            IconName::PanelBottom,
-            IconName::PanelBottomOpen,
-            IconName::PanelLeft,
-            IconName::PanelLeftClose,
-            IconName::PanelLeftOpen,
-            IconName::PanelRight,
-            IconName::PanelRightClose,
-            IconName::PanelRightOpen,
-            IconName::Pause,
-            IconName::Play,
-            IconName::Plus,
-            IconName::Redo,
-            IconName::RefreshCw,
-            IconName::Replace,
-            IconName::RotateCw,
-            IconName::Search,
-            IconName::Settings,
-            IconName::Settings2,
-            IconName::SortAscending,
-            IconName::SortDescending,
-            IconName::Square,
-            IconName::SquareTerminal,
-            IconName::Star,
-            IconName::StarFill,
-            IconName::Sun,
-            IconName::TriangleAlert,
-            IconName::Undo2,
-            IconName::User,
-            IconName::WholeWord,
-            IconName::WindowClose,
-            IconName::WindowMaximize,
-            IconName::WindowMinimize,
-            IconName::WindowRestore,
+        // Canonical Cell Hugeicons load directly via `cell_ui::Assets`.
+        let cell_icons = [
+            cell_ui::Icon::Dashboard,
+            cell_ui::Icon::Globe,
+            cell_ui::Icon::FileText,
+            cell_ui::Icon::BookOpen,
+            cell_ui::Icon::Network,
+            cell_ui::Icon::Bolt,
+            cell_ui::Icon::Inspect,
+            cell_ui::Icon::SquareTerminal,
+            cell_ui::Icon::Settings,
+            cell_ui::Icon::Palette,
+            cell_ui::Icon::SidebarOpen,
+            cell_ui::Icon::SidebarClose,
+            cell_ui::Icon::Spinner,
         ];
-        for icon in component_icons {
+        for icon in cell_icons {
             let path = icon.path();
-            assert_kubai_static_icon(&renderer, path.as_ref());
+            let loaded = Assets
+                .load(path)
+                .expect("cell icon load should not error")
+                .unwrap_or_else(|| panic!("missing cell icon: {path}"));
+            assert_eq!(loaded.as_ref(), icon.bytes());
+            assert_svg_rasterizes(&renderer, path, loaded.as_ref());
         }
 
-        // Also verify every bundled gpui-component default icon resolves to Kubai Line.
-        for default_path in gpui_kit::assets::Assets
-            .list("icons/")
-            .expect("list default component icons")
-        {
-            assert_kubai_static_icon(&renderer, default_path.as_ref());
-        }
+        // Cell brand mark and flags are served through `cell_ui::Assets`.
+        let cell_mark = Assets
+            .load("brand/cell-mark.png")
+            .expect("cell mark load should not error")
+            .expect("brand/cell-mark.png must exist");
+        assert!(!cell_mark.is_empty());
+        let flags = Assets.list("flags/").expect("list Cell flags");
+        assert!(!flags.is_empty(), "Cell flags must be exposed via Assets");
 
-        // Branding logo remains untouched.
+        // Verge branding logo remains untouched.
         let logo = Assets
             .load("branding/logo.svg")
             .expect("logo load should not error")
             .expect("branding/logo.svg must exist");
         assert!(logo.windows(4).any(|window| window == b"<svg"));
-
-        let github = Assets
-            .load("icons/github.svg")
-            .expect("github icon load should not error")
-            .expect("icons/github.svg must exist");
-        assert_eq!(
-            github.as_ref(),
-            include_bytes!("../../../assets/icons/github.svg").as_slice()
-        );
     }
 
     #[test]
@@ -287,34 +244,7 @@ mod tests {
                 .expect("site brand icon load should not error")
                 .unwrap_or_else(|| panic!("missing site brand icon: {path}"));
             assert_eq!(bytes.as_ref(), expected);
-            assert!(
-                bytes.windows(4).any(|window| window == b"<svg"),
-                "site brand icon is not svg: {path}"
-            );
-            assert!(
-                bytes.windows(12).any(|window| window == b"currentColor"),
-                "site brand icon must use currentColor: {path}"
-            );
-            let parsed = renderer
-                .parse_svg(&bytes)
-                .unwrap_or_else(|err| panic!("usvg failed to parse {path}: {err}"));
-            let rendered = renderer
-                .render_parsed(
-                    &parsed,
-                    SvgSize::ExactSize(Size::new(DevicePixels(32), DevicePixels(32))),
-                )
-                .unwrap_or_else(|err| panic!("resvg failed to rasterize {path}: {err}"));
-            let non_empty = rendered
-                .as_bytes(0)
-                .expect("rendered frame bytes")
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|px| px[3] > 0);
-            assert!(
-                non_empty,
-                "site brand icon rasterized to empty pixels: {path}"
-            );
+            assert_svg_rasterizes(&renderer, path, bytes.as_ref());
         }
     }
 }

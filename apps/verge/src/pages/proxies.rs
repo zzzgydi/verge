@@ -8,6 +8,7 @@ mod tools;
 use super::components::{PageHeader, full_bleed_topbar, mode_selector};
 use crate::{
     appearance::{self, metrics},
+    cell_bridge,
     domain::{
         AppError, ProfileId, ProxySnapshot, RunMode, TailscaleOutboundMode, TailscaleSettings,
         TailscaleStatus, tailscale_outbound_mode,
@@ -16,12 +17,17 @@ use crate::{
     ui::{UiAction, UiState},
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
+    Icon as CellIcon, SearchField, TwExt as _, TwSurfaceExt as _, ink,
+};
+use cell_ui::tokens::{icon as I, space, style};
+use cell_ui::{motion, skin, tip};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, VirtualListScrollHandle,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::{Input, InputEvent, InputState},
-    scroll::{ScrollableElement as _, Scrollbar},
+    VirtualListScrollHandle, h_flex,
+    input::{InputEvent, InputState},
+    scroll::Scrollbar,
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -61,8 +67,7 @@ fn resolve_leaf_in<'a>(
     current
 }
 
-pub(super) const TOOLBAR_CONTROL_RADIUS: f32 = 6.0;
-pub(super) const TOOLBAR_ICON_SIZE: f32 = 14.0;
+pub(super) const TOOLBAR_ICON_SIZE: f32 = I::SM;
 /// Shared left inset for the middle-pane group header, filter bar, and node cell content so the
 /// group heading, filter input, and left-column node labels align on one vertical spine.
 pub(super) const MIDDLE_PANE_LEFT_INSET: f32 = metrics::ITEM_INSET + 2.0;
@@ -96,7 +101,6 @@ pub(super) struct GroupStats {
 /// Retained page state. Only visible cards are constructed by the virtual list.
 pub struct ProxyPage {
     actions: WeakEntity<MainView>,
-    pub(super) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     snapshot: Arc<ProxySnapshot>,
     mode: Option<RunMode>,
     profile: Option<ProfileId>,
@@ -116,6 +120,8 @@ pub struct ProxyPage {
     pub search: Entity<InputState>,
     query: String,
     pub scroll: VirtualListScrollHandle,
+    nav_scroll: ScrollHandle,
+    strip_scroll: ScrollHandle,
     rows: Rc<Vec<NodeRow>>,
     sizes: Rc<Vec<Size<Pixels>>>,
     content_width: f32,
@@ -144,7 +150,6 @@ pub struct ProxyPage {
 impl ProxyPage {
     pub fn new(
         actions: WeakEntity<MainView>,
-        kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -171,7 +176,6 @@ impl ProxyPage {
         let initial_content = Self::estimate_content_width(window);
         Self {
             actions,
-            kubai_icons,
             snapshot: Arc::default(),
             mode: None,
             profile: None,
@@ -191,6 +195,8 @@ impl ProxyPage {
             search,
             query: String::new(),
             scroll: VirtualListScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
+            strip_scroll: ScrollHandle::new(),
             rows: Rc::default(),
             sizes: Rc::default(),
             content_width: initial_content,
@@ -1037,7 +1043,7 @@ impl Render for ProxyPage {
         .absolute()
         .size_full();
 
-        let hairline = cx.theme().border;
+        let hairline = skin::hairline(cx);
         let body = if direct {
             v_flex()
                 .debug_selector(|| "proxies-direct-empty".into())
@@ -1047,24 +1053,26 @@ impl Render for ProxyPage {
                 .min_h_0()
                 .items_center()
                 .justify_center()
-                .px(px(metrics::PAGE_INSET))
+                .px_n(metrics::PAGE_INSET)
                 .child(
-                    super::EmptyState::new(
-                        IconName::Globe,
-                        tr(self.lang, "proxies.direct.title"),
-                        tr(self.lang, "proxies.direct.desc"),
-                    )
-                    .action(
-                        Button::new("direct-switch-rule")
-                            .debug_selector(|| "direct-switch-rule".into())
-                            .small()
-                            .primary()
-                            .cursor_pointer()
-                            .label(tr(self.lang, "proxies.switch_to_rule"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::SetMode(RunMode::Rule), cx)
-                            })),
-                    ),
+                    Empty::new(tr(self.lang, "proxies.direct.title"))
+                        .size(EmptySize::Medium)
+                        .icon(CellIcon::Globe)
+                        .description(tr(self.lang, "proxies.direct.desc")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "direct-switch-rule".into())
+                        .flex_shrink_0()
+                        .child(
+                            CellButton::new("direct-switch-rule")
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
+                                .label(tr(self.lang, "proxies.switch_to_rule"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(UiAction::SetMode(RunMode::Rule), cx)
+                                })),
+                        ),
                 )
                 .into_any_element()
         } else if self.snapshot.groups.is_empty()
@@ -1085,20 +1093,30 @@ impl Render for ProxyPage {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .child(super::EmptyState::new(
-                    IconName::Globe,
-                    tr(self.lang, title),
-                    tr(self.lang, description),
-                ))
+                .px_n(metrics::PAGE_INSET)
+                .child(
+                    Empty::new(tr(self.lang, title))
+                        .size(EmptySize::Medium)
+                        .icon(CellIcon::Globe)
+                        .description(tr(self.lang, description)),
+                )
                 .when(self.profile.is_none(), |body| {
                     body.child(
-                        Button::new("proxy-open-profiles")
-                            .cursor_pointer()
-                            .label(tr(self.lang, "proxies.empty.action"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::Navigate(crate::ui::Page::Profiles), cx)
-                            })),
+                        div()
+                            .debug_selector(|| "proxy-open-profiles".into())
+                            .flex_shrink_0()
+                            .child(
+                                CellButton::new("proxy-open-profiles")
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ControlSize::Small)
+                                    .label(tr(self.lang, "proxies.empty.action"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch(
+                                            UiAction::Navigate(crate::ui::Page::Profiles),
+                                            cx,
+                                        )
+                                    })),
+                            ),
                     )
                 })
                 .into_any_element()
@@ -1112,7 +1130,7 @@ impl Render for ProxyPage {
             let compact_nav = !global && self.content_width < metrics::PROXIES_COMPACT_BREAKPOINT;
 
             let middle_pane = if let Some(group_index) = active_group {
-                let command_band = tools::render(group_index, self, hairline, cx);
+                let command_band = tools::render(group_index, self, hairline, window, cx);
                 let matrix_body = if self.rows.is_empty() {
                     v_flex()
                         .debug_selector(|| "proxies-empty-filtered".into())
@@ -1120,27 +1138,56 @@ impl Render for ProxyPage {
                         .size_full()
                         .items_center()
                         .justify_center()
-                        .py_8()
-                        .gap_3()
-                        .child(super::EmptyState::new(
-                            IconName::Search,
-                            tr(self.lang, "proxies.no_node_match"),
-                            tr(self.lang, "proxies.no_node_match_desc"),
-                        ))
+                        .py_n(space::_32)
                         .child(
-                            Button::new("proxies-clear-filters")
+                            Empty::new(tr(self.lang, "proxies.no_node_match"))
+                                .size(EmptySize::Small)
+                                .icon(CellIcon::Search)
+                                .description(tr(self.lang, "proxies.no_node_match_desc")),
+                        )
+                        .child(
+                            div()
                                 .debug_selector(|| "proxies-clear-filters".into())
-                                .small()
-                                .outline()
-                                .cursor_pointer()
-                                .label(tr(self.lang, "proxies.clear_filters"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_active_filters(window, cx);
-                                })),
+                                .flex_shrink_0()
+                                .child(
+                                    CellButton::new("proxies-clear-filters")
+                                        .variant(ButtonVariant::Secondary)
+                                        .size(ControlSize::Small)
+                                        .label(tr(self.lang, "proxies.clear_filters"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_active_filters(window, cx);
+                                        })),
+                                ),
                         )
                         .into_any_element()
                 } else {
                     let rows = self.rows.clone();
+                    let list_viewport = ScrollRims::matrix(
+                        v_virtual_list(
+                            cx.entity(),
+                            "proxy-list",
+                            self.sizes.clone(),
+                            move |this, range, window, cx| {
+                                let hairline = skin::hairline(cx);
+                                let cursor = this.keyboard_cursor();
+                                range
+                                    .filter_map(|ix| rows.get(ix))
+                                    .map(|row| {
+                                        rows::render_node_row(
+                                            row, this, cursor, hairline, window, cx,
+                                        )
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .pt_n(space::_8)
+                        .pb_n(space::_12)
+                        .pl_n(MIDDLE_PANE_LEFT_INSET - space::_4)
+                        .pr_n(NODE_CELL_RIGHT_INSET.max(space::_8))
+                        .track_scroll(&self.scroll),
+                        self.scroll.base_handle().clone(),
+                        ink(c::BACKGROUND, cx),
+                    );
                     div()
                         .debug_selector(|| "proxy-list".into())
                         .relative()
@@ -1148,26 +1195,7 @@ impl Render for ProxyPage {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(
-                            v_virtual_list(
-                                cx.entity(),
-                                "proxy-list",
-                                self.sizes.clone(),
-                                move |this, range, _, cx| {
-                                    let hairline = cx.theme().border;
-                                    let cursor = this.keyboard_cursor();
-                                    range
-                                        .filter_map(|ix| rows.get(ix))
-                                        .map(|row| {
-                                            rows::render_node_row(row, this, cursor, hairline, cx)
-                                        })
-                                        .collect()
-                                },
-                            )
-                            .pb(px(12.))
-                            .pr(px(NODE_LIST_SCROLLBAR_GUTTER))
-                            .track_scroll(&self.scroll),
-                        )
+                        .child(list_viewport)
                         .child(Scrollbar::vertical(&self.scroll))
                         .into_any_element()
                 };
@@ -1177,6 +1205,7 @@ impl Render for ProxyPage {
                     .min_w_0()
                     .h_full()
                     .min_h_0()
+                    .bg_canvas(cx)
                     .child(measure_matrix)
                     .child(command_band)
                     .child(matrix_body)
@@ -1188,23 +1217,26 @@ impl Render for ProxyPage {
                     .size_full()
                     .items_center()
                     .justify_center()
-                    .py_8()
-                    .gap_3()
-                    .child(super::EmptyState::new(
-                        IconName::Search,
-                        tr(self.lang, "proxies.no_group_match"),
-                        tr(self.lang, "proxies.no_match.desc"),
-                    ))
+                    .py_n(space::_32)
                     .child(
-                        Button::new("proxies-clear-filters")
+                        Empty::new(tr(self.lang, "proxies.no_group_match"))
+                            .size(EmptySize::Small)
+                            .icon(CellIcon::Search)
+                            .description(tr(self.lang, "proxies.no_match.desc")),
+                    )
+                    .child(
+                        div()
                             .debug_selector(|| "proxies-clear-filters".into())
-                            .small()
-                            .outline()
-                            .cursor_pointer()
-                            .label(tr(self.lang, "proxies.clear_filters"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.clear_active_filters(window, cx);
-                            })),
+                            .flex_shrink_0()
+                            .child(
+                                CellButton::new("proxies-clear-filters")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
+                                    .label(tr(self.lang, "proxies.clear_filters"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_active_filters(window, cx);
+                                    })),
+                            ),
                     )
                     .into_any_element()
             };
@@ -1217,26 +1249,38 @@ impl Render for ProxyPage {
                     .child(middle_pane)
                     .into_any_element()
             } else if narrow_nav {
-                let strip = h_flex()
-                    .id("proxy-group-strip")
-                    .debug_selector(|| "proxy-group-strip".into())
-                    .flex_shrink_0()
-                    .w_full()
-                    .px(px(metrics::PAGE_INSET))
-                    .py(px(8.))
-                    .gap_1p5()
-                    .border_b_1()
-                    .border_color(hairline)
-                    .overflow_x_scroll()
-                    .children(nav_entries.iter().map(|&(ix, _)| {
-                        let active = active_group == Some(ix);
-                        rows::render_group_strip_pill(ix, active, self, cx)
-                    }));
+                let strip = ScrollRims::horizontal(
+                    h_flex()
+                        .id("proxy-group-strip")
+                        .debug_selector(|| "proxy-group-strip".into())
+                        .flex_shrink_0()
+                        .w_full()
+                        .pxy(metrics::PAGE_INSET, space::_8)
+                        .gap_n(space::_6)
+                        .bg_pane(cx)
+                        .border_b_1()
+                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
+                        .overflow_x_scroll()
+                        .track_scroll(&self.strip_scroll)
+                        .children(nav_entries.iter().map(|&(ix, _)| {
+                            let active = active_group == Some(ix);
+                            rows::render_group_strip_pill(ix, active, self, cx)
+                        })),
+                    self.strip_scroll.clone(),
+                    ink(c::PANE, cx),
+                );
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(strip)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(strip),
+                    )
                     .child(h_flex().flex_1().min_h_0().w_full().child(middle_pane))
                     .into_any_element()
             } else {
@@ -1245,67 +1289,81 @@ impl Render for ProxyPage {
                 } else {
                     metrics::PROXIES_GROUP_RAIL_WIDTH
                 };
+                let nav_viewport = ScrollRims::vertical(
+                    v_flex()
+                        .id("proxy-group-nav-scroll")
+                        .size_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.nav_scroll)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .px_n(space::_8)
+                                .pt_n(space::_4)
+                                .pb_n(space::_12)
+                                .gap_n(space::_2)
+                                .children(nav_entries.iter().map(|&(ix, _)| {
+                                    let active = active_group == Some(ix);
+                                    rows::render_group_nav_row(
+                                        ix,
+                                        active,
+                                        compact_nav,
+                                        self,
+                                        hairline,
+                                        cx,
+                                    )
+                                })),
+                        ),
+                    self.nav_scroll.clone(),
+                    ink(c::PANE, cx),
+                );
                 let left_nav =
                     v_flex()
                         .debug_selector(|| "proxy-group-nav".into())
-                        .w(px(nav_width))
+                        .w_n(nav_width)
                         .flex_shrink_0()
                         .h_full()
                         .min_h_0()
+                        .bg_pane(cx)
                         .border_r_1()
-                        .border_color(hairline)
+                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                         .child(
                             h_flex()
                                 .debug_selector(|| "proxy-group-nav-header".into())
                                 .w_full()
                                 .flex_shrink_0()
-                                .pl(px(metrics::PAGE_INSET))
-                                .pr(px(if compact_nav { 12. } else { 14. }))
-                                .pt(px(10.))
-                                .pb(px(8.))
+                                .pl_n(space::_16)
+                                .pr_n(if compact_nav { space::_12 } else { space::_14 })
+                                .ptb(space::_12, space::_8)
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
-                                .border_b_1()
-                                .border_color(hairline)
+                                .gap_n(space::_8)
                                 .child(
                                     div()
                                         .debug_selector(|| "proxy-group-nav-header-title".into())
-                                        .text_size(px(11.))
-                                        .font_medium()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::LABEL)
+                                        .muted_fg(cx)
                                         .child(tr(self.lang, "proxies.section.groups")),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.))
-                                        .font_medium()
-                                        .font_features(appearance::tabular_nums())
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(nav_entries.len().to_string()),
+                                        .child(
+                                            Badge::new(nav_entries.len().to_string())
+                                                .variant(BadgeVariant::Secondary),
+                                        ),
                                 ),
                         )
                         .child(
-                            v_flex()
-                                .id("proxy-group-nav-scroll")
+                            div()
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
-                                .overflow_y_scrollbar()
-                                .child(v_flex().w_full().pb(px(12.)).children(
-                                    nav_entries.iter().map(|&(ix, _)| {
-                                        let active = active_group == Some(ix);
-                                        rows::render_group_nav_row(
-                                            ix,
-                                            active,
-                                            compact_nav,
-                                            self,
-                                            hairline,
-                                            cx,
-                                        )
-                                    }),
-                                )),
+                                .overflow_hidden()
+                                .child(nav_viewport)
+                                .child(Scrollbar::vertical(&self.nav_scroll)),
                         );
                 h_flex()
                     .flex_1()
@@ -1342,7 +1400,7 @@ impl RenderOnce for SharedBatchActionButton {
 
 pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let hairline = cx.theme().border;
+    let hairline = skin::hairline(cx);
     let direct = view.state.mode == Some(RunMode::Direct);
     let global = view.state.mode == Some(RunMode::Global);
     let page = view.proxy_page.read(cx);
@@ -1358,13 +1416,9 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let compact_search = page.content_width < metrics::PROXIES_COMPACT_BREAKPOINT;
     let show_batch_btn = batch_progress.is_some() || (!direct && has_testable_groups);
 
-    let test_all_slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::ProxiesTestAll,
-    );
     let batch_action = show_batch_btn.then(|| {
         if let Some((done, total)) = batch_progress {
             if queued_total > 0 {
-                let icons = view.kubai_icons.clone();
                 let on_click =
                     cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_all_node_tests(cx));
                 let label: SharedString = fmt(
@@ -1376,61 +1430,51 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 SharedBatchActionButton {
                     lang,
                     build: Box::new(move |width| {
-                        crate::kubai_icons::attach_kubai_button_icon(
-                            Button::new("stop-all-tests")
-                                .debug_selector(|| "stop-all-tests".into())
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .min_w(width)
-                                .justify_center()
-                                .flex_shrink_0()
-                                .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                                .danger()
-                                .cursor_pointer()
-                                .on_click(on_click),
-                            icons,
-                            test_all_slot,
-                            crate::kubai_icons::KubaiLineIcon::CircleStop,
-                            px(TOOLBAR_ICON_SIZE),
-                            Some(label),
-                            false,
-                            false,
-                        )
-                        .into_any_element()
+                        div()
+                            .debug_selector(|| "stop-all-tests".into())
+                            .flex()
+                            .flex_shrink_0()
+                            .min_w(width)
+                            .justify_end()
+                            .child(
+                                CellButton::new("stop-all-tests")
+                                    .variant(ButtonVariant::Danger)
+                                    .size(ControlSize::Small)
+                                    .leading(CellIcon::ToolKill)
+                                    .icon_size(I::SM)
+                                    .label(label)
+                                    .on_click(on_click),
+                            )
+                            .into_any_element()
                     }),
                 }
                 .into_any_element()
             } else {
-                let icons = view.kubai_icons.clone();
                 let label: SharedString = format!("{done}/{total}").into();
                 SharedBatchActionButton {
                     lang,
                     build: Box::new(move |width| {
-                        crate::kubai_icons::attach_kubai_button_icon(
-                            Button::new("batch-finishing")
-                                .debug_selector(|| "batch-finishing".into())
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .min_w(width)
-                                .justify_center()
-                                .flex_shrink_0()
-                                .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                                .outline(),
-                            icons,
-                            test_all_slot,
-                            crate::kubai_icons::KubaiLineIcon::Gauge,
-                            px(TOOLBAR_ICON_SIZE),
-                            Some(label),
-                            true,
-                            false,
-                        )
-                        .into_any_element()
+                        div()
+                            .debug_selector(|| "batch-finishing".into())
+                            .flex()
+                            .flex_shrink_0()
+                            .min_w(width)
+                            .justify_end()
+                            .child(
+                                CellButton::new("batch-finishing")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
+                                    .leading(CellIcon::Bolt)
+                                    .icon_size(I::SM)
+                                    .disabled(true)
+                                    .label(label),
+                            )
+                            .into_any_element()
                     }),
                 }
                 .into_any_element()
             }
         } else {
-            let icons = view.kubai_icons.clone();
             let on_click = cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.proxy_page
                     .update(cx, |page, cx| page.test_all_visible_groups(cx));
@@ -1439,27 +1483,23 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             SharedBatchActionButton {
                 lang,
                 build: Box::new(move |width| {
-                    crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("test-all-groups")
-                            .debug_selector(|| "test-all-groups".into())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .w(width)
-                            .justify_center()
-                            .flex_shrink_0()
-                            .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                            .outline()
-                            .when(!tests_blocked, |button| button.cursor_pointer())
-                            .on_click(on_click),
-                        icons,
-                        test_all_slot,
-                        crate::kubai_icons::KubaiLineIcon::Gauge,
-                        px(TOOLBAR_ICON_SIZE),
-                        Some(tr(lang, "proxies.test_all_groups").into()),
-                        tests_blocked,
-                        false,
-                    )
-                    .into_any_element()
+                    div()
+                        .debug_selector(|| "test-all-groups".into())
+                        .flex()
+                        .flex_shrink_0()
+                        .min_w(width)
+                        .justify_end()
+                        .child(
+                            CellButton::new("test-all-groups")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .leading(CellIcon::Bolt)
+                                .icon_size(I::SM)
+                                .disabled(tests_blocked)
+                                .label(tr(lang, "proxies.test_all_groups"))
+                                .on_click(on_click),
+                        )
+                        .into_any_element()
                 }),
             }
             .into_any_element()
@@ -1469,54 +1509,44 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let title_suffix = h_flex()
         .min_w_0()
         .items_center()
-        .gap_2p5()
+        .gap_n(space::_10)
         .child(mode_selector(view, cx))
         .when(!direct, |bar| {
             bar.child(
                 div()
                     .debug_selector(|| "proxies-global-search".into())
-                    .w(px(if compact_search { 156. } else { 216. }))
-                    .min_w(px(120.))
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .w_n(if compact_search { 156. } else { 216. })
+                    .min_w_n(120.)
                     .flex_shrink(1.)
-                    .child(Styled::h(
-                        Input::new(&search)
-                            .small()
-                            .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                            .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).size(px(TOOLBAR_ICON_SIZE))),
-                        px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                    )),
+                    .child(SearchField::new(&search)),
             )
         });
     let refresh_loading = view.is_pending(&["proxy_groups"]);
-    let mut header = PageHeader::new(tr(lang, "proxies.title"))
-        .title_suffix(title_suffix)
-        .child(crate::kubai_icons::attach_kubai_button_icon(
-            Button::new("refresh-proxies")
-                .debug_selector(|| "refresh-proxies".into())
-                .small()
-                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .flex_shrink_0()
-                .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                .accessibility_label(tr(lang, "common.refresh"))
-                .tooltip(tr(lang, "common.refresh"))
-                .ghost()
-                .when(!refresh_loading, |button| button.cursor_pointer())
+    let refresh_button = div()
+        .id("refresh-proxies-wrap")
+        .debug_selector(|| "refresh-proxies".into())
+        .flex_shrink_0()
+        .tooltip(tip(tr(lang, "common.refresh")))
+        .child(if refresh_loading {
+            CellButton::new("refresh-proxies")
+                .variant(ButtonVariant::Icon)
+                .disabled(true)
+                .icon_slot(motion::spin(
+                    CellIcon::RotateCw.el(I::MD, ink(c::GLYPH, cx)),
+                    "refresh-proxies-spin",
+                ))
+        } else {
+            CellButton::new("refresh-proxies")
+                .variant(ButtonVariant::Icon)
+                .icon(CellIcon::RotateCw)
+                .icon_size(I::MD)
                 .on_click(
                     cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProxies, cx)),
-                ),
-            view.kubai_icons.clone(),
-            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                crate::kubai_icons::ToolbarIconSlot::ProxiesRefresh,
-            ),
-            crate::kubai_icons::KubaiLineIcon::RotateCw,
-            px(TOOLBAR_ICON_SIZE),
-            None,
-            false,
-            refresh_loading,
-        ));
+                )
+        });
+    let mut header = PageHeader::new(tr(lang, "proxies.title"))
+        .title_suffix(title_suffix)
+        .child(refresh_button);
     if let Some(btn) = batch_action {
         header = header.child(btn);
     }
@@ -1530,4 +1560,148 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .child(topbar)
         .child(view.proxy_page.clone())
         .into_any_element()
+}
+
+/// Outer-viewport progressive blur rim wrapper mirroring `cell_ui::ScrollBody`'s post-prepaint
+/// `Edged` pass so `list_rims`, `top_frost`, and `icon_rims_x` track live scroll offsets in the
+/// same frame with zero per-row overhead and zero interference with `VirtualListScrollHandle`.
+enum ScrollRimsKind {
+    Vertical(Hsla),
+    Matrix(Hsla),
+    Horizontal(Hsla),
+}
+
+struct ScrollRims {
+    child: AnyElement,
+    handle: ScrollHandle,
+    kind: ScrollRimsKind,
+}
+
+impl ScrollRims {
+    fn vertical(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            kind: ScrollRimsKind::Vertical(tone),
+        }
+    }
+
+    fn matrix(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            kind: ScrollRimsKind::Matrix(tone),
+        }
+    }
+
+    fn horizontal(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            kind: ScrollRimsKind::Horizontal(tone),
+        }
+    }
+
+    fn edges(&self) -> (f32, f32) {
+        let offset = self.handle.offset();
+        let max_offset = self.handle.max_offset();
+        match self.kind {
+            ScrollRimsKind::Horizontal(_) => {
+                let scrolled = (-f32::from(offset.x)).max(0.);
+                let max = f32::from(max_offset.x).max(0.);
+                (scrolled, (max - scrolled).max(0.))
+            }
+            ScrollRimsKind::Vertical(_) | ScrollRimsKind::Matrix(_) => {
+                let scrolled = (-f32::from(offset.y)).max(0.);
+                let max = f32::from(max_offset.y).max(0.);
+                (scrolled, (max - scrolled).max(0.))
+            }
+        }
+    }
+}
+
+impl IntoElement for ScrollRims {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ScrollRims {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.child.prepaint(window, cx);
+        let (scrolled, rest) = self.edges();
+        if scrolled <= 0.5 && rest <= 0.5 {
+            return None;
+        }
+        let edge = match self.kind {
+            ScrollRimsKind::Vertical(tone) => cell_bridge::list_rims(tone, scrolled, rest, cx),
+            ScrollRimsKind::Matrix(tone) => div()
+                .absolute()
+                .inset_0()
+                .when(scrolled > 0.5, |d| {
+                    d.child(cell_bridge::top_frost(tone, scrolled, cx))
+                })
+                .when(rest > 0.5, |d| {
+                    d.child(cell_bridge::list_rims(tone, 0., rest, cx))
+                }),
+            ScrollRimsKind::Horizontal(tone) => {
+                cell_bridge::icon_rims_x(tone, scrolled, rest, cx)
+            }
+        };
+        let mut overlay = div().size_full().child(edge).into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        Some(overlay)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        if let Some(overlay) = overlay {
+            overlay.paint(window, cx);
+        }
+    }
 }

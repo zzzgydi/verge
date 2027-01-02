@@ -2,36 +2,42 @@ mod catalog;
 
 use super::components::{PageHeader, full_bleed_topbar};
 use super::filters;
-use crate::appearance::{self, metrics};
+use crate::appearance::metrics;
+use crate::cell_bridge;
 use crate::domain::{ProviderKind, ProviderSummary, RuleEntry, TAILSCALE_PROXY};
 use crate::i18n::{self, Lang, tr};
 use crate::tap::TAP_PROXY_NAME;
 use crate::ui::{CoreStatus, Page, UiAction, UiState};
 use crate::view::MainView;
+use cell_ui::palette as c;
+use cell_ui::theme::{self as cell_theme, ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::{
+    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, EmptySize,
+    Icon as CellIcon, Look, Menu, MenuItem, Placement, Rounding, SegmentItem, Segmented, Side,
+    SurfaceExt as _, Tone, TwExt as _, motion,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
-    notification::Notification,
-    scroll::Scrollbar,
-    tooltip::Tooltip,
-    v_flex, v_virtual_list,
+    VirtualListScrollHandle, WindowExt as _, h_flex, notification::Notification,
+    scroll::Scrollbar, tooltip::Tooltip, v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::{borrow::Cow, collections::HashSet, rc::Rc};
 
-const RULE_ROW_HEIGHT: f32 = 38.;
+const RULE_ROW_HEIGHT: f32 = 42.;
 const PROVIDER_ROW_HEIGHT: f32 = 48.;
 const SPECTRUM_BAR_HEIGHT: f32 = 8.;
 const SPECTRUM_SEGMENT_JOINT_RADIUS: f32 = 1.;
-const RULE_LIST_BOTTOM_PAD: f32 = 12.;
+const RULE_LIST_BOTTOM_PAD: f32 = space::_12;
 const RULES_SEARCH_WIDTH: f32 = 140.;
 const PROVIDERS_SEARCH_WIDTH: f32 = 196.;
 const RULES_KIND_FILTER_WIDTH: f32 = 118.;
 const RULES_TARGET_FILTER_WIDTH: f32 = 144.;
 const SPECTRUM_MIN_WIDTH: f32 = 148.;
+const RULES_TAB_GROUP_WIDTH_EN: f32 = 280.;
+const RULES_TAB_GROUP_WIDTH_DEFAULT: f32 = 224.;
+const RULES_ORIGIN_GROUP_WIDTH: f32 = 240.;
+const RULE_COPY_COL_WIDTH: f32 = 36.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RulesTab {
@@ -118,18 +124,14 @@ impl TargetCategory {
         }
     }
 
-    fn color(self, cx: &App) -> Hsla {
+    fn tone(self) -> Tone {
         match self {
-            Self::Proxy => cx.theme().primary,
-            Self::Direct => cx.theme().success,
-            Self::Tailscale => cx.theme().chart_2,
-            Self::Tap => Hsla::from(rgb(if cx.theme().is_dark() {
-                0xfb923c
-            } else {
-                0xc2410c
-            })),
-            Self::Reject => cx.theme().danger,
-            Self::Pass => cx.theme().warning,
+            Self::Proxy => c::PRIMARY,
+            Self::Direct => c::SUCCESS,
+            Self::Tailscale => c::INFO,
+            Self::Tap => c::MUTED_FOREGROUND,
+            Self::Reject => c::DESTRUCTIVE,
+            Self::Pass => c::WARNING,
         }
     }
 }
@@ -485,10 +487,88 @@ fn segment_tooltip(lang: Lang, segment: &SpectrumSegment, total: usize) -> Strin
     format!("{label} · {} ({pct}%)", segment.count)
 }
 
+struct VirtualListRims {
+    child: AnyElement,
+    handle: VirtualListScrollHandle,
+    tone: Hsla,
+}
+
+impl IntoElement for VirtualListRims {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for VirtualListRims {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let base = self.handle.base_handle();
+        let scrolled = (-f32::from(base.offset().y)).max(0.);
+        let rest = (f32::from(base.max_offset().y) - scrolled).max(0.);
+        let mut overlay = div()
+            .size_full()
+            .child(cell_bridge::top_frost(self.tone, scrolled, cx))
+            .child(cell_bridge::list_rims(self.tone, 0., rest, cx))
+            .into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
 pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
-    let hairline = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
+    let hairline = ink(c::HAIRLINE_SUBTLE, cx);
+    let card_tone = ink(c::CARD, cx);
     let refreshing = view.is_pending(&["rules", "providers", "rule_sets"]);
     view.rule_layout.sync(&view.state, &view.filters.rules);
     let active_tab = view.rule_layout.active_tab;
@@ -565,6 +645,15 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
     let body = if empty {
         render_empty_or_loading(view, active_tab, refreshing, lang, cx)
     } else {
+        let rimmed_list = VirtualListRims {
+            child: div()
+                .size_full()
+                .pb(px(RULE_LIST_BOTTOM_PAD))
+                .child(list)
+                .into_any_element(),
+            handle: view.rule_scroll.clone(),
+            tone: card_tone,
+        };
         div()
             .debug_selector(|| "rule-list".into())
             .relative()
@@ -572,7 +661,8 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .child(div().size_full().pb(px(RULE_LIST_BOTTOM_PAD)).child(list))
+            .bg_card(cx)
+            .child(rimmed_list)
             .child(Scrollbar::vertical(&view.rule_scroll))
             .into_any_element()
     };
@@ -601,7 +691,6 @@ fn render_topbar(
     refreshing: bool,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    const TABS: [RulesTab; 2] = [RulesTab::Rules, RulesTab::RuleSets];
     let lang = view.lang();
     let current = view.rule_layout.active_tab;
     let is_rules_tab = current == RulesTab::Rules;
@@ -611,92 +700,108 @@ fn render_topbar(
     let total_providers = view.state.providers.len();
     let core_running = view.state.core_status == CoreStatus::Running;
 
-    let tabs = h_flex()
+    let tab_value = match current {
+        RulesTab::Rules => "rules",
+        RulesTab::RuleSets => "providers",
+    };
+    let tab_items = vec![
+        SegmentItem::new(
+            "rules",
+            format!("{} ({total_rules})", tr(lang, "rules.tab.rules")),
+        ),
+        SegmentItem::new(
+            "providers",
+            format!("{} ({total_catalog})", tr(lang, "rules.tab.providers")),
+        ),
+    ];
+    let tab_entity = cx.entity().downgrade();
+    let tab_group_width = match lang {
+        Lang::En => RULES_TAB_GROUP_WIDTH_EN,
+        _ => RULES_TAB_GROUP_WIDTH_DEFAULT,
+    };
+
+    // Equal-width Cell Segmented rail with transparent pass-through debug selector overlay
+    // so existing tests locating `rules-tab-rules` / `rules-tab-providers` keep exact bounds.
+    let tabs = div()
         .id("rules-tab-group")
         .debug_selector(|| "rules-tab-group".into())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .font_features(appearance::tabular_nums())
-        .children(TABS.map(|tab| {
-            let active = current == tab;
-            let (id, label) = match tab {
-                RulesTab::Rules => (
-                    "rules-tab-rules",
-                    format!("{} ({total_rules})", tr(lang, "rules.tab.rules")),
-                ),
-                RulesTab::RuleSets => (
-                    "rules-tab-providers",
-                    format!("{} ({total_catalog})", tr(lang, "rules.tab.providers")),
-                ),
-            };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .cursor_pointer()
-                .xsmall()
-                .label(label)
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.rule_layout.active_tab != tab {
-                        this.rule_layout.active_tab = tab;
-                        this.rule_scroll.set_offset(point(px(0.), px(0.)));
-                        if tab == RulesTab::RuleSets && this.state.connection_notice.is_none() {
-                            this.dispatch(UiAction::ListRuleSets, cx);
+        .relative()
+        .w_n(tab_group_width)
+        .flex_none()
+        .child(
+            Segmented::new("rules-tab-segmented", tab_items, tab_value)
+                .glass(true)
+                .full_width()
+                .on_change(move |value, _, cx| {
+                    let next = if value.as_ref() == "providers" {
+                        RulesTab::RuleSets
+                    } else {
+                        RulesTab::Rules
+                    };
+                    let _ = tab_entity.update(cx, |this, cx| {
+                        if this.rule_layout.active_tab != next {
+                            this.rule_layout.active_tab = next;
+                            this.rule_scroll.set_offset(point(px(0.), px(0.)));
+                            if next == RulesTab::RuleSets && this.state.connection_notice.is_none() {
+                                this.dispatch(UiAction::ListRuleSets, cx);
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
-                }))
-        }));
+                    });
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "rules-tab-rules".into()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "rules-tab-providers".into()),
+                ),
+        );
 
     let title_suffix = h_flex()
         .debug_selector(|| "rules-tab-band".into())
         .items_center()
-        .gap_2()
         .child(tabs);
 
-    let refresh_btn = crate::kubai_icons::attach_kubai_button_icon(
-        Button::new("refresh-rules")
-            .debug_selector(|| "refresh-rules".into())
-            .accessibility_label(tr(lang, "common.refresh"))
-            .tooltip(tr(lang, "common.refresh"))
-            .small()
-            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .ghost()
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.rule_layout.active_tab == RulesTab::RuleSets {
-                    this.dispatch(UiAction::ListRuleSets, cx);
-                }
-                this.dispatch(UiAction::RefreshRules, cx);
-            })),
-        view.kubai_icons.clone(),
-        crate::kubai_icons::KubaiIconSlot::Toolbar(
-            crate::kubai_icons::ToolbarIconSlot::RulesRefresh,
-        ),
-        crate::kubai_icons::KubaiLineIcon::RotateCw,
-        px(14.),
-        None,
-        false,
-        refreshing,
-    );
+    let refresh_tip = tr(lang, "common.refresh");
+    let refresh_entity = cx.entity().downgrade();
+    let refresh_button = {
+        let btn = CellButton::new("refresh-rules")
+            .variant(ButtonVariant::Icon)
+            .on_click(move |_, _, cx| {
+                let _ = refresh_entity.update(cx, |this, cx| {
+                    if this.rule_layout.active_tab == RulesTab::RuleSets {
+                        this.dispatch(UiAction::ListRuleSets, cx);
+                    }
+                    this.dispatch(UiAction::RefreshRules, cx);
+                });
+            });
+        if refreshing {
+            btn.icon_slot(motion::spin(
+                CellIcon::RotateCw.el(I::MD, ink(c::GLYPH, cx)),
+                "rules-refresh-spin",
+            ))
+        } else {
+            btn.icon(CellIcon::RotateCw).icon_size(I::MD)
+        }
+    };
+    let refresh_btn = div()
+        .id("refresh-rules-wrap")
+        .debug_selector(|| "refresh-rules".into())
+        .flex_none()
+        .tooltip(move |window, cx| Tooltip::new(refresh_tip).build(window, cx))
+        .child(refresh_button);
 
     let mut header = PageHeader::new(tr(lang, "rules.title")).title_suffix(title_suffix);
     if !is_rules_tab {
@@ -716,9 +821,8 @@ fn render_topbar(
             );
             header = header.child(
                 div()
-                    .text_xs()
-                    .font_features(appearance::tabular_nums())
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::CAPTION.tabular())
+                    .muted_fg(cx)
                     .child(summary),
             );
         } else if total_providers > 0 {
@@ -734,28 +838,30 @@ fn render_topbar(
             );
             header = header.child(
                 div()
-                    .text_xs()
-                    .font_features(appearance::tabular_nums())
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::CAPTION.tabular())
+                    .muted_fg(cx)
                     .child(summary),
             );
         }
     }
     header = header.child(refresh_btn);
     if is_rules_tab {
-        let route_probe_btn = Button::new("rules-route-probe")
+        let probe_entity = cx.entity().downgrade();
+        let route_probe_btn = div()
             .debug_selector(|| "rules-route-probe".into())
-            .small()
-            .cursor_pointer()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .px_2p5()
-            .text_size(px(12.))
-            .outline()
-            .icon(Icon::new(IconName::Search).size(px(13.)))
-            .label(tr(lang, "rules.route_probe"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_route_probe_page(cx);
-            }));
+            .flex_none()
+            .child(
+                CellButton::new("rules-route-probe")
+                    .variant(ButtonVariant::Secondary)
+                    .leading(CellIcon::Search)
+                    .icon_size(I::SM)
+                    .label(tr(lang, "rules.route_probe"))
+                    .on_click(move |_, _, cx| {
+                        let _ = probe_entity.update(cx, |this, cx| {
+                            this.open_route_probe_page(cx);
+                        });
+                    }),
+            );
         header = header.child(route_probe_btn);
     } else {
         if total_catalog > 0 {
@@ -775,39 +881,53 @@ fn render_topbar(
             } else {
                 None
             };
-            let update_all_btn = Button::new("update-all-providers")
-                .debug_selector(|| "update-all-providers".into())
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .px_2p5()
-                .text_size(px(12.))
-                .outline()
+            let update_entity = cx.entity().downgrade();
+            let show_spin = updating && core_running && updatable_count > 0;
+            let update_inner = CellButton::new("update-all-providers")
+                .variant(ButtonVariant::Secondary)
                 .label(tr(lang, "rules.update_all"))
-                .loading(updating && core_running && updatable_count > 0)
                 .disabled(update_all_disabled)
-                .when(!update_all_disabled, |button| button.cursor_pointer())
-                .when_some(disabled_hint, |button, hint| button.tooltip(hint))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.update_all_providers(cx);
-                }));
+                .when(show_spin, |btn| {
+                    btn.icon_slot(motion::spinner(
+                        "update-all-providers-spin",
+                        I::SM,
+                        ink(c::FOREGROUND, cx),
+                    ))
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = update_entity.update(cx, |this, cx| {
+                        this.update_all_providers(cx);
+                    });
+                });
+            let update_all_btn = div()
+                .id("update-all-providers-wrap")
+                .debug_selector(|| "update-all-providers".into())
+                .flex_none()
+                .when_some(disabled_hint, |el, hint| {
+                    el.tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                })
+                .child(update_inner);
             header = header.child(update_all_btn);
         }
 
         let disconnected = view.state.connection_notice.is_some();
-        let add_btn = Button::new("add-rule-set")
+        let add_entity = cx.entity().downgrade();
+        let add_btn = div()
             .debug_selector(|| "add-rule-set".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .px_2p5()
-            .text_size(px(12.))
-            .primary()
-            .icon(Icon::new(IconName::Plus).size(px(13.)))
-            .label(tr(lang, "rules.ruleset.add"))
-            .disabled(disconnected)
-            .when(!disconnected, |button| button.cursor_pointer())
-            .on_click(cx.listener(|this, _, window, cx| {
-                catalog::open_rule_set_editor_dialog(this, None, window, cx);
-            }));
+            .flex_none()
+            .child(
+                CellButton::new("add-rule-set")
+                    .variant(ButtonVariant::Primary)
+                    .leading(CellIcon::Plus)
+                    .icon_size(I::SM)
+                    .label(tr(lang, "rules.ruleset.add"))
+                    .disabled(disconnected)
+                    .on_click(move |_, window, cx| {
+                        let _ = add_entity.update(cx, |this, cx| {
+                            catalog::open_rule_set_editor_dialog(this, None, window, cx);
+                        });
+                    }),
+            );
         header = header.child(add_btn);
     }
 
@@ -824,80 +944,148 @@ struct RuleChoiceSpec {
     set: fn(&mut MainView, Option<String>),
 }
 
+#[derive(IntoElement)]
+struct RuleChoice {
+    id: &'static str,
+    lang: Lang,
+    label_key: &'static str,
+    width: f32,
+    selected: Option<String>,
+    fallback_display: Option<String>,
+    options: Rc<Vec<(String, String)>>,
+    entity: WeakEntity<MainView>,
+    set: fn(&mut MainView, Option<String>),
+}
+
+impl RenderOnce for RuleChoice {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // filters::choices uses the value itself as the display label.
+        let value = self
+            .selected
+            .as_deref()
+            .or(self.fallback_display.as_deref())
+            .unwrap_or_else(|| tr(self.lang, "filters.all"));
+        let label = format!("{}: {value}", tr(self.lang, self.label_key));
+        let tip = label.clone();
+        let active = self.selected.is_some() || self.fallback_display.is_some();
+        let all_checked = !active;
+        let id = self.id;
+        let base_id = std::sync::Arc::new(ElementId::from(id));
+        let child_id = |name: &'static str| ElementId::NamedChild(base_id.clone(), name.into());
+        let lang = self.lang;
+        let width = self.width;
+        let selected = self.selected;
+        let fallback_display = self.fallback_display;
+        let options = self.options;
+        let entity = self.entity;
+        let set = self.set;
+
+        let dropdown = cell_bridge::cell_dropdown(
+            id,
+            Placement::new(Side::Below, Align::Start).gap(space::_6),
+            window,
+            cx,
+            |is_open, toggle| {
+                div()
+                    .id(child_id("tip"))
+                    .flex_none()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(cell_bridge::CellMenuPillTrigger::new(
+                        child_id("trigger"),
+                        label,
+                        None,
+                        active,
+                        is_open,
+                        toggle,
+                    ))
+                    .into_any_element()
+            },
+            |dismiss| {
+                let mut menu = Menu::new(child_id("menu")).width(width.max(180.));
+                let dismiss_all = dismiss.clone();
+                let entity_all = entity.clone();
+                menu = menu.item(
+                    MenuItem::new(child_id("all"), tr(lang, "filters.all"))
+                        .active(all_checked)
+                        .trailing(all_checked.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            dismiss_all(window, cx);
+                            let _ = entity_all.update(cx, |view, cx| {
+                                set(view, None);
+                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                        }),
+                );
+                if selected.is_none()
+                    && let Some(active_category) = &fallback_display
+                {
+                    let dismiss_cat = dismiss.clone();
+                    menu = menu.item(
+                        MenuItem::new(child_id("active-category"), active_category.clone())
+                            .active(true)
+                            .trailing(Some(CellIcon::Check))
+                            .on_click(move |_, window, cx| {
+                                dismiss_cat(window, cx);
+                            }),
+                    );
+                }
+                let missing = selected
+                    .as_ref()
+                    .filter(|sel| !options.iter().any(|(val, _)| val == *sel))
+                    .map(|val| (val.clone(), val.clone()));
+                for (ix, (val, text)) in options.iter().chain(missing.iter()).enumerate() {
+                    let checked = selected.as_deref() == Some(val.as_str());
+                    let val = val.clone();
+                    let entity = entity.clone();
+                    let dismiss = dismiss.clone();
+                    menu = menu.item(
+                        MenuItem::new(
+                            ElementId::NamedInteger(format!("{id}-opt").into(), ix as u64),
+                            text.clone(),
+                        )
+                        .active(checked)
+                        .trailing(checked.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            dismiss(window, cx);
+                            let _ = entity.update(cx, |view, cx| {
+                                set(view, Some(val.clone()));
+                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                        }),
+                    );
+                }
+                menu
+            },
+        );
+
+        div()
+            .debug_selector(move || id.into())
+            .w(px(width))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(dropdown)
+    }
+}
+
 fn render_rule_choice(
     lang: Lang,
     spec: RuleChoiceSpec,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    // filters::choices uses the value itself as the display label.
-    let value = spec
-        .selected
-        .as_deref()
-        .or(spec.fallback_display.as_deref())
-        .unwrap_or_else(|| tr(lang, "filters.all"));
-    let label = format!("{}: {value}", tr(lang, spec.label_key));
-    let entity = cx.entity().downgrade();
-    let id = spec.id;
-    let set = spec.set;
-    let all_checked = spec.selected.is_none() && spec.fallback_display.is_none();
-    let selected = spec.selected;
-    let fallback_display = spec.fallback_display;
-    let options = spec.options;
-    Button::new(id)
-        .debug_selector(move || id.into())
-        .small()
-        .cursor_pointer()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .w(px(spec.width))
-        .flex_shrink_0()
-        .outline()
-        .dropdown_caret(true)
-        .tooltip(label.clone())
-        .label(label)
-        .dropdown_menu(move |menu, _, _| {
-            let mut menu = menu.scrollable(true).max_h(px(300.)).item(
-                PopupMenuItem::new(tr(lang, "filters.all"))
-                    .checked(all_checked)
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, _, cx| {
-                            let _ = entity.update(cx, |view, cx| {
-                                set(view, None);
-                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            });
-                        }
-                    }),
-            );
-            if selected.is_none()
-                && let Some(active_category) = &fallback_display
-            {
-                menu = menu
-                    .item(PopupMenuItem::new(active_category.clone()).checked(true))
-                    .separator();
-            }
-            let missing = selected
-                .as_ref()
-                .filter(|selected| !options.iter().any(|(value, _)| value == *selected))
-                .map(|value| (value.clone(), value.clone()));
-            options
-                .iter()
-                .chain(missing.iter())
-                .fold(menu, |menu, (value, text)| {
-                    let checked = selected.as_deref() == Some(value.as_str());
-                    let value = value.clone();
-                    let entity = entity.clone();
-                    menu.item(PopupMenuItem::new(text.clone()).checked(checked).on_click(
-                        move |_, _, cx| {
-                            let _ = entity.update(cx, |view, cx| {
-                                set(view, Some(value.clone()));
-                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            });
-                        },
-                    ))
-                })
-        })
+    RuleChoice {
+        id: spec.id,
+        lang,
+        label_key: spec.label_key,
+        width: spec.width,
+        selected: spec.selected,
+        fallback_display: spec.fallback_display,
+        options: spec.options,
+        entity: cx.entity().downgrade(),
+        set: spec.set,
+    }
 }
 
 fn render_rules_toolbar_band(
@@ -959,45 +1147,55 @@ fn render_rules_toolbar_band(
             ));
     } else if !view.state.rule_sets.is_empty() {
         let current_origin = view.rule_layout.origin_filter;
-        let origin_pills = h_flex()
+        let origin_value = match current_origin {
+            RuleSetOriginFilter::All => "all",
+            RuleSetOriginFilter::Builtin => "builtin",
+            RuleSetOriginFilter::Custom => "custom",
+        };
+        let origin_items: Vec<SegmentItem> = RuleSetOriginFilter::ALL
+            .into_iter()
+            .map(|origin| {
+                let value = match origin {
+                    RuleSetOriginFilter::All => "all",
+                    RuleSetOriginFilter::Builtin => "builtin",
+                    RuleSetOriginFilter::Custom => "custom",
+                };
+                SegmentItem::new(value, tr(lang, origin.label_key()))
+            })
+            .collect();
+        let origin_entity = cx.entity().downgrade();
+        let origin_pills = div()
             .id("rules-origin-filter")
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(cx.theme().border)
-            .children(RuleSetOriginFilter::ALL.map(|origin| {
-                let active = current_origin == origin;
-                let id = origin.debug_id();
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .ghost()
-                    .cursor_pointer()
-                    .xsmall()
-                    .label(tr(lang, origin.label_key()))
-                    .h_full()
-                    .px_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(transparent_black())
-                    .selected(active)
-                    .when(active, |button| {
-                        button
-                            .bg(cx.theme().group_box)
-                            .text_color(cx.theme().accent_foreground)
-                            .border_color(cx.theme().list_active_border.opacity(0.75))
-                            .font_medium()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.rule_layout.origin_filter != origin {
-                            this.rule_layout.origin_filter = origin;
-                            this.rule_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        }
-                    }))
-            }));
+            .relative()
+            .w_n(RULES_ORIGIN_GROUP_WIDTH)
+            .flex_none()
+            .child(
+                Segmented::new("rules-origin-segmented", origin_items, origin_value)
+                    .glass(true)
+                    .full_width()
+                    .on_change(move |value, _, cx| {
+                        let origin = match value.as_ref() {
+                            "builtin" => RuleSetOriginFilter::Builtin,
+                            "custom" => RuleSetOriginFilter::Custom,
+                            _ => RuleSetOriginFilter::All,
+                        };
+                        let _ = origin_entity.update(cx, |this, cx| {
+                            if this.rule_layout.origin_filter != origin {
+                                this.rule_layout.origin_filter = origin;
+                                this.rule_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            }
+                        });
+                    }),
+            )
+            .child(
+                div().absolute().inset_0().flex().children(
+                    RuleSetOriginFilter::ALL.into_iter().map(|origin| {
+                        let id = origin.debug_id();
+                        div().flex_1().h_full().debug_selector(move || id.into())
+                    }),
+                ),
+            );
         filter_controls = filter_controls.child(origin_pills);
     }
 
@@ -1008,10 +1206,10 @@ fn render_rules_toolbar_band(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_x(px(12.))
-        .gap_y(px(8.))
-        .px(px(metrics::PAGE_INSET))
-        .py(px(10.))
+        .gap_x_n(space::_12)
+        .gap_y_n(space::_8)
+        .px_n(metrics::PAGE_INSET)
+        .py_n(space::_10)
         .border_b_1()
         .border_color(hairline)
         .child(filter_controls);
@@ -1025,8 +1223,8 @@ fn render_rules_toolbar_band(
         band = band.child(
             div()
                 .debug_selector(|| "rules-core-offline-hint".into())
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
                 .child(tr(lang, "rules.ruleset.core_offline_banner")),
         );
     }
@@ -1035,7 +1233,7 @@ fn render_rules_toolbar_band(
 
 fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
+    let dark = cell_theme::is_dark(cx);
     let total_rules = view.state.rules.len();
     let segments = view.rule_layout.spectrum.clone();
     let seg_count = segments.len();
@@ -1048,60 +1246,55 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
         .enumerate()
         .map(|(index, segment)| {
             let category = segment.category;
-            let color = category.color(cx);
+            let tone = category.tone();
+            let color = ink(tone, cx);
             let active = is_segment_active(view, category);
             let dimmed = has_target_filter && !active;
             let label = tr(lang, category.label_key());
             let tooltip = segment_tooltip(lang, segment, total_rules);
             let single_target = segment.single_target.clone();
             let seg_key = category.key();
+            let chip_look = if active {
+                Look::new()
+                    .fill(ink_alpha(tone, if dark { 0.18 } else { 0.10 }, cx))
+                    .border(
+                        line::HAIRLINE,
+                        ink_alpha(tone, if dark { 0.48 } else { 0.36 }, cx),
+                    )
+            } else {
+                Look::new().hover(ink(c::ACCENT, cx))
+            };
 
             h_flex()
                 .id(("rules-spectrum-legend", index))
                 .debug_selector(move || format!("rules-spectrum-legend-{seg_key}"))
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(3.))
-                .px(px(4.))
-                .py(px(1.5))
-                .rounded(px(5.))
-                .border_1()
+                .gap_n(3.)
+                .px_n(space::_4)
+                .py_n(1.5)
                 .cursor_pointer()
                 .role(Role::Button)
                 .aria_label(tooltip.clone())
-                .text_xs()
+                .type_style(style::CAPTION.tabular())
                 .whitespace_nowrap()
-                .font_features(appearance::tabular_nums())
-                .when(active, |chip| {
-                    chip.bg(color.opacity(if dark { 0.16 } else { 0.10 }))
-                        .border_color(color.opacity(if dark { 0.45 } else { 0.35 }))
-                        .text_color(color)
-                        .font_medium()
+                .text_color(if active {
+                    color
+                } else if dimmed {
+                    ink_alpha(c::MUTED_FOREGROUND, 0.58, cx)
+                } else {
+                    ink(c::MUTED_FOREGROUND, cx)
                 })
-                .when(!active, |chip| {
-                    chip.bg(transparent_black())
-                        .border_color(transparent_black())
-                        .text_color(if dimmed {
-                            cx.theme().muted_foreground.opacity(0.6)
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .hover(|s| {
-                            s.bg(cx.theme().list_hover)
-                                .text_color(cx.theme().foreground)
-                        })
-                })
+                .when(!active, |chip| chip.hover(|s| s.text_color(ink(c::FOREGROUND, cx))))
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     toggle_spectrum_segment(this, category, single_target.clone(), cx);
                 }))
-                .child(
-                    div()
-                        .size(px(6.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(if dimmed { color.opacity(0.4) } else { color }),
-                )
+                .child(div().sq(6.).round_full().bg(if dimmed {
+                    ink_alpha(tone, 0.4, cx)
+                } else {
+                    color
+                }))
                 .child(label)
                 .when(active, |chip| {
                     chip.child(
@@ -1109,11 +1302,12 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                             .debug_selector(move || {
                                 format!("rules-spectrum-legend-count-{seg_key}")
                             })
-                            .font_medium()
+                            .type_style(style::CAPTION.tabular())
                             .text_color(color)
                             .child(segment.count.to_string()),
                     )
                 })
+                .surface(Rounding::squircle(radius::MD), chip_look)
         })
         .collect();
 
@@ -1122,7 +1316,8 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
         .enumerate()
         .map(|(index, segment)| {
             let category = segment.category;
-            let color = category.color(cx);
+            let tone = category.tone();
+            let color = ink(tone, cx);
             let active = is_segment_active(view, category);
             let dimmed = has_target_filter && !active;
             let radii = horizontal_segment_radii(index, seg_count, bar_radius);
@@ -1132,14 +1327,14 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
             let fill = if dimmed {
                 linear_gradient(
                     90.,
-                    linear_color_stop(color.opacity(if dark { 0.30 } else { 0.24 }), 0.),
-                    linear_color_stop(color.opacity(if dark { 0.24 } else { 0.20 }), 1.),
+                    linear_color_stop(ink_alpha(tone, if dark { 0.30 } else { 0.24 }, cx), 0.),
+                    linear_color_stop(ink_alpha(tone, if dark { 0.24 } else { 0.20 }, cx), 1.),
                 )
             } else {
                 linear_gradient(
                     90.,
                     linear_color_stop(color, 0.),
-                    linear_color_stop(color.opacity(if dark { 0.85 } else { 0.82 }), 1.),
+                    linear_color_stop(ink_alpha(tone, if dark { 0.86 } else { 0.82 }, cx), 1.),
                 )
             };
 
@@ -1148,7 +1343,7 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                 .debug_selector(move || format!("rules-spectrum-segment-{seg_key}"))
                 .h_full()
                 .flex_grow(segment.count as f32)
-                .min_w(px(radii.min_extent))
+                .min_w_n(radii.min_extent)
                 .rounded_l(px(radii.start))
                 .rounded_r(px(radii.end))
                 .bg(fill)
@@ -1156,7 +1351,7 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                 .role(Role::Button)
                 .aria_label(tooltip.clone())
                 .when(dimmed, |seg| {
-                    seg.hover(|s| s.bg(color.opacity(if dark { 0.65 } else { 0.55 })))
+                    seg.hover(|s| s.bg(ink_alpha(tone, if dark { 0.65 } else { 0.55 }, cx)))
                 })
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1168,8 +1363,8 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
     v_flex()
         .debug_selector(|| "rules-spectrum-band".into())
         .flex_1()
-        .min_w(px(SPECTRUM_MIN_WIDTH))
-        .gap(px(5.))
+        .min_w_n(SPECTRUM_MIN_WIDTH)
+        .gap_n(5.)
         .child(
             h_flex()
                 .debug_selector(|| "rules-spectrum-legend".into())
@@ -1177,19 +1372,24 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                 .min_w_0()
                 .flex_wrap()
                 .items_center()
-                .gap_x(px(2.))
-                .gap_y(px(2.))
+                .gap_x_n(space::_2)
+                .gap_y_n(space::_2)
                 .children(legend_items),
         )
         .child(
             h_flex()
                 .debug_selector(|| "rules-spectrum-bar".into())
                 .w_full()
-                .h(px(SPECTRUM_BAR_HEIGHT))
-                .rounded(px(bar_radius))
-                .bg(cx.theme().muted)
-                .gap(px(1.5))
-                .children(bar_segments),
+                .h_n(SPECTRUM_BAR_HEIGHT)
+                .gap_n(1.5)
+                .children(bar_segments)
+                .surface(
+                    Rounding::squircle(radius::MD),
+                    Look::new()
+                        .fill(ink(c::MUTED, cx))
+                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                        .clip(),
+                ),
         )
 }
 
@@ -1201,24 +1401,23 @@ fn render_column_header(
 ) -> AnyElement {
     let base = h_flex()
         .w_full()
-        .h(px(30.))
+        .h_n(30.)
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .gap_3()
+        .px_n(metrics::PAGE_INSET)
+        .gap_n(space::_12)
         .items_center()
-        .bg(cx.theme().table_head)
+        .bg_pane(cx)
         .border_b_1()
         .border_color(hairline)
-        .text_xs()
-        .font_medium()
-        .text_color(cx.theme().muted_foreground);
+        .type_style(style::CAPTION)
+        .muted_fg(cx);
 
     match active_tab {
         RulesTab::Rules => base
-            .child(div().w(px(52.)).flex_shrink_0().child("#"))
+            .child(div().w_n(52.).flex_shrink_0().child("#"))
             .child(
                 div()
-                    .w(px(148.))
+                    .w_n(148.)
                     .flex_shrink_0()
                     .child(tr(lang, "rules.column.type")),
             )
@@ -1230,25 +1429,24 @@ fn render_column_header(
             )
             .child(
                 div()
-                    .w(px(160.))
+                    .w_n(160.)
                     .flex_shrink_0()
                     .child(tr(lang, "rules.column.target")),
             )
-            .child(div().w(px(28.)).flex_shrink_0())
+            .child(div().w_n(RULE_COPY_COL_WIDTH).flex_shrink_0())
             .into_any_element(),
         RulesTab::RuleSets => h_flex()
             .w_full()
-            .h(px(30.))
+            .h_n(30.)
             .flex_shrink_0()
-            .px(px(metrics::PAGE_INSET))
-            .gap_2()
+            .px_n(metrics::PAGE_INSET)
+            .gap_n(space::_8)
             .items_center()
-            .bg(cx.theme().table_head)
+            .bg_pane(cx)
             .border_b_1()
             .border_color(hairline)
-            .text_xs()
-            .font_medium()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::CAPTION)
+            .muted_fg(cx)
             .child(
                 div()
                     .flex_1()
@@ -1257,32 +1455,32 @@ fn render_column_header(
             )
             .child(
                 div()
-                    .w(px(catalog::COL_SOURCE_WIDTH))
+                    .w_n(catalog::COL_SOURCE_WIDTH)
                     .flex_shrink_0()
                     .child(tr(lang, "rules.ruleset.column.source")),
             )
             .child(
                 div()
-                    .w(px(catalog::COL_STATUS_WIDTH))
+                    .w_n(catalog::COL_STATUS_WIDTH)
                     .flex_shrink_0()
                     .child(tr(lang, "rules.ruleset.column.status")),
             )
             .child(
                 div()
-                    .w(px(catalog::COL_COUNT_WIDTH))
+                    .w_n(catalog::COL_COUNT_WIDTH)
                     .flex_shrink_0()
                     .text_right()
                     .child(tr(lang, "rules.ruleset.column.count")),
             )
             .child(
                 div()
-                    .w(px(catalog::COL_UPDATED_WIDTH))
+                    .w_n(catalog::COL_UPDATED_WIDTH)
                     .flex_shrink_0()
                     .child(tr(lang, "rules.ruleset.column.updated")),
             )
             .child(
                 div()
-                    .w(px(catalog::COL_ACTIONS_WIDTH))
+                    .w_n(catalog::COL_ACTIONS_WIDTH)
                     .flex_shrink_0()
                     .text_right()
                     .child(tr(lang, "rules.ruleset.column.actions")),
@@ -1297,8 +1495,6 @@ fn render_rule_row(
     lang: Lang,
     cx: &Context<MainView>,
 ) -> AnyElement {
-    let dark = cx.theme().is_dark();
-    let row_border = cx.theme().border.opacity(if dark { 0.45 } else { 0.55 });
     let order_label = format!("#{:03}", rule_ix + 1);
     let kind_tip = rule.kind.clone();
     let is_match_rule = rule.kind.eq_ignore_ascii_case("MATCH");
@@ -1310,38 +1506,42 @@ fn render_rule_row(
         rule.payload.clone()
     };
     let payload_empty = rule.payload.is_empty() && rule.size == 0;
+    let payload_color = if payload_empty {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
     let payload_tip = payload_display.clone();
     let target_tip = rule.proxy.clone();
-    let target_color = classify_target(&rule.proxy).color(cx);
+    let target_tone = classify_target(&rule.proxy).tone();
     let full_rule = format!("{}, {}, {}", rule.kind, rule.payload, rule.proxy);
+    let copy_tip = tr(lang, "common.copy");
 
     h_flex()
         .debug_selector(move || format!("rule-row-{rule_ix}"))
-        .h(px(RULE_ROW_HEIGHT))
+        .relative()
+        .h_n(RULE_ROW_HEIGHT)
         .w_full()
-        .px(px(metrics::PAGE_INSET))
-        .gap_3()
+        .px_n(metrics::PAGE_INSET)
+        .gap_n(space::_12)
         .items_center()
         .overflow_hidden()
-        .text_sm()
-        .border_b_1()
-        .border_color(row_border)
-        .hover(|row| row.bg(cx.theme().list_hover))
+        .type_style(style::CHAT)
+        .hover(|row| row.bg(ink_alpha(c::ACCENT, 0.72, cx)))
         .child(
             div()
-                .w(px(52.))
+                .w_n(52.)
                 .flex_shrink_0()
-                .text_xs()
-                .font_family(cx.theme().mono_font_family.clone())
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::CAPTION.tabular())
+                .mono()
+                .muted_fg(cx)
                 .child(order_label),
         )
         .child(
             div()
                 .id(("rule-kind", rule_ix))
                 .tooltip(move |window, cx| Tooltip::new(kind_tip.clone()).build(window, cx))
-                .w(px(148.))
+                .w_n(148.)
                 .flex_shrink_0()
                 .overflow_hidden()
                 .flex()
@@ -1354,38 +1554,58 @@ fn render_rule_row(
                 .tooltip(move |window, cx| Tooltip::new(payload_tip.clone()).build(window, cx))
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .font_family(cx.theme().mono_font_family.clone())
-                .when(payload_empty, |el| {
-                    el.text_color(cx.theme().muted_foreground)
-                })
-                .child(payload_display),
+                .child(
+                    cell_bridge::fade_text(
+                        payload_display,
+                        style::NOTE.tabular(),
+                        true,
+                        payload_color,
+                        cx,
+                    )
+                    .w_full(),
+                ),
         )
         .child(
             div()
                 .id(("rule-target", rule_ix))
                 .tooltip(move |window, cx| Tooltip::new(target_tip.clone()).build(window, cx))
-                .w(px(160.))
+                .w_n(160.)
                 .flex_shrink_0()
                 .overflow_hidden()
                 .flex()
                 .items_center()
-                .child(target_badge(&rule.proxy, target_color, cx)),
+                .child(target_badge(&rule.proxy, target_tone, cx)),
         )
         .child(
-            Button::new(("copy-rule", rule_ix))
-                .small()
-                .ghost()
-                .cursor_pointer()
-                .w(px(28.))
-                .h(px(28.))
-                .icon(IconName::Copy)
-                .tooltip(tr(lang, "common.copy"))
-                .accessibility_label(format!("{}: {}", tr(lang, "common.copy"), full_rule))
-                .on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(full_rule.clone()));
-                    window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
-                }),
+            div()
+                .id(("copy-rule-wrap", rule_ix))
+                .w_n(RULE_COPY_COL_WIDTH)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(move |window, cx| Tooltip::new(copy_tip).build(window, cx))
+                .child(
+                    CellButton::new(("copy-rule", rule_ix))
+                        .variant(ButtonVariant::Icon)
+                        .icon(CellIcon::Copy)
+                        .icon_size(I::SM)
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(full_rule.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
+                                cx,
+                            );
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(cell_bridge::cell_list_divider(cx)),
         )
         .into_any_element()
 }
@@ -1399,14 +1619,12 @@ fn render_provider_row(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let dark = cx.theme().is_dark();
-    let row_border = cx.theme().border.opacity(if dark { 0.45 } else { 0.55 });
     let name = provider.name.clone();
     let name_tip = name.clone();
     let kind = provider.kind;
-    let (kind_label, kind_color) = match kind {
-        ProviderKind::Rule => (tr(lang, "rules.provider_kind.rule"), cx.theme().primary),
-        ProviderKind::Proxy => (tr(lang, "rules.provider_kind.proxy"), cx.theme().chart_2),
+    let (kind_label, kind_variant) = match kind {
+        ProviderKind::Rule => (tr(lang, "rules.provider_kind.rule"), BadgeVariant::Tinted),
+        ProviderKind::Proxy => (tr(lang, "rules.provider_kind.proxy"), BadgeVariant::Info),
     };
     let vehicle = provider.vehicle.clone();
     let item_count = if core_running {
@@ -1420,168 +1638,190 @@ fn render_provider_row(
     } else {
         "—".into()
     };
-    let (status_label, status_color) = if core_running {
-        (tr(lang, "rules.ruleset.status.loaded"), cx.theme().success)
+    let (status_label, status_tone) = if core_running {
+        (tr(lang, "rules.ruleset.status.loaded"), c::SUCCESS)
     } else {
         (
             tr(lang, "rules.ruleset.status.unloaded"),
-            cx.theme().muted_foreground,
+            c::MUTED_FOREGROUND,
         )
     };
+    let update_entity = cx.entity().downgrade();
+    let show_spin = core_running && updatable && updating;
+    let btn_id = format!("update-provider-{kind:?}-{name}");
+    let spin_id = format!("update-provider-spin-{kind:?}-{name}");
 
     h_flex()
         .debug_selector(move || format!("provider-row-{provider_ix}"))
-        .h(px(PROVIDER_ROW_HEIGHT))
+        .relative()
+        .h_n(PROVIDER_ROW_HEIGHT)
         .w_full()
-        .px(px(metrics::PAGE_INSET))
-        .gap_2()
+        .px_n(metrics::PAGE_INSET)
+        .gap_n(space::_8)
         .items_center()
         .overflow_hidden()
-        .text_sm()
-        .border_b_1()
-        .border_color(row_border)
-        .hover(|row| row.bg(cx.theme().list_hover))
+        .type_style(style::CHAT)
+        .hover(|row| row.bg(ink_alpha(c::ACCENT, 0.72, cx)))
         .child(
             h_flex()
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(
                     div()
                         .id(("provider-name", provider_ix))
                         .tooltip(move |window, cx| Tooltip::new(name_tip.clone()).build(window, cx))
                         .min_w_0()
-                        .truncate()
-                        .font_medium()
-                        .child(name.clone()),
+                        .flex_shrink(1.)
+                        .child(cell_bridge::fade_text(
+                            name.clone(),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        )),
                 )
-                .child(target_badge(kind_label, kind_color, cx)),
+                .child(Badge::new(kind_label).variant(kind_variant)),
         )
         .child(
             div()
-                .w(px(catalog::COL_SOURCE_WIDTH))
+                .w_n(catalog::COL_SOURCE_WIDTH)
                 .flex_shrink_0()
-                .truncate()
-                .text_xs()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_color(cx.theme().muted_foreground)
-                .child(vehicle),
+                .child(cell_bridge::fade_text(
+                    vehicle,
+                    style::CAPTION,
+                    true,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
             div()
-                .w(px(catalog::COL_STATUS_WIDTH))
+                .w_n(catalog::COL_STATUS_WIDTH)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .child(target_badge(status_label, status_color, cx)),
+                .child(target_badge(status_label, status_tone, cx)),
         )
         .child(
             div()
-                .w(px(catalog::COL_COUNT_WIDTH))
+                .w_n(catalog::COL_COUNT_WIDTH)
                 .flex_shrink_0()
                 .text_right()
-                .text_xs()
-                .font_medium()
-                .font_features(appearance::tabular_nums())
-                .when(!core_running, |el| {
-                    el.text_color(cx.theme().muted_foreground)
-                })
+                .type_style(style::CAPTION.tabular())
+                .when(!core_running, |el| el.muted_fg(cx))
                 .child(item_count),
         )
         .child(
             div()
-                .w(px(catalog::COL_UPDATED_WIDTH))
+                .w_n(catalog::COL_UPDATED_WIDTH)
                 .flex_shrink_0()
-                .truncate()
-                .text_xs()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
-                .child(updated),
+                .child(cell_bridge::fade_text(
+                    updated,
+                    style::CAPTION.tabular(),
+                    false,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
-            h_flex()
-                .w(px(catalog::COL_ACTIONS_WIDTH))
+            div()
+                .id(("update-provider-wrap", provider_ix))
+                .w_n(catalog::COL_ACTIONS_WIDTH)
                 .flex_shrink_0()
+                .flex()
                 .justify_end()
+                .when(!updatable, |el| {
+                    el.tooltip(move |window, cx| {
+                        Tooltip::new(tr(lang, "rules.provider.bundled_hint")).build(window, cx)
+                    })
+                })
                 .child(
-                    Button::new(format!("update-provider-{kind:?}-{name}"))
+                    CellButton::new(btn_id)
+                        .variant(ButtonVariant::Secondary)
                         .label(tr(lang, "rules.update"))
-                        .small()
-                        .h(px(metrics::COMPACT_CONTROL))
-                        .outline()
-                        .loading(core_running && updatable && updating)
                         .disabled(!updatable || disabled)
-                        .when(updatable && !disabled && !updating, |button| {
-                            button.cursor_pointer()
+                        .when(show_spin, |btn| {
+                            btn.icon_slot(motion::spinner(
+                                spin_id,
+                                I::SM,
+                                ink(c::FOREGROUND, cx),
+                            ))
                         })
-                        .when(!updatable, |button| {
-                            button.tooltip(tr(lang, "rules.provider.bundled_hint"))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dispatch(
-                                UiAction::UpdateProvider {
-                                    kind,
-                                    name: name.clone(),
-                                },
-                                cx,
-                            )
-                        })),
+                        .on_click(move |_, _, cx| {
+                            let _ = update_entity.update(cx, |this, cx| {
+                                this.dispatch(
+                                    UiAction::UpdateProvider {
+                                        kind,
+                                        name: name.clone(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
                 ),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(cell_bridge::cell_list_divider(cx)),
         )
         .into_any_element()
 }
 
-fn rule_kind_badge(kind: &str, accented: bool, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    div()
-        .max_w_full()
-        .truncate()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(11.))
-        .line_height(px(16.))
-        .font_family(cx.theme().mono_font_family.clone())
-        .font_medium()
-        .border_1()
-        .when(accented, |badge| {
-            badge
-                .bg(cx.theme().accent)
-                .border_color(
-                    cx.theme()
-                        .list_active_border
-                        .opacity(if dark { 0.55 } else { 0.75 }),
-                )
-                .text_color(cx.theme().accent_foreground)
-        })
-        .when(!accented, |badge| {
-            badge
-                .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
-                .border_color(cx.theme().border.opacity(0.65))
-                .text_color(cx.theme().muted_foreground)
-        })
-        .child(kind.to_owned())
-}
-
-pub(super) fn target_badge(label: &str, color: Hsla, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
+fn fade_pill(label: String, fg: Hsla, bg: Hsla, dot: bool, cx: &App) -> AnyElement {
+    let pad_l = if dot { space::_6 } else { space::_8 };
     h_flex()
         .max_w_full()
         .min_w_0()
+        .overflow_hidden()
         .items_center()
-        .gap_1p5()
-        .px(px(7.))
-        .h(px(22.))
-        .rounded(px(5.))
-        .bg(color.opacity(if dark { 0.14 } else { 0.08 }))
-        .border_1()
-        .border_color(color.opacity(if dark { 0.32 } else { 0.22 }))
-        .text_xs()
-        .font_medium()
-        .text_color(color)
-        .child(div().size(px(5.)).flex_shrink_0().rounded_full().bg(color))
-        .child(div().min_w_0().truncate().child(label.to_owned()))
+        .gap_n(space::_4)
+        .py_n(space::_2)
+        .pl_n(pad_l)
+        .pr_n(space::_8)
+        .when(dot, |row| {
+            row.child(div().size(px(6.)).flex_none().rounded_full().bg(fg))
+        })
+        .child(cell_bridge::fade_text(label, style::CAPTION, false, fg, cx))
+        .surface(Rounding::capsule(), Look::new().fill(bg))
+        .into_any_element()
+}
+
+fn rule_kind_badge(kind: &str, accented: bool, cx: &App) -> AnyElement {
+    let wash = if cell_theme::is_dark(cx) { 0.16 } else { 0.11 };
+    let (fg, bg) = if accented {
+        (ink(c::PRIMARY, cx), ink_alpha(c::PRIMARY, wash, cx))
+    } else {
+        (ink(c::MUTED_FOREGROUND, cx), ink(c::MUTED, cx))
+    };
+    fade_pill(kind.to_owned(), fg, bg, false, cx)
+}
+
+pub(super) fn target_badge(label: &str, tone: Tone, cx: &App) -> AnyElement {
+    let wash = if cell_theme::is_dark(cx) { 0.16 } else { 0.11 };
+    let (fg, bg, dot) = if tone == c::SUCCESS {
+        (ink(c::SUCCESS, cx), ink_alpha(c::SUCCESS, wash, cx), true)
+    } else if tone == c::INFO {
+        (ink(c::INFO, cx), ink_alpha(c::INFO, wash, cx), true)
+    } else if tone == c::WARNING {
+        (ink(c::WARNING, cx), ink_alpha(c::WARNING, wash, cx), true)
+    } else if tone == c::DESTRUCTIVE {
+        (
+            ink(c::DESTRUCTIVE_TEXT, cx),
+            ink_alpha(c::DESTRUCTIVE, wash, cx),
+            false,
+        )
+    } else if tone == c::PRIMARY {
+        (ink(c::PRIMARY, cx), ink_alpha(c::PRIMARY, wash, cx), false)
+    } else {
+        (ink(c::MUTED_FOREGROUND, cx), ink(c::MUTED, cx), false)
+    };
+    fade_pill(label.to_owned(), fg, bg, dot, cx)
 }
 
 fn render_empty_or_loading(
@@ -1595,101 +1835,133 @@ fn render_empty_or_loading(
         RulesTab::Rules => {
             if refreshing && view.state.rules.is_empty() {
                 return div()
-                    .p(px(metrics::PAGE_INSET))
+                    .p_n(metrics::PAGE_INSET)
                     .child(super::skeleton_rows(6))
                     .into_any_element();
             }
             let filtered =
                 view.filters.active(Page::Rules) || view.rule_layout.category_filter.is_some();
-            let mut empty = super::EmptyState::new(
-                IconName::BookOpen,
-                tr(
-                    lang,
-                    if filtered {
-                        "filters.empty"
-                    } else {
-                        "rules.empty.title"
-                    },
-                ),
-                tr(
-                    lang,
-                    if filtered {
-                        "filters.empty.desc"
-                    } else {
-                        "rules.empty.desc"
-                    },
-                ),
-            );
-            if filtered {
-                empty = empty.action(
-                    Button::new("empty-clear-rules-filter")
-                        .small()
-                        .outline()
-                        .cursor_pointer()
-                        .label(tr(lang, "filters.clear"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.rule_layout.category_filter = None;
-                            filters::clear(this, Page::Rules, window, cx);
-                        })),
-                );
-            }
-            empty.into_any_element()
+            let empty = Empty::new(tr(
+                lang,
+                if filtered {
+                    "filters.empty"
+                } else {
+                    "rules.empty.title"
+                },
+            ))
+            .size(EmptySize::Medium)
+            .icon(CellIcon::BookOpen)
+            .description(tr(
+                lang,
+                if filtered {
+                    "filters.empty.desc"
+                } else {
+                    "rules.empty.desc"
+                },
+            ));
+            let clear_entity = cx.entity().downgrade();
+            v_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .child(empty)
+                .when(filtered, |col| {
+                    col.child(
+                        div()
+                            .debug_selector(|| "empty-clear-rules-filter".into())
+                            .pb_n(space::_24)
+                            .child(
+                                CellButton::new("empty-clear-rules-filter")
+                                    .variant(ButtonVariant::Secondary)
+                                    .label(tr(lang, "filters.clear"))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = clear_entity.update(cx, |this, cx| {
+                                            this.rule_layout.category_filter = None;
+                                            filters::clear(this, Page::Rules, window, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+                .into_any_element()
         }
         RulesTab::RuleSets => {
             if refreshing && view.state.rule_sets.is_empty() && view.state.providers.is_empty() {
                 return div()
-                    .p(px(metrics::PAGE_INSET))
+                    .p_n(metrics::PAGE_INSET)
                     .child(super::skeleton_rows(4))
                     .into_any_element();
             }
             let filtered = !view.filters.rules.query.trim().is_empty()
                 || view.rule_layout.origin_filter != RuleSetOriginFilter::All;
-            let mut empty = super::EmptyState::new(
-                IconName::Globe,
-                tr(
-                    lang,
-                    if filtered {
-                        "filters.empty"
-                    } else {
-                        "rules.ruleset.empty.title"
-                    },
-                ),
-                tr(
-                    lang,
-                    if filtered {
-                        "filters.empty.desc"
-                    } else {
-                        "rules.ruleset.empty.desc"
-                    },
-                ),
-            );
-            if filtered {
-                empty = empty.action(
-                    Button::new("empty-clear-provider-filter")
-                        .small()
-                        .outline()
-                        .cursor_pointer()
-                        .label(tr(lang, "filters.clear"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.rule_layout.category_filter = None;
-                            this.rule_layout.origin_filter = RuleSetOriginFilter::All;
-                            filters::clear(this, Page::Rules, window, cx);
-                        })),
-                );
-            } else if view.state.connection_notice.is_none() {
-                empty = empty.action(
-                    Button::new("empty-add-rule-set")
-                        .small()
-                        .primary()
-                        .cursor_pointer()
-                        .icon(IconName::Plus)
-                        .label(tr(lang, "rules.ruleset.add"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            catalog::open_rule_set_editor_dialog(this, None, window, cx);
-                        })),
-                );
-            }
-            empty.into_any_element()
+            let empty = Empty::new(tr(
+                lang,
+                if filtered {
+                    "filters.empty"
+                } else {
+                    "rules.ruleset.empty.title"
+                },
+            ))
+            .size(EmptySize::Medium)
+            .icon(CellIcon::Globe)
+            .description(tr(
+                lang,
+                if filtered {
+                    "filters.empty.desc"
+                } else {
+                    "rules.ruleset.empty.desc"
+                },
+            ));
+            let clear_entity = cx.entity().downgrade();
+            let add_entity = cx.entity().downgrade();
+            let connected = view.state.connection_notice.is_none();
+            v_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .child(empty)
+                .when(filtered, |col| {
+                    col.child(
+                        div()
+                            .debug_selector(|| "empty-clear-provider-filter".into())
+                            .pb_n(space::_24)
+                            .child(
+                                CellButton::new("empty-clear-provider-filter")
+                                    .variant(ButtonVariant::Secondary)
+                                    .label(tr(lang, "filters.clear"))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = clear_entity.update(cx, |this, cx| {
+                                            this.rule_layout.category_filter = None;
+                                            this.rule_layout.origin_filter =
+                                                RuleSetOriginFilter::All;
+                                            filters::clear(this, Page::Rules, window, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+                .when(!filtered && connected, |col| {
+                    col.child(
+                        div()
+                            .debug_selector(|| "empty-add-rule-set".into())
+                            .pb_n(space::_24)
+                            .child(
+                                CellButton::new("empty-add-rule-set")
+                                    .variant(ButtonVariant::Primary)
+                                    .leading(CellIcon::Plus)
+                                    .icon_size(I::SM)
+                                    .label(tr(lang, "rules.ruleset.add"))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = add_entity.update(cx, |this, cx| {
+                                            catalog::open_rule_set_editor_dialog(
+                                                this, None, window, cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+                .into_any_element()
         }
     }
 }

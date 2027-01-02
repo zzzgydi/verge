@@ -6,7 +6,9 @@
 use std::time::{Duration, Instant};
 
 use crate::domain::RunMode;
-use gpui_kit::component::ActiveTheme as _;
+use cell_ui::palette as c;
+use cell_ui::prelude::*;
+use cell_ui::theme::is_dark;
 use gpui_kit::{
     App, Bounds, ContentMask, Context, Entity, Hsla, IntoElement, Pixels, Render, Styled as _,
     Task, Window, canvas, div, fill, linear_color_stop, linear_gradient, point, px, size,
@@ -197,13 +199,13 @@ impl PipelineBeam {
 
     fn resolve_color(&self, use_secondary: bool, cx: &App) -> Hsla {
         match self.state.mode {
-            Some(RunMode::Direct) => cx.theme().chart_2,
-            Some(RunMode::Global) | None => cx.theme().primary,
+            Some(RunMode::Direct) => ink(c::INFO, cx),
+            Some(RunMode::Global) | None => ink(c::PRIMARY, cx),
             Some(RunMode::Rule) => {
                 if use_secondary {
-                    cx.theme().chart_2
+                    ink(c::INFO, cx)
                 } else {
-                    cx.theme().primary
+                    ink(c::PRIMARY, cx)
                 }
             }
         }
@@ -227,7 +229,7 @@ impl PipelineBeam {
             progress,
             y_ratio: sweep.y_ratio,
             color: self.resolve_color(sweep.use_secondary, cx),
-            dark: cx.theme().is_dark(),
+            dark: is_dark(cx),
         })
     }
 
@@ -390,7 +392,8 @@ fn paint_horizontal_streak(
         90.,
         linear_color_stop(color.opacity(0.0), 0.0),
         linear_color_stop(color.opacity(peak_alpha), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(tail_bounds, tail_gradient));
 
     let nose_bounds = Bounds::new(
@@ -401,7 +404,8 @@ fn paint_horizontal_streak(
         90.,
         linear_color_stop(color.opacity(peak_alpha), 0.0),
         linear_color_stop(color.opacity(0.0), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(nose_bounds, nose_gradient));
 }
 
@@ -426,7 +430,8 @@ fn paint_vertical_glow(
         180.,
         linear_color_stop(color.opacity(0.0), 0.0),
         linear_color_stop(color.opacity(peak_alpha), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(upper_bounds, upper_gradient));
 
     let lower_bounds = Bounds::new(
@@ -437,6 +442,7 @@ fn paint_vertical_glow(
         180.,
         linear_color_stop(color.opacity(peak_alpha), 0.0),
         linear_color_stop(color.opacity(0.0), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(lower_bounds, lower_gradient));
 }

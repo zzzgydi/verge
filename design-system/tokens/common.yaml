@@ -1,0 +1,750 @@
+# [INPUT]: 品牌规范与五端共享控件的视觉契约。
+# [OUTPUT]: 五端同名同值的令牌：常量、ramp、color（色族 bubble-outgoing · sender 嵌套写）、字重、大标题许用的字重 largeTitleWeights、小端显式细体大标题 largeTitleLight、平滑角 corner、scale（含宽度阶 width）、depth、曲线表 ease、弹簧表 spring、交互态 role.state、mobile、map 与各页面段。
+# [POS]: 令牌源的第一份。tokens-load 按 common → big → web → desktop → small → ios → android 拼成一段文本解析一次，别名可引前面任何一份的锚。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# 常量：五端同名、全大写。GOLDEN = (√5 − 1) / 2，一切 0.618 取它。
+constant:
+  GOLDEN: &golden 0.618034
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 原子色阶（ramp）：界面色的唯一来源，纯黑白灰无色偏梯度（R=G=B，零黄零蓝），采用 Gemini 明度对比曲线。组件不读它，语义色以路径引用取档。
+# paper 亮面纯灰 16 档（严禁纯白 #ffffff 与死黑 #000000，按 OKLCH 感知明度阶科学等距分布：#fafafa → #f2f2f2 → #eaeaea → #e1e1e1 → #1a1a1a）、night 暗面纯灰 16 档（#0e0e0e → #141414 → #1b1b1b → #222222 → #ececec），state 四个状态色与危险色的暗面字档。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ramp:
+  paper:
+    0: '#fafafa'   # L*=98.3% 最浅柔和白（绝非纯白 #ffffff）：高亮卡片（细胞右侧大卡、分组卡、浮层、输入框）
+    1: '#f2f2f2'   # L*=95.5% 第二档次白：全端一级页面统一背景底（消息/工作台/发现/收藏），自然托起 #fafafa 卡片
+    2: '#eaeaea'   # L*=92.7% 第三档次浅灰：编辑画布（canvas / page-edit）、洗色（muted）、置顶行底、轨道底
+    3: '#e1e1e1'   # L*=89.5% 第四档次：窗口沉底（window）、侧栏、按下底
+    4: '#d7d7d7'   # L*=86.0% 悬停微凹
+    5: '#cccccc'   # L*=82.0% 描边（border）、选中胶囊底
+    6: '#bdbdbd'   # L*=76.7% 外沿描边
+    7: '#adadad'   # L*=70.7% 深描边（border-strong）
+    8: '#9c9c9c'   # L*=64.3% 关着的字形
+    9: '#8a8a8a'   # L*=57.5% 最淡时间墨阶（whisper-foreground）
+    10: '#737373'  # L*=48.5% 焦点环（ring）
+    11: '#5c5c5c'  # L*=39.0% 淡字（faint-foreground）、字形灰（glyph）
+    12: '#424242'  # L*=28.0% 次字（muted-foreground）
+    13: '#333333'  # L*=21.3% 侧栏字、主钮按下
+    14: '#242424'  # L*=14.5% 主钮悬停
+    15: '#1a1a1a'  # L*=9.8%  主墨（foreground / primary，深润不刺眼）
+  night:
+    0: '#0e0e0e'   # L*=4.2%  最深凹槽（绝非死黑 #000000）
+    1: '#141414'   # L*=6.8%  一级页面统一背景底（background / canvas / page-edit）
+    2: '#1b1b1b'   # L*=10.4% 窗口沉底（window）、侧栏
+    3: '#222222'   # L*=13.7% 卡片（card / field / 大端 dashboard）：稳定抬升于页面底之上
+    4: '#2b2b2b'   # L*=17.8% 浮层（popover）、洗色（muted）、次钮
+    5: '#353535'   # L*=22.2% 悬停、选中
+    6: '#404040'   # L*=27.1% 描边（border）、按下
+    7: '#4d4d4d'   # L*=32.7% 深描边（border-strong）
+    8: '#616161'   # L*=41.1% 中暗灰
+    9: '#787878'   # L*=50.4% 最淡时间墨阶（whisper-foreground）、焦点环（ring）
+    10: '#919191'  # L*=60.1% 淡字（faint-foreground）、字形灰（glyph）
+    11: '#ababab'  # L*=70.0% 中亮灰
+    12: '#c4c4c4'  # L*=79.2% 次字（muted-foreground）
+    13: '#d4d4d4'  # L*=84.9% 侧栏字、主钮按下
+    14: '#e0e0e0'  # L*=89.1% 主钮悬停
+    15: '#ececec'  # L*=93.4% 主墨（foreground / primary，柔白不刺眼）
+  state:
+    success: '#2a9b4f'      # [0.610, 0.150, 150]
+    warning: '#db9a0d'      # [0.730, 0.150, 78]
+    destructive: '#dc2627'  # [0.577, 0.215, 27]
+    destructiveLift: '#ffa8a2'  # 暗面上的危险字：对最亮的暗气泡（night.7）4.58:1
+    info: '#3a81d7'         # [0.600, 0.150, 255]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 颜色律（common、big、small 三份的 color 段共用）：中性色只取纸/夜纯灰阶，主题色是墨。
+# 品牌强调色为 neon 主题粉，状态色的值在 ramp.state；组件只读语义名，不写十六进制。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+color:
+  foreground: { light: '{ramp.paper.15}', dark: '{ramp.night.15}' }
+  card: { light: '{ramp.paper.0}', dark: '{ramp.night.3}' }
+  # 浮层（菜单、Popover）：亮色同卡，暗色比卡高一档。
+  popover: { light: '{ramp.paper.0}', dark: '{ramp.night.4}' }
+  # 主色是墨：主钮、开关、分段、链接。悬停与按下各退一档。
+  primary: { light: '{ramp.paper.15}', dark: '{ramp.night.15}' }
+  primary-foreground: { light: '{ramp.paper.0}', dark: '{ramp.night.1}' }
+  # 次钮：卡底、发丝线、细影。悬停与按下各深一档。
+  secondary: { light: '{ramp.paper.0}', dark: '{ramp.night.4}' }
+  # 洗色：选中、搜索栏与骨架的填充
+  muted: { light: '{ramp.paper.2}', dark: '{ramp.night.4}' }
+  muted-foreground: { light: '{ramp.paper.12}', dark: '{ramp.night.12}' }
+  # 更淡一档的字：列表预览、辅助说明。
+  faint-foreground: { light: '{ramp.paper.11}', dark: '{ramp.night.10}' }
+  # 最淡一档时间墨阶：会话行日期、帖子时间等低噪元信息。
+  whisper-foreground: { light: '{ramp.paper.9}', dark: '{ramp.night.9}' }
+  # 字形灰：大端未选中导航与行首字形。
+  glyph: { light: '{ramp.paper.11}', dark: '{ramp.night.10}' }
+  # 幽灵钮、图标钮与行的悬停底：轻柔一档，按下再深一档。
+  accent: { light: '{ramp.paper.2}', dark: '{ramp.night.4}' }
+  accent-pressed: { light: '{ramp.paper.3}', dark: '{ramp.night.5}' }
+  # 语义状态色（颜色律第四条）：删除、失败各取一色，作底时亮暗同值。
+  destructive: { light: '{ramp.state.destructive}' }
+  destructive-foreground: { light: '{ramp.paper.0}' }
+  # 危险色的字与小记号（失败的时长、状态、答错的选项）：亮色同 destructive，暗色提亮到读得清；铺底、角标与危险钮用 destructive。
+  destructive-text: { light: '{ramp.state.destructive}', dark: '{ramp.state.destructiveLift}' }
+  success: { light: '{ramp.state.success}' }
+  warning: { light: '{ramp.state.warning}' }
+  info: { light: '{ramp.state.info}' }
+  border: { light: '{ramp.paper.5}', dark: '{ramp.night.6}' }
+  # 深一档的描边：输入面的描边引它。
+  border-strong: { light: '{ramp.paper.7}', dark: '{ramp.night.7}' }
+  # 发丝线：卡、面与按钮的边；subtle 是更浅一档的列表分隔发丝，strong 是深一档。
+  hairline-subtle: { light: 'color-mix(in srgb, var(--foreground) 4%, transparent)', dark: 'color-mix(in srgb, var(--foreground) 3.5%, transparent)' }
+  hairline: { light: 'color-mix(in srgb, var(--foreground) 8%, transparent)', dark: 'color-mix(in srgb, var(--foreground) 7%, transparent)' }
+  hairline-strong: { light: 'color-mix(in srgb, var(--foreground) 14%, transparent)', dark: 'color-mix(in srgb, var(--foreground) 12%, transparent)' }
+  # 顶边高光：卡与按钮顶边的一道亮线，是光从上方来的唯一证据
+  highlight: { light: 'rgba(255, 255, 255, 0.7)', dark: 'rgba(255, 255, 255, 0.06)' }
+  # 输入框的描边：亮色同 border，暗色同 border-strong。
+  input: { light: var(--border), dark: var(--border-strong) }
+  field-border: { light: var(--border-strong) }
+  # 焦点环：纸阶的中灰，不抢主色；宽与外晕在 role.focus
+  ring: { light: '{ramp.paper.10}', dark: '{ramp.night.9}' }
+  # 磨砂玻璃的色层（四面律的第四面）：模糊与提饱和归 role.material。
+  glass: { light: 'color-mix(in srgb, var(--card) 74%, transparent)', dark: 'color-mix(in srgb, var(--card) 70%, transparent)' }
+  # 图表五阶：同一条纸阶由深到浅。
+  chart-2: { light: '{ramp.paper.12}', dark: '{ramp.night.12}' }
+  # 四面律：① window ② pane 侧面栏 ③ panel 内容区 ④ glass 浮层。
+  # 卡与输入框不另铺底，取所在面加发丝线；card 只给「降低透明度」时玻璃退回的实心卡。
+  # window 与 panel 按形态分值：大端在 big.yaml，小端在 small.yaml。
+  # 文字选区：轻柔品牌粉洗，五端同值。
+  selection: { light: 'color-mix(in oklab, var(--neon) 20%, var(--card))', dark: 'color-mix(in oklab, var(--neon) 28%, var(--card))' }
+  # 恒白：压在照片、头像与媒体上的字与高光。
+  inverse: { light: '{ramp.paper.0}' }
+  # 登录前放映的蓝（CCGrainient）：五档，只给这一页。
+  story-base: { light: '#162480' }
+  story-deep: { light: '#1d3cba' }
+  story-core: { light: '#2a53d6' }
+  story-lift: { light: '#5a82e1' }
+  story-glow: { light: '#b6cdf3' }
+  # 装饰色。Lucy 面板以 aura-pink 和 neon 色阶绘制边光。
+  aura-sky: { light: '#b5d6f7', dark: '#4a6e96' }
+  aura-pink: { light: '#eec0cc', dark: '#8a5e6a' }
+  aura-mint: { light: '#bde3cf', dark: '#5b8571' }
+  aura-gold: { light: '#f0dca6', dark: '#8c7d52' }
+  # 压暗、遮罩与投影的墨：实色，浓度由用处定（role.scrim）。
+  scrim: { light: '{ramp.paper.15}', dark: '{ramp.night.0}' }
+  # 品牌强调色（收束至 neon 主题粉，全面废弃旧版蜂蜜黄）：excite 是本体，另有洗色、浓一档与强调色上的字。
+  excite: { light: 'var(--neon)' }
+  excite-ink: { light: 'var(--neon-deep)', dark: 'var(--neon-pale)' }
+  # 统一品牌色一族（五端同源：主题粉 neon · 辅助蓝 azure · 高光黄 sol · 活动青 aqua）
+  neon-light: { light: 'oklch(0.7273 0.2259 341.47)' }
+  neon-deep: { light: 'oklch(0.3686 0.1473 14.37)' }
+  neon-edge: { light: 'oklch(0.628 0.2577 29.23)' }
+  neon: { light: 'color-mix(in oklch, var(--neon-light), var(--neon-edge))' }
+  neon-ink: { light: var(--scrim) }
+  neon-shade: { light: 'color-mix(in oklab, var(--neon) 65%, var(--neon-deep))' }
+  neon-wash: { light: 'color-mix(in srgb, var(--neon) 22%, transparent)' }
+  neon-strong: { light: 'color-mix(in oklab, var(--neon) 78%, var(--foreground))' }
+  neon-line: { light: 'color-mix(in srgb, var(--neon) 60%, transparent)' }
+  neon-pale: { light: 'color-mix(in oklab, var(--neon) 45%, var(--inverse))' }
+  neon-type: { light: 'color-mix(in oklab, var(--neon) 60%, var(--neon-deep))', dark: 'var(--neon)' }
+  azure: { light: 'oklch(0.6069 0.2154 257)' }
+  azure-ink: { light: var(--inverse) }
+  azure-wash: { light: 'color-mix(in srgb, var(--azure) 22%, transparent)' }
+  azure-pale: { light: 'color-mix(in oklab, var(--azure) 45%, var(--inverse))' }
+  sol: { light: 'oklch(0.9598 0.2065 108.55)' }
+  sol-ink: { light: var(--scrim) }
+  sol-wash: { light: 'color-mix(in srgb, var(--sol) 22%, transparent)' }
+  sol-pale: { light: 'color-mix(in oklab, var(--sol) 45%, var(--inverse))' }
+  aqua: { light: 'oklch(0.753 0.124 194)' }
+  # 外部社媒官方商标底色（16 枚品牌资产真值，对应 ui/icons/brand/social/）：
+  # 展平为 brand-<id>；wechat-channels 浅橙底取 scrim 墨字，其余 15 枚取 inverse 恒白字。
+  brand:
+    xiaohongshu: { light: '#ff2442' }
+    douyin: { light: '#161823' }
+    x: { light: '#14171a' }
+    youtube: { light: '#ff0033' }
+    instagram: { light: '#e1306c' }
+    tiktok: { light: '#111111' }
+    wechat-mp: { light: '#07c160' }
+    bilibili: { light: '#fb7299' }
+    wechat-channels: { light: '#fa9d3b' }
+    weibo: { light: '#e6162d' }
+    kuaishou: { light: '#ff4906' }
+    zhihu: { light: '#0066ff' }
+    threads: { light: '#1f1f1f' }
+    linkedin: { light: '#0a66c2' }
+    facebook: { light: '#1877f2' }
+    reddit: { light: '#ff4500' }
+  # 扫光色：取卡纸 paper.0，全站流光只有这一档。
+  shimmer-tint: { light: '{ramp.paper.0}' }
+  # 头像图下的底：卡色叠一层 muted；只有头像读。
+  avatar-floor: { light: 'color-mix(in srgb, var(--card) 80%, var(--muted))', dark: '{ramp.night.5}' }
+  # 媒体查看器（web 与桌面同副）：日夜同色。
+  media-stage: { light: '{ramp.night.0}' }
+  media-bar: { light: 'rgba(0, 0, 0, 0.55)' }
+  # 进度条三层：未播 track、已缓冲 track-buffered、已播 foreground
+  media-track: { light: 'rgba(255, 255, 255, 0.24)' }
+  # ━━━ 气泡豁免区：以下各色属于气泡组件，保持原值，不随颜色律变 ━━━
+  # 群聊发送者名字色：按 uid 稳定取一色，七色。
+  sender:
+    1: { light: oklch(0.58 0.17 28), dark: oklch(0.76 0.13 28) }
+    2: { light: oklch(0.62 0.15 58), dark: oklch(0.80 0.12 62) }
+    3: { light: oklch(0.56 0.17 300), dark: oklch(0.76 0.12 300) }
+    4: { light: oklch(0.60 0.16 145), dark: oklch(0.80 0.14 150) }
+    5: { light: oklch(0.60 0.10 215), dark: oklch(0.80 0.09 215) }
+    6: { light: oklch(0.57 0.14 255), dark: oklch(0.76 0.11 255) }
+    7: { light: oklch(0.57 0.16 350), dark: oklch(0.77 0.12 350) }
+
+  # 气泡里的网址、电话、邮箱：两侧气泡底上都够对比度的蓝
+  bubble-link: { light: oklch(0.45 0.15 258), dark: oklch(0.78 0.11 255) }
+
+  # ━━━ 气泡皮五色（Cell Default 素灰）：上下线性底 top → bottom、贴轮廓的亮线 lit、外沿暗线 edge、正文色 ink ━━━
+  # 缺省我方气泡取纯中性纸/夜灰阶（彻底废弃旧版蜂蜜黄），用户可在外观设置中自由切换或自定义强调色与气泡色组合。线宽在 bubble.number 的 skin*。
+  bubble-outgoing:
+    top: { light: '{ramp.paper.3}', dark: '{ramp.night.7}' }
+    bottom: { light: '{ramp.paper.4}', dark: '{ramp.night.6}' }
+    lit: { light: '{ramp.paper.2}', dark: '{ramp.night.8}' }
+    edge: { light: '{ramp.paper.6}', dark: '{ramp.night.2}' }
+    ink: { light: '{ramp.paper.15}', dark: '{ramp.night.15}' }
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 地图：五端同一份底图的灰阶，只取纸/夜纯灰阶。读者是 scripts/tokens-map.ts，它出 light.json 与 dark.json 两份 Mapbox 样式，和鸿蒙的两份华为地图样式。
+# 次序是由地到字：陆地是底，绿地与建筑各退半步，水最深（亮面）或最黑（暗面），路是图上最亮的线，字是墨。针、本人点与玻璃面板压在它们之上。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+map:
+  color:
+    land: { light: '{ramp.paper.2}', dark: '{ramp.night.3}' }
+    green: { light: '{ramp.paper.3}', dark: '{ramp.night.2}' }
+    water: { light: '{ramp.paper.5}', dark: '{ramp.night.0}' }
+    building: { light: '{ramp.paper.3}', dark: '{ramp.night.4}' }
+    building-edge: { light: '{ramp.paper.4}', dark: '{ramp.night.5}' }
+    # 路分三档：干路、次路、小路。casing 是干路与次路的描边，桥同用。
+    road-major: { light: '{ramp.paper.0}', dark: '{ramp.night.7}' }
+    road-mid: { light: '{ramp.paper.0}', dark: '{ramp.night.6}' }
+    road-minor: { light: '{ramp.paper.0}', dark: '{ramp.night.6}' }
+    casing: { light: '{ramp.paper.4}', dark: '{ramp.night.2}' }
+    tunnel: { light: '{ramp.paper.3}', dark: '{ramp.night.4}' }
+    rail: { light: '{ramp.paper.5}', dark: '{ramp.night.5}' }
+    # 国界一档，省界退一档
+    border: { light: '{ramp.paper.8}', dark: '{ramp.night.9}' }
+    border-region: { light: '{ramp.paper.6}', dark: '{ramp.night.7}' }
+    # 字三档：城与国、路与区、水与地物。halo 是字的描边。
+    label: { light: '{ramp.paper.12}', dark: '{ramp.night.12}' }
+    label-mid: { light: '{ramp.paper.10}', dark: '{ramp.night.10}' }
+    label-faint: { light: '{ramp.paper.9}', dark: '{ramp.night.9}' }
+    halo: { light: '{ramp.paper.0}', dark: '{ramp.night.2}' }
+
+# 字重：regular 400 正文，medium 500 强调。品牌字只有这两枚。
+fontWeight: { regular: 400, medium: 500 }
+
+# 大标题（文字样式里 17 以上的每一档）许用的字重：五端只在这里换。
+largeTitleWeights: &largeTitleWeights [regular]
+
+# 小端显式细体大标题：仅对列名大标题额外派生 <name>Light（默认 head / page 仍为 400，fontWeight 维持 regular · medium 两档）。
+largeTitleLight: { weight: 300, styles: [head, page] }
+
+# 平滑圆角（Figma corner smoothing；0.6 即 iOS continuous）：令牌里的圆角数一律是平滑角半径。
+# squircle 把 CSS squircle 半径折成同轮廓的平滑角半径；到达 web 的圆角叶一律按 n / squircle 换算。
+corner: { smoothing: &cornerSmoothing 0.6, squircle: 0.565 }
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 阶（的原子层）：页面段的叶子引这里的锚，或引角色。引不上的登记在 law.yaml。
+# space · size · width · opacity · stroke · blur 六族，四端同名同值。width 是栏、卡与模态的宽（大端读）。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+scale:
+  space:
+    '2': &space2 2
+    '4': &space4 4
+    '6': &space6 6
+    '8': &space8 8
+    '10': &space10 10
+    '12': &space12 12
+    '14': &space14 14
+    '16': &space16 16
+    '20': &space20 20
+    '24': &space24 24
+    '28': &space28 28
+    '32': &space32 32
+    '40': &space40 40
+    '48': &space48 48
+    '64': &space64 64
+  size:
+    '8': &size8 8
+    '12': &size12 12
+    '16': &size16 16
+    '20': &size20 20
+    '24': &size24 24
+    '28': &size28 28
+    '32': &size32 32
+    '36': &size36 36
+    '40': &size40 40
+    '44': &size44 44
+    '48': &size48 48
+    '52': &size52 52
+    '56': &size56 56
+    '60': &size60 60
+    '64': &size64 64
+    '72': &size72 72
+    '80': &size80 80
+    '96': &size96 96
+  width:
+    '160': &width160 160
+    '200': &width200 200
+    '240': &width240 240
+    '280': &width280 280
+    '320': &width320 320
+    '360': &width360 360
+    '380': &width380 380
+    '400': &width400 400
+    '420': &width420 420
+    '440': &width440 440
+    '460': &width460 460
+    '480': &width480 480
+    '520': &width520 520
+    '560': &width560 560
+    '640': &width640 640
+    '768': &width768 768
+    '920': &width920 920
+    '1024': &width1024 1024
+    '1280': &width1280 1280
+  opacity:
+    '0.04': &opacity0_04 0.04
+    '0.06': &opacity0_06 0.06
+    '0.08': &opacity0_08 0.08
+    '0.12': &opacity0_12 0.12
+    '0.16': &opacity0_16 0.16
+    '0.24': &opacity0_24 0.24
+    '0.32': &opacity0_32 0.32
+    '0.4': &opacity0_4 0.4
+    '0.5': &opacity0_5 0.5
+    '0.6': &opacity0_6 0.6
+    '0.72': &opacity0_72 0.72
+    '0.8': &opacity0_8 0.8
+    '0.92': &opacity0_92 0.92
+    '0.96': &opacity0_96 0.96
+  stroke:
+    '0.5': &stroke0_5 0.5
+    '1': &stroke1 1
+    '1.5': &stroke1_5 1.5
+    '2': &stroke2 2
+    '3': &stroke3 3
+  blur:
+    '8': &blur8 8
+    '16': &blur16 16
+    '20': &blur20 20
+    '24': &blur24 24
+    '32': &blur32 32
+    '40': &blur40 40
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 厚度配方：发丝线之外的影与高光。这里是五端同值的几副，大端与小端各自的一份在 big.yaml 与 small.yaml。
+# 一层是 [x, y, blur, spread, 色, 浓度, inset?]；色取 ink 或 black/white/card。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+depth:
+  # 输入聚焦：贴着轮廓的一圈淡边，外面一层柔光
+  focus:
+    light: [[0, 0, 0, 3, ink, 0.06], [0, 0, 16, 0, ink, 0.08]]
+    dark: [[0, 0, 0, 3, white, 0.08], [0, 0, 16, 0, white, 0.06]]
+  selected:
+    light: []
+    dark: [[0, 1, 0, 0, white, 0.04, inset]]
+  sunken:
+    light: [[0, 2, 12, 0, ink, 0.08, inset], [0, 1, 2, 0, ink, 0.06, inset], [0, -1, 0, 0, white, 0.8, inset]]
+    dark: [[0, 2, 12, 0, black, 0.55, inset], [0, 1, 2, 0, black, 0.4, inset], [0, -1, 0, 0, white, 0.04, inset]]
+# 曲线表：五端共读的三次贝塞尔 [x1, y1, x2, y2]，别处只引名字。
+ease:
+  snap: [0.2, 0, 0, 1]
+  standard: [0.4, 0, 0.2, 1]
+  settle: [0.22, 0.8, 0.36, 1]
+  # CSS 的 ease-in-out：骨架扫光。
+  sweep: [0.42, 0, 0.58, 1]
+  # Core Animation 的 easeOut：CCShimmer。
+  shimmer: [0, 0, 0.58, 1]
+  # 发送飞行：纵向起步极缓，横向开头即收窄（Telegram）。
+  sendVertical: [0.19919472913616398, 0.010644531250000006, 0.27920937042459737, 0.91025390625]
+  sendHorizontal: [0.23, 1, 0.32, 1]
+  # COUI 提示行的位移与透明度曲线，CCTextRoll 读。
+  couiMove: [0.3, 0, 0.2, 1]
+  couiFade: [0.33, 0, 0.67, 1]
+  # 系统键盘曲线 7 的近似；大端转场的缺省曲线（motion.web.curve）。
+  keyboard: [0.38, 0.7, 0.125, 1]
+  # 线性：淡入与假进度。
+  linear: [0, 0, 1, 1]
+  # CSS 的 ease-in：开屏字退场。
+  in: [0.42, 0, 1, 1]
+  # 问 Lucy 光场的入退，量自 ColorOS SmartScreen（iOS CCAura.curve）。
+  aura: [0.3, 0, 0.1, 1]
+  # 大端媒体查看器的锚点形变（mediaViewer.ease 引它）。
+  viewer: [0.32, 0.72, 0, 1]
+
+# 弹簧表：一副弹簧一个名字，段里只引名（'{spring.<名>.<参>}'）。质量 · 刚度 · 阻尼是 Telegram customSpring 的物理参数，duration 是它被压进的秒数。
+# keyboard 与 sidebar 共用 iOS 26 键盘弹簧（三端键盘、搜索与输入面板同速）。
+spring:
+  keyboard: { mass: 1, stiffness: 555.027, damping: 47.118, duration: 0.3832 }
+  sidebar: { mass: 1, stiffness: 555.027, damping: 47.118, duration: 0.3832 }
+
+# 交互态（角色 role 的五端一份）：disabled 是禁用控件整钮的不透明度。
+role:
+  state:
+    disabled: *opacity0_6
+
+mobile:
+  number:
+    # 头像的选中环（小端「问 AI」对象行）：环宽 pickRing，离脸 pickGap。
+    avatarBadge: 0.42
+    avatarBadgeGap: 0.05
+    # 舷窗：一切头像是超椭圆舷窗。
+    avatarPortholeAspect: 0.9202454
+    avatarPortholeLift: 4
+    avatarPortholeExponent: 4.5
+    avatarPortholeSegments: 128
+    # 分组卡：卡侧距、圆角、组间留白、行高与图标；groupHairline 只给赞评区。
+    # 文本输入（CCTextInput，全应用唯一表单输入）：单行取 groupRow*，多行自长至 fieldMaxLines。
+    fieldBorder: *stroke1
+    fieldPrefixInset: *space12
+    # 手机号输入：区号占 phoneCodeWidth，其后一道竖线。
+    phoneCodeWidth: *size48
+    # 国旗：3:2，高 flagHeight，gen-flags 按它的三倍出位图。
+    flagHeight: *size20
+    # 验证码格（CCCodeField）：等分宽；出错横抖由 CCShake 读 codeShake*。
+    codeCellWidth: *size48
+    codeCellHeight: *size56
+    codeCellGap: *space8
+    codeCellStroke: *stroke1_5
+    codeShakeDistance: 10
+    codeShakeCycles: 3
+    codeShakeDecay: 4
+    # 骨架：底色 muted；行宽在此。小端扫光的高光峰值与一趟秒数在 small.yaml，大端整块呼吸在 big.yaml。
+    skeletonLine: 10
+    skeletonTextGap: *space8
+    # 渲染式揭晓：骨架淡出时真内容淡入并升起。
+    skeletonBodyMin: 0.7
+    skeletonLastMin: 0.35
+    skeletonLastMax: 0.65
+    # 扫光（CCShimmer）：一条水平带全屏同相位掠过，只在可见时走帧。
+    shimmerBand: &shimmerBand 240
+    shimmerPeakLight: &shimmerPeakLight 0.3
+    shimmerPeakDark: 0.1
+    # 涟漪光点（CCRippleView）：一圈圈胀开淡出，减弱动态效果时只留一圈。
+    rippleDot: *size12
+    rippleSpread: *size72
+    rippleRest: *size24
+    rippleRings: 2
+    rippleOpacity: *opacity0_4
+    # 全局动效三档的弹簧阻尼比，1 即临界阻尼。
+    motionDamping: &motionDamping 1
+  seconds:
+    # 全局动效三档：手机两端一切转场与响应动效只引这三档。
+    motionLow: &motionLow 0.2
+    motionBase: &motionBase 0.26
+    motionHigh: &motionHigh 0.46
+    # 扫光扫一趟的秒数，曲线 shimmerSweep
+    shimmerDuration: 1.6
+    # 涟漪胀开淡出一趟的秒数，循环。
+    ripple: 1.8
+    # 横抖一轮的时长（CCShake）。
+    codeShake: *motionHigh
+    # 转圈弧匀速一圈的秒数。
+    spinRing: 1
+    # 问 Lucy 的呼出：入场、退场、泡泡扩到屏外与第二圈。
+    auraIn: 0.6
+    auraOut: *motionHigh
+  # 动效曲线名到曲线表的映射。
+  ease:
+    # 涟漪曲线：同 CCShimmer。
+    ripple: shimmer
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 对话气泡：两端原生对话页读同一组数，生成进 CellChatTokens。
+# 单位：H = 单行胶囊高 = 2 × 圆角；长度是 pt / dp，秒是秒。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+bubble:
+  number:
+    # 体是平滑圆角（平滑度 0.6）：单行是胶囊，多行按 H / 2 夹住。
+    # 组内接缝的楔侧角：同组上下相接那一侧收小（照 Telegram 的 bubbleRadiusSmall）。手机两端不读，取 cornerRadius 即不收；大端在 big.yaml 的 bubble 段覆写。
+    cornerSmoothing: *cornerSmoothing
+    # 皮的两道线（照 CellCode size.agent-bubble-lit 与 agent-bubble-edge，逐值）：贴轮廓的亮线宽、外沿暗线宽，线骑在轮廓上。
+    skinLit: 1.29
+    skinEdge: 0.62
+    # 尾巴根与体的并集处（凹角）倒一只圆角，半径以 H 计、随尾巴进度缩放
+    tailFillet: 0.05
+    # 最窄的气泡：装得下两个圆角加一只尾巴
+    # 同一组内相邻两条 / 两组之间的间距
+    # 气泡另一侧至少留白；组尾元信息的内缩。
+    minInset: 56
+  # 尾巴：一串三次贝塞尔，以 H 为单位；对方气泡整条镜像。
+  tail:
+    start: [0.0038, 0]
+    cubics:
+      - [0, 0.0231, 0.0038, 0.0615, 0.0077, 0.0846]
+      - [0.0115, 0.1269, 0.0462, 0.1177, 0.0846, 0.1423]
+      - [0.1, 0.1485, 0.1038, 0.1931, 0.0592, 0.1762]
+      - [-0.0038, 0.1769, -0.1077, 0.1423, -0.1962, 0.0577]
+      - [-0.2154, 0.0346, -0.2308, -0.0038, -0.2923, 0]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 上下两端的渐进模糊：手机两端是 CCEdgeBlur，大端以叠层 backdrop 模糊叠出。
+# radius 是浓端半径，start 是清端不糊的比例，backing 是承托浓度；big.layers 只大端读。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+edgeBlur:
+  number:
+    barExtra: *space24
+  big:
+    # 大端承托覆写（CellCode edge.bar-extra 8）：矮一档，糊不到输入卡上方那条消息。
+    barExtra: *space8
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 推入页的壳：顶只经 CCSubpage 一处，几何照 Telegram iOS 12.9.2 的玻璃导航栏。
+# 栏 = 安全区顶 + barHeight；软边 = 渐进模糊 + 上端色 × edgeAlpha，恒在不随滚动。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+subpage:
+  number:
+    # 淡出段：底色与模糊在最下这段按 edgeCurve 淡尽。
+    edgeFade: 64
+  curves:
+    # 软边淡出曲线：0、0.1 … 1 处的不透明度，底色与模糊共用。
+    edge: [1, 0.983, 0.941, 0.847, 0.689, 0.483, 0.286, 0.136, 0.053, 0.027, 0]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 对话页的尺寸：两端原生对话页的列、块、行、元信息、图片、输入栏与页头。气泡归 bubble。
+# number 是长度（pt / dp）或比例，count 是条数，seconds 是秒。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+chat:
+  number:
+    # 列：左右与首尾留白；左右即消息内容的外沿，输入栏与语音面板同引它。
+    pageInsetH: &chatEdge 12
+    # 一行小字：图标 + 字；不可点时的不透明度。
+    lineGap: *space8
+    disabledOpacity: *opacity0_5
+    hairline: *stroke0_5
+    # 卡：任务卡与输入面板的浮卡
+    cardPaddingH: *space16
+    cardPaddingV: *space12
+    cardHeaderGap: *space8
+    # 气泡里的时间：贴末行右端，放不下另起一行。
+    timeGap: *space6
+    timeOpacity: *opacity0_6
+    # 已读眼珠（四端）：时间之后跟一对，语音、图、卡不带。
+    readEyes: 11
+    readEyesGap: 3
+    # 眼珠向下的淡投影，纯黑：模糊与下移是直径的倍数，浓度亮暗两档。
+    readEyesShadowBlur: 0.08
+    readEyesShadowY: 0.06
+    readEyesShadowLight: 0.18
+    readEyesShadowDark: *opacity0_5
+    # 发送失败的角标：在我内容外侧，整列为它让宽。
+    failBadgeGap: *space6
+    # 时间分隔与系统提示
+    foldGap: *space6
+    # 图片消息：按原比例装进这只框，轮廓同气泡。
+    imageMinSide: *size72
+    imageMaxAspect: 3
+    uploadRing: *size36
+    uploadRingWidth: *stroke3
+    # 滚动：预取、解图暂停、贴底余量、多选栏与回到最新钮。
+    appearRise: *space12
+    # 空对话的问候：脸取大档。
+    # 引用条：高与线到字的间距。
+    replyHeight: *size40
+    replyGap: *space8
+    # 气泡里的引用块与下文的间距。
+    quoteGap: *space6
+    # 群聊发送者名字（Telegram 式）与正文的间距。
+    # 群聊发送者头像（Telegram）：只画在一组的最后一条，整行让出固定宽。
+    rowAvatarGap: *space2
+    # ━━━ 群聊（iOS Telegram 气泡式）━━━
+    groupNameGap: *space2
+    groupHeadTop: *space16
+  count:
+    # 长文折叠：超过 foldLines 行只留 foldKeep 行。
+    foldLines: 40
+    foldKeep: 24
+  # 输入栏、键盘与面板的动画只用这条曲线。
+  motion:
+    # 键盘弹簧：iOS 26 键盘弹簧（三端同速）。
+    keyboard: '{spring.keyboard}'
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 对话页的交互：长按菜单、多选、看图与看视频的手感。生成进 chat 段的同一命名空间。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+chatInteract:
+  number:
+    # 视频气泡：播放圆钮与时长签。
+    videoPlaySize: *size44
+    videoBadgeInset: *space8
+    # 媒体小签：压暗的胶囊与内距。
+    mediaPillPadH: 7
+    mediaPillPadV: 3
+    mediaPillShade: 0.42
+    # 捏合关闭、缩放上限、双击倍数与翻页页距。
+    viewerMaxZoom: 4
+    viewerDoubleTapZoom: 2.5
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 语音消息的波形与气泡：生成进 chat 段的同一命名空间。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+chatVoice:
+  number:
+    # 波形：柱宽、柱距、最高与每根收去的高。样本怎么来、柱多高是内核的规则。
+    voiceWaveBar: *stroke2
+    voiceWaveGap: *space2
+    voiceWaveHeight: 18
+    voiceWaveTrim: 3
+    # 语音气泡的宽上下限；多长的语音多宽是内核的规则。
+    voiceMinWidth: 120
+    voiceMaxWidth: 220
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 对话页输入栏：左钮语音 ⇄ 键盘 · 中间胶囊 · 右 AI 圆钮；语音面板与按住说话。
+# 两端几何、栅格孔阵与区域判定只从这里读数。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+chatBar:
+  number:
+    # 三件「圆 · 胶囊 · 圆」：左右钮直径 = 胶囊高 = 页头名片高。
+    barHeight: &chatChip 48
+    # 消息列最后一条到浮着输入卡的额外留白。
+    barGap: *space8
+    # 多行编辑卡片（Linear 评论框）：圆角、留白、工具排与发送钮；web ComposerBar 同读。
+    editPadTop: *space12
+    editPadBottom: *space8
+    editToolbar: *size36
+    editMaxHeight: 260
+  count:
+    # 卡片展开时文本区至少几行
+    editMinLines: 2
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 手机首页：分段控件、页头、消息行、二楼、tab 栏与 AI 圆钮。生成进 CellHomeTokens。
+# 单位 pt / dp，秒是秒；颜色只取调色板，这里只放比例。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+home:
+  number:
+    # 分段栏（首页、搜索、发现与附件面板）：轨道是玻璃胶囊；大端 Segmented 同读。
+    barHeight: *size36
+    segFade: 0.5
+    # 分段的项：内距、图标与字的间距、字号；项间不画竖线。
+    segIconGap: *space4
+    # 未读角标的尺寸与字号按大小端分置（big.yaml / small.yaml）。
+    # 公共左右边距：页头圆钮外沿离屏边。
+    edgeInset: *space16
+    # 一级页的页头：行高、玻璃圆钮、正中标题与搜索栏。
+    headerButton: &headerButton 44
+    # 搜索栏是胶囊，高同页头圆钮；静止态磨砂，搜索态液态玻璃。
+    searchHeight: *headerButton
+    # 搜索态：右侧让出关闭钮，结果层放大进场；最近搜索的几何在此，条数上限在 architecture/truth/limits 的 device.search_recent_words。
+    # 「最近搜索」一节：标题行、词行与钟表字形。
+    searchRecentTitle: *size36
+    searchRecentRow: *size44
+    searchRecentIconGap: *space12
+    # 消息行：名字档 + 正文档 + 时间，预览至多 rowPreviewLines 行；行间与名字到预览统一取 *space2。
+    rowAvatarGap: *space12
+    rowNamePreviewGap: *space2
+    # 搜索栏磨砂态：模糊半径与染色浓度（Android 自绘，iOS 取系统材质）。
+    tabPickTint: &pickTint 0.06
+    # 数字角标（CCCountBadge 与桌面 count_badge）的实底：card 乘这个不透明度。
+    tabFrostFallback: 0.98
+  # [inset, x, y, blur, spread, 颜色@不透明度]
+  shadow: {}
+
+discover:
+  number:
+    # 点赞心形的峰值缩放：小端与桌面同读。
+    likePeak: 1.32
+    # 帖子行（Threads 式）：无卡片外壳，行间一条发丝线；左右留白与头像距。
+    rowInsetH: *space10
+    # 帖子内段距：每段只在前缘加一次。
+    sectionGap: *space8
+    # 行的上下内距，分隔线两侧各一份。
+    rowPadV: *space16
+    avatarGap: *space12
+    # 头像边长（小档）
+    # 首行：名字、相对时间、认证标与「⋯」菜单钮。
+    badge: 16
+    # 正文字号；折起时的「1/2」分段胶囊。
+    # 正文行间的额外行距。
+    pagePillTop: *space6
+    pagePillHeight: *size20
+    pagePillPadH: *space8
+    # 媒体：单张按原比例铺满右列；多张是横滑一排，可右出到屏边。
+    # 媒体格与引用卡的轮廓平滑度。
+    mediaMaxTall: 1.25
+    mediaMinTall: 0.5
+    mediaStripTall: 0.75
+    mediaStripMinWide: 0.5
+    mediaStripMaxWide: 0.85
+    mediaStripGap: *space8
+    # 视频：时长签离角与静音钮边长。
+    videoBadgeInset: *space8
+    # 底行（Threads 式）：赞与评论两动作，图与计数顺排；转发等在「⋯」菜单。
+    actionHeight: *size20
+    # 赞与评论区：卡面同「我」页分组卡；点赞者是小档脸。
+    summaryPadH: *space10
+    summaryPadV: *space8
+    summaryLineGap: *space6
+    # 详情：正文字号、评论与回复头像。
+    # 本人落点：中档脸加页面底色描边，身后蜂蜜光晕。
+    mapMeRing: *stroke3
+    mapHaloScale: 2.2
+    mapHaloRest: 1.5
+    # 脸下的签「你 · 现在」：胶囊与字号。
+    mapChipGap: *space6
+    # 底部面板：浮在 tab 栏之上，高 = 地图区高 × sheet.halfRatio。
+    mapPanelGap: *space8
+  count:
+    # 折叠行数、引用行数与粒子数；撰写上限在 architecture/truth/limits。
+    bodyMaxLines: 8
+  seconds:
+    # 点赞动效与计数滚动；浏览记数在 architecture/truth/timing。
+    likeDuration: 0.55
+    # 本人落点光晕胀开淡出一趟的秒数。
+    mapHalo: 2
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 删除消息的粉尘：算法与数照 Telegram-iOS 的 DustEffect，两端同值。
+# 位移、重力、寿命与不透明度全在「效果时间」里算；起飞度由一扇窗扫过。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+dust:
+  number:
+    # 一粒的边长：每逻辑像素一粒；一批的粒数超过上限时按面积等比放大
+    pitch: 1
+    # 初速：方向整圆随机，速率取区间 × speedScale。
+    speedMin: 0.1
+    speedMax: 0.2
+    speedScale: 420
+    # 重力：删除向上、撤回向下。
+    gravity: 120
+    # 效果时间走得比真实时间快这么多倍
+    timeScale: 2
+    # 寿命在区间内随机，最后 fade 里淡尽。
+    lifetimeMin: 0.7
+    lifetimeMax: 1.5
+    fade: 0.3
+    # 起飞窗的宽（行宽的比例）
+    sweepWindow: 0.8
+    # 高于它的消息不起粉尘，照常删
+    maxHeight: 1800
+  count:
+    # 一批的粒数上限：常规档与低端机档。
+    maxParticles: 120000
+    maxParticlesLow: 30000
+  seconds:
+    # 起飞窗扫过整行的时长，其余行同时让位。
+    sweep: 0.8
+    collapse: 0.8
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 液态玻璃：Android 自绘 iOS 26 液态玻璃；iOS 取系统，web 只有 CountBadge 读静态角标。
+# 顺序：背景 → 提饱和 → 模糊 → 透镜折射 → 填充 → 边缘高光 → 前景 → 触点光。坐标 dp。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+glass:
+  number:
+    # 玻璃件的缺省平滑度。
+    smoothing: *cornerSmoothing
+    # 面板填充：常规玻璃取卡色，强调玻璃取强调色。
+    prominentOpacity: 0.92
+    # 静态角标（iOS 位图与 web CSS 皮同读）：渐变、沿边高光与轻阴影。
+    bevelWidth: 2
+    bevelHeight: 1
+    gradientTop: 0.05
+    gradientBottom: 0.015
+    lightIntensity: 0.36
+    shininess: 32
+    ambient: 0.16
+    lightRestX: -0.8
+    lightRestY: -1.4
+    shadowOpacity: 0.1
+    shadowRadius: 16
+    shadowY: 5

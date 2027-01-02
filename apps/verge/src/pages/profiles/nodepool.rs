@@ -9,23 +9,28 @@ use crate::domain::{IpProviderKind, IpProviderSettings, NodePoolColumnVisibility
 use crate::format;
 use crate::i18n::{self, Lang, tr};
 use crate::mcp::backend::{McpIpFamilyObservation, McpNodePoolEntry, McpNodeReference};
-use crate::pages::components::tag_pill;
 use crate::pages::filters::contains_ignore_case;
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
+use cell_ui::palette as c;
+use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::{
+    Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
+    Icon as CellIcon, Input as CellInput, Menu as CellMenu, MenuItem as CellMenuItem,
+    Placement as CellPlacement, SearchField as CellSearchField, SegmentItem as CellSegmentItem,
+    Segmented as CellSegmented, Side as CellSide, Switch as CellSwitch,
+    SwitchSize as CellSwitchSize,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Side, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     form::{field, v_form},
     h_flex,
-    input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    input::{Editor, EditorState, InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
-    scroll::ScrollableElement as _,
-    spinner::Spinner,
-    switch::Switch,
     tooltip::Tooltip,
     v_flex,
 };
@@ -381,14 +386,14 @@ pub(crate) fn open_import_node_dialog(
                     .gap_3()
                     .child(
                         div()
-                            .text_xs()
+                            .type_style(style::NOTE)
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "profiles.nodepool.import.hint")),
                     )
                     .child(
                         v_form()
                             .columns(2)
-                            .gap_x(px(12.))
+                            .gap_x_n(space::_12)
                             .child(
                                 field()
                                     .col_span(2)
@@ -411,7 +416,7 @@ pub(crate) fn open_import_node_dialog(
                                     .child(
                                         div()
                                             .debug_selector(|| "nodepool-import-name".into())
-                                            .child(Input::new(&name).small()),
+                                            .child(CellInput::new(&name)),
                                     ),
                             )
                             .child(
@@ -420,7 +425,7 @@ pub(crate) fn open_import_node_dialog(
                                     .child(
                                         div()
                                             .debug_selector(|| "nodepool-import-tags".into())
-                                            .child(Input::new(&tags).small()),
+                                            .child(CellInput::new(&tags)),
                                     ),
                             ),
                     ),
@@ -569,20 +574,18 @@ pub(crate) fn open_node_detail_dialog(
 
     window.open_dialog(cx, move |dialog, window, cx| {
         let mono = cx.theme().mono_font_family.clone();
-        let border = cx.theme().border;
-        let well_bg = appearance::well_background(cx);
-        let (origin_label, origin_color) = match node.origin.as_str() {
+        let (origin_label, origin_variant) = match node.origin.as_str() {
             "manual" => (
                 tr(lang, "profiles.nodepool.origin.manual"),
-                cx.theme().primary,
+                CellBadgeVariant::Tinted,
             ),
             "provider" => (
                 tr(lang, "profiles.nodepool.origin.provider"),
-                cx.theme().warning,
+                CellBadgeVariant::Warning,
             ),
             _ => (
                 tr(lang, "profiles.nodepool.origin.subscription"),
-                cx.theme().muted_foreground,
+                CellBadgeVariant::Secondary,
             ),
         };
         let source_display = match &source_detail {
@@ -598,210 +601,226 @@ pub(crate) fn open_node_detail_dialog(
         let view_secrets = view_entity.clone();
         let yaml_for_copy = redacted_yaml.clone();
 
-        let mut identity_card = v_flex()
-            .w_full()
-            .rounded(px(8.))
-            .bg(well_bg)
-            .border_1()
-            .border_color(border)
-            .px_3()
-            .py_2()
-            .gap_1p5()
-            .child(detail_meta_row(
+        let mut identity_rows: Vec<AnyElement> = vec![
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.source"),
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().foreground)
-                    .child(source_display)
-                    .into_any_element(),
+                crate::cell_bridge::fade_text(
+                    source_display,
+                    style::LABEL,
+                    false,
+                    ink(c::FOREGROUND, cx),
+                    cx,
+                )
+                .into_any_element(),
                 cx,
-            ))
-            .child(detail_meta_row(
+            )
+            .into_any_element(),
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.node_id"),
                 h_flex()
                     .min_w_0()
                     .items_center()
-                    .gap_1p5()
+                    .gap_n(space::_6)
+                    .child(crate::cell_bridge::fade_text_tail(
+                        short_id.clone(),
+                        style::LABEL,
+                        true,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ))
                     .child(
                         div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(short_id.clone()),
-                    )
-                    .child(
-                        Button::new("nodepool-detail-copy-id")
-                            .ghost()
-                            .xsmall()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .icon(IconName::Copy)
-                            .tooltip(tr(lang, "profiles.nodepool.detail.copy_id"))
-                            .accessibility_label(tr(lang, "profiles.nodepool.detail.copy_id"))
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_id_value.clone(),
-                                ));
-                                window.push_notification(
-                                    Notification::success(tr(lang, "common.copied")),
-                                    cx,
-                                );
-                            }),
+                            .id("nodepool-detail-copy-id-wrap")
+                            .flex_none()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tr(lang, "profiles.nodepool.detail.copy_id"))
+                                    .build(window, cx)
+                            })
+                            .child(
+                                CellButton::new("nodepool-detail-copy-id")
+                                    .variant(CellButtonVariant::Icon)
+                                    .icon(CellIcon::Copy)
+                                    .icon_size(I::SM)
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_id_value.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "common.copied")),
+                                            cx,
+                                        );
+                                    }),
+                            ),
                     )
                     .into_any_element(),
                 cx,
-            ))
-            .child(detail_meta_row(
+            )
+            .into_any_element(),
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.node_ref"),
                 h_flex()
                     .min_w_0()
                     .items_center()
-                    .gap_1p5()
+                    .gap_n(space::_6)
+                    .child(crate::cell_bridge::fade_text_tail(
+                        node.node_ref.clone(),
+                        style::LABEL,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    ))
                     .child(
                         div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(node.node_ref.clone()),
-                    )
-                    .child(
-                        Button::new("nodepool-detail-copy-ref")
-                            .ghost()
-                            .xsmall()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .icon(IconName::Copy)
-                            .tooltip(tr(lang, "common.copy"))
-                            .accessibility_label(tr(lang, "common.copy"))
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_ref_value.clone(),
-                                ));
-                                window.push_notification(
-                                    Notification::success(tr(lang, "common.copied")),
-                                    cx,
-                                );
-                            }),
+                            .id("nodepool-detail-copy-ref-wrap")
+                            .flex_none()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tr(lang, "common.copy")).build(window, cx)
+                            })
+                            .child(
+                                CellButton::new("nodepool-detail-copy-ref")
+                                    .variant(CellButtonVariant::Icon)
+                                    .icon(CellIcon::Copy)
+                                    .icon_size(I::SM)
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_ref_value.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "common.copied")),
+                                            cx,
+                                        );
+                                    }),
+                            ),
                     )
                     .into_any_element(),
                 cx,
-            ))
-            .child(detail_meta_row(
+            )
+            .into_any_element(),
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.protocol"),
                 div()
                     .font_family(mono.clone())
-                    .text_xs()
+                    .type_style(style::LABEL)
                     .text_color(cx.theme().foreground)
                     .child(node.protocol.to_ascii_uppercase())
                     .into_any_element(),
                 cx,
-            ));
+            )
+            .into_any_element(),
+        ];
 
         if let Some(addr) = &address {
-            identity_card = identity_card.child(detail_meta_row(
-                tr(lang, "profiles.nodepool.detail.address"),
-                div()
-                    .font_family(mono.clone())
-                    .font_features(appearance::tabular_nums())
-                    .text_xs()
-                    .text_color(cx.theme().foreground)
-                    .child(addr.clone())
+            identity_rows.push(
+                detail_meta_row(
+                    tr(lang, "profiles.nodepool.detail.address"),
+                    crate::cell_bridge::fade_text_tail(
+                        addr.clone(),
+                        style::LABEL.tabular(),
+                        true,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    )
                     .into_any_element(),
-                cx,
-            ));
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
 
         if let Some(fp) = &node.content_fp {
-            identity_card = identity_card.child(detail_meta_row(
-                tr(lang, "profiles.nodepool.detail.content_fp"),
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(mono.clone())
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(fp.clone())
+            identity_rows.push(
+                detail_meta_row(
+                    tr(lang, "profiles.nodepool.detail.content_fp"),
+                    crate::cell_bridge::fade_text_tail(
+                        fp.clone(),
+                        style::LABEL,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )
                     .into_any_element(),
-                cx,
-            ));
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
 
         if let Some(ts) = node.updated_at {
             let formatted = format::updated_at(lang, ts);
             if !formatted.is_empty() {
-                identity_card = identity_card.child(detail_meta_row(
-                    tr(lang, "profiles.nodepool.detail.updated_at"),
-                    div()
-                        .font_features(appearance::tabular_nums())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(formatted)
-                        .into_any_element(),
-                    cx,
-                ));
+                identity_rows.push(
+                    detail_meta_row(
+                        tr(lang, "profiles.nodepool.detail.updated_at"),
+                        div()
+                            .type_style(style::LABEL.tabular())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(formatted)
+                            .into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
             }
         }
+        let identity_card = crate::cell_bridge::cell_list_group(
+            Some(SharedString::from(tr(
+                lang,
+                "profiles.nodepool.detail.section_identity",
+            ))),
+            None,
+            identity_rows,
+            cx,
+        );
 
-        let metrics_section = if readonly {
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(
-                    lang,
-                    "profiles.nodepool.detail.metrics_provider_readonly",
-                ))
-                .into_any_element()
+        let metrics_rows: Vec<AnyElement> = if readonly {
+            vec![
+                div()
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .type_style(style::NOTE)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(
+                        lang,
+                        "profiles.nodepool.detail.metrics_provider_readonly",
+                    ))
+                    .into_any_element(),
+            ]
         } else if let Some(metrics) = &node.metrics {
-            let mut box_el = v_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .gap_1p5();
+            let mut rows: Vec<AnyElement> = Vec::new();
             if let Some(v4) = &metrics.ipv4 {
-                box_el = box_el.child(render_detail_observation("IPv4", v4, lang, &mono, cx));
+                rows.push(
+                    div()
+                        .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .child(render_detail_observation("IPv4", v4, lang, &mono, cx))
+                        .into_any_element(),
+                );
             }
             if let Some(v6) = &metrics.ipv6 {
-                box_el = box_el.child(render_detail_observation("IPv6", v6, lang, &mono, cx));
+                rows.push(
+                    div()
+                        .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .child(render_detail_observation("IPv6", v6, lang, &mono, cx))
+                        .into_any_element(),
+                );
             }
             if let Some(delay_ms) = metrics.delay_ms.filter(|&ms| ms > 0) {
-                box_el = box_el.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Delay"),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .font_features(appearance::tabular_nums())
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(appearance::delay_color(delay_ms, cx))
-                                .child(format!("{delay_ms} ms")),
-                        ),
+                rows.push(
+                    detail_meta_row(
+                        "Delay",
+                        div()
+                            .font_family(mono.clone())
+                            .type_style(style::LABEL.tabular())
+                            .text_color(appearance::delay_color(delay_ms, cx))
+                            .child(format!("{delay_ms} ms"))
+                            .into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
                 );
             }
             if !metrics.dialers.is_empty() {
@@ -815,212 +834,230 @@ pub(crate) fn open_node_detail_dialog(
                     })
                     .collect::<Vec<_>>()
                     .join(" → ");
-                box_el = box_el.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Dialers"),
+                rows.push(
+                    detail_meta_row(
+                        "Dialers",
+                        crate::cell_bridge::fade_text_tail(
+                            chain_label,
+                            style::CAPTION,
+                            true,
+                            ink(c::FOREGROUND, cx),
+                            cx,
                         )
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_size(px(11.))
-                                .text_color(cx.theme().foreground)
-                                .child(chain_label),
-                        ),
+                        .into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
                 );
             }
             let probed_str = format::updated_at(lang, metrics.probed_at);
             if !probed_str.is_empty() || metrics.revision_stale {
-                box_el = box_el.child(
+                rows.push(
                     h_flex()
                         .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_10)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .font_features(appearance::tabular_nums())
+                                .type_style(style::CAPTION.tabular())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(probed_str),
                         )
                         .when(metrics.revision_stale, |row| {
-                            row.child(semantic_badge(
-                                tr(lang, "profiles.nodepool.metrics_stale"),
-                                cx.theme().warning,
-                                cx,
-                            ))
-                        }),
+                            row.child(
+                                CellBadge::new(tr(lang, "profiles.nodepool.metrics_stale"))
+                                    .variant(CellBadgeVariant::Warning),
+                            )
+                        })
+                        .into_any_element(),
                 );
             }
-            box_el.into_any_element()
+            rows
         } else {
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "profiles.nodepool.detail.metrics_none"))
-                .into_any_element()
+            vec![
+                div()
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .type_style(style::NOTE)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "profiles.nodepool.detail.metrics_none"))
+                    .into_any_element(),
+            ]
         };
+        let metrics_section = crate::cell_bridge::cell_list_group(
+            Some(SharedString::from(tr(
+                lang,
+                "profiles.nodepool.detail.section_metrics",
+            ))),
+            None,
+            metrics_rows,
+            cx,
+        );
 
-        let references_section = if node.references.is_empty() {
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "profiles.nodepool.unreferenced"))
-                .into_any_element()
+        let ref_rows: Vec<AnyElement> = if node.references.is_empty() {
+            vec![
+                div()
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .type_style(style::NOTE)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "profiles.nodepool.unreferenced"))
+                    .into_any_element(),
+            ]
         } else {
-            v_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .gap_1()
-                .children(node.references.iter().map(|r| {
+            node.references
+                .iter()
+                .map(|r| {
                     let scope = r.profile_name.as_deref().unwrap_or(r.scope.as_str());
                     h_flex()
                         .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_12)
                         .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(format!("{scope} · {}", r.step_name)),
+                            crate::cell_bridge::fade_text(
+                                format!("{scope} · {}", r.step_name),
+                                style::LABEL,
+                                false,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            )
+                            .flex_1(),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .font_family(mono.clone())
-                                .text_size(px(11.))
+                                .type_style(style::CAPTION)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(r.step_id.clone()),
                         )
-                }))
-                .into_any_element()
+                        .into_any_element()
+                })
+                .collect()
         };
+        let references_section = crate::cell_bridge::cell_list_group(
+            Some(SharedString::from(tr(
+                lang,
+                "profiles.nodepool.detail.section_references",
+            ))),
+            None,
+            ref_rows,
+            cx,
+        );
 
         let yaml_section = if readonly {
-            v_flex()
-                .w_full()
-                .gap_1p5()
-                .child(detail_section_label(
-                    tr(lang, "profiles.nodepool.detail.section_yaml"),
-                    cx,
-                ))
-                .child(
+            crate::cell_bridge::cell_list_group(
+                Some(SharedString::from(tr(
+                    lang,
+                    "profiles.nodepool.detail.section_yaml",
+                ))),
+                None,
+                vec![
                     div()
                         .debug_selector(|| "nodepool-detail-provider-notice".into())
                         .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(well_bg)
-                        .border_1()
-                        .border_color(border)
-                        .text_xs()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "profiles.nodepool.detail.provider_no_yaml")),
-                )
-                .into_any_element()
+                        .child(tr(lang, "profiles.nodepool.detail.provider_no_yaml"))
+                        .into_any_element(),
+                ],
+                cx,
+            )
+            .into_any_element()
         } else {
             v_flex()
                 .w_full()
-                .gap_1p5()
+                .gap_n(space::_10)
                 .child(
                     h_flex()
                         .w_full()
+                        .px_n(space::_4)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .flex_wrap()
+                        .gap_n(space::_8)
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(detail_section_label(
                                     tr(lang, "profiles.nodepool.detail.section_yaml"),
                                     cx,
                                 ))
-                                .child(semantic_badge(
-                                    tr(lang, "profiles.nodepool.detail.redacted_badge"),
-                                    cx.theme().muted_foreground,
-                                    cx,
-                                )),
+                                .child(
+                                    CellBadge::new(tr(
+                                        lang,
+                                        "profiles.nodepool.detail.redacted_badge",
+                                    ))
+                                    .variant(CellBadgeVariant::Secondary),
+                                ),
                         )
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .when_some(yaml_for_copy, |row, yaml_text| {
                                     row.child(
-                                        Button::new("nodepool-detail-copy-yaml")
+                                        div()
+                                            .flex_none()
                                             .debug_selector(|| "nodepool-detail-copy-yaml".into())
-                                            .ghost()
-                                            .xsmall()
-                                            .h(px(24.))
-                                            .px(px(8.))
-                                            .icon(IconName::Copy)
-                                            .label(tr(lang, "profiles.nodepool.detail.copy_yaml"))
-                                            .cursor_pointer()
-                                            .on_click(move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    yaml_text.clone(),
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success(tr(
+                                            .child(
+                                                CellButton::new("nodepool-detail-copy-yaml")
+                                                    .variant(CellButtonVariant::Ghost)
+                                                    .leading(CellIcon::Copy)
+                                                    .label(tr(
                                                         lang,
-                                                        "common.copied",
-                                                    )),
-                                                    cx,
-                                                );
-                                            }),
+                                                        "profiles.nodepool.detail.copy_yaml",
+                                                    ))
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                yaml_text.clone(),
+                                                            ),
+                                                        );
+                                                        window.push_notification(
+                                                            Notification::success(tr(
+                                                                lang,
+                                                                "common.copied",
+                                                            )),
+                                                            cx,
+                                                        );
+                                                    }),
+                                            ),
                                     )
                                 })
                                 .child(
-                                    Button::new("nodepool-detail-show-secrets")
+                                    div()
+                                        .flex_none()
                                         .debug_selector(|| "nodepool-detail-show-secrets".into())
-                                        .outline()
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .icon(IconName::Eye)
-                                        .label(tr(lang, "profiles.nodepool.detail.show_secrets"))
-                                        .cursor_pointer()
-                                        .on_click(move |_, window, cx| {
-                                            view_secrets.update(cx, |this, cx| {
-                                                this.request_node_yaml(
-                                                    edit_node.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                        .child(
+                                            CellButton::new("nodepool-detail-show-secrets")
+                                                .variant(CellButtonVariant::Secondary)
+                                                .leading(CellIcon::Eye)
+                                                .label(tr(
+                                                    lang,
+                                                    "profiles.nodepool.detail.show_secrets",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    view_secrets.update(cx, |this, cx| {
+                                                        this.request_node_yaml(
+                                                            edit_node.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -1029,28 +1066,36 @@ pub(crate) fn open_node_detail_dialog(
                         .debug_selector(|| "nodepool-detail-yaml".into())
                         .w_full()
                         .h(px(220.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border)
                         .overflow_hidden()
                         .font_family(mono.clone())
-                        .text_xs()
-                        .child(Editor::new(editor).readonly(true).h_full())
+                        .type_style(style::LABEL)
+                        .child(Editor::new(editor).bordered(false).readonly(true).h_full())
+                        .squircle_look(
+                            radius::CARD,
+                            Look::new()
+                                .fill(ink(c::CARD, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                .clip(),
+                        )
                         .into_any_element()
                 } else {
-                    div()
-                        .debug_selector(|| "nodepool-detail-yaml-empty".into())
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(well_bg)
-                        .border_1()
-                        .border_color(border)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "profiles.nodepool.detail.yaml_unavailable"))
-                        .into_any_element()
+                    crate::cell_bridge::cell_list_group(
+                        None,
+                        None,
+                        vec![
+                            div()
+                                .debug_selector(|| "nodepool-detail-yaml-empty".into())
+                                .w_full()
+                                .px_n(space::_20)
+                                .py_n(space::_12)
+                                .type_style(style::NOTE)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "profiles.nodepool.detail.yaml_unavailable"))
+                                .into_any_element(),
+                        ],
+                        cx,
+                    )
+                    .into_any_element()
                 })
                 .into_any_element()
         };
@@ -1062,75 +1107,42 @@ pub(crate) fn open_node_detail_dialog(
                 v_flex()
                     .debug_selector(|| "nodepool-detail-dialog".into())
                     .w_full()
-                    .gap_3()
+                    .gap_n(space::_16)
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
-                            .gap_1p5()
+                            .gap_n(space::_6)
                             .flex_wrap()
-                            .child(semantic_badge(origin_label, origin_color, cx))
+                            .child(CellBadge::new(origin_label).variant(origin_variant))
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(cx.theme().muted.opacity(0.8))
-                                    .font_family(mono)
-                                    .text_size(px(10.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(node.protocol.to_ascii_uppercase()),
+                                CellBadge::new(node.protocol.to_ascii_uppercase())
+                                    .variant(CellBadgeVariant::Secondary),
                             )
                             .when(node.hidden, |row| {
-                                row.child(tag_pill(
-                                    tr(lang, "profiles.nodepool.hidden_badge"),
-                                    false,
-                                    cx,
-                                ))
+                                row.child(
+                                    CellBadge::new(tr(lang, "profiles.nodepool.hidden_badge"))
+                                        .variant(CellBadgeVariant::Secondary),
+                                )
                             })
                             .when_some(live_delay.filter(|ms| *ms > 0), |row, ms| {
                                 row.child(
-                                    semantic_badge(
-                                        format!("{ms} ms"),
-                                        appearance::delay_color(ms, cx),
-                                        cx,
-                                    )
-                                    .font_features(appearance::tabular_nums()),
+                                    div()
+                                        .font_features(appearance::tabular_nums())
+                                        .child(
+                                            CellBadge::new(format!("{ms} ms")).variant(
+                                                crate::cell_bridge::delay_badge_variant(ms),
+                                            ),
+                                        ),
                                 )
                             })
-                            .children(node.tags.iter().map(|tag| tag_pill(tag.clone(), false, cx))),
+                            .children(node.tags.iter().map(|tag| {
+                                CellBadge::new(tag.clone()).variant(CellBadgeVariant::Secondary)
+                            })),
                     )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "profiles.nodepool.detail.section_identity"),
-                                cx,
-                            ))
-                            .child(identity_card),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "profiles.nodepool.detail.section_metrics"),
-                                cx,
-                            ))
-                            .child(metrics_section),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "profiles.nodepool.detail.section_references"),
-                                cx,
-                            ))
-                            .child(references_section),
-                    )
+                    .child(identity_card)
+                    .child(metrics_section)
+                    .child(references_section)
                     .child(yaml_section),
             )
             .on_ok(|_, _, _| false)
@@ -1146,7 +1158,7 @@ pub(crate) fn open_node_detail_dialog(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .type_style(style::CAPTION)
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "profiles.nodepool.detail.redacted_note"))
                             .into_any_element()
@@ -1167,8 +1179,7 @@ pub(crate) fn open_node_detail_dialog(
 
 fn detail_section_label(label: &'static str, cx: &App) -> Div {
     div()
-        .text_xs()
-        .font_semibold()
+        .type_style(style::LABEL)
         .text_color(cx.theme().foreground)
         .child(label)
 }
@@ -1177,13 +1188,16 @@ fn detail_meta_row(label: &'static str, value: AnyElement, cx: &App) -> Div {
     h_flex()
         .w_full()
         .min_w_0()
+        .px_n(space::_20)
+        .py_n(space::_12)
         .items_center()
         .justify_between()
-        .gap_3()
+        .gap_n(space::_12)
+        .flex_wrap()
         .child(
             div()
                 .flex_shrink_0()
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
@@ -1225,7 +1239,7 @@ fn render_detail_observation(
 
     v_flex()
         .w_full()
-        .gap(px(2.))
+        .gap_n(space::_2)
         .child(
             h_flex()
                 .w_full()
@@ -1233,17 +1247,16 @@ fn render_detail_observation(
                 .items_center()
                 .gap_1p5()
                 .flex_wrap()
-                .child(tag_pill(family, false, cx))
+                .child(CellBadge::new(family).variant(CellBadgeVariant::Secondary))
                 .child(
                     div()
                         .font_family(mono.clone())
-                        .font_features(appearance::tabular_nums())
-                        .text_xs()
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(obs.ip.clone()),
                 )
                 .when(!location.is_empty(), |row| {
-                    row.child(tag_pill(location, false, cx))
+                    row.child(CellBadge::new(location).variant(CellBadgeVariant::Secondary))
                 })
                 .when_some(obs.ip_type.as_deref(), |row, kind| {
                     row.child(render_ip_type_pill(kind, lang, cx))
@@ -1252,7 +1265,7 @@ fn render_detail_observation(
         .when(!meta_parts.is_empty(), |col| {
             col.child(
                 div()
-                    .text_size(px(11.))
+                    .type_style(style::CAPTION)
                     .text_color(cx.theme().muted_foreground)
                     .child(meta_parts.join(" · ")),
             )
@@ -2064,6 +2077,7 @@ pub fn render_node_pool(
         hidden_count,
         layout,
         hairline,
+        window,
         cx,
     );
 
@@ -2086,6 +2100,7 @@ pub fn render_node_pool(
         !search_query.trim().is_empty() || source_filter != NodeSourceFilter::All,
         layout,
         hairline,
+        window,
         cx,
     );
 
@@ -2115,6 +2130,7 @@ fn render_filter_toolbar(
     hidden_count: usize,
     layout: TableLayout,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -2126,23 +2142,30 @@ fn render_filter_toolbar(
     let entity = cx.entity().downgrade();
     let current = view.node_pool_columns();
     let is_default = current == NodePoolColumnVisibility::default();
-    let tool_button = |id: &'static str| {
-        Button::new(id)
-            .debug_selector(move || id.into())
-            .small()
-            .ghost()
-            .cursor_pointer()
-            .h(control_height)
-            .text_size(px(12.))
-            .when(layout.compact, |b| b.w(control_height))
-    };
-    let columns = tool_button("nodepool-columns")
-        .w(control_height)
-        .icon(gpui_kit::assets::IconName::Table2)
-        .tooltip(tr(lang, "profiles.nodepool.columns"))
-        .accessibility_label(tr(lang, "profiles.nodepool.columns"))
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-            for (column, key) in [
+    let columns_tip = tr(lang, "profiles.nodepool.columns");
+    let columns = crate::cell_bridge::cell_dropdown(
+        "nodepool-columns-dd",
+        CellPlacement::new(CellSide::Below, CellAlign::End).gap(space::_6),
+        window,
+        cx,
+        move |is_open, toggle| {
+            div()
+                .id("nodepool-columns-wrap")
+                .flex_none()
+                .debug_selector(|| "nodepool-columns".into())
+                .tooltip(move |window, cx| Tooltip::new(columns_tip).build(window, cx))
+                .child(
+                    CellButton::new("nodepool-columns")
+                        .variant(CellButtonVariant::Icon)
+                        .icon(CellIcon::Table)
+                        .pressed(is_open)
+                        .on_click(move |ev, window, cx| toggle(ev, window, cx)),
+                )
+                .into_any_element()
+        },
+        move |dismiss| {
+            let mut menu = CellMenu::new("nodepool-columns-menu").width(204.);
+            for (ix, (column, key)) in [
                 (NodeColumn::Id, "profiles.nodepool.col.id"),
                 (NodeColumn::Name, "profiles.nodepool.col.name"),
                 (NodeColumn::Protocol, "profiles.nodepool.col.protocol"),
@@ -2150,7 +2173,10 @@ fn render_filter_toolbar(
                 (NodeColumn::Exit, "profiles.nodepool.col.exit"),
                 (NodeColumn::References, "profiles.nodepool.col.references"),
                 (NodeColumn::Delay, "profiles.nodepool.col.delay"),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let mut next = current;
                 let field = match column {
                     NodeColumn::Id => &mut next.id,
@@ -2164,65 +2190,76 @@ fn render_filter_toolbar(
                 let checked = *field;
                 *field = !checked;
                 let target = entity.clone();
-                menu = menu.item(PopupMenuItem::new(tr(lang, key)).checked(checked).on_click(
-                    move |_, _, cx| {
-                        let _ = target.update(cx, |view, cx| view.set_node_pool_columns(next, cx));
-                    },
-                ));
+                let item_dismiss = dismiss.clone();
+                menu = menu.item(
+                    CellMenuItem::new(("nodepool-col-item", ix), tr(lang, key))
+                        .active(checked)
+                        .trailing(checked.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            item_dismiss(window, cx);
+                            let _ = target
+                                .update(cx, |view, cx| view.set_node_pool_columns(next, cx));
+                        }),
+                );
             }
             let target = entity.clone();
-            menu.separator().item(
-                PopupMenuItem::new(tr(lang, "profiles.nodepool.columns_reset"))
-                    .disabled(is_default)
-                    .on_click(move |_, _, cx| {
-                        let _ = target.update(cx, |view, cx| {
-                            view.set_node_pool_columns(NodePoolColumnVisibility::default(), cx);
-                        });
-                    }),
+            menu.item(
+                CellMenuItem::new(
+                    "nodepool-col-reset",
+                    tr(lang, "profiles.nodepool.columns_reset"),
+                )
+                .icon(CellIcon::Undo)
+                .disabled(is_default)
+                .on_click(move |_, window, cx| {
+                    dismiss(window, cx);
+                    let _ = target.update(cx, |view, cx| {
+                        view.set_node_pool_columns(NodePoolColumnVisibility::default(), cx);
+                    });
+                }),
             )
-        });
+        },
+    );
 
-    let source_tabs = h_flex()
-        .id("nodepool-source-tabs")
+    let seg_entity = cx.entity().downgrade();
+    let source_items: Vec<CellSegmentItem> = NodeSourceFilter::ALL
+        .iter()
+        .map(|tab| CellSegmentItem::new(tab.id(), tr(lang, tab.label_key())))
+        .collect();
+    let source_tabs = div()
+        .relative()
+        .flex_none()
+        .w(px(296.))
         .debug_selector(|| "nodepool-source-tabs".into())
-        .h(control_height)
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(NodeSourceFilter::ALL.map(|tab| {
-            let active = source_filter == tab;
-            let id = tab.id();
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .label(tr(lang, tab.label_key()))
-                .h_full()
-                .px_2()
-                .text_size(px(12.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .cursor_pointer()
-                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
-                .when(active, |btn| {
-                    btn.bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.profiles_page.node_pool.source_filter != tab {
-                        this.profiles_page.node_pool.source_filter = tab;
-                        cx.notify();
+        .child(
+            CellSegmented::new("nodepool-source-tabs", source_items, source_filter.id())
+                .full_width()
+                .glass(true)
+                .on_change(move |value, _, cx| {
+                    if let Some(tab) = NodeSourceFilter::ALL
+                        .into_iter()
+                        .find(|t| t.id() == value.as_ref())
+                    {
+                        let _ = seg_entity.update(cx, |this, cx| {
+                            if this.profiles_page.node_pool.source_filter != tab {
+                                this.profiles_page.node_pool.source_filter = tab;
+                                cx.notify();
+                            }
+                        });
                     }
-                }))
-        }));
+                }),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .children(NodeSourceFilter::ALL.map(|tab| {
+                    let id = tab.id();
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        );
 
     let hidden_label = i18n::fmt(
         lang,
@@ -2234,75 +2271,108 @@ fn render_filter_toolbar(
         &[("count", &hidden_count.to_string())],
     );
 
+    let hidden_entity = cx.entity().downgrade();
     let toggle_hidden_switch = h_flex()
         .id("nodepool-toggle-hidden-wrap")
         .debug_selector(|| "nodepool-toggle-hidden".into())
         .h(control_height)
+        .gap_n(space::_8)
         .items_center()
         .flex_shrink_0()
         .child(
-            Switch::new("nodepool-toggle-hidden-switch")
-                .small()
-                .label_side(Side::Right)
-                .label(hidden_label)
-                .checked(include_hidden)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    let next = *checked;
-                    this.state.nodes_include_hidden = next;
-                    this.dispatch(
-                        UiAction::ListNodes {
-                            source: "all".into(),
-                            include_hidden: next,
-                            profile_id: None,
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                })),
+            CellSwitch::new("nodepool-toggle-hidden-switch", include_hidden)
+                .size(CellSwitchSize::Small)
+                .on_change(move |next, _, cx| {
+                    let _ = hidden_entity.update(cx, |this, cx| {
+                        this.state.nodes_include_hidden = next;
+                        this.dispatch(
+                            UiAction::ListNodes {
+                                source: "all".into(),
+                                include_hidden: next,
+                                profile_id: None,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(
+            div()
+                .type_style(style::LABEL)
+                .fg(cx)
+                .child(hidden_label),
         );
 
-    let compose_btn = tool_button("nodepool-open-compose")
-        .when(!layout.compact, |b| b.px(px(10.)))
-        .icon(IconName::FileText)
-        .when(!layout.compact, |b| {
-            b.label(tr(lang, "profiles.nodepool.compose.button"))
-        })
-        .when(layout.compact, |b| {
-            b.tooltip(tr(lang, "profiles.nodepool.compose.button"))
-                .accessibility_label(tr(lang, "profiles.nodepool.compose.button"))
-        })
-        .on_click(cx.listener(|this, _, window, cx| {
-            open_compose_profile_dialog(this, window, cx);
-        }));
+    let compose_btn = if layout.compact {
+        let tip = tr(lang, "profiles.nodepool.compose.button");
+        div()
+            .id("nodepool-open-compose-wrap")
+            .flex_none()
+            .debug_selector(|| "nodepool-open-compose".into())
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .child(
+                CellButton::new("nodepool-open-compose")
+                    .variant(CellButtonVariant::Icon)
+                    .icon(CellIcon::FileText)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        open_compose_profile_dialog(this, window, cx);
+                    })),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .debug_selector(|| "nodepool-open-compose".into())
+            .child(
+                CellButton::new("nodepool-open-compose")
+                    .variant(CellButtonVariant::Ghost)
+                    .leading(CellIcon::FileText)
+                    .label(tr(lang, "profiles.nodepool.compose.button"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        open_compose_profile_dialog(this, window, cx);
+                    })),
+            )
+            .into_any_element()
+    };
 
-    let ip_provider_pill = tool_button("nodepool-ip-provider-indicator")
-        .when(!layout.compact, |b| b.px(px(10.)))
-        .icon(IconName::Globe)
-        .tooltip(format!("{provider_name} — {provider_tip}"))
-        .accessibility_label(provider_tip)
-        .when(!layout.compact, |b| b.label(provider_name).max_w(px(112.)))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.navigate(Page::Test, cx);
-        }));
+    let ip_provider_pill = {
+        let tip = format!("{provider_name} — {provider_tip}");
+        let btn = CellButton::new("nodepool-ip-provider-indicator");
+        let btn = if layout.compact {
+            btn.variant(CellButtonVariant::Icon).icon(CellIcon::Globe)
+        } else {
+            btn.variant(CellButtonVariant::Ghost)
+                .leading(CellIcon::Globe)
+                .label(provider_name)
+        };
+        div()
+            .id("nodepool-ip-provider-indicator-wrap")
+            .flex_none()
+            .debug_selector(|| "nodepool-ip-provider-indicator".into())
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(btn.on_click(cx.listener(|this, _, _, cx| {
+                this.navigate(Page::Test, cx);
+            })))
+    };
 
     h_flex()
         .debug_selector(|| "nodepool-filter-toolbar".into())
         .w_full()
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(8.))
-        .gap_2()
+        .px_n(space::_20)
+        .py_n(space::_8)
+        .gap_n(space::_8)
         .items_center()
         .justify_between()
         .flex_wrap()
-        .bg(cx.theme().background)
+        .bg_card(cx)
         .border_b_1()
         .border_color(hairline)
         .child(
             h_flex()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .flex_wrap()
                 .child(
                     div()
@@ -2313,15 +2383,8 @@ fn render_filter_toolbar(
                                 .build(window, cx)
                         })
                         .w(search_width)
-                        .h(control_height)
                         .flex_shrink_0()
-                        .child(gpui_kit::Styled::h(
-                            Input::new(search_input)
-                                .small()
-                                .cleanable(true)
-                                .prefix(Icon::new(IconName::Search).size(px(13.))),
-                            control_height,
-                        )),
+                        .child(CellSearchField::new(search_input)),
                 )
                 .child(source_tabs)
                 .child(toggle_hidden_switch),
@@ -2362,16 +2425,20 @@ fn open_route_comparison(view: &mut MainView, window: &mut Window, cx: &mut Cont
             .title(tr(lang, "profiles.routes.pick_exit"))
             .child(
                 div()
-                    .text_sm()
+                    .type_style(style::BODY)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(lang, "profiles.routes.hint")),
             )
             .child(
-                v_flex()
-                    .max_h(px(318.))
-                    .overflow_y_scrollbar()
-                    .gap_1()
-                    .children(choices.iter().enumerate().map(|(index, (id, name))| {
+                super::FrostedScroll::max_height(
+                    "nodepool-route-exit-scroll",
+                    px(318.),
+                    ink(c::BACKGROUND, cx),
+                    super::FrostedEdgeMode::ListRims,
+                )
+                .scrollbar(true)
+                .gap_n(space::_4)
+                .children(choices.iter().enumerate().map(|(index, (id, name))| {
                         let owner = owner.clone();
                         let exit = id.clone();
                         let relays: Vec<_> = choices
@@ -2428,58 +2495,66 @@ fn render_route_comparison(
         .left(px(metrics::PAGE_INSET))
         .right(px(metrics::PAGE_INSET))
         .occlude()
-        .rounded(px(metrics::PANEL_RADIUS))
-        .bg(cx.theme().background)
-        .border_1()
-        .border_color(hairline)
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .shadow(appearance::panel_shadows(cx))
-        .overflow_hidden()
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
                 .w_full()
-                .px_4()
-                .py_2()
-                .gap_2()
+                .px_n(space::_20)
+                .py_n(space::_12)
+                .gap_n(space::_8)
                 .justify_between()
                 .items_center()
-                .bg(cx.theme().group_box)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_semibold()
-                        .text_sm()
-                        .child(format!("{} · {exit}", tr(lang, "profiles.routes.compare"))),
+                    crate::cell_bridge::fade_text(
+                        format!("{} · {exit}", tr(lang, "profiles.routes.compare")),
+                        style::BASE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    )
+                    .flex_1(),
                 )
                 .child(
-                    Button::new("dismiss-comparison")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "dismiss-comparison".into())
-                        .xsmall()
-                        .ghost()
-                        .cursor_pointer()
-                        .icon(IconName::Close)
-                        .label(tr(lang, "common.close"))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.state.route_comparison.clear();
-                            cx.notify();
-                        })),
+                        .child(
+                            CellButton::new("dismiss-comparison")
+                                .variant(CellButtonVariant::Ghost)
+                                .leading(CellIcon::Close)
+                                .label(tr(lang, "common.close"))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.state.route_comparison.clear();
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
         .child(
-            v_flex()
-                .max_h(px(220.))
-                .overflow_y_scrollbar()
-                .px_4()
-                .py_2()
-                .gap_1p5()
-                .children(rows.iter().map(|row| {
+            super::FrostedScroll::max_height(
+                "nodepool-route-comparison-scroll",
+                px(220.),
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_8)
+            .children(rows.iter().map(|row| {
                     let relay = row
                         .dialers
                         .first()
@@ -2500,7 +2575,7 @@ fn render_route_comparison(
                         .collect();
                     h_flex()
                         .w_full()
-                        .text_xs()
+                        .type_style(style::LABEL)
                         .gap_3()
                         .items_start()
                         .child(div().flex_1().min_w_0().child(relay))
@@ -2522,7 +2597,7 @@ fn render_route_comparison(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(2.))
+                                .gap_n(space::_2)
                                 .children(ip_lines.into_iter().map(|line| {
                                     div()
                                         .w_full()
@@ -2547,7 +2622,6 @@ fn render_selection_bar(
     let lang = view.lang();
     let dark = cx.theme().is_dark();
     let probing = view.state.node_probe_pending;
-    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
 
     let count_text = i18n::fmt(
         lang,
@@ -2560,12 +2634,12 @@ fn render_selection_bar(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(7.))
-        .gap_3()
+        .px_n(space::_20)
+        .py_n(space::_8)
+        .gap_n(space::_12)
         .items_center()
         .justify_between()
-        .bg(cx.theme().accent.opacity(if dark { 0.45 } else { 0.55 }))
+        .bg(ink_alpha(c::ACCENT, if dark { 0.55 } else { 0.65 }, cx))
         .border_b_1()
         .border_color(hairline)
         .child(
@@ -2575,102 +2649,110 @@ fn render_selection_bar(
                 .top_0()
                 .bottom_0()
                 .w(px(3.))
-                .bg(cx.theme().primary),
+                .bg(ink(c::PRIMARY, cx)),
         )
         .child(
             h_flex()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(
                     div()
-                        .text_size(px(12.))
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().accent_foreground)
+                        .type_style(style::LABEL.tabular())
+                        .fg(cx)
                         .child(count_text),
                 )
                 .child(
-                    Button::new("nodepool-clear-selection")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "nodepool-clear-selection".into())
-                        .ghost()
-                        .xsmall()
-                        .cursor_pointer()
-                        .label(tr(lang, "profiles.nodepool.clear_selection"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.profiles_page.node_pool.selected_refs.clear();
-                            cx.notify();
-                        })),
+                        .child(
+                            CellButton::new("nodepool-clear-selection")
+                                .variant(CellButtonVariant::Ghost)
+                                .label(tr(lang, "profiles.nodepool.clear_selection"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.profiles_page.node_pool.selected_refs.clear();
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
         .child(
             h_flex()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .when(selected_count >= 2, |bar| {
                     bar.child(
-                        Button::new("compare-node-routes")
-                            .small()
-                            .outline()
+                        div()
+                            .flex_none()
                             .debug_selector(|| "compare-node-routes".into())
-                            .label(tr(lang, "profiles.routes.compare"))
-                            .disabled(probing)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                open_route_comparison(view, window, cx)
-                            })),
+                            .child(
+                                CellButton::new("compare-node-routes")
+                                    .variant(CellButtonVariant::Secondary)
+                                    .label(tr(lang, "profiles.routes.compare"))
+                                    .disabled(probing)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        open_route_comparison(view, window, cx)
+                                    })),
+                            ),
                     )
                 })
                 .child(
-                    Button::new("nodepool-probe-selected")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "nodepool-probe-selected".into())
-                        .small()
-                        .h(control_height)
-                        .px(px(10.))
-                        .text_size(px(12.))
-                        .outline()
-                        .loading(probing)
-                        .disabled(probing)
-                        .when(!probing, |b| b.cursor_pointer())
-                        .icon(IconName::Globe)
-                        .label(tr(lang, "profiles.nodepool.probe_selected"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let mut node_refs = Vec::new();
-                            for node in &this.state.nodes {
-                                if is_provider_readonly(node)
-                                    || !this
-                                        .profiles_page
-                                        .node_pool
-                                        .selected_refs
-                                        .contains(&node.node_ref)
-                                {
-                                    continue;
-                                }
-                                node_refs.push(node.node_ref.clone());
+                        .child({
+                            let btn = CellButton::new("nodepool-probe-selected")
+                                .variant(CellButtonVariant::Secondary)
+                                .disabled(probing)
+                                .label(tr(lang, "profiles.nodepool.probe_selected"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut node_refs = Vec::new();
+                                    for node in &this.state.nodes {
+                                        if is_provider_readonly(node)
+                                            || !this
+                                                .profiles_page
+                                                .node_pool
+                                                .selected_refs
+                                                .contains(&node.node_ref)
+                                        {
+                                            continue;
+                                        }
+                                        node_refs.push(node.node_ref.clone());
+                                    }
+                                    if !node_refs.is_empty() {
+                                        this.dispatch(
+                                            UiAction::ProbeNodeIp {
+                                                node_ids: Vec::new(),
+                                                node_refs,
+                                                timeout_secs: Some(PROBE_DEFAULT_TIMEOUT_SECS),
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }));
+                            if probing {
+                                btn.icon_slot(cell_ui::motion::spinner(
+                                    "nodepool-probe-selected-spin",
+                                    I::MD,
+                                    ink(c::GLYPH, cx),
+                                ))
+                            } else {
+                                btn.leading(CellIcon::Globe)
                             }
-                            if !node_refs.is_empty() {
-                                this.dispatch(
-                                    UiAction::ProbeNodeIp {
-                                        node_ids: Vec::new(),
-                                        node_refs,
-                                        timeout_secs: Some(PROBE_DEFAULT_TIMEOUT_SECS),
-                                    },
-                                    cx,
-                                );
-                            }
-                        })),
+                        }),
                 )
                 .child(
-                    Button::new("nodepool-compose-selected")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "nodepool-compose-selected".into())
-                        .small()
-                        .h(control_height)
-                        .px(px(10.))
-                        .text_size(px(12.))
-                        .primary()
-                        .cursor_pointer()
-                        .label(tr(lang, "profiles.nodepool.compose_selected"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            open_compose_profile_dialog(this, window, cx);
-                        })),
+                        .child(
+                            CellButton::new("nodepool-compose-selected")
+                                .variant(CellButtonVariant::Primary)
+                                .label(tr(lang, "profiles.nodepool.compose_selected"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    open_compose_profile_dialog(this, window, cx);
+                                })),
+                        ),
                 ),
         )
         .into_any_element()
@@ -2698,8 +2780,7 @@ fn render_table_header(
         .bg(cx.theme().table_head)
         .border_b_1()
         .border_color(hairline)
-        .text_size(px(11.))
-        .font_medium()
+        .type_style(style::CAPTION)
         .text_color(cx.theme().muted_foreground)
         .child(
             h_flex()
@@ -2739,10 +2820,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-id".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.id")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.id"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when(layout.name, |row| {
@@ -2751,8 +2835,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-name".into())
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .child(tr(lang, "profiles.nodepool.col.name")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.name"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.protocol, |row, width| {
@@ -2761,8 +2850,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-protocol".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .truncate()
-                    .child(tr(lang, "profiles.nodepool.col.protocol")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.protocol"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.source, |row, width| {
@@ -2771,10 +2865,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-source".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.source")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.source"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.exit, |row, width| {
@@ -2783,10 +2880,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-exit".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.exit")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.exit"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.refs, |row, width| {
@@ -2795,10 +2895,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-references".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.references")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.references"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when(!layout.name, |row| row.child(div().flex_1()))
@@ -2810,7 +2913,7 @@ fn render_table_header(
                     .flex_shrink_0()
                     .overflow_hidden()
                     .justify_end()
-                    .pr(px(4.))
+                    .pr_n(space::_4)
                     .child(
                         div()
                             .debug_selector(|| "nodepool-delay-heading".into())
@@ -2835,6 +2938,7 @@ fn render_table_header(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table_body(
     view: &MainView,
     filtered_nodes: &[usize],
@@ -2842,6 +2946,7 @@ fn render_table_body(
     has_active_filter: bool,
     layout: TableLayout,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -2853,54 +2958,65 @@ fn render_table_body(
             .min_h_0()
             .w_full()
             .px(px(metrics::PAGE_INSET))
-            .py(px(16.))
+            .py_n(space::_16)
             .child(crate::pages::skeleton_rows(5))
             .into_any_element();
     }
 
     if filtered_nodes.is_empty() {
         let empty = if view.state.nodes.is_empty() || !has_active_filter {
-            crate::pages::EmptyState::new(
-                IconName::Network,
-                tr(lang, "profiles.nodepool.empty_title"),
-                tr(lang, "profiles.nodepool.empty_desc"),
-            )
-            .action(
-                Button::new("nodepool-empty-import")
-                    .debug_selector(|| "nodepool-empty-import".into())
-                    .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .primary()
-                    .cursor_pointer()
-                    .icon(IconName::Plus)
-                    .label(tr(lang, "profiles.nodepool.import.button"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        open_import_node_dialog(this, window, cx);
-                    })),
-            )
-            .into_any_element()
+            v_flex()
+                .items_center()
+                .gap_n(space::_12)
+                .child(
+                    CellEmpty::new(tr(lang, "profiles.nodepool.empty_title"))
+                        .size(CellEmptySize::Small)
+                        .icon(CellIcon::Network)
+                        .description(tr(lang, "profiles.nodepool.empty_desc")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "nodepool-empty-import".into())
+                        .child(
+                            CellButton::new("nodepool-empty-import")
+                                .variant(CellButtonVariant::Primary)
+                                .leading(CellIcon::Plus)
+                                .label(tr(lang, "profiles.nodepool.import.button"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    open_import_node_dialog(this, window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
         } else {
             let clear_search = search_input.clone();
-            crate::pages::EmptyState::new(
-                IconName::Search,
-                tr(lang, "profiles.nodepool.empty_filtered_title"),
-                tr(lang, "profiles.nodepool.empty_filtered_desc"),
-            )
-            .action(
-                Button::new("nodepool-clear-filters")
-                    .debug_selector(|| "nodepool-clear-filters".into())
-                    .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .outline()
-                    .cursor_pointer()
-                    .label(tr(lang, "profiles.nodepool.clear_filters"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.profiles_page.node_pool.source_filter = NodeSourceFilter::All;
-                        clear_search.update(cx, |s, cx| s.set_value("", window, cx));
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
+            v_flex()
+                .items_center()
+                .gap_n(space::_12)
+                .child(
+                    CellEmpty::new(tr(lang, "profiles.nodepool.empty_filtered_title"))
+                        .size(CellEmptySize::Small)
+                        .icon(CellIcon::Search)
+                        .description(tr(lang, "profiles.nodepool.empty_filtered_desc")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "nodepool-clear-filters".into())
+                        .child(
+                            CellButton::new("nodepool-clear-filters")
+                                .variant(CellButtonVariant::Secondary)
+                                .label(tr(lang, "profiles.nodepool.clear_filters"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.profiles_page.node_pool.source_filter =
+                                        NodeSourceFilter::All;
+                                    clear_search.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element()
         };
 
         return v_flex()
@@ -2911,38 +3027,38 @@ fn render_table_body(
             .items_center()
             .justify_center()
             .px(px(metrics::PAGE_INSET))
-            .py(px(16.))
+            .py_n(space::_16)
             .child(empty)
             .into_any_element();
     }
 
     let mut rows = v_flex().w_full();
     for (idx, &index) in filtered_nodes.iter().enumerate() {
+        if idx > 0 {
+            rows = rows.child(crate::cell_bridge::cell_list_divider(cx));
+        }
         let node = &view.state.nodes[index];
-        rows = rows.child(render_node_row(idx, node, view, layout, hairline, cx));
+        rows = rows.child(render_node_row(idx, node, view, layout, hairline, window, cx));
     }
 
-    div()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_hidden()
-        .child(
-            v_flex()
-                .id("nodepool-table-scroll")
-                .size_full()
-                .overflow_y_scrollbar()
-                .child(rows),
-        )
-        .into_any_element()
+    super::FrostedScroll::vertical(
+        "nodepool-table-scroll",
+        ink(c::BACKGROUND, cx),
+        super::FrostedEdgeMode::ListRims,
+    )
+    .scrollbar(true)
+    .child(rows)
+    .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_node_row(
     idx: usize,
     node: &McpNodePoolEntry,
     view: &MainView,
     layout: TableLayout,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -2975,18 +3091,17 @@ fn render_node_row(
         cx,
     );
 
+    let _ = hairline;
     h_flex()
         .id(SharedString::from(row_selector.clone()))
         .debug_selector(move || row_selector)
         .relative()
         .w_full()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(8.))
+        .px_n(space::_20)
+        .py_n(space::_10)
         .gap(px(layout.gap))
         .items_center()
         .cursor_pointer()
-        .border_b_1()
-        .border_color(hairline.opacity(0.65))
         .when(selected, |row| row.bg(cx.theme().list_active))
         .when(!selected, |row| {
             row.bg(cx.theme().background)
@@ -3029,18 +3144,21 @@ fn render_node_row(
             } else {
                 protocol
             };
+            let tip_label = label.clone();
             row.child(
                 div()
                     .id(("nodepool-protocol", idx))
                     .debug_selector(move || format!("nodepool-protocol-{idx}"))
                     .w(px(width))
                     .flex_shrink_0()
-                    .truncate()
-                    .font_family(mono.clone())
-                    .text_size(px(11.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.clone())
-                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+                    .tooltip(move |window, cx| Tooltip::new(tip_label.clone()).build(window, cx))
+                    .child(crate::cell_bridge::fade_text(
+                        label,
+                        style::CAPTION,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.source, |row, width| {
@@ -3071,7 +3189,7 @@ fn render_node_row(
                     .child(render_delay_column(idx, node, view, cx)),
             )
         })
-        .child(render_actions_column(idx, menu_node, view, cx))
+        .child(render_actions_column(idx, menu_node, view, window, cx))
         .into_any_element()
 }
 
@@ -3089,28 +3207,25 @@ fn render_id_column(
             .id(SharedString::from(format!("nodepool-id-{idx}")))
             .debug_selector(move || format!("nodepool-id-{idx}"))
             .max_w_full()
-            .truncate()
-            .whitespace_nowrap()
-            .px(px(5.))
-            .py(px(1.))
+            .px_n(space::_6)
+            .py_n(space::_2)
             .rounded(px(4.))
             .bg(cx.theme().muted.opacity(if dark { 0.72 } else { 0.75 }))
-            .font_family(mono.clone())
-            .font_features(appearance::tabular_nums())
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .text_color(cx.theme().muted_foreground)
             .tooltip(move |window, cx| Tooltip::new(full_ref_tip.clone()).build(window, cx))
-            .child(short_id)
+            .child(crate::cell_bridge::fade_text_tail(
+                short_id,
+                style::CAPTION.tabular(),
+                true,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            ))
     } else {
         div()
             .id(SharedString::from(format!("nodepool-id-{idx}")))
             .debug_selector(move || format!("nodepool-id-{idx}"))
             .whitespace_nowrap()
             .font_family(mono.clone())
-            .font_features(appearance::tabular_nums())
-            .text_size(px(11.5))
-            .line_height(px(16.))
+            .type_style(style::LABEL.tabular())
             .text_color(cx.theme().muted_foreground)
             .tooltip(move |window, cx| Tooltip::new(full_ref_tip.clone()).build(window, cx))
             .child("—")
@@ -3129,12 +3244,17 @@ fn render_id_column(
 fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App) -> AnyElement {
     let dark = cx.theme().is_dark();
     let name = effective_node_name(node).to_owned();
+    let name_fg = if node.hidden {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
     v_flex()
         .debug_selector(move || format!("nodepool-name-cell-{idx}"))
         .flex_1()
         .min_w_0()
         .overflow_hidden()
-        .gap(px(3.))
+        .gap_n(space::_2)
         .child(
             h_flex()
                 .w_full()
@@ -3146,24 +3266,20 @@ fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App)
                         .id(SharedString::from(format!("nodepool-name-{idx}")))
                         .debug_selector(move || format!("nodepool-name-{idx}"))
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .font_medium()
-                        .text_color(if node.hidden {
-                            cx.theme().muted_foreground
-                        } else {
-                            cx.theme().foreground
-                        })
                         .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                        .child(effective_node_name(node).to_owned()),
+                        .child(crate::cell_bridge::fade_text(
+                            effective_node_name(node).to_owned(),
+                            style::CHAT,
+                            false,
+                            name_fg,
+                            cx,
+                        )),
                 )
                 .when(node.hidden, |line| {
-                    line.child(tag_pill(
-                        tr(lang, "profiles.nodepool.hidden_badge"),
-                        false,
-                        cx,
-                    ))
+                    line.child(
+                        CellBadge::new(tr(lang, "profiles.nodepool.hidden_badge"))
+                            .variant(CellBadgeVariant::Secondary),
+                    )
                 }),
         )
         .when(!node.tags.is_empty(), |column| {
@@ -3180,21 +3296,20 @@ fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App)
                             .id(SharedString::from(format!("nodepool-tag-{idx}-{tag_idx}")))
                             .debug_selector(move || format!("nodepool-tag-{idx}-{tag_idx}"))
                             .min_w_0()
-                            .truncate()
-                            .px(px(6.))
-                            .py(px(1.))
+                            .px_n(space::_6)
+                            .py_n(space::_2)
                             .rounded(px(5.))
-                            .text_size(px(10.5))
-                            .line_height(px(14.))
-                            .font_medium()
-                            .border_1()
-                            .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .text_color(cx.theme().muted_foreground)
+                            .bg(ink_alpha(c::MUTED, if dark { 0.85 } else { 0.72 }, cx))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tag_tip.clone()).build(window, cx)
                             })
-                            .child(tag.clone())
+                            .child(crate::cell_bridge::fade_text(
+                                tag.clone(),
+                                style::CAPTION,
+                                false,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            ))
                     })),
             )
         })
@@ -3221,22 +3336,19 @@ fn render_source_column(
             .min_w_0()
             .overflow_hidden()
             .items_center()
-            .px(px(7.))
+            .px_n(space::_6)
             .h(px(22.))
             .rounded(px(5.))
             .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.8 }))
             .border_1()
             .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.8 }))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            ),
+            .child(crate::cell_bridge::fade_text(
+                label,
+                style::CAPTION,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )),
         NodeSourceBadgeKind::Provider => h_flex()
             .id(SharedString::from(format!("nodepool-source-{idx}")))
             .debug_selector(move || format!("nodepool-source-{idx}"))
@@ -3244,7 +3356,7 @@ fn render_source_column(
             .min_w_0()
             .overflow_hidden()
             .items_center()
-            .px(px(7.))
+            .px_n(space::_6)
             .h(px(22.))
             .rounded(px(5.))
             .bg(transparent_black())
@@ -3253,16 +3365,13 @@ fn render_source_column(
             .when_some(tooltip, |pill, tip| {
                 pill.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            ),
+            .child(crate::cell_bridge::fade_text(
+                label,
+                style::CAPTION,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )),
         NodeSourceBadgeKind::Subscription { color_key } => {
             let colors = subscription_pill_colors(&color_key, dark);
             h_flex()
@@ -3272,8 +3381,8 @@ fn render_source_column(
                 .min_w_0()
                 .overflow_hidden()
                 .items_center()
-                .gap(px(5.))
-                .px(px(7.))
+                .gap_n(space::_4)
+                .px_n(space::_6)
                 .h(px(22.))
                 .rounded(px(5.))
                 .bg(colors.bg)
@@ -3289,16 +3398,13 @@ fn render_source_column(
                         .rounded_full()
                         .bg(colors.fg),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .font_medium()
-                        .text_color(colors.fg)
-                        .child(label),
-                )
+                .child(crate::cell_bridge::fade_text(
+                    label,
+                    style::CAPTION,
+                    false,
+                    colors.fg,
+                    cx,
+                ))
         }
     };
 
@@ -3320,6 +3426,7 @@ fn render_exit_column(
     mono: &SharedString,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
+    let _ = mono;
     let lang = view.lang();
 
     if is_provider_readonly(node) {
@@ -3335,11 +3442,14 @@ fn render_exit_column(
             .w(px(col_width))
             .flex_shrink_0()
             .overflow_hidden()
-            .truncate()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
             .tooltip(move |window, cx| Tooltip::new(full_label.clone()).build(window, cx))
-            .child(visible_label)
+            .child(crate::cell_bridge::fade_text(
+                visible_label,
+                style::LABEL,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -3385,7 +3495,7 @@ fn render_exit_column(
             .w(px(col_width))
             .flex_shrink_0()
             .overflow_hidden()
-            .gap(px(3.))
+            .gap_n(space::_2)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(
                 h_flex()
@@ -3397,23 +3507,26 @@ fn render_exit_column(
                         div()
                             .debug_selector(move || format!("nodepool-ip-{idx}"))
                             .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .font_features(appearance::tabular_nums())
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(cx.theme().foreground)
-                            .child(primary.ip.clone()),
+                            .child(crate::cell_bridge::fade_text_tail(
+                                primary.ip.clone(),
+                                style::NOTE.tabular(),
+                                true,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            )),
                     )
                     .when_some(country, |row, country| {
                         row.child(
                             div()
                                 .max_w(px(36.))
                                 .flex_shrink_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(country.to_owned()),
+                                .child(crate::cell_bridge::fade_text(
+                                    country.to_owned(),
+                                    style::CAPTION,
+                                    false,
+                                    ink(c::MUTED_FOREGROUND, cx),
+                                    cx,
+                                )),
                         )
                     }),
             )
@@ -3428,21 +3541,18 @@ fn render_exit_column(
                         row.child(
                             render_ip_type_pill(kind, lang, cx)
                                 .py_0()
-                                .line_height(px(14.))
-                                .max_w(px(72.))
-                                .truncate(),
+                                .type_style(style::CAPTION.in_line(14.)),
                         )
                     })
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .font_features(appearance::tabular_nums())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(meta_line),
+                        crate::cell_bridge::fade_text(
+                            meta_line,
+                            style::CAPTION.tabular(),
+                            false,
+                            ink(c::MUTED_FOREGROUND, cx),
+                            cx,
+                        )
+                        .flex_1(),
                     )
                     .when(metrics.revision_stale, |row| {
                         row.child(
@@ -3454,11 +3564,7 @@ fn render_exit_column(
                                     Tooltip::new(tr(lang, "profiles.nodepool.metrics_stale"))
                                         .build(window, cx)
                                 })
-                                .child(
-                                    Icon::new(gpui_kit::assets::IconName::Clock)
-                                        .size(px(12.))
-                                        .text_color(cx.theme().warning),
-                                ),
+                                .child(CellIcon::Clock.el(12., ink(c::WARNING, cx))),
                         )
                     })
                     .when_some(probe_error, |row, err| {
@@ -3479,7 +3585,7 @@ fn render_exit_column(
             render_probe_error_indicator(idx, err, cx)
         } else {
             div()
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child("—")
                 .into_any_element()
@@ -3494,36 +3600,34 @@ fn render_probe_error_indicator(idx: usize, err: String, cx: &App) -> AnyElement
         .flex_shrink_0()
         .items_center()
         .tooltip(move |window, cx| Tooltip::new(err.clone()).build(window, cx))
-        .child(
-            Icon::new(IconName::TriangleAlert)
-                .size(px(12.))
-                .text_color(cx.theme().danger),
-        )
+        .child(CellIcon::TriangleAlert.el(12., ink(c::DESTRUCTIVE, cx)))
         .into_any_element()
 }
 
-fn render_ip_type_pill(ip_type: &str, lang: Lang, cx: &App) -> Div {
+fn render_ip_type_pill(ip_type: &str, lang: Lang, _cx: &App) -> Div {
     let normalized = ip_type.trim().to_ascii_lowercase();
-    let (label, color) = match normalized.as_str() {
+    let (label, variant) = match normalized.as_str() {
         "residential" => (
             tr(lang, "profiles.nodepool.ip_type.residential").to_owned(),
-            cx.theme().success,
+            CellBadgeVariant::Success,
         ),
         "datacenter" | "hosting" => (
             tr(lang, "profiles.nodepool.ip_type.datacenter").to_owned(),
-            cx.theme().danger,
+            CellBadgeVariant::Danger,
         ),
         "isp" => (
             tr(lang, "profiles.nodepool.ip_type.isp").to_owned(),
-            cx.theme().chart_2,
+            CellBadgeVariant::Info,
         ),
         "mobile" => (
             tr(lang, "profiles.nodepool.ip_type.mobile").to_owned(),
-            cx.theme().warning,
+            CellBadgeVariant::Warning,
         ),
-        _ => (ip_type.to_owned(), cx.theme().muted_foreground),
+        _ => (ip_type.to_owned(), CellBadgeVariant::Secondary),
     };
-    semantic_badge(label, color, cx)
+    div()
+        .flex_shrink_0()
+        .child(CellBadge::new(label).variant(variant))
 }
 
 fn render_references_column(
@@ -3539,10 +3643,13 @@ fn render_references_column(
             .w(px(col_width))
             .flex_shrink_0()
             .overflow_hidden()
-            .truncate()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(tr(lang, "profiles.nodepool.unreferenced"))
+            .child(crate::cell_bridge::fade_text(
+                tr(lang, "profiles.nodepool.unreferenced"),
+                style::LABEL,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -3575,17 +3682,18 @@ fn render_references_column(
         .items_center()
         .gap_1()
         .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().foreground)
-                .child(primary_label),
-        )
+        .child(crate::cell_bridge::fade_text(
+            primary_label,
+            style::LABEL,
+            false,
+            ink(c::FOREGROUND, cx),
+            cx,
+        ))
         .when(extra > 0, |row| {
             row.child(
-                tag_pill(format!("+{extra}"), true, cx).font_features(appearance::tabular_nums()),
+                div()
+                    .font_features(appearance::tabular_nums())
+                    .child(CellBadge::new(format!("+{extra}")).variant(CellBadgeVariant::Tinted)),
             )
         })
         .into_any_element()
@@ -3635,7 +3743,7 @@ fn render_delay_column(
         .xsmall()
         .w(px(DELAY_COL_WIDTH))
         .h(px(24.))
-        .px(px(4.))
+        .px_n(space::_4)
         .justify_end()
         .flex_shrink_0()
         .when_some(error_tip, |b, tip| b.tooltip(tip))
@@ -3644,31 +3752,27 @@ fn render_delay_column(
                 .w_full()
                 .items_center()
                 .justify_end()
-                .gap(px(3.))
+                .gap_n(space::_4)
                 .when(pending, |row| {
                     row.child(
                         div()
                             .debug_selector(move || format!("nodepool-delay-loading-{idx}"))
                             .size(px(12.))
-                            .child(
-                                Spinner::new().with_size(gpui_kit::component::Size::Size(px(12.))),
-                            ),
+                            .child(cell_ui::motion::spinner(
+                                ("nodepool-delay-spin", idx),
+                                12.,
+                                ink(c::GLYPH, cx),
+                            )),
                     )
                 })
                 .when(is_error && !pending, |row| {
-                    row.child(
-                        Icon::new(IconName::TriangleAlert)
-                            .size(px(12.))
-                            .text_color(cx.theme().danger),
-                    )
+                    row.child(CellIcon::TriangleAlert.el(12., ink(c::DESTRUCTIVE, cx)))
                 })
                 .when(!is_error && !pending, |row| {
                     row.child(
                         div()
                             .debug_selector(move || format!("nodepool-delay-value-{idx}"))
-                            .font_features(appearance::tabular_nums())
-                            .text_size(px(12.))
-                            .font_semibold()
+                            .type_style(style::LABEL.tabular())
                             .text_color(color)
                             .whitespace_nowrap()
                             .child(label),
@@ -3722,14 +3826,40 @@ fn render_actions_column(
     idx: usize,
     menu_node: Rc<McpNodePoolEntry>,
     view: &MainView,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
-    let node = menu_node.as_ref();
-    let node_ref = node.node_ref.clone();
+    let node_ref = menu_node.node_ref.clone();
     let probe_label = tr(lang, "profiles.nodepool.probe_row");
     let revision = view.state.nodes_revision;
     let entity = cx.entity().downgrade();
+    let more_tip = tr(lang, "common.more");
+    let more_node = menu_node.clone();
+    let more_menu = crate::cell_bridge::cell_dropdown(
+        ("nodepool-more-dd", idx),
+        CellPlacement::new(CellSide::Below, CellAlign::End).gap(space::_6),
+        window,
+        cx,
+        move |is_open, toggle| {
+            div()
+                .id(("nodepool-more-wrap", idx))
+                .flex_none()
+                .debug_selector(move || format!("nodepool-more-{idx}"))
+                .tooltip(move |window, cx| Tooltip::new(more_tip).build(window, cx))
+                .child(
+                    CellButton::new(("nodepool-more", idx))
+                        .variant(CellButtonVariant::Icon)
+                        .icon(CellIcon::More)
+                        .icon_size(I::SM)
+                        .pressed(is_open)
+                        .on_click(move |ev, window, cx| toggle(ev, window, cx)),
+                )
+                .into_any_element()
+        },
+        move |dismiss| node_actions_menu(idx, &more_node, revision, lang, entity.clone(), dismiss),
+    );
+    let node = menu_node.as_ref();
     let icon_button = |id: &'static str| {
         Button::new((id, idx))
             .debug_selector(move || format!("{id}-{idx}"))
@@ -3751,20 +3881,20 @@ fn render_actions_column(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(delay_button(
-            icon_button("nodepool-test-row").icon(gpui_kit::assets::IconName::Gauge),
+            icon_button("nodepool-test-row").child(CellIcon::Gauge.el(I::SM, ink(c::GLYPH, cx))),
             node,
             view,
             cx,
         ))
         .child(if is_provider_readonly(node) {
             icon_button("nodepool-probe-readonly")
-                .icon(IconName::Globe)
+                .child(CellIcon::Globe.el(I::SM, ink_alpha(c::GLYPH, 0.45, cx)))
                 .accessibility_label(probe_label)
                 .tooltip(tr(lang, "profiles.nodepool.provider_readonly_tip"))
                 .disabled(true)
         } else {
             icon_button("nodepool-probe-row")
-                .icon(IconName::Globe)
+                .child(CellIcon::Globe.el(I::SM, ink(c::GLYPH, cx)))
                 .accessibility_label(probe_label)
                 .tooltip(probe_label)
                 .disabled(view.state.node_probe_pending)
@@ -3780,52 +3910,53 @@ fn render_actions_column(
                     );
                 }))
         })
-        .child(
-            icon_button("nodepool-more")
-                .cursor_pointer()
-                .icon(IconName::Ellipsis)
-                .accessibility_label(tr(lang, "common.more"))
-                .tooltip(tr(lang, "common.more"))
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                    node_actions_menu(menu, &menu_node, revision, lang, entity.clone())
-                }),
-        )
+        .child(more_menu)
         .into_any_element()
 }
 
 fn node_actions_menu(
-    menu: PopupMenu,
+    idx: usize,
     node: &McpNodePoolEntry,
     revision: u64,
     lang: Lang,
     entity: WeakEntity<MainView>,
-) -> PopupMenu {
+    dismiss: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> CellMenu {
     let details = node.clone();
     let target = entity.clone();
-    let mut menu = menu.item(
-        PopupMenuItem::new(tr(lang, "profiles.nodepool.detail.title"))
-            .icon(IconName::Info)
-            .on_click(move |_, window, cx| {
-                let _ = target.update(cx, |view, cx| {
-                    open_node_detail_dialog(view, details.clone(), window, cx)
-                });
-            }),
+    let detail_dismiss = dismiss.clone();
+    let mut menu = CellMenu::new(("nodepool-more-menu", idx)).width(216.).item(
+        CellMenuItem::new(
+            ("node-act-detail", idx),
+            tr(lang, "profiles.nodepool.detail.title"),
+        )
+        .icon(CellIcon::Info)
+        .on_click(move |_, window, cx| {
+            detail_dismiss(window, cx);
+            let _ = target.update(cx, |view, cx| {
+                open_node_detail_dialog(view, details.clone(), window, cx)
+            });
+        }),
     );
     if !is_provider_readonly(node) {
         let edit = node.clone();
         let target = entity.clone();
+        let edit_dismiss = dismiss.clone();
         menu = menu.item(
-            PopupMenuItem::new(tr(lang, "profiles.nodepool.detail.show_secrets"))
-                .icon(IconName::Settings2)
-                .on_click(move |_, window, cx| {
-                    let _ = target.update(cx, |view, cx| {
-                        view.request_node_yaml(edit.clone(), window, cx)
-                    });
-                }),
+            CellMenuItem::new(
+                ("node-act-edit", idx),
+                tr(lang, "profiles.nodepool.detail.show_secrets"),
+            )
+            .icon(CellIcon::Pen)
+            .on_click(move |_, window, cx| {
+                edit_dismiss(window, cx);
+                let _ = target.update(cx, |view, cx| {
+                    view.request_node_yaml(edit.clone(), window, cx)
+                });
+            }),
         );
     }
-    menu = menu.separator();
-    for (key, value) in [
+    for (copy_ix, (key, value)) in [
         ("profiles.nodepool.detail.copy_id", node.node_id.clone()),
         ("profiles.nodepool.copy_ref", Some(node.node_ref.clone())),
         (
@@ -3834,18 +3965,26 @@ fn node_actions_menu(
                 .then(|| format_node_redacted_yaml(node))
                 .flatten(),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if let Some(value) = value {
+            let copy_dismiss = dismiss.clone();
             menu = menu.item(
-                PopupMenuItem::new(tr(lang, key))
-                    .icon(IconName::Copy)
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                        window.push_notification(
-                            Notification::success(tr(lang, "common.copied")),
-                            cx,
-                        );
-                    }),
+                CellMenuItem::new(
+                    SharedString::from(format!("node-act-copy-{idx}-{copy_ix}")),
+                    tr(lang, key),
+                )
+                .icon(CellIcon::Copy)
+                .on_click(move |_, window, cx| {
+                    copy_dismiss(window, cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                    window.push_notification(
+                        Notification::success(tr(lang, "common.copied")),
+                        cx,
+                    );
+                }),
             );
         }
     }
@@ -3854,21 +3993,26 @@ fn node_actions_menu(
     let node_ref = node.node_ref.clone();
     let hidden = !node.hidden;
     let target = entity.clone();
-    menu = menu.separator().item(
-        PopupMenuItem::new(tr(
-            lang,
-            if hidden {
-                "profiles.nodepool.hide"
-            } else {
-                "profiles.nodepool.restore"
-            },
-        ))
+    let hide_dismiss = dismiss.clone();
+    menu = menu.item(
+        CellMenuItem::new(
+            ("node-act-hide", idx),
+            tr(
+                lang,
+                if hidden {
+                    "profiles.nodepool.hide"
+                } else {
+                    "profiles.nodepool.restore"
+                },
+            ),
+        )
         .icon(if hidden {
-            IconName::EyeOff
+            CellIcon::EyeOff
         } else {
-            IconName::Eye
+            CellIcon::Eye
         })
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
+            hide_dismiss(window, cx);
             let _ = target.update(cx, |view, cx| {
                 if hidden {
                     view.profiles_page.node_pool.selected_refs.remove(&node_ref);
@@ -3889,18 +4033,22 @@ fn node_actions_menu(
     if let Some(id) = manual_id {
         let referenced = !node.references.is_empty();
         menu = menu.item(
-            PopupMenuItem::new(tr(
-                lang,
-                if referenced {
-                    "profiles.nodepool.delete_referenced_tip"
-                } else {
-                    "common.delete"
-                },
-            ))
-            .icon(gpui_kit::assets::IconName::Trash)
-            .danger()
+            CellMenuItem::new(
+                ("node-act-del", idx),
+                tr(
+                    lang,
+                    if referenced {
+                        "profiles.nodepool.delete_referenced_tip"
+                    } else {
+                        "common.delete"
+                    },
+                ),
+            )
+            .icon(CellIcon::Trash)
+            .destructive(!referenced)
             .disabled(referenced)
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
+                dismiss(window, cx);
                 let _ = entity.update(cx, |view, cx| {
                     view.dispatch(
                         UiAction::DeleteManualNode {
@@ -3926,7 +4074,6 @@ fn render_checkbox(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    let check_ink = appearance::contrasting_swatch_ink(cx.theme().primary);
     h_flex()
         .id(id.into())
         .debug_selector(move || debug_id)
@@ -3938,13 +4085,9 @@ fn render_checkbox(
         .border_1()
         .when(checked && !disabled, |box_el| {
             box_el
-                .bg(cx.theme().primary)
-                .border_color(cx.theme().primary)
-                .child(
-                    Icon::new(IconName::Check)
-                        .size(px(11.))
-                        .text_color(check_ink),
-                )
+                .bg(ink(c::PRIMARY, cx))
+                .border_color(ink(c::PRIMARY, cx))
+                .child(CellIcon::Check.el(11., ink(c::PRIMARY_FOREGROUND, cx)))
         })
         .when(!checked || disabled, |box_el| {
             box_el
@@ -3962,22 +4105,4 @@ fn render_checkbox(
             box_el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
         .into_any_element()
-}
-
-fn semantic_badge(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(10.5))
-        .line_height(px(15.))
-        .font_medium()
-        .bg(color.opacity(if dark { 0.16 } else { 0.10 }))
-        .border_1()
-        .border_color(color.opacity(if dark { 0.34 } else { 0.24 }))
-        .text_color(color)
-        .child(label.into())
 }

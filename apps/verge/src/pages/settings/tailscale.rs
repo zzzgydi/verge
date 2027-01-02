@@ -1,6 +1,7 @@
-use super::components::{SettingsSearch, SettingsSection, field};
+use super::components::{
+    SettingsSearch, SettingsSection, cell_button_box, cell_button_tip, field,
+};
 use crate::{
-    appearance::metrics,
     domain::{
         AppCommand, AppCommandOutput, RunMode, TailRemoteTarget, TailscaleSettings, TailscaleStatus,
     },
@@ -8,15 +9,17 @@ use crate::{
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
+use cell_ui::tokens::{space, style as ts};
+use cell_ui::{
+    Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Switch, SwitchSize, TwExt as _,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    WindowExt as _,
     dialog::DialogButtonProps,
     form::{field as form_field, v_form as dialog_v_form},
     h_flex,
-    input::{Input, InputState},
+    input::InputState,
     notification::Notification,
-    switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -222,10 +225,12 @@ pub(super) fn render(
         .label(tr(lang, "ts.name"))
         .description(tr(lang, "ts.name_hint"))
         .keywords(&["tailscale", "hostname", "device", "主机名"])
-        .child(div().w(px(166.)).flex_shrink_0().child(gpui_kit::Styled::h(
-            Input::new(&form.name).small().disabled(busy),
-            px(metrics::TOOLBAR_CONTROL_HEIGHT),
-        )));
+        .child(
+            div()
+                .w(px(180.))
+                .flex_shrink_0()
+                .child(CellInput::new(&form.name).size(ControlSize::Small).disabled(busy)),
+        );
     let advanced_rows = if form.advanced || search.is_active() {
         let mut rows = Vec::with_capacity(4);
         for (key, hint, keywords, value) in [
@@ -242,6 +247,7 @@ pub(super) fn render(
                 form.magic_dns,
             ),
         ] {
+            let toggle_owner = cx.entity();
             rows.push(
                 field()
                     .label(tr(lang, key))
@@ -249,19 +255,19 @@ pub(super) fn render(
                     .keywords(keywords)
                     .child(
                         h_flex().justify_end().child(
-                            Switch::new(key)
-                                .accessibility_label(tr(lang, key))
-                                .checked(value)
+                            Switch::new(key, value)
+                                .size(SwitchSize::Medium)
                                 .disabled(busy)
-                                .when(!busy, |s| s.cursor_pointer())
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    if key == "ts.route_ips" {
-                                        this.tailscale_form.route_ips = *checked;
-                                    } else {
-                                        this.tailscale_form.magic_dns = *checked;
-                                    }
-                                    cx.notify();
-                                })),
+                                .on_change(move |checked, _, cx| {
+                                    toggle_owner.update(cx, |this, cx| {
+                                        if key == "ts.route_ips" {
+                                            this.tailscale_form.route_ips = checked;
+                                        } else {
+                                            this.tailscale_form.magic_dns = checked;
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
                         ),
                     ),
             );
@@ -271,20 +277,26 @@ pub(super) fn render(
                 .label(tr(lang, "ts.subnets"))
                 .description(tr(lang, "ts.subnets_hint"))
                 .keywords(&["tailscale", "subnet", "cidr", "子网"])
-                .child(gpui_kit::Styled::h(
-                    Input::new(&form.subnets).small().disabled(busy),
-                    px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                )),
+                .child(
+                    div().w(px(220.)).child(
+                        CellInput::new(&form.subnets)
+                            .size(ControlSize::Small)
+                            .disabled(busy),
+                    ),
+                ),
         );
         rows.push(
             field()
                 .label(tr(lang, "ts.exit"))
                 .description(tr(lang, "ts.exit_hint"))
                 .keywords(&["tailscale", "exit node", "出口节点"])
-                .child(gpui_kit::Styled::h(
-                    Input::new(&form.exit).small().disabled(busy),
-                    px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                )),
+                .child(
+                    div().w(px(180.)).child(
+                        CellInput::new(&form.exit)
+                            .size(ControlSize::Small)
+                            .disabled(busy),
+                    ),
+                ),
         );
         rows
     } else {
@@ -305,11 +317,9 @@ pub(super) fn render(
                 .when(ts.enabled, |row| {
                     row.child(
                         Button::new("ts-disable")
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
                             .label(tr(lang, "common.disable"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(mut settings) = this.state.core_network_settings.clone()
@@ -323,15 +333,12 @@ pub(super) fn render(
                             })),
                     )
                 })
-                .child(
+                .child(cell_button_box(
+                    "ts-connect",
                     Button::new("ts-connect")
-                        .debug_selector(|| "ts-connect".to_string())
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .primary()
+                        .variant(ButtonVariant::Primary)
+                        .size(ControlSize::Small)
                         .disabled(busy || no_profile)
-                        .loading(checking)
-                        .when(!busy && !no_profile, |b| b.cursor_pointer())
                         .label(tr(
                             lang,
                             if ts.enabled {
@@ -343,7 +350,7 @@ pub(super) fn render(
                         .on_click(
                             cx.listener(|this, _, window, cx| this.connect_tailscale(window, cx)),
                         ),
-                ),
+                )),
         )
         .row(
             field()
@@ -352,10 +359,9 @@ pub(super) fn render(
                 .keywords(&["tailscale", "admin", "machines", "权限"])
                 .child(
                     Button::new("ts-admin")
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
-                        .cursor_pointer()
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .leading(Icon::ArrowUpRight)
                         .label(tr(lang, "ts.manage"))
                         .on_click(|_, _, cx| {
                             cx.open_url("https://login.tailscale.com/admin/machines")
@@ -367,13 +373,11 @@ pub(super) fn render(
                 .label(tr(lang, "ts.routing"))
                 .description(tr(lang, "ts.routing_hint"))
                 .keywords(&["tailscale", "routing", "advanced", "分流", "高级"])
-                .child(
+                .child(cell_button_box(
+                    "ts-advanced",
                     Button::new("ts-advanced")
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
-                        .cursor_pointer()
-                        .debug_selector(|| "ts-advanced".to_string())
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
                         .label(tr(
                             lang,
                             if form.advanced {
@@ -386,7 +390,7 @@ pub(super) fn render(
                             this.tailscale_form.advanced = !this.tailscale_form.advanced;
                             cx.notify();
                         })),
-                ),
+                )),
         )
         .rows(advanced_rows);
 
@@ -420,25 +424,24 @@ pub(super) fn render(
                 .label(tr(lang, "ts.remote.devices"))
                 .description(tr(lang, hint))
                 .keywords(&["tailremote", "remote", "desktop", "远程桌面"])
-                .child(
+                .child(cell_button_box(
+                    "ts-remote-add",
                     Button::new("ts-remote-add")
-                        .debug_selector(|| "ts-remote-add".to_string())
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .leading(Icon::Plus)
                         .disabled(remote_busy)
-                        .when(!remote_busy, |b| b.cursor_pointer())
                         .label(tr(lang, "ts.remote.add"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_tailremote_dialog(None, window, cx);
                         })),
-                ),
+                )),
         );
     if targets.is_empty() {
         remote = remote.notice(
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(ts::NOTE)
+                .muted_fg(cx)
                 .child(tr(lang, "ts.remote.empty")),
         );
     }
@@ -449,25 +452,27 @@ pub(super) fn render(
         let mut removed = targets.clone();
         removed.remove(ix);
         let display_addr = crate::domain::tailremote_display(&target.address).to_owned();
+        let delete_id: SharedString = format!("ts-remote-delete-{}", target.id).into();
         remote = remote.row(
             field()
                 .label(target.name.clone())
                 .description(display_addr)
+                .description_mono(true)
                 .keywords(&["tailremote", "device", "remote"])
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap_n(space::_6)
                         .items_center()
                         .child(
                             Button::new(SharedString::from(format!(
                                 "ts-remote-open-{}",
                                 target.id
                             )))
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .disabled(!can_open_remote)
-                            .when(can_open_remote, |b| b.cursor_pointer())
                             .label(tr(lang, "ts.remote.open_short"))
                             .on_click(move |_, window, cx| {
                                 match crate::domain::tailremote_url(&open_url) {
@@ -482,45 +487,29 @@ pub(super) fn render(
                                 "ts-remote-edit-{}",
                                 target.id
                             )))
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .ghost()
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Small)
                             .disabled(remote_busy)
-                            .when(!remote_busy, |b| b.cursor_pointer())
                             .label(tr(lang, "ts.remote.edit"))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.open_tailremote_dialog(
-                                        Some(edit_target.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_tailremote_dialog(Some(edit_target.clone()), window, cx);
+                            })),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "ts-remote-delete-{}",
-                                target.id
-                            )))
-                            .icon(IconName::Close)
-                            .accessibility_label(tr(lang, "ts.remote.delete"))
-                            .tooltip(tr(lang, "ts.remote.delete"))
-                            .small()
-                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .ghost()
-                            .disabled(remote_busy)
-                            .when(!remote_busy, |b| b.cursor_pointer())
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
+                        .child(cell_button_tip(
+                            SharedString::from(format!("{delete_id}-tip")),
+                            None,
+                            tr(lang, "ts.remote.delete"),
+                            Button::new(delete_id)
+                                .variant(ButtonVariant::Icon)
+                                .icon(Icon::Close)
+                                .disabled(remote_busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(
                                         UiAction::UpdateTailRemoteTargets(removed.clone()),
                                         cx,
                                     );
-                                },
-                            )),
-                        ),
+                                })),
+                        )),
                 ),
         );
     }
@@ -532,22 +521,22 @@ pub(super) fn render(
             .keywords(&["tailremote", "quick", "desktop", "远程"])
             .child(
                 h_flex()
-                    .w_full()
-                    .gap_2()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap_n(space::_8)
                     .items_center()
-                    .child(div().flex_1().min_w(px(180.)).child(gpui_kit::Styled::h(
-                        Input::new(&form.target).small(),
-                        px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                    )))
                     .child(
+                        div()
+                            .w(px(210.))
+                            .child(CellInput::new(&form.target).size(ControlSize::Small)),
+                    )
+                    .child(cell_button_box(
+                        "ts-open",
                         Button::new("ts-open")
-                            .debug_selector(|| "ts-open".to_string())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .label(tr(lang, "ts.remote.open_short"))
                             .disabled(!can_open_remote)
-                            .when(can_open_remote, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 match crate::domain::tailremote_url(
                                     &this.tailscale_form.target.read(cx).value(),
@@ -559,7 +548,7 @@ pub(super) fn render(
                                     ),
                                 }
                             })),
-                    ),
+                    )),
             ),
     );
 
@@ -653,45 +642,46 @@ impl MainView {
                 .title(title)
                 .width(rems(30.).to_pixels(window.rem_size()))
                 .child(
-                    div().px(px(4.)).py(px(2.)).child(
+                    div().px_n(space::_4).py_n(space::_2).child(
                         dialog_v_form()
                             .child(
                                 form_field()
                                     .label(tr(lang, "ts.remote.dialog.name"))
                                     .required(true)
-                                    .child(Input::new(&name_input)),
+                                    .child(CellInput::new(&name_input).size(ControlSize::Small)),
                             )
                             .child(
                                 form_field()
                                     .label(tr(lang, "ts.target"))
                                     .required(true)
                                     .description(tr(lang, "ts.target_hint"))
-                                    .child(Input::new(&addr_input)),
+                                    .child(CellInput::new(&addr_input).size(ControlSize::Small)),
                             ),
                     ),
                 )
                 .footer(
                     h_flex()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .justify_end()
                         .child(
                             Button::new("ts-remote-cancel")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.cancel"))
-                                .cursor_pointer()
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(
+                        .child(cell_button_box(
+                            "ts-remote-save",
                             Button::new("ts-remote-save")
-                                .debug_selector(|| "ts-remote-save".to_string())
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.save"))
-                                .primary()
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     if save_click(window, cx) {
                                         window.close_dialog(cx);
                                     }
                                 }),
-                        ),
+                        )),
                 )
                 .button_props(
                     DialogButtonProps::default()

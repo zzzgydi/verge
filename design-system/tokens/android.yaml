@@ -1,0 +1,154 @@
+# [INPUT]: 依赖 common.yaml 的原子阶与曲线表锚，small.yaml 的小端阶。
+# [OUTPUT]: 提供 Android 与鸿蒙的独有令牌（liqglass 是唯一玻璃材质 cell-liqglass 的参数，glass 是控件按压与页头几何，其余是本族独读的叶）。
+# [POS]: Android 一族的覆盖层：路径已存在即覆写本族的值，否则是只出到 Android 与鸿蒙的新叶。两端按设计宽 402 排版（CCDesignDensity 与 CCDensity），字阶与几何取自 small.yaml。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# cell-liqglass：Android 与鸿蒙唯一的玻璃。光向与染色取自 Web 的 ui/glass.css，边光更薄。
+liqglass:
+  number:
+    # 背景采样、斜向染色、右上冷反光、底缘薄息、锥形受光的发丝切面、贴边的内高光与外影。
+    # high 与 low 是染色在受光角与背光角的不透明度；accentLow 是强调色玻璃在背光角的不透明度，accentMix 是受光角掺入的白。
+    # edgeBlur 是页缘的模糊：页头与底栏之下的内容要化成一片，读不出字（iPhone 的渐进模糊在同一段是 14 到 64）。
+    blur: 8
+    edgeBlur: 24
+    saturation: 1.5
+    angle: 144
+    high: { light: 0.82, dark: 0.74 }
+    low: { light: 0.34, dark: 0.42 }
+    accentLow: 0.9
+    accentMix: 0.12
+    reflection: { light: 0.14, dark: 0.08 }
+    edge: { light: 0.12, dark: 0.16 }
+    breath: { light: 0.07, dark: 0.08 }
+    ray: { light: 0.92, dark: 0.34 }
+    # 切面是一根发丝，亮度随锥形光走；内高光从切面向内几个单位里淡尽，与它同一方向的光，起角早 18 度。
+    rimWidth: 0.6
+    rimAngle: 48
+    rimReflection: 0.18
+    glowDepth: 3
+    glowAngle: 30
+    glow: 0.5
+    # 切面上沿添一线亮，下沿添一线暗。外影：两倍标准差、下移与浓度。
+    top: { light: 0.6, dark: 0.24 }
+    shade: { light: 0.05, dark: 0.2 }
+    shadowBlur: 10
+    shadowY: 3
+    shadowOpacity: 0.07
+    # 按住：前景色平铺在染色之上、边光之下。
+    press: { light: 0.06, dark: 0.10 }
+
+# 控件与页头共用的几何、按压与菜单底色（取自 ColorOS 的同类件）。
+glass:
+  number:
+    # 按下蒙层：亮 #1F000000、暗 #33FFFFFF
+    couiPressMask: { light: 0.122, dark: 0.2 }
+    # 按下缩放按面积在 couiPressAreaMin² 到 couiPressAreaMax² 之间插值，按下、松手、蒙层各一条弹簧
+    couiPressMin: 0.85
+    couiPressMax: 0.97
+    couiPressAreaMin: 20
+    couiPressAreaMax: 150
+    couiPressResponse: 0.25
+    couiReleaseResponse: 0.5
+    couiReleaseBounce: 0.6
+    couiMaskResponse: 0.3
+    # 顶栏一张面：从屏顶铺到页头下再 couiTopExtra；不透明度 = min(1, 滚过距离 ÷ couiTopFadeSpan)
+    couiTopExtra: 24
+    couiTopFadeSpan: 30
+    couiPopupGray: { light: 1, dark: 0.2 }
+    # 分段控件的高与内缩，选中底是两端共用的平灰胶囊 home.segPickTint
+    couiSegHeight: *size36
+    couiSegInset: 3
+
+# mobile 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+mobile:
+  number:
+    # 设计宽：手机短边窄于它时，两端把像素密度按比例缩到这一宽（CCDesignDensity 与 CCDensity）。
+    designWidth: 402
+    # 选项行的单选点：外径、内芯、环宽，与 iOS 的 CCOptionRow 同值。
+    optionDot: *size20
+    optionDotCore: 10
+    optionDotRing: *stroke1_5
+    # 骨架里一排动作瓦片的角、高与间距。
+    cardActionRadius: '{radius.card}'
+    cardActionHeight: *size64
+    cardActionGap: *space10
+    # 编辑资料 sheet：页头到大头像。
+    editAvatarGap: *space10
+    # 抽屉行高与段名下方的间隔。
+    railRow: *size40
+    railSectionGap: *space4
+    # 安卓圆角权重（ColorOS G1，系统缺省 1.7）：只当开关读，iOS 不读。玻璃 SDF 另取 couiSdf*。
+    cornerWeight: 1.7
+    # 行级文字进退的位移占行高的一半。
+    textRollRise: 0.5
+  seconds:
+    # 行级文字进退：出与进各走 textRoll 秒。
+    textRoll: 0.25
+    textRollDelay: 0.15
+  ease:
+    # 行级文字进退的两条曲线。
+    textRollMove: couiMove
+    textRollFade: couiFade
+
+# chatBar 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chatBar:
+  seconds:
+    # 按住说话的键按下缩小、松手弹回的时长。
+    grillePress: *motionLow
+
+# edgeBlur 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+edgeBlur:
+  number:
+    topStart: 0.12
+    bottomStart: 0.12
+
+
+chat:
+  number:
+    # 输入栏与附件栏发送钮里的箭头
+    sendIcon: *iconSmallSm
+    # 输入交互几何：发送钮按下缩放、预测栏阈值、收起位移与速度。
+    dismissSlop: 3
+  seconds:
+    # 发送钮在有字与没字之间的过渡。
+    sendFade: *motionLow
+    # 输入交互的时长；发送钮长按判定在 architecture/truth/timing。
+    dismissSettle: 0.25
+
+# home 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+home:
+  number:
+    # 会话行的名字到预览：小端的行框已含行距，不再另加；ios.yaml 与 android.yaml 各写一次，两处同值由 parity-gate 核对。
+    rowNamePreviewGap: 0
+    # 锚点页在转场中裁成圆角矩形，落定为 0，进度越近 0 越接近 navCorner。
+    navCorner: 36
+
+# discover 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+discover:
+  number:
+    composerChipHeight: *size32
+    composerChipPadH: *space12
+    composerChipIconGap: *space6
+    mapPanelTop: *space8
+    mapPillSize: '{fontSize.read}'
+
+# send 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+send:
+  number:
+    # 文字超过这么多行不飞，只随整列上滑。
+    maxLines: 10
+    fadeShare: 0.4
+
+# sheet 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+sheet:
+  number:
+    listIcon: *iconSmallBase
+    listCheck: *iconSmallSm
+  seconds:
+    appFullscreenFade: *motionLow
+
+# minimized 段里 Android 一族 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+minimized:
+  number:
+    # 快照比例：Android 展开时拍的图缩这么多倍；活页预算归 limits 的 device.live_webviews
+    snapshotScale: 0.5

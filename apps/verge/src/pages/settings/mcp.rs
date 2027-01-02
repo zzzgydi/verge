@@ -1,33 +1,34 @@
 use super::components::{
-    SettingsSearch, SettingsSection, field, secondary_text_color, segmented_group, segmented_option,
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSearch, SettingsSection, cell_button_box,
+    cell_button_tip, cell_mono_path_chip, cell_notice_banner, cell_segmented_box, cell_switch_box,
+    field, secondary_text_color,
 };
 use crate::{
-    appearance::{self, metrics},
     domain::{
         DEFAULT_MCP_PORT, MAX_MCP_PORT, MCP_SCOPE_WRITE, MIN_MCP_PORT, McpAccessMode,
         McpAuditEntry, McpAuthKind, McpCallKind, McpSettings, McpSnapshot, PendingMcpAuthRequest,
         TapSessionStatus,
     },
     i18n::{self, Lang, tr},
-    pages::{
-        components::{status_pill, tag_pill},
-        mitm::{
-            format_diagnosis_scope_summary, format_lease_duration, semantic_pill, short_instance_id,
-        },
-    },
+    pages::mitm::{format_diagnosis_scope_summary, format_lease_duration, short_instance_id},
     ui::UiAction,
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha, is_dark};
+use cell_ui::tokens::{radius, space, style as ts};
+use cell_ui::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Look,
+    SegmentItem, Segmented, Select, SelectItem, SelectVariant, Switch, SwitchSize, TwExt as _,
+    TwSurfaceExt as _,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    WindowExt as _,
     dialog::DialogButtonProps,
     h_flex,
-    input::{Input, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    input::InputState,
     notification::Notification,
     scroll::ScrollableElement as _,
-    switch::Switch,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -94,6 +95,12 @@ impl McpClientSnippetKind {
             Self::Antigravity => "mcp_config.json (JSON)",
             Self::Pi => "~/.pi/agent/mcp.json (JSON)",
         }
+    }
+
+    fn from_display_name(name: &str) -> Option<Self> {
+        MCP_CLIENTS
+            .into_iter()
+            .find(|client| client.display_name() == name)
     }
 }
 
@@ -548,106 +555,80 @@ impl MainView {
         window.open_dialog(cx, move |dialog, _, cx| {
             let _observation = &observation;
             let grant_write = *grant_write_state.read(cx) && global_read_write;
-            let mono = cx.theme().mono_font_family.clone();
             let request_id_approve = request.request_id.clone();
             let request_id_deny = request.request_id.clone();
             let approve_owner = owner.clone();
             let deny_owner = owner.clone();
-            let draft_ro = grant_write_state.clone();
-            let draft_rw = grant_write_state.clone();
+            let draft_scope = grant_write_state.clone();
 
             let mut body = v_flex()
-                .gap_3()
+                .gap_n(space::_12)
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(cx.theme().foreground)
+                        .type_style(ts::BASE)
+                        .fg(cx)
                         .child(i18n::fmt_mcp_auth_dialog_desc(lang, &request.client_name)),
                 )
                 .child(
                     v_flex()
-                        .gap_1()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(cx.theme().muted)
+                        .gap_n(space::_4)
+                        .p_n(space::_12)
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .type_style(ts::LABEL)
+                                .muted_fg(cx)
                                 .child(tr(lang, "mcp.auth_dialog.callback")),
                         )
-                        .child(
-                            div()
-                                .font_family(mono)
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(request.redirect_uri.clone()),
-                        ),
+                        .child(crate::cell_bridge::fade_text_tail(
+                            request.redirect_uri.clone(),
+                            ts::LABEL,
+                            true,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
+                        .squircle_look(radius::CARD, Look::new().fill(ink(c::MUTED, cx))),
                 )
                 .child(
                     v_flex()
-                        .gap_1p5()
+                        .gap_n(space::_6)
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().foreground)
+                                .type_style(ts::LABEL)
+                                .fg(cx)
                                 .child(tr(lang, "mcp.auth_dialog.scope")),
                         )
                         .child(
-                            segmented_group(cx)
-                                .child(
-                                    segmented_option(
-                                        "mcp-auth-scope-ro",
-                                        tr(lang, "mcp.access_mode.readonly"),
-                                        !grant_write,
-                                        cx,
-                                    )
-                                    .debug_selector(|| "mcp-auth-scope-ro".into())
-                                    .cursor_pointer()
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            draft_ro.update(cx, |value, cx| {
-                                                *value = false;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    segmented_option(
-                                        "mcp-auth-scope-rw",
-                                        tr(lang, "mcp.access_mode.readwrite"),
-                                        grant_write,
-                                        cx,
-                                    )
-                                    .debug_selector(|| "mcp-auth-scope-rw".into())
-                                    .disabled(!global_read_write)
-                                    .when(global_read_write, |b| b.cursor_pointer())
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            if !global_read_write {
-                                                return;
-                                            }
-                                            draft_rw.update(cx, |value, cx| {
-                                                *value = true;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                ),
+                            Segmented::new(
+                                "mcp-auth-scope-seg",
+                                vec![
+                                    SegmentItem::new("ro", tr(lang, "mcp.access_mode.readonly")),
+                                    SegmentItem::new("rw", tr(lang, "mcp.access_mode.readwrite")),
+                                ],
+                                if grant_write { "rw" } else { "ro" },
+                            )
+                            .glass(true)
+                            .disabled(!global_read_write)
+                            .on_change(move |val, _, cx| {
+                                let next_write = val.as_ref() == "rw" && global_read_write;
+                                draft_scope.update(cx, |value, cx| {
+                                    *value = next_write;
+                                    cx.notify();
+                                });
+                            }),
                         ),
                 );
 
             if !global_read_write {
                 body = body.child(
                     div()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(cx.theme().muted)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "mcp.auth_dialog.readonly_locked")),
+                        .p_n(space::_10)
+                        .type_style(ts::NOTE)
+                        .muted_fg(cx)
+                        .child(tr(lang, "mcp.auth_dialog.readonly_locked"))
+                        .squircle_look(
+                            radius::CONTROL,
+                            Look::new().fill(ink(c::MUTED, cx)),
+                        ),
                 );
             }
 
@@ -658,12 +639,12 @@ impl MainView {
                 .footer(
                     h_flex()
                         .justify_end()
-                        .gap_2()
-                        .child(
+                        .gap_n(space::_8)
+                        .child(cell_button_box(
+                            "mcp-auth-dialog-deny",
                             Button::new("mcp-auth-dialog-deny")
-                                .debug_selector(|| "mcp-auth-dialog-deny".into())
-                                .outline()
-                                .cursor_pointer()
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "mcp.auth_dialog.deny"))
                                 .on_click(move |_, window, cx| {
                                     deny_owner.update(cx, |this, cx| {
@@ -678,12 +659,12 @@ impl MainView {
                                     });
                                     window.close_dialog(cx);
                                 }),
-                        )
-                        .child(
+                        ))
+                        .child(cell_button_box(
+                            "mcp-auth-dialog-approve",
                             Button::new("mcp-auth-dialog-approve")
-                                .debug_selector(|| "mcp-auth-dialog-approve".into())
-                                .primary()
-                                .cursor_pointer()
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "mcp.auth_dialog.approve"))
                                 .on_click(move |_, window, cx| {
                                     approve_owner.update(cx, |this, cx| {
@@ -698,14 +679,22 @@ impl MainView {
                                     });
                                     window.close_dialog(cx);
                                 }),
-                        ),
+                        )),
                 )
         });
     }
 
     pub(crate) fn open_mcp_clients_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let clients_scroll = window
+                .use_keyed_state("mcp-clients-dialog-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
+            let fg = ink(c::FOREGROUND, cx);
             let (lang, busy, active_clients) = {
                 let view = owner.read(cx);
                 let lang = view.lang();
@@ -725,144 +714,169 @@ impl MainView {
                     .unwrap_or_default();
                 (lang, busy, clients)
             };
-            let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
             let secondary = secondary_text_color(cx);
-            let border = cx.theme().border.opacity(0.6);
+            let border = ink(c::HAIRLINE_SUBTLE, cx);
 
             let body: AnyElement =
                 if active_clients.is_empty() {
                     div()
                         .debug_selector(|| "mcp-clients-empty".into())
                         .w_full()
-                        .py_6()
-                        .px_2()
-                        .text_xs()
-                        .line_height(px(18.))
+                        .py_n(space::_24)
+                        .px_n(space::_8)
+                        .type_style(ts::NOTE)
                         .text_color(secondary)
                         .text_center()
                         .child(tr(lang, "mcp.clients.empty"))
                         .into_any_element()
                 } else {
                     let total = active_clients.len();
-                    div()
-                        .id("mcp-clients-dialog-scroll")
-                        .debug_selector(|| "mcp-clients-dialog-scroll".into())
-                        .w_full()
-                        .max_h(px(400.))
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(v_flex().w_full().children(
-                            active_clients.into_iter().enumerate().map(|(ix, client)| {
-                                let has_write =
-                                    client.scopes.iter().any(|scope| scope == MCP_SCOPE_WRITE);
-                                let scope_label = tr(
-                                    lang,
-                                    if has_write {
-                                        "mcp.clients.scope_readwrite"
-                                    } else {
-                                        "mcp.clients.scope_readonly"
-                                    },
-                                );
-                                let time_desc = match client.last_used_at {
-                                    Some(ts) => {
-                                        i18n::fmt_mcp_client_last_used(lang, &format_grant_time(ts))
-                                    }
-                                    None => i18n::fmt_mcp_client_authorized(
-                                        lang,
-                                        &format_grant_time(client.created_at),
-                                    ),
-                                };
-                                let client_id = client.client_id.clone();
-                                let selector: SharedString =
-                                    format!("mcp-revoke-client-{client_id}").into();
-                                let debug_selector = selector.clone();
-                                let revoke_owner = owner.clone();
-                                h_flex()
+                    ScrollEdgeOverlay::new(
+                        div()
+                            .relative()
+                            .w_full()
+                            .max_h(px(400.))
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("mcp-clients-dialog-scroll")
+                                    .debug_selector(|| "mcp-clients-dialog-scroll".into())
                                     .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .py(px(10.))
-                                    .when(ix + 1 < total, |row| {
-                                        row.border_b_1().border_color(border)
-                                    })
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .line_height(px(20.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(client.client_name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .line_height(px(17.))
-                                                    .text_color(secondary)
-                                                    .child(time_desc),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(tag_pill(scope_label, has_write, cx))
-                                            .child(
-                                                Button::new(selector)
-                                                    .debug_selector(move || {
-                                                        debug_selector.to_string()
-                                                    })
-                                                    .small()
-                                                    .h(control_height)
-                                                    .outline()
-                                                    .danger()
-                                                    .disabled(busy)
-                                                    .when(!busy, |b| b.cursor_pointer())
-                                                    .label(tr(lang, "mcp.clients.revoke"))
-                                                    .on_click(move |_, _, cx| {
-                                                        revoke_owner.update(cx, |this, cx| {
-                                                            this.dispatch(
-                                                                UiAction::RevokeMcpClient(
-                                                                    client_id.clone(),
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            ),
-                                    )
-                            }),
-                        ))
-                        .into_any_element()
+                                    .max_h(px(400.))
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&clients_scroll)
+                                    .child(v_flex().w_full().children(
+                                        active_clients.into_iter().enumerate().map(|(ix, client)| {
+                                            let has_write = client
+                                                .scopes
+                                                .iter()
+                                                .any(|scope| scope == MCP_SCOPE_WRITE);
+                                            let scope_label = tr(
+                                                lang,
+                                                if has_write {
+                                                    "mcp.clients.scope_readwrite"
+                                                } else {
+                                                    "mcp.clients.scope_readonly"
+                                                },
+                                            );
+                                            let time_desc = match client.last_used_at {
+                                                Some(ts) => i18n::fmt_mcp_client_last_used(
+                                                    lang,
+                                                    &format_grant_time(ts),
+                                                ),
+                                                None => i18n::fmt_mcp_client_authorized(
+                                                    lang,
+                                                    &format_grant_time(client.created_at),
+                                                ),
+                                            };
+                                            let client_id = client.client_id.clone();
+                                            let selector: SharedString =
+                                                format!("mcp-revoke-client-{client_id}").into();
+                                            let revoke_owner = owner.clone();
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_n(space::_12)
+                                                .py_n(space::_12)
+                                                .when(ix + 1 < total, |row| {
+                                                    row.border_b_1().border_color(border)
+                                                })
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_n(space::_2)
+                                                        .child(crate::cell_bridge::fade_text(
+                                                            client.client_name,
+                                                            ts::BASE,
+                                                            false,
+                                                            fg,
+                                                            cx,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .type_style(ts::NOTE)
+                                                                .text_color(secondary)
+                                                                .child(time_desc),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap_n(space::_8)
+                                                        .child(Badge::new(scope_label).variant(
+                                                            if has_write {
+                                                                BadgeVariant::Tinted
+                                                            } else {
+                                                                BadgeVariant::Secondary
+                                                            },
+                                                        ))
+                                                        .child(cell_button_box(
+                                                            selector.clone(),
+                                                            Button::new(selector)
+                                                                .variant(ButtonVariant::Danger)
+                                                                .size(ControlSize::Small)
+                                                                .disabled(busy)
+                                                                .label(tr(
+                                                                    lang,
+                                                                    "mcp.clients.revoke",
+                                                                ))
+                                                                .on_click(move |_, _, cx| {
+                                                                    revoke_owner.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.dispatch(
+                                                                                UiAction::RevokeMcpClient(
+                                                                                    client_id.clone(),
+                                                                                ),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )),
+                                                )
+                                        }),
+                                    )),
+                            )
+                            .vertical_scrollbar(&clients_scroll),
+                        clients_scroll,
+                        ScrollEdgeMode::ListRims(popover_bg),
+                    )
+                    .into_any_element()
                 };
 
             dialog
                 .title(tr(lang, "mcp.clients.row_label"))
                 .width(px(520.))
                 .child(body)
-                .footer(
-                    h_flex().justify_end().child(
-                        Button::new("mcp-clients-dialog-close")
-                            .debug_selector(|| "mcp-clients-dialog-close".into())
-                            .outline()
-                            .cursor_pointer()
-                            .label(tr(lang, "common.close"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-                )
+                .footer(h_flex().justify_end().child(cell_button_box(
+                    "mcp-clients-dialog-close",
+                    Button::new("mcp-clients-dialog-close")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .label(tr(lang, "common.close"))
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )))
         });
     }
 
     pub(crate) fn open_mcp_audit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dispatch(UiAction::RefreshTapStatus, cx);
         let owner = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let audit_scroll = window
+                .use_keyed_state("mcp-audit-dialog-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
+            let fg = ink(c::FOREGROUND, cx);
             let (lang, busy, tap_busy, tap_status, recent_calls) = {
                 let view = owner.read(cx);
                 let lang = view.lang();
@@ -878,10 +892,9 @@ impl MainView {
                 (lang, busy, tap_busy, tap_status, calls)
             };
             let total_calls = recent_calls.len();
-            let mono = cx.theme().mono_font_family.clone();
             let secondary = secondary_text_color(cx);
-            let border = cx.theme().border.opacity(0.6);
-            let dark = cx.theme().is_dark();
+            let border = ink(c::HAIRLINE_SUBTLE, cx);
+            let dark = is_dark(cx);
 
             let active_instance = tap_status
                 .running
@@ -892,17 +905,22 @@ impl MainView {
             let session_banner: Option<AnyElement> = active_instance.map(|instance_id| {
                 let diagnosis = tap_status.diagnosis.as_ref();
                 let is_active_diagnosis = diagnosis.is_some_and(|d| !d.taken_over);
-                let accent = if is_active_diagnosis {
-                    cx.theme().warning
-                } else if diagnosis.is_some() {
-                    cx.theme().chart_2
-                } else {
-                    cx.theme().success
-                };
-                let badge_label = match diagnosis {
-                    Some(d) if !d.taken_over => tr(lang, "mitm.diagnosis.badge"),
-                    Some(_) => tr(lang, "mitm.diagnosis.taken_over_badge"),
-                    None => tr(lang, "mcp.audit.active_session_regular"),
+                let (tone, badge_variant, badge_label) = match diagnosis {
+                    Some(d) if !d.taken_over => (
+                        c::WARNING,
+                        BadgeVariant::Warning,
+                        tr(lang, "mitm.diagnosis.badge"),
+                    ),
+                    Some(_) => (
+                        c::INFO,
+                        BadgeVariant::Info,
+                        tr(lang, "mitm.diagnosis.taken_over_badge"),
+                    ),
+                    None => (
+                        c::SUCCESS,
+                        BadgeVariant::Success,
+                        tr(lang, "mcp.audit.active_session_regular"),
+                    ),
                 };
                 let meta_line = match diagnosis {
                     Some(d) => {
@@ -948,69 +966,49 @@ impl MainView {
                 h_flex()
                     .debug_selector(|| "mcp-audit-tap-session".into())
                     .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .gap_2()
+                    .pxy(space::_12, space::_10)
+                    .gap_n(space::_8)
                     .items_center()
                     .justify_between()
-                    .rounded(px(8.))
-                    .bg(accent.opacity(if dark { 0.12 } else { 0.08 }))
-                    .border_1()
-                    .border_color(accent.opacity(if dark { 0.35 } else { 0.25 }))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(3.))
+                            .gap_n(space::_4)
                             .child(
                                 h_flex()
                                     .items_center()
                                     .flex_wrap()
-                                    .gap_1p5()
-                                    .child(semantic_pill(badge_label, accent, cx))
+                                    .gap_n(space::_6)
+                                    .child(Badge::new(badge_label).variant(badge_variant))
                                     .child(
                                         div()
-                                            .font_family(mono.clone())
-                                            .text_size(px(10.5))
+                                            .type_style(ts::CAPTION)
+                                            .mono()
                                             .text_color(secondary)
                                             .child(short_id),
                                     )
                                     .when_some(scope_chip, |row, chip| {
-                                        row.child(
-                                            div()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(cx.theme().muted)
-                                                .font_family(mono.clone())
-                                                .text_size(px(10.5))
-                                                .text_color(secondary)
-                                                .child(chip),
-                                        )
+                                        row.child(Badge::new(chip).variant(BadgeVariant::Secondary))
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(meta_line),
-                            ),
+                            .child(div().type_style(ts::NOTE).fg(cx).child(meta_line)),
                     )
                     .child(
                         h_flex()
                             .flex_shrink_0()
                             .items_center()
-                            .gap_1p5()
+                            .gap_n(space::_6)
                             .when(is_active_diagnosis, |actions| {
-                                actions.child(
+                                actions.child(cell_button_tip(
+                                    "mcp-audit-take-over-tip",
+                                    Some("mcp-audit-take-over"),
+                                    tr(lang, "mitm.diagnosis.take_over_tooltip"),
                                     Button::new("mcp-audit-take-over")
-                                        .debug_selector(|| "mcp-audit-take-over".into())
-                                        .xsmall()
-                                        .outline()
+                                        .variant(ButtonVariant::Secondary)
+                                        .size(ControlSize::Small)
                                         .disabled(tap_busy)
-                                        .when(!tap_busy, |b| b.cursor_pointer())
                                         .label(tr(lang, "mitm.diagnosis.take_over"))
-                                        .tooltip(tr(lang, "mitm.diagnosis.take_over_tooltip"))
                                         .on_click(move |_, _, cx| {
                                             take_over_owner.update(cx, |this, cx| {
                                                 this.dispatch(
@@ -1021,23 +1019,27 @@ impl MainView {
                                                 );
                                             });
                                         }),
-                                )
+                                ))
                             })
-                            .child(
+                            .child(cell_button_tip(
+                                "mcp-audit-stop-tap-tip",
+                                Some("mcp-audit-stop-tap"),
+                                tr(lang, "mcp.audit.stop_session_tooltip"),
                                 Button::new("mcp-audit-stop-tap")
-                                    .debug_selector(|| "mcp-audit-stop-tap".into())
-                                    .xsmall()
-                                    .danger()
+                                    .variant(ButtonVariant::Danger)
+                                    .size(ControlSize::Small)
                                     .disabled(tap_busy)
-                                    .when(!tap_busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "mcp.audit.stop_session"))
-                                    .tooltip(tr(lang, "mcp.audit.stop_session_tooltip"))
                                     .on_click(move |_, window, cx| {
                                         stop_owner.update(cx, |this, cx| {
                                             this.stop_mitm_for_instance(&instance_id, window, cx);
                                         });
                                     }),
-                            ),
+                            )),
+                    )
+                    .squircle_look(
+                        radius::CARD,
+                        Look::new().fill(ink_alpha(tone, if dark { 0.14 } else { 0.09 }, cx)),
                     )
                     .into_any_element()
             });
@@ -1046,58 +1048,71 @@ impl MainView {
                 div()
                     .debug_selector(|| "mcp-audit-empty".into())
                     .w_full()
-                    .py_6()
-                    .px_2()
-                    .text_xs()
-                    .line_height(px(18.))
+                    .py_n(space::_24)
+                    .px_n(space::_8)
+                    .type_style(ts::NOTE)
                     .text_color(secondary)
                     .text_center()
                     .child(tr(lang, "mcp.audit.empty_hint"))
                     .into_any_element()
             } else {
                 let visible_count = total_calls.min(MAX_VISIBLE_AUDIT_ENTRIES);
-                let mut container = v_flex().w_full().gap_2();
+                let mut container = v_flex().w_full().gap_n(space::_8);
                 if total_calls > MAX_VISIBLE_AUDIT_ENTRIES {
-                    container = container.child(div().text_xs().text_color(secondary).child(
-                        i18n::fmt_mcp_audit_showing(lang, MAX_VISIBLE_AUDIT_ENTRIES, total_calls),
-                    ));
+                    container = container.child(
+                        div().type_style(ts::NOTE).text_color(secondary).child(
+                            i18n::fmt_mcp_audit_showing(lang, MAX_VISIBLE_AUDIT_ENTRIES, total_calls),
+                        ),
+                    );
                 }
-                container = container.child(
+                container = container.child(ScrollEdgeOverlay::new(
                     div()
-                        .id("mcp-audit-dialog-scroll")
-                        .debug_selector(|| "mcp-audit-dialog-scroll".into())
+                        .relative()
                         .w_full()
                         .max_h(px(420.))
                         .min_h_0()
-                        .overflow_y_scrollbar()
+                        .overflow_hidden()
                         .child(
-                            v_flex().w_full().children(
-                                recent_calls
-                                    .iter()
-                                    .take(MAX_VISIBLE_AUDIT_ENTRIES)
-                                    .enumerate()
-                                    .map(|(ix, entry)| {
-                                        let client_label = display_client_name(lang, entry);
-                                        let title = format!("{client_label} · {}", entry.target);
-                                        let status_color = if entry.ok {
-                                            cx.theme().success
-                                        } else {
-                                            cx.theme().danger
-                                        };
-                                        let status_text = tr(
-                                            lang,
-                                            if entry.ok {
-                                                "mcp.audit.ok"
-                                            } else {
-                                                "mcp.audit.failed"
-                                            },
-                                        );
-                                        let time_text = format_audit_time(entry.timestamp);
-                                        let mono_time = mono.clone();
-                                        let row_debug = format!("mcp-audit-entry-{}", entry.id);
-                                        let locator = parse_tap_flow_audit(entry);
-                                        let scope_text =
-                                            audit_read_scope_display(lang, entry, locator.as_ref())
+                            div()
+                                .id("mcp-audit-dialog-scroll")
+                                .debug_selector(|| "mcp-audit-dialog-scroll".into())
+                                .w_full()
+                                .max_h(px(420.))
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&audit_scroll)
+                                .child(
+                                    v_flex().w_full().children(
+                                        recent_calls
+                                            .iter()
+                                            .take(MAX_VISIBLE_AUDIT_ENTRIES)
+                                            .enumerate()
+                                            .map(|(ix, entry)| {
+                                                let client_label = display_client_name(lang, entry);
+                                                let title =
+                                                    format!("{client_label} · {}", entry.target);
+                                                let status_color = if entry.ok {
+                                                    ink(c::SUCCESS, cx)
+                                                } else {
+                                                    ink(c::DESTRUCTIVE, cx)
+                                                };
+                                                let status_text = tr(
+                                                    lang,
+                                                    if entry.ok {
+                                                        "mcp.audit.ok"
+                                                    } else {
+                                                        "mcp.audit.failed"
+                                                    },
+                                                );
+                                                let time_text = format_audit_time(entry.timestamp);
+                                                let row_debug =
+                                                    format!("mcp-audit-entry-{}", entry.id);
+                                                let locator = parse_tap_flow_audit(entry);
+                                                let scope_text = audit_read_scope_display(
+                                                    lang,
+                                                    entry,
+                                                    locator.as_ref(),
+                                                )
                                                 .map(|scope| {
                                                     i18n::fmt(
                                                         lang,
@@ -1105,174 +1120,198 @@ impl MainView {
                                                         &[("scope", &scope)],
                                                     )
                                                 });
-                                        let scope_debug = format!("mcp-audit-scope-{}", entry.id);
-                                        let locate_action: Option<AnyElement> =
-                                            locator.map(|loc| {
-                                                if matches_current_tap_instance(
-                                                    &tap_status,
-                                                    &loc.instance_id,
-                                                ) {
-                                                    let btn_id: SharedString =
-                                                        format!("mcp-audit-locate-{}", entry.id)
+                                                let scope_debug =
+                                                    format!("mcp-audit-scope-{}", entry.id);
+                                                let locate_action: Option<AnyElement> =
+                                                    locator.map(|loc| {
+                                                        if matches_current_tap_instance(
+                                                            &tap_status,
+                                                            &loc.instance_id,
+                                                        ) {
+                                                            let btn_id: SharedString = format!(
+                                                                "mcp-audit-locate-{}",
+                                                                entry.id
+                                                            )
                                                             .into();
-                                                    let btn_debug = btn_id.clone();
-                                                    let locate_owner = owner.clone();
-                                                    let expected_instance = loc.instance_id;
-                                                    let flow_id = loc.flow_id;
-                                                    let label = i18n::fmt(
-                                                        lang,
-                                                        "mcp.audit.locate_flow",
-                                                        &[("id", &flow_id.to_string())],
-                                                    );
-                                                    Button::new(btn_id)
-                                                        .debug_selector(move || {
-                                                            btn_debug.to_string()
-                                                        })
-                                                        .xsmall()
-                                                        .outline()
-                                                        .cursor_pointer()
-                                                        .label(label)
-                                                        .tooltip(tr(
-                                                            lang,
-                                                            "mcp.audit.locate_tooltip",
-                                                        ))
-                                                        .on_click(move |_, window, cx| {
-                                                            let located = locate_owner.update(
-                                                                cx,
-                                                                |this, cx| {
-                                                                    this.locate_mitm_flow(
-                                                                        &expected_instance,
-                                                                        flow_id,
-                                                                        window,
-                                                                        cx,
-                                                                    )
+                                                            let locate_owner = owner.clone();
+                                                            let expected_instance = loc.instance_id;
+                                                            let flow_id = loc.flow_id;
+                                                            let label = i18n::fmt(
+                                                                lang,
+                                                                "mcp.audit.locate_flow",
+                                                                &[("id", &flow_id.to_string())],
+                                                            );
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "{btn_id}-tip"
+                                                                )))
+                                                                .fixed_box()
+                                                                .debug_selector({
+                                                                    let btn_dbg = btn_id.clone();
+                                                                    move || btn_dbg.to_string()
+                                                                })
+                                                                .tooltip(cell_ui::tip(tr(
+                                                                    lang,
+                                                                    "mcp.audit.locate_tooltip",
+                                                                )))
+                                                                .child(
+                                                                    Button::new(btn_id)
+                                                                        .variant(
+                                                                            ButtonVariant::Secondary,
+                                                                        )
+                                                                        .size(ControlSize::Small)
+                                                                        .label(label)
+                                                                        .on_click(
+                                                                            move |_, window, cx| {
+                                                                                let located =
+                                                                                    locate_owner
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |this,
+                                                                                             cx| {
+                                                                                                this.locate_mitm_flow(
+                                                                                                    &expected_instance,
+                                                                                                    flow_id,
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                )
+                                                                                            },
+                                                                                        );
+                                                                                if located {
+                                                                                    window
+                                                                                        .close_dialog(
+                                                                                            cx,
+                                                                                        );
+                                                                                }
+                                                                            },
+                                                                        ),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            let pill_debug = format!(
+                                                                "mcp-audit-other-instance-{}",
+                                                                entry.id
+                                                            );
+                                                            let label = tr(
+                                                                lang,
+                                                                if tap_status.running {
+                                                                    "mcp.audit.other_instance"
+                                                                } else {
+                                                                    "mcp.audit.session_ended"
                                                                 },
                                                             );
-                                                            if located {
-                                                                window.close_dialog(cx);
-                                                            }
-                                                        })
-                                                        .into_any_element()
-                                                } else {
-                                                    let pill_debug = format!(
-                                                        "mcp-audit-other-instance-{}",
-                                                        entry.id
-                                                    );
-                                                    let label = tr(
-                                                        lang,
-                                                        if tap_status.running {
-                                                            "mcp.audit.other_instance"
-                                                        } else {
-                                                            "mcp.audit.session_ended"
-                                                        },
-                                                    );
-                                                    div()
-                                                        .debug_selector(move || pill_debug)
-                                                        .flex_shrink_0()
-                                                        .px(px(6.))
-                                                        .py(px(1.))
-                                                        .rounded(px(5.))
-                                                        .bg(cx.theme().muted)
-                                                        .text_size(px(10.5))
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(label)
-                                                        .into_any_element()
-                                                }
-                                            });
-                                        h_flex()
-                                            .debug_selector(move || row_debug)
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .py(px(10.))
-                                            .when(ix + 1 < visible_count, |row| {
-                                                row.border_b_1().border_color(border)
-                                            })
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .line_height(px(20.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(cx.theme().foreground)
-                                                            .child(title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .line_height(px(17.))
-                                                            .text_color(secondary)
-                                                            .child(entry.summary.clone()),
-                                                    )
-                                                    .when_some(scope_text, |col, scope| {
-                                                        col.child(
                                                             div()
-                                                                .debug_selector(move || scope_debug)
-                                                                .text_size(px(11.))
-                                                                .line_height(px(16.))
-                                                                .text_color(cx.theme().primary)
-                                                                .child(scope),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
+                                                                .debug_selector(move || pill_debug)
+                                                                .fixed_box()
+                                                                .child(
+                                                                    Badge::new(label).variant(
+                                                                        BadgeVariant::Secondary,
+                                                                    ),
+                                                                )
+                                                                .into_any_element()
+                                                        }
+                                                    });
                                                 h_flex()
-                                                    .flex_shrink_0()
+                                                    .debug_selector(move || row_debug)
+                                                    .w_full()
                                                     .items_center()
-                                                    .gap_2()
-                                                    .when_some(locate_action, |row, action| {
-                                                        row.child(action)
+                                                    .justify_between()
+                                                    .gap_n(space::_12)
+                                                    .py_n(space::_12)
+                                                    .when(ix + 1 < visible_count, |row| {
+                                                        row.border_b_1().border_color(border)
                                                     })
-                                                    .when(entry.write_action, |row| {
-                                                        row.child(tag_pill(
-                                                            tr(lang, "mcp.audit.write"),
-                                                            true,
-                                                            cx,
-                                                        ))
-                                                    })
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_n(space::_2)
+                                                            .child(crate::cell_bridge::fade_text(
+                                                                title,
+                                                                ts::BASE,
+                                                                false,
+                                                                fg,
+                                                                cx,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .type_style(ts::NOTE)
+                                                                    .text_color(secondary)
+                                                                    .child(entry.summary.clone()),
+                                                            )
+                                                            .when_some(scope_text, |col, scope| {
+                                                                col.child(
+                                                                    div()
+                                                                        .debug_selector(
+                                                                            move || scope_debug,
+                                                                        )
+                                                                        .type_style(ts::CAPTION)
+                                                                        .tone_fg(c::INFO, cx)
+                                                                        .child(scope),
+                                                                )
+                                                            }),
+                                                    )
                                                     .child(
                                                         h_flex()
+                                                            .flex_shrink_0()
                                                             .items_center()
-                                                            .gap_1()
+                                                            .gap_n(space::_8)
+                                                            .when_some(
+                                                                locate_action,
+                                                                |row, action| row.child(action),
+                                                            )
+                                                            .when(entry.write_action, |row| {
+                                                                row.child(
+                                                                    Badge::new(tr(
+                                                                        lang,
+                                                                        "mcp.audit.write",
+                                                                    ))
+                                                                    .variant(BadgeVariant::Tinted),
+                                                                )
+                                                            })
                                                             .child(
-                                                                div()
-                                                                    .size(px(6.))
-                                                                    .rounded_full()
-                                                                    .bg(status_color),
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_n(space::_4)
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.))
+                                                                            .rounded_full()
+                                                                            .bg(status_color),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .type_style(ts::LABEL)
+                                                                            .text_color(
+                                                                                status_color,
+                                                                            )
+                                                                            .child(status_text),
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
-                                                                    .text_color(status_color)
-                                                                    .child(status_text),
+                                                                    .type_style(
+                                                                        ts::LABEL.tabular(),
+                                                                    )
+                                                                    .mono()
+                                                                    .muted_fg(cx)
+                                                                    .child(time_text),
                                                             ),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .font_family(mono_time)
-                                                            .font_features(
-                                                                appearance::tabular_nums(),
-                                                            )
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child(time_text),
-                                                    ),
-                                            )
-                                    }),
-                            ),
-                        ),
-                );
+                                            }),
+                                    ),
+                                ),
+                        )
+                        .vertical_scrollbar(&audit_scroll),
+                    audit_scroll,
+                    ScrollEdgeMode::ListRims(popover_bg),
+                ));
                 container.into_any_element()
             };
 
             let body = v_flex()
                 .w_full()
-                .gap_3()
+                .gap_n(space::_12)
                 .when_some(session_banner, |col, banner| col.child(banner))
                 .child(calls_body);
 
@@ -1287,28 +1326,28 @@ impl MainView {
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .child(
+                        .gap_n(space::_8)
+                        .child(cell_button_box(
+                            "mcp-clear-audit",
                             Button::new("mcp-clear-audit")
-                                .debug_selector(|| "mcp-clear-audit".into())
-                                .outline()
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .disabled(!can_clear)
-                                .when(can_clear, |b| b.cursor_pointer())
                                 .label(tr(lang, "mcp.audit.clear"))
                                 .on_click(move |_, _, cx| {
                                     clear_owner.update(cx, |this, cx| {
                                         this.dispatch(UiAction::ClearMcpAuditLog, cx);
                                     });
                                 }),
-                        )
-                        .child(
+                        ))
+                        .child(cell_button_box(
+                            "mcp-audit-dialog-close",
                             Button::new("mcp-audit-dialog-close")
-                                .debug_selector(|| "mcp-audit-dialog-close".into())
-                                .outline()
-                                .cursor_pointer()
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.close"))
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
+                        )),
                 )
         });
     }
@@ -1332,21 +1371,21 @@ pub(super) fn render(
     };
 
     let busy = view.is_pending(&["mcp_write"]);
-    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
-    let mono = cx.theme().mono_font_family.clone();
     let endpoint_url = effective_endpoint_url(&snapshot);
     let active_token = active_static_token(&snapshot).map(str::to_owned);
 
     let status_badge = if snapshot.running {
-        status_pill(cx.theme().success, tr(lang, "mcp.status.running"), cx)
+        Badge::new(tr(lang, "mcp.status.running"))
+            .variant(BadgeVariant::Success)
+            .dot(true)
     } else if snapshot.settings.enabled && snapshot.last_error.is_some() {
-        status_pill(cx.theme().danger, tr(lang, "mcp.status.error"), cx)
+        Badge::new(tr(lang, "mcp.status.error"))
+            .variant(BadgeVariant::Danger)
+            .dot(true)
     } else {
-        status_pill(
-            cx.theme().muted_foreground,
-            tr(lang, "mcp.status.stopped"),
-            cx,
-        )
+        Badge::new(tr(lang, "mcp.status.stopped"))
+            .variant(BadgeVariant::Secondary)
+            .dot(true)
     };
 
     let access_desc = match snapshot.settings.access_mode {
@@ -1355,248 +1394,202 @@ pub(super) fn render(
     };
 
     let settings_for_switch = snapshot.settings.clone();
+    let switch_owner = cx.entity();
     let endpoint_for_copy = endpoint_url.clone();
+    let access_settings = snapshot.settings.clone();
 
-    let mut service_section =
-        SettingsSection::new()
-            .id("settings-mcp-service")
-            .category(category_label)
-            .title(tr(lang, "mcp.section.service"))
-            .subtitle(tr(lang, "mcp.section.service.desc"))
-            .row(
-                field()
-                    .label(tr(lang, "mcp.service.label"))
-                    .description(tr(lang, "mcp.service.desc"))
-                    .keywords(&[
-                        "mcp",
-                        "ai",
-                        "server",
-                        "http",
-                        "streamable",
-                        "local",
-                        "服务",
-                        "开关",
-                        "本地",
-                    ])
-                    .child(
-                        h_flex().items_center().gap_2p5().child(status_badge).child(
-                            div().debug_selector(|| "mcp-enabled-switch".into()).child(
-                                Switch::new("mcp-enabled-switch")
-                                    .accessibility_label(tr(lang, "mcp.service.label"))
-                                    .checked(snapshot.settings.enabled)
-                                    .disabled(busy)
-                                    .when(!busy, |s| s.cursor_pointer())
-                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                        let mut updated = settings_for_switch.clone();
-                                        updated.enabled = *checked;
-                                        this.dispatch(UiAction::UpdateMcpSettings(updated), cx);
-                                    })),
-                            ),
-                        ),
-                    ),
-            )
-            .when_row(snapshot.running, || {
-                let copy_url = endpoint_for_copy.clone();
-                field()
-                    .label(tr(lang, "mcp.endpoint.label"))
-                    .description(tr(lang, "mcp.endpoint.desc"))
-                    .keywords(&[
-                        "mcp",
-                        "url",
-                        "endpoint",
-                        "http",
-                        "localhost",
-                        "127.0.0.1",
-                        "地址",
-                        "复制",
-                    ])
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(px(6.))
-                                    .bg(cx.theme().muted)
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.8))
-                                    .font_features(appearance::tabular_nums())
-                                    .child(
-                                        crate::pages::selectable_text(
-                                            "mcp-endpoint-url",
-                                            endpoint_for_copy,
-                                        )
-                                        .font_family(mono)
-                                        .text_xs()
-                                        .text_color(cx.theme().foreground),
-                                    ),
-                            )
-                            .child(
-                                Button::new("mcp-copy-endpoint")
-                                    .debug_selector(|| "mcp-copy-endpoint".into())
-                                    .small()
-                                    .w(control_height)
-                                    .h(control_height)
-                                    .outline()
-                                    .cursor_pointer()
-                                    .icon(IconName::Copy)
-                                    .accessibility_label(tr(lang, "common.copy"))
-                                    .tooltip(tr(lang, "common.copy"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_url.clone(),
-                                        ));
-                                        window.push_notification(
-                                            Notification::success(tr(
-                                                this.lang(),
-                                                "mcp.toast.endpoint_copied",
-                                            )),
+    let mut service_section = SettingsSection::new()
+        .id("settings-mcp-service")
+        .category(category_label)
+        .title(tr(lang, "mcp.section.service"))
+        .subtitle(tr(lang, "mcp.section.service.desc"))
+        .row(
+            field()
+                .label(tr(lang, "mcp.service.label"))
+                .description(tr(lang, "mcp.service.desc"))
+                .keywords(&[
+                    "mcp",
+                    "ai",
+                    "server",
+                    "http",
+                    "streamable",
+                    "local",
+                    "服务",
+                    "开关",
+                    "本地",
+                ])
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_n(space::_10)
+                        .child(status_badge)
+                        .child(cell_switch_box(
+                            "mcp-enabled-switch",
+                            Switch::new("mcp-enabled-switch", snapshot.settings.enabled)
+                                .size(SwitchSize::Medium)
+                                .disabled(busy)
+                                .on_change(move |checked, _, cx| {
+                                    let mut updated = settings_for_switch.clone();
+                                    updated.enabled = checked;
+                                    switch_owner.update(cx, |this, cx| {
+                                        this.dispatch(
+                                            UiAction::UpdateMcpSettings(updated.clone()),
                                             cx,
                                         );
-                                    })),
-                            ),
-                    )
-            })
-            .row(
-                field()
-                    .label(tr(lang, "mcp.port.label"))
-                    .description(tr(lang, "mcp.port.desc"))
-                    .keywords(&["mcp", "port", "listen", "127.0.0.1", "端口", "监听"])
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .debug_selector(|| "mcp-port-input".into())
-                                    .w(px(100.))
-                                    .h(control_height)
-                                    .flex_shrink_0()
-                                    .font_features(appearance::tabular_nums())
-                                    .child(gpui_kit::Styled::h(
-                                        Input::new(&view.mcp_form.port).small().disabled(busy),
-                                        control_height,
-                                    )),
-                            )
-                            .child(
-                                Button::new("mcp-save-port")
-                                    .debug_selector(|| "mcp-save-port".into())
-                                    .small()
-                                    .h(control_height)
-                                    .outline()
-                                    .disabled(busy)
-                                    .when(!busy, |b| b.cursor_pointer())
-                                    .label(tr(lang, "common.save"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_mcp_port(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .row(
-                field()
-                    .label(tr(lang, "mcp.access_mode.label"))
-                    .description(access_desc)
-                    .keywords(&[
-                        "mcp",
-                        "permission",
-                        "access",
-                        "read",
-                        "write",
-                        "mode",
-                        "权限",
-                        "只读",
-                        "读写",
-                        "诊断",
-                        "控制",
-                    ])
-                    .child(
-                        segmented_group(cx)
-                            .debug_selector(|| "mcp-access-mode-group".into())
-                            .children(
-                                [
-                                    (
-                                        McpAccessMode::ReadOnly,
-                                        tr(lang, "mcp.access_mode.readonly"),
-                                    ),
-                                    (
-                                        McpAccessMode::ReadWrite,
-                                        tr(lang, "mcp.access_mode.readwrite"),
-                                    ),
-                                ]
-                                .map(|(mode, label)| {
-                                    let mut updated = snapshot.settings.clone();
-                                    updated.access_mode = mode;
-                                    let selector = match mode {
-                                        McpAccessMode::ReadOnly => "mcp-access-readonly",
-                                        McpAccessMode::ReadWrite => "mcp-access-readwrite",
-                                    };
-                                    segmented_option(
-                                        selector,
-                                        label,
-                                        snapshot.settings.access_mode == mode,
-                                        cx,
-                                    )
-                                    .debug_selector(move || selector.into())
-                                    .disabled(busy)
-                                    .when(!busy, |b| b.cursor_pointer())
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            if this.state.mcp_snapshot.as_ref().is_some_and(
-                                                |snap| snap.settings.access_mode == mode,
-                                            ) {
-                                                return;
-                                            }
-                                            this.dispatch(
-                                                UiAction::UpdateMcpSettings(updated.clone()),
-                                                cx,
-                                            );
-                                        },
-                                    ))
+                                    });
                                 }),
-                            ),
-                    ),
-            );
+                        )),
+                ),
+        )
+        .when_row(snapshot.running, || {
+            let copy_url = endpoint_for_copy.clone();
+            field()
+                .label(tr(lang, "mcp.endpoint.label"))
+                .description(tr(lang, "mcp.endpoint.desc"))
+                .keywords(&[
+                    "mcp",
+                    "url",
+                    "endpoint",
+                    "http",
+                    "localhost",
+                    "127.0.0.1",
+                    "地址",
+                    "复制",
+                ])
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_n(space::_8)
+                        .child(cell_mono_path_chip(
+                            None,
+                            "mcp-endpoint-url",
+                            endpoint_for_copy,
+                            false,
+                            280.,
+                            cx,
+                        ))
+                        .child(cell_button_tip(
+                            "mcp-copy-endpoint-tip",
+                            Some("mcp-copy-endpoint"),
+                            tr(lang, "common.copy"),
+                            Button::new("mcp-copy-endpoint")
+                                .variant(ButtonVariant::Icon)
+                                .icon(Icon::Copy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_url.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success(tr(
+                                            this.lang(),
+                                            "mcp.toast.endpoint_copied",
+                                        )),
+                                        cx,
+                                    );
+                                })),
+                        )),
+                )
+        })
+        .row(
+            field()
+                .label(tr(lang, "mcp.port.label"))
+                .description(tr(lang, "mcp.port.desc"))
+                .keywords(&["mcp", "port", "listen", "127.0.0.1", "端口", "监听"])
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .items_center()
+                        .gap_n(space::_8)
+                        .child(
+                            div()
+                                .debug_selector(|| "mcp-port-input".into())
+                                .w(px(100.))
+                                .flex_shrink_0()
+                                .child(
+                                    CellInput::new(&view.mcp_form.port)
+                                        .size(ControlSize::Small)
+                                        .disabled(busy),
+                                ),
+                        )
+                        .child(cell_button_box(
+                            "mcp-save-port",
+                            Button::new("mcp-save-port")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .disabled(busy)
+                                .label(tr(lang, "common.save"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_mcp_port(window, cx);
+                                })),
+                        )),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "mcp.access_mode.label"))
+                .description(access_desc)
+                .keywords(&[
+                    "mcp",
+                    "permission",
+                    "access",
+                    "read",
+                    "write",
+                    "mode",
+                    "权限",
+                    "只读",
+                    "读写",
+                    "诊断",
+                    "控制",
+                ])
+                .child(cell_segmented_box(
+                    "mcp-access-mode-group",
+                    Segmented::new(
+                        "mcp-access-mode-group",
+                        vec![
+                            SegmentItem::new("readonly", tr(lang, "mcp.access_mode.readonly")),
+                            SegmentItem::new("readwrite", tr(lang, "mcp.access_mode.readwrite")),
+                        ],
+                        match snapshot.settings.access_mode {
+                            McpAccessMode::ReadOnly => "readonly",
+                            McpAccessMode::ReadWrite => "readwrite",
+                        },
+                    )
+                    .disabled(busy)
+                    .on_change(cx.listener(move |this, val: &SharedString, _, cx| {
+                        let mode = if val.as_ref() == "readwrite" {
+                            McpAccessMode::ReadWrite
+                        } else {
+                            McpAccessMode::ReadOnly
+                        };
+                        if this
+                            .state
+                            .mcp_snapshot
+                            .as_ref()
+                            .is_some_and(|snap| snap.settings.access_mode == mode)
+                        {
+                            return;
+                        }
+                        let mut updated = access_settings.clone();
+                        updated.access_mode = mode;
+                        this.dispatch(UiAction::UpdateMcpSettings(updated), cx);
+                    })),
+                )),
+        );
 
     if let Some(error_text) = snapshot.last_error.clone() {
-        let dark = cx.theme().is_dark();
-        service_section = service_section.persistent_notice(
-            h_flex()
-                .debug_selector(|| "settings-mcp-error".into())
-                .w_full()
-                .items_center()
-                .gap_2()
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(6.))
-                .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.08 }))
-                .border_1()
-                .border_color(cx.theme().danger.opacity(if dark { 0.35 } else { 0.25 }))
-                .child(
-                    Icon::new(IconName::TriangleAlert)
-                        .size(px(14.))
-                        .text_color(cx.theme().danger),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .whitespace_normal()
-                        .child(error_text),
-                ),
-        );
+        service_section = service_section.persistent_notice(cell_notice_banner(
+            "settings-mcp-error",
+            c::DESTRUCTIVE,
+            Some(Icon::TriangleAlert),
+            error_text,
+            cx,
+        ));
     }
 
     let settings_for_token = snapshot.settings.clone();
+    let token_owner = cx.entity();
     let token_display = match active_token.as_deref() {
         Some(token) if view.mcp_form.reveal_static_token => token.to_owned(),
         Some(token) => mask_static_token(token),
@@ -1614,6 +1607,10 @@ pub(super) fn render(
     let snippet_row_desc = format!("{snippet_auth_desc} · {}", selected_client.config_hint());
     let oauth_copy_url = endpoint_url.clone();
     let client_picker_owner = cx.entity();
+    let client_select_items: Vec<SelectItem> = MCP_CLIENTS
+        .into_iter()
+        .map(|client| SelectItem::new(client.display_name(), client.display_name()))
+        .collect();
 
     let connect_section = SettingsSection::new()
         .id("settings-mcp-connect")
@@ -1627,27 +1624,28 @@ pub(super) fn render(
                 .keywords(&[
                     "mcp", "token", "static", "bearer", "oauth", "auth", "令牌", "密钥", "授权",
                 ])
-                .child(
-                    div()
-                        .debug_selector(|| "mcp-static-token-switch".into())
-                        .child(
-                            Switch::new("mcp-static-token-switch")
-                                .accessibility_label(tr(lang, "mcp.static_token.label"))
-                                .checked(snapshot.settings.static_token_enabled)
-                                .disabled(busy)
-                                .when(!busy, |s| s.cursor_pointer())
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    let mut updated = settings_for_token.clone();
-                                    updated.static_token_enabled = *checked;
-                                    this.dispatch(UiAction::UpdateMcpSettings(updated), cx);
-                                })),
-                        ),
-                ),
+                .child(cell_switch_box(
+                    "mcp-static-token-switch",
+                    Switch::new(
+                        "mcp-static-token-switch",
+                        snapshot.settings.static_token_enabled,
+                    )
+                    .size(SwitchSize::Medium)
+                    .disabled(busy)
+                    .on_change(move |checked, _, cx| {
+                        let mut updated = settings_for_token.clone();
+                        updated.static_token_enabled = checked;
+                        token_owner.update(cx, |this, cx| {
+                            this.dispatch(UiAction::UpdateMcpSettings(updated.clone()), cx);
+                        });
+                    }),
+                )),
         )
         .when_row(snapshot.settings.static_token_enabled, || {
             field()
                 .label(tr(lang, "mcp.static_token.current"))
                 .description(token_display)
+                .description_mono(true)
                 .keywords(&[
                     "mcp",
                     "token",
@@ -1662,43 +1660,36 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_1p5()
-                        .child(
-                            Button::new("mcp-toggle-token")
-                                .debug_selector(|| "mcp-toggle-token".into())
-                                .small()
-                                .h(control_height)
-                                .w(control_height)
-                                .outline()
-                                .disabled(!has_token)
-                                .when(has_token, |b| b.cursor_pointer())
-                                .accessibility_label(tr(
-                                    lang,
-                                    if revealed {
-                                        "mcp.static_token.hide"
-                                    } else {
-                                        "mcp.static_token.show"
-                                    },
-                                ))
-                                .icon(if revealed {
-                                    IconName::EyeOff
+                        .justify_end()
+                        .flex_wrap()
+                        .gap_n(space::_6)
+                        .child(cell_button_tip(
+                            "mcp-toggle-token-tip",
+                            Some("mcp-toggle-token"),
+                            tr(
+                                lang,
+                                if revealed {
+                                    "mcp.static_token.hide"
                                 } else {
-                                    IconName::Eye
-                                })
+                                    "mcp.static_token.show"
+                                },
+                            ),
+                            Button::new("mcp-toggle-token")
+                                .variant(ButtonVariant::Icon)
+                                .icon(if revealed { Icon::EyeOff } else { Icon::Eye })
+                                .disabled(!has_token)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.mcp_form.reveal_static_token =
                                         !this.mcp_form.reveal_static_token;
                                     cx.notify();
                                 })),
-                        )
-                        .child(
+                        ))
+                        .child(cell_button_box(
+                            "mcp-copy-token",
                             Button::new("mcp-copy-token")
-                                .debug_selector(|| "mcp-copy-token".into())
-                                .small()
-                                .h(control_height)
-                                .outline()
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .disabled(!has_token)
-                                .when(has_token, |b| b.cursor_pointer())
                                 .label(tr(lang, "mcp.static_token.copy"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(token) = token_for_copy.as_ref() {
@@ -1714,20 +1705,18 @@ pub(super) fn render(
                                         );
                                     }
                                 })),
-                        )
-                        .child(
+                        ))
+                        .child(cell_button_box(
+                            "mcp-rotate-token",
                             Button::new("mcp-rotate-token")
-                                .debug_selector(|| "mcp-rotate-token".into())
-                                .small()
-                                .h(control_height)
-                                .outline()
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .disabled(busy)
-                                .when(!busy, |b| b.cursor_pointer())
                                 .label(tr(lang, "mcp.static_token.rotate"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_rotate_mcp_token(window, cx);
                                 })),
-                        ),
+                        )),
                 )
         })
         .row(
@@ -1744,14 +1733,12 @@ pub(super) fn render(
                     "地址",
                     "授权",
                 ])
-                .child(
+                .child(cell_button_box(
+                    "mcp-copy-oauth-url",
                     Button::new("mcp-copy-oauth-url")
-                        .debug_selector(|| "mcp-copy-oauth-url".into())
-                        .small()
-                        .h(control_height)
-                        .outline()
-                        .cursor_pointer()
-                        .icon(IconName::Copy)
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .leading(Icon::Copy)
                         .label(tr(lang, "mcp.quick_copy.oauth_url.button"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let text = build_client_snippet(
@@ -1765,7 +1752,7 @@ pub(super) fn render(
                                 cx,
                             );
                         })),
-                ),
+                )),
         )
         .row(
             field()
@@ -1795,45 +1782,43 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap_n(space::_8)
                         .child(
-                            Button::new("mcp-client-select")
+                            div()
+                                .fixed_box()
                                 .debug_selector(|| "mcp-client-select".into())
-                                .small()
-                                .h(control_height)
-                                .outline()
-                                .cursor_pointer()
-                                .dropdown_caret(true)
-                                .label(selected_client.display_name())
-                                .tooltip(selected_client.config_hint())
-                                .dropdown_menu(move |mut menu, _, _| {
-                                    for client in MCP_CLIENTS {
-                                        let owner = client_picker_owner.clone();
-                                        let checked = selected_client == client;
-                                        menu = menu.item(
-                                            PopupMenuItem::new(client.display_name())
-                                                .checked(checked)
-                                                .on_click(move |_, _, cx| {
-                                                    owner.update(cx, |this, cx| {
-                                                        this.mcp_form.selected_client = client;
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                }),
+                                .child(
+                                    Select::new(
+                                        "mcp-client-select",
+                                        client_select_items,
+                                        selected_client.display_name(),
+                                    )
+                                    .variant(SelectVariant::Pill)
+                                    .size(ControlSize::Small)
+                                    .width(180.)
+                                    .on_change(move |value, _, cx| {
+                                        if let Some(client) =
+                                            McpClientSnippetKind::from_display_name(value.as_ref())
+                                        {
+                                            client_picker_owner.update(cx, |this, cx| {
+                                                this.mcp_form.selected_client = client;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                                ),
                         )
-                        .child(
+                        .child(cell_button_tip(
+                            "mcp-copy-client-config-tip",
+                            Some("mcp-copy-client-config"),
+                            selected_client.config_hint(),
                             Button::new("mcp-copy-client-config")
-                                .debug_selector(|| "mcp-copy-client-config".into())
-                                .small()
-                                .h(control_height)
-                                .outline()
-                                .cursor_pointer()
-                                .icon(IconName::Copy)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .leading(Icon::Copy)
                                 .label(tr(lang, "mcp.quick_copy.copy_config"))
-                                .tooltip(selected_client.config_hint())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let kind = this.mcp_form.selected_client;
                                     let snippet = build_client_snippet(
@@ -1859,7 +1844,7 @@ pub(super) fn render(
                                         cx,
                                     );
                                 })),
-                        ),
+                        )),
                 ),
         )
         .row(
@@ -1896,18 +1881,16 @@ pub(super) fn render(
                     "授权",
                     "吊销",
                 ])
-                .child(
+                .child(cell_button_box(
+                    "mcp-open-clients",
                     Button::new("mcp-open-clients")
-                        .debug_selector(|| "mcp-open-clients".into())
-                        .small()
-                        .h(control_height)
-                        .outline()
-                        .cursor_pointer()
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
                         .label(tr(lang, "mcp.clients.view"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_mcp_clients_dialog(window, cx);
                         })),
-                ),
+                )),
         )
         .row(
             field()
@@ -1936,18 +1919,16 @@ pub(super) fn render(
                     "审计",
                     "清空",
                 ])
-                .child(
+                .child(cell_button_box(
+                    "mcp-open-audit",
                     Button::new("mcp-open-audit")
-                        .debug_selector(|| "mcp-open-audit".into())
-                        .small()
-                        .h(control_height)
-                        .outline()
-                        .cursor_pointer()
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
                         .label(tr(lang, "mcp.audit.view"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_mcp_audit_dialog(window, cx);
                         })),
-                ),
+                )),
         );
 
     let mut sections = Vec::with_capacity(3);
@@ -1971,10 +1952,6 @@ pub(super) fn render(
                     format!("mcp-pending-approve-rw-{}", req.request_id).into();
                 let deny_selector: SharedString =
                     format!("mcp-pending-deny-{}", req.request_id).into();
-                let review_dbg = review_selector.clone();
-                let ro_dbg = ro_selector.clone();
-                let rw_dbg = rw_selector.clone();
-                let deny_dbg = deny_selector.clone();
                 let desc = i18n::fmt_mcp_pending_row_desc(lang, &req.redirect_uri);
                 field()
                     .label(req.client_name)
@@ -1993,15 +1970,15 @@ pub(super) fn render(
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
-                            .child(
+                            .justify_end()
+                            .flex_wrap()
+                            .gap_n(space::_6)
+                            .child(cell_button_box(
+                                review_selector.clone(),
                                 Button::new(review_selector)
-                                    .debug_selector(move || review_dbg.to_string())
-                                    .small()
-                                    .h(control_height)
-                                    .outline()
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
                                     .disabled(busy)
-                                    .when(!busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "mcp.pending.review"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_mcp_auth_dialog(
@@ -2010,15 +1987,13 @@ pub(super) fn render(
                                             cx,
                                         );
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(cell_button_box(
+                                ro_selector.clone(),
                                 Button::new(ro_selector)
-                                    .debug_selector(move || ro_dbg.to_string())
-                                    .small()
-                                    .h(control_height)
-                                    .outline()
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
                                     .disabled(busy)
-                                    .when(!busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "mcp.pending.approve_ro"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
@@ -2030,16 +2005,14 @@ pub(super) fn render(
                                             cx,
                                         );
                                     })),
-                            )
+                            ))
                             .when(global_read_write, |row| {
-                                row.child(
+                                row.child(cell_button_box(
+                                    rw_selector.clone(),
                                     Button::new(rw_selector)
-                                        .debug_selector(move || rw_dbg.to_string())
-                                        .small()
-                                        .h(control_height)
-                                        .primary()
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ControlSize::Small)
                                         .disabled(busy)
-                                        .when(!busy, |b| b.cursor_pointer())
                                         .label(tr(lang, "mcp.pending.approve_rw"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dispatch(
@@ -2051,17 +2024,14 @@ pub(super) fn render(
                                                 cx,
                                             );
                                         })),
-                                )
+                                ))
                             })
-                            .child(
+                            .child(cell_button_box(
+                                deny_selector.clone(),
                                 Button::new(deny_selector)
-                                    .debug_selector(move || deny_dbg.to_string())
-                                    .small()
-                                    .h(control_height)
-                                    .outline()
-                                    .danger()
+                                    .variant(ButtonVariant::Danger)
+                                    .size(ControlSize::Small)
                                     .disabled(busy)
-                                    .when(!busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "mcp.auth_dialog.deny"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
@@ -2073,7 +2043,7 @@ pub(super) fn render(
                                             cx,
                                         );
                                     })),
-                            ),
+                            )),
                     )
             }));
         sections.push(pending_section);

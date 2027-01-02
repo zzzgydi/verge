@@ -1,14 +1,28 @@
-use super::{
-    components::{SettingRow, field, v_form},
-    *,
+use super::components::{
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingRow, cell_button_box, cell_button_tip,
+    cell_mono_chip, cell_mono_path_chip, cell_switch_box, field, v_form,
 };
-use crate::domain::SystemProxySettings;
+use crate::{
+    domain::{HelperStatus, SystemProxySettings},
+    i18n::{Lang, tr},
+    ui::UiAction,
+    view::MainView,
+};
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha, is_dark};
+use cell_ui::tokens::{radius, role::line, space, style as ts};
+use cell_ui::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Look,
+    Switch, SwitchSize, TwExt as _, TwSurfaceExt as _,
+};
 use gpui_kit::component::{
-    IconName, WindowExt as _,
+    WindowExt as _, h_flex,
     input::{InputState, Textarea, TextareaState},
     notification::Notification,
     scroll::ScrollableElement as _,
+    v_flex,
 };
+use gpui_kit::{prelude::FluentBuilder as _, *};
 
 struct ProxyDialog {
     settings: SystemProxySettings,
@@ -28,9 +42,11 @@ pub(crate) fn unsupported_desktop_summary(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(desktop) => {
-            crate::i18n::fmt(lang, "proxy.unsupported_desktop.summary_named", &[("desktop", desktop)])
-        }
+        Some(desktop) => crate::i18n::fmt(
+            lang,
+            "proxy.unsupported_desktop.summary_named",
+            &[("desktop", desktop)],
+        ),
         None => tr(lang, "proxy.unsupported_desktop.summary").into(),
     }
 }
@@ -66,6 +82,14 @@ pub(super) fn render_row(view: &MainView, cx: &mut Context<MainView>) -> Setting
     } else {
         unsupported_desktop_summary(&view.state.desktop_capabilities, lang)
     };
+    let toggle_disabled = busy
+        || !desktop_supported
+        || (!enabled
+            && !runtime
+                .as_ref()
+                .is_some_and(crate::domain::RuntimeSettings::supports_system_proxy));
+    let toggle_owner = cx.entity();
+
     field()
         .debug_id("settings-system-proxy")
         .label(tr(lang, "proxy.master"))
@@ -85,40 +109,32 @@ pub(super) fn render_row(view: &MainView, cx: &mut Context<MainView>) -> Setting
             h_flex()
                 .justify_end()
                 .items_center()
-                .gap_3()
+                .gap_n(space::_8)
                 .when(view.state.system_proxy_switching(), |row| {
                     row.child(crate::pages::components::proxy_switch_progress(cx))
                 })
-                .child(
+                .child(cell_button_tip(
+                    "system-proxy-options-tip",
+                    None,
+                    tr(lang, "proxy.title"),
                     Button::new("system-proxy-options")
-                        .accessibility_label(tr(lang, "proxy.title"))
-                        .tooltip(tr(lang, "proxy.title"))
-                        .icon(IconName::Settings)
-                        .ghost()
-                        .small()
-                        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .variant(ButtonVariant::Icon)
+                        .icon(Icon::Settings)
                         .disabled(options_disabled)
-                        .when(!options_disabled, |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_system_proxy_dialog(window, cx)
                         })),
-                )
-                .child({
-                    let toggle_disabled = busy
-                        || !desktop_supported
-                        || (!enabled
-                            && !runtime.as_ref().is_some_and(
-                                crate::domain::RuntimeSettings::supports_system_proxy,
-                            ));
-                    Switch::new("settings-system-proxy-toggle")
-                        .accessibility_label(tr(lang, "home.system_proxy"))
-                        .checked(desktop_supported && enabled)
+                ))
+                .child(
+                    Switch::new("settings-system-proxy-toggle", desktop_supported && enabled)
+                        .size(SwitchSize::Medium)
                         .disabled(toggle_disabled)
-                        .when(!toggle_disabled, |s| s.cursor_pointer())
-                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                            this.dispatch(UiAction::SetSystemProxy { enabled: *checked }, cx);
-                        }))
-                }),
+                        .on_change(move |checked, _, cx| {
+                            toggle_owner.update(cx, |this, cx| {
+                                this.dispatch(UiAction::SetSystemProxy { enabled: checked }, cx);
+                            });
+                        }),
+                ),
         )
 }
 
@@ -127,12 +143,10 @@ pub(super) fn render_unsupported_desktop_card(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     let summary = unsupported_desktop_summary(&view.state.desktop_capabilities, lang);
     let address = resolve_proxy_address(view.state.runtime_settings.as_ref());
     let proxy_env = super::network::resolve_proxy_env_command(view.state.runtime_settings.as_ref());
-    let mono = cx.theme().mono_font_family.clone();
-    let control_height = px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT);
     let dev = crate::identity::AppChannel::current().is_dev();
     let helper_busy = view.is_pending(&["helper_write"]);
     let tun_busy = view.is_pending(&["core_network_write", "network_settings_write"]);
@@ -143,14 +157,16 @@ pub(super) fn render_unsupported_desktop_card(
         .is_some_and(|n| n.tun_enabled);
 
     let tun_action = if tun_enabled {
-        Button::new("settings-unsupported-tun-action")
-            .debug_selector(|| "settings-unsupported-tun-action".into())
-            .label(tr(lang, "proxy.unsupported_desktop.tun_active"))
-            .small()
-            .h(control_height)
-            .outline()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)))
+        cell_button_box(
+            "settings-unsupported-tun-action",
+            Button::new("settings-unsupported-tun-action")
+                .variant(ButtonVariant::Secondary)
+                .size(ControlSize::Small)
+                .label(tr(lang, "proxy.unsupported_desktop.tun_active"))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)),
+                ),
+        )
     } else if matches!(
         view.state.helper_status,
         Some(HelperStatus::NotInstalled | HelperStatus::Incompatible { .. })
@@ -159,249 +175,196 @@ pub(super) fn render_unsupported_desktop_card(
             Some(HelperStatus::Incompatible { .. }) => "settings.network.tun.repair_helper",
             _ => "settings.network.tun.install_helper",
         };
-        Button::new("settings-unsupported-tun-action")
-            .debug_selector(|| "settings-unsupported-tun-action".into())
-            .label(tr(lang, label_key))
-            .small()
-            .h(control_height)
-            .outline()
-            .loading(helper_busy)
-            .disabled(dev || helper_busy)
-            .when(!dev && !helper_busy, |b| b.cursor_pointer())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dispatch(UiAction::InstallHelper, cx);
-            }))
+        cell_button_box(
+            "settings-unsupported-tun-action",
+            Button::new("settings-unsupported-tun-action")
+                .variant(ButtonVariant::Secondary)
+                .size(ControlSize::Small)
+                .label(tr(lang, label_key))
+                .disabled(dev || helper_busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dispatch(UiAction::InstallHelper, cx);
+                })),
+        )
     } else if view.state.network_settings.is_some() && !dev {
-        Button::new("settings-unsupported-tun-action")
-            .debug_selector(|| "settings-unsupported-tun-action".into())
-            .label(tr(lang, "proxy.unsupported_desktop.enable_tun"))
-            .small()
-            .h(control_height)
-            .outline()
-            .loading(tun_busy)
-            .disabled(tun_busy)
-            .when(!tun_busy, |b| b.cursor_pointer())
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(mut settings) = this.state.network_settings.clone() {
-                    settings.tun_enabled = true;
-                    this.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
-                }
-            }))
+        cell_button_box(
+            "settings-unsupported-tun-action",
+            Button::new("settings-unsupported-tun-action")
+                .variant(ButtonVariant::Secondary)
+                .size(ControlSize::Small)
+                .label(tr(lang, "proxy.unsupported_desktop.enable_tun"))
+                .disabled(tun_busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(mut settings) = this.state.network_settings.clone() {
+                        settings.tun_enabled = true;
+                        this.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
+                    }
+                })),
+        )
     } else {
-        Button::new("settings-unsupported-tun-action")
-            .debug_selector(|| "settings-unsupported-tun-action".into())
-            .label(tr(lang, "settings.network.tun.settings.title"))
-            .small()
-            .h(control_height)
-            .outline()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)))
+        cell_button_box(
+            "settings-unsupported-tun-action",
+            Button::new("settings-unsupported-tun-action")
+                .variant(ButtonVariant::Secondary)
+                .size(ControlSize::Small)
+                .label(tr(lang, "settings.network.tun.settings.title"))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)),
+                ),
+        )
     };
+
+    let address_disabled = address.is_none();
+    let env_disabled = proxy_env.is_none();
 
     v_flex()
         .debug_selector(|| "settings-system-proxy-unsupported".into())
         .w_full()
-        .px(px(24.))
-        .pr(px(38.))
-        .py(px(12.))
-        .border_b_1()
-        .border_color(cx.theme().border.opacity(0.65))
-        .bg(cx.theme().background)
+        .gap_n(space::_12)
+        .p_n(space::_14)
         .child(
             v_flex()
-                .w_full()
-                .gap_3()
-                .p_3()
-                .rounded_lg()
-                .bg(cx.theme().warning.opacity(if dark { 0.10 } else { 0.08 }))
-                .border_1()
-                .border_color(cx.theme().warning.opacity(if dark { 0.32 } else { 0.28 }))
+                .gap_n(space::_4)
+                .child(div().type_style(ts::LABEL).fg(cx).child(summary))
                 .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(summary),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .line_height(px(17.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "proxy.unsupported_desktop.hint")),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "proxy.unsupported_desktop.address_label")),
-                        )
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(px(6.))
-                                        .bg(cx.theme().muted)
-                                        .border_1()
-                                        .border_color(cx.theme().border.opacity(0.8))
-                                        .child(
-                                            crate::pages::selectable_text(
-                                                "settings-unsupported-address-text",
-                                                address.clone().unwrap_or_else(|| "—".into()),
-                                            )
-                                            .font_family(mono.clone())
-                                            .text_xs()
-                                            .text_color(if address.is_some() {
-                                                cx.theme().foreground
-                                            } else {
-                                                cx.theme().muted_foreground
-                                            }),
-                                        ),
-                                )
-                                .child({
-                                    let disabled = address.is_none();
-                                    Button::new("settings-unsupported-copy-address")
-                                        .debug_selector(|| {
-                                            "settings-unsupported-copy-address".into()
-                                        })
-                                        .label(tr(lang, "proxy.copy_address"))
-                                        .icon(IconName::Copy)
-                                        .small()
-                                        .h(control_height)
-                                        .outline()
-                                        .disabled(disabled)
-                                        .when(!disabled, |b| b.cursor_pointer())
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(addr) = address.clone() {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    addr,
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success(tr(
-                                                        lang,
-                                                        "proxy.address_copied",
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        })
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "proxy.unsupported_desktop.command_label")),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .justify_end()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .max_w(px(360.))
-                                        .truncate()
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(px(6.))
-                                        .bg(cx.theme().muted)
-                                        .border_1()
-                                        .border_color(cx.theme().border.opacity(0.8))
-                                        .child(
-                                            crate::pages::selectable_text(
-                                                "settings-unsupported-command-text",
-                                                proxy_env.clone().unwrap_or_else(|| {
-                                                    tr(lang, "proxy_env.unavailable").into()
-                                                }),
-                                            )
-                                            .font_family(mono)
-                                            .text_xs()
-                                            .text_color(if proxy_env.is_some() {
-                                                cx.theme().foreground
-                                            } else {
-                                                cx.theme().muted_foreground
-                                            }),
-                                        ),
-                                )
-                                .child({
-                                    let disabled = proxy_env.is_none();
-                                    Button::new("settings-unsupported-copy-env")
-                                        .debug_selector(|| "settings-unsupported-copy-env".into())
-                                        .label(tr(lang, "proxy.unsupported_desktop.copy_command"))
-                                        .icon(IconName::Copy)
-                                        .small()
-                                        .h(control_height)
-                                        .outline()
-                                        .disabled(disabled)
-                                        .when(!disabled, |b| b.cursor_pointer())
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(cmd) = proxy_env.clone() {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    cmd,
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success(tr(
-                                                        lang,
-                                                        "proxy_env.copied",
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        })
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(cx.theme().border.opacity(0.5))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .line_height(px(17.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "proxy.unsupported_desktop.tun_guidance")),
-                        )
-                        .child(tun_action),
+                    div()
+                        .type_style(ts::NOTE)
+                        .muted_fg(cx)
+                        .child(tr(lang, "proxy.unsupported_desktop.hint")),
                 ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_n(space::_8)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .type_style(ts::LABEL)
+                        .muted_fg(cx)
+                        .child(tr(lang, "proxy.unsupported_desktop.address_label")),
+                )
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .max_w_full()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap_n(space::_8)
+                        .child(cell_mono_chip(
+                            None,
+                            "settings-unsupported-address-text",
+                            address.clone().unwrap_or_else(|| "—".into()),
+                            address.is_none(),
+                            cx,
+                        ))
+                        .child(cell_button_box(
+                            "settings-unsupported-copy-address",
+                            Button::new("settings-unsupported-copy-address")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .leading(Icon::Copy)
+                                .label(tr(lang, "proxy.copy_address"))
+                                .disabled(address_disabled)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(addr) = address.clone() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(addr));
+                                        window.push_notification(
+                                            Notification::success(tr(
+                                                lang,
+                                                "proxy.address_copied",
+                                            )),
+                                            cx,
+                                        );
+                                    }
+                                }),
+                        )),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_n(space::_8)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .type_style(ts::LABEL)
+                        .muted_fg(cx)
+                        .child(tr(lang, "proxy.unsupported_desktop.command_label")),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w_full()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap_n(space::_8)
+                        .child(cell_mono_path_chip(
+                            None,
+                            "settings-unsupported-command-text",
+                            proxy_env
+                                .clone()
+                                .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").into()),
+                            proxy_env.is_none(),
+                            360.,
+                            cx,
+                        ))
+                        .child(cell_button_box(
+                            "settings-unsupported-copy-env",
+                            Button::new("settings-unsupported-copy-env")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .leading(Icon::Copy)
+                                .label(tr(lang, "proxy.unsupported_desktop.copy_command"))
+                                .disabled(env_disabled)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cmd) = proxy_env.clone() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "proxy_env.copied")),
+                                            cx,
+                                        );
+                                    }
+                                }),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(line::HAIRLINE))
+                .bg(ink_alpha(c::WARNING, if dark { 0.22 } else { 0.16 }, cx))
+                .flex_shrink_0(),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_n(space::_8)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .type_style(ts::NOTE)
+                        .muted_fg(cx)
+                        .child(tr(lang, "proxy.unsupported_desktop.tun_guidance")),
+                )
+                .child(tun_action),
+        )
+        .squircle_look(
+            radius::CARD,
+            Look::new().fill(ink_alpha(c::WARNING, if dark { 0.12 } else { 0.08 }, cx)),
         )
         .into_any_element()
 }
@@ -518,49 +481,57 @@ impl MainView {
         });
         let owner = cx.entity();
         let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let _observation = &observation;
+            let scroll_handle = window
+                .use_keyed_state("system-proxy-dialog-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
+            let muted_bg = ink(c::MUTED, cx);
+            let status_fg = ink(c::FOREGROUND, cx);
+            let status_text = if status.starts_with("PAC") {
+                crate::cell_bridge::fade_text_tail(status.clone(), ts::BASE, false, status_fg, cx)
+            } else {
+                crate::cell_bridge::fade_text(status.clone(), ts::BASE, false, status_fg, cx)
+            };
             let state = draft.read(cx);
             let mut content = v_form()
-                .pl(px(4.))
-                .pr(px(18.))
-                .pt(px(2.))
-                .pb(px(6.))
+                .pl_n(space::_4)
+                .pr_n(space::_20)
+                .pt_n(space::_2)
+                .pb_n(space::_6)
                 .child(
                     h_flex()
                         .debug_selector(|| "proxy-status-banner".into())
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
+                        .gap_n(space::_8)
+                        .pxy(space::_12, space::_8)
                         .min_h(px(44.))
-                        .mb_2()
-                        .rounded_lg()
-                        .bg(cx.theme().muted)
+                        .mb_n(space::_8)
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .min_w_0()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .truncate()
-                                .child(status.clone()),
+                                .overflow_hidden()
+                                .child(status_text)
+                                .when(copy_address.is_some(), |slot| {
+                                    slot.child(crate::cell_bridge::fade_end(muted_bg))
+                                }),
                         )
                         .when_some(copy_address.clone(), |row, address| {
-                            row.child(
+                            row.child(cell_button_tip(
+                                "proxy-copy-status-address-tip",
+                                Some("proxy-copy-status-address"),
+                                tr(lang, "proxy.copy_address"),
                                 Button::new("proxy-copy-status-address")
-                                    .debug_selector(|| "proxy-copy-status-address".into())
-                                    .ghost()
-                                    .small()
-                                    .cursor_pointer()
-                                    .w(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                                    .icon(IconName::Copy)
-                                    .accessibility_label(tr(lang, "proxy.copy_address"))
-                                    .tooltip(tr(lang, "proxy.copy_address"))
+                                    .variant(ButtonVariant::Icon)
+                                    .icon(Icon::Copy)
                                     .on_click(move |_, window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             address.clone(),
@@ -570,13 +541,14 @@ impl MainView {
                                             cx,
                                         );
                                     }),
-                            )
-                        }),
+                            ))
+                        })
+                        .squircle_look(radius::CARD, Look::new().fill(muted_bg)),
                 )
                 .child(
                     field()
                         .label(tr(lang, "proxy.host"))
-                        .child(Input::new(&state.host)),
+                        .child(CellInput::new(&state.host).size(ControlSize::Small)),
                 );
             for (id, key, value) in [
                 ("proxy-pac-mode", "proxy.pac_mode", state.settings.pac_mode),
@@ -585,24 +557,21 @@ impl MainView {
                 let draft = draft.clone();
                 content = content.child(
                     field().label(tr(lang, key)).child(
-                        h_flex().justify_end().child(
-                            div().debug_selector(move || id.into()).child(
-                                Switch::new(id)
-                                    .accessibility_label(tr(lang, key))
-                                    .checked(value)
-                                    .cursor_pointer()
-                                    .on_click(move |checked, _, cx| {
-                                        draft.update(cx, |draft, cx| {
-                                            if id == "proxy-pac-mode" {
-                                                draft.settings.pac_mode = *checked;
-                                            } else {
-                                                draft.settings.guard_enabled = *checked;
-                                            }
-                                            cx.notify();
-                                        })
-                                    }),
-                            ),
-                        ),
+                        h_flex().justify_end().child(cell_switch_box(
+                            id,
+                            Switch::new(id, value)
+                                .size(SwitchSize::Small)
+                                .on_change(move |checked, _, cx| {
+                                    draft.update(cx, |draft, cx| {
+                                        if id == "proxy-pac-mode" {
+                                            draft.settings.pac_mode = checked;
+                                        } else {
+                                            draft.settings.guard_enabled = checked;
+                                        }
+                                        cx.notify();
+                                    })
+                                }),
+                        )),
                     ),
                 );
             }
@@ -614,91 +583,82 @@ impl MainView {
                         h_flex()
                             .justify_end()
                             .items_center()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .child(div().w(px(96.)).child(
-                                Input::new(&state.interval).disabled(!state.settings.guard_enabled),
+                                CellInput::new(&state.interval)
+                                    .size(ControlSize::Small)
+                                    .disabled(!state.settings.guard_enabled),
                             ))
-                            .child(tr(lang, "proxy.seconds")),
+                            .child(
+                                div()
+                                    .type_style(ts::BASE)
+                                    .muted_fg(cx)
+                                    .child(tr(lang, "proxy.seconds")),
+                            ),
                     ),
             );
             if !state.settings.pac_mode {
                 let default_bypass_draft = draft.clone();
                 content = content.child(
                     field().label(tr(lang, "proxy.default_bypass")).child(
-                        h_flex().justify_end().child(
-                            div()
-                                .debug_selector(|| "proxy-default-bypass".into())
-                                .child(
-                                    Switch::new("proxy-default-bypass")
-                                        .accessibility_label(tr(lang, "proxy.default_bypass"))
-                                        .checked(state.settings.use_default_bypass)
-                                        .cursor_pointer()
-                                        .on_click(move |checked, _, cx| {
-                                            default_bypass_draft.update(cx, |draft, cx| {
-                                                draft.settings.use_default_bypass = *checked;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        ),
+                        h_flex().justify_end().child(cell_switch_box(
+                            "proxy-default-bypass",
+                            Switch::new("proxy-default-bypass", state.settings.use_default_bypass)
+                                .size(SwitchSize::Small)
+                                .on_change(move |checked, _, cx| {
+                                    default_bypass_draft.update(cx, |draft, cx| {
+                                        draft.settings.use_default_bypass = checked;
+                                        cx.notify();
+                                    });
+                                }),
+                        )),
                     ),
                 );
                 if state.settings.use_default_bypass {
                     content = content.child(
                         v_flex()
                             .debug_selector(|| "proxy-default-bypass-preview".into())
-                            .gap_2()
-                            .px_3()
-                            .py(px(10.))
-                            .mb_1()
-                            .rounded_lg()
-                            .bg(cx.theme().muted)
+                            .gap_n(space::_8)
+                            .pxy(space::_12, space::_10)
+                            .mb_n(space::_4)
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .type_style(ts::LABEL)
+                                    .muted_fg(cx)
                                     .child(tr(lang, "proxy.default_bypass.caption")),
                             )
-                            .child(h_flex().gap_1p5().flex_wrap().children(
+                            .child(h_flex().gap_n(space::_6).flex_wrap().children(
                                 crate::domain::DEFAULT_PROXY_BYPASS.iter().map(|domain| {
-                                    div()
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded_md()
-                                        .text_xs()
-                                        .bg(cx.theme().background)
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .text_color(cx.theme().foreground)
-                                        .child(*domain)
+                                    Badge::new(*domain).variant(BadgeVariant::Secondary)
                                 }),
-                            )),
+                            ))
+                            .squircle_look(radius::CARD, Look::new().fill(ink(c::MUTED, cx))),
                     );
                 }
                 let validate_bypass_draft = draft.clone();
                 content = content.child(
                     field().label(tr(lang, "proxy.validate_bypass")).child(
-                        h_flex().justify_end().child(
-                            div()
-                                .debug_selector(|| "proxy-validate-bypass".into())
-                                .child(
-                                    Switch::new("proxy-validate-bypass")
-                                        .accessibility_label(tr(lang, "proxy.validate_bypass"))
-                                        .checked(state.settings.validate_bypass)
-                                        .cursor_pointer()
-                                        .on_click(move |checked, _, cx| {
-                                            validate_bypass_draft.update(cx, |draft, cx| {
-                                                draft.settings.validate_bypass = *checked;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        ),
+                        h_flex().justify_end().child(cell_switch_box(
+                            "proxy-validate-bypass",
+                            Switch::new("proxy-validate-bypass", state.settings.validate_bypass)
+                                .size(SwitchSize::Small)
+                                .on_change(move |checked, _, cx| {
+                                    validate_bypass_draft.update(cx, |draft, cx| {
+                                        draft.settings.validate_bypass = checked;
+                                        cx.notify();
+                                    });
+                                }),
+                        )),
                     ),
                 );
                 content = content
-                    .child(div().py_2().text_sm().child(tr(lang, "proxy.bypass")))
+                    .child(
+                        div()
+                            .py_n(space::_8)
+                            .type_style(ts::BASE)
+                            .fg(cx)
+                            .child(tr(lang, "proxy.bypass")),
+                    )
                     .child(
                         div()
                             .debug_selector(|| "proxy-bypass-editor".into())
@@ -706,20 +666,26 @@ impl MainView {
                     )
                     .child(
                         div()
-                            .pt_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .pt_n(space::_8)
+                            .type_style(ts::NOTE)
+                            .muted_fg(cx)
                             .child(tr(lang, "proxy.bypass.help")),
                     );
             } else {
                 content = content
-                    .child(div().py_2().text_sm().child(tr(lang, "proxy.pac_script")))
+                    .child(
+                        div()
+                            .py_n(space::_8)
+                            .type_style(ts::BASE)
+                            .fg(cx)
+                            .child(tr(lang, "proxy.pac_script")),
+                    )
                     .child(Textarea::new(&state.pac).h(px(160.)))
                     .child(
                         div()
-                            .pt_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .pt_n(space::_8)
+                            .type_style(ts::NOTE)
+                            .muted_fg(cx)
                             .child(tr(lang, "proxy.pac.help")),
                     );
             }
@@ -733,35 +699,47 @@ impl MainView {
                 })
                 .title(tr(lang, "proxy.title"))
                 .width(px(640.))
-                .child(
+                .child(ScrollEdgeOverlay::new(
                     div()
-                        .id("system-proxy-dialog-scroll")
-                        .debug_selector(|| "system-proxy-dialog-scroll".into())
+                        .relative()
+                        .w_full()
                         .h(px(420.))
                         .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(content),
-                )
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("system-proxy-dialog-scroll")
+                                .debug_selector(|| "system-proxy-dialog-scroll".into())
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll_handle)
+                                .child(content),
+                        )
+                        .vertical_scrollbar(&scroll_handle),
+                    scroll_handle,
+                    ScrollEdgeMode::ListRims(popover_bg),
+                ))
                 .footer(
                     h_flex()
                         .justify_end()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             Button::new("proxy-dialog-cancel")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.cancel"))
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cancel_owner
                                         .update(cx, |this, _| this.pending_proxy_settings = None);
                                     window.close_dialog(cx);
                                 }),
                         )
-                        .child(
+                        .child(cell_button_box(
+                            "proxy-dialog-save",
                             Button::new("proxy-dialog-save")
-                                .debug_selector(|| "proxy-dialog-save".into())
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.save"))
-                                .primary()
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     let draft = save.read(cx);
                                     let mut settings = draft.settings.clone();
@@ -830,7 +808,7 @@ impl MainView {
                                             .zip(focus);
                                     });
                                 }),
-                        ),
+                        )),
                 )
         });
         cx.notify();

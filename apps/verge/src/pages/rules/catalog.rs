@@ -3,24 +3,28 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::appearance::{self, metrics};
+use crate::appearance::metrics;
+use crate::cell_bridge;
 use crate::domain::{ProviderKind, ProviderSummary, RuleSet};
 use crate::format;
 use crate::i18n::{self, Lang, tr};
-use crate::pages::components::tag_pill;
 use crate::pages::{filters, selectable_text};
 use crate::ui::{CoreStatus, UiAction, UiResponse, UiResponseEnvelope};
 use crate::view::MainView;
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, Icon as CellIcon, Input as CellInput,
+    Look, Rounding, ScrollBody, SurfaceExt as _, TwExt as _, motion, typeface,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     WindowExt as _,
     alert::Alert,
-    button::{Button, ButtonVariants as _},
     form::{field, v_form},
     h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{InputState, Textarea, TextareaState},
     notification::Notification,
-    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -33,7 +37,7 @@ pub(super) const COL_SOURCE_WIDTH: f32 = 64.;
 pub(super) const COL_STATUS_WIDTH: f32 = 88.;
 pub(super) const COL_COUNT_WIDTH: f32 = 68.;
 pub(super) const COL_UPDATED_WIDTH: f32 = 124.;
-pub(super) const COL_ACTIONS_WIDTH: f32 = 112.;
+pub(super) const COL_ACTIONS_WIDTH: f32 = 156.;
 
 const BEHAVIOR_CHOICES: [&str; 3] = ["domain", "ipcidr", "classical"];
 const REMOTE_FORMAT_CHOICES: [&str; 3] = ["yaml", "text", "mrs"];
@@ -302,8 +306,6 @@ pub(super) fn render_rule_set_row(
     row: RuleSetRowContext<'_>,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let dark = cx.theme().is_dark();
-    let row_border = cx.theme().border.opacity(if dark { 0.45 } else { 0.55 });
     let lang = row.lang;
     let ix = row.index;
     let rs = row.rule_set;
@@ -314,6 +316,12 @@ pub(super) fn render_rule_set_row(
         title.clone()
     };
     let source = RuleSetSource::from_str_lossy(&rs.source);
+    let source_loc = match source {
+        RuleSetSource::Http => rs.url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        RuleSetSource::File => rs.path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        RuleSetSource::Inline => None,
+    }
+    .map(str::to_owned);
     let source_tip = match source {
         RuleSetSource::Http => rs.url.clone().unwrap_or_else(|| "HTTP".into()),
         RuleSetSource::File => rs.path.clone().unwrap_or_else(|| "File".into()),
@@ -325,22 +333,22 @@ pub(super) fn render_rule_set_row(
     };
 
     let runtime_loaded = row.runtime.is_some();
-    let (status_label, status_color, status_tip) = if runtime_loaded {
+    let (status_label, status_tone, status_tip) = if runtime_loaded {
         (
             tr(lang, "rules.ruleset.status.loaded"),
-            cx.theme().success,
+            c::SUCCESS,
             tr(lang, "rules.ruleset.status.loaded"),
         )
     } else if row.core_status != CoreStatus::Running {
         (
             tr(lang, "rules.ruleset.status.unloaded"),
-            cx.theme().muted_foreground,
+            c::MUTED_FOREGROUND,
             tr(lang, "rules.ruleset.core_offline_hint"),
         )
     } else {
         (
             tr(lang, "rules.ruleset.status.unloaded"),
-            cx.theme().muted_foreground,
+            c::MUTED_FOREGROUND,
             tr(lang, "rules.ruleset.status.unloaded_profile_hint"),
         )
     };
@@ -403,29 +411,41 @@ pub(super) fn render_rule_set_row(
     let delete_id = rs.id.clone();
     let is_builtin = rs.builtin;
     let category = rs.category.trim().to_owned();
+    let detail_entity = cx.entity().downgrade();
+    let update_entity = cx.entity().downgrade();
+    let edit_entity = cx.entity().downgrade();
+    let delete_entity = cx.entity().downgrade();
+    let show_update_spin = updatable_in_runtime && row.updating;
+    let detail_tip = tr(lang, "rules.ruleset.view_detail");
+    let edit_tip = tr(lang, "rules.ruleset.edit");
+    let delete_tip = tr(lang, "rules.ruleset.delete");
+    let trash_color = if row.disconnected {
+        ink(c::GLYPH, cx)
+    } else {
+        ink(c::DESTRUCTIVE, cx)
+    };
 
     h_flex()
         .debug_selector(move || format!("ruleset-row-{ix}"))
-        .h(px(RULESET_ROW_HEIGHT))
+        .relative()
+        .h_n(RULESET_ROW_HEIGHT)
         .w_full()
-        .px(px(metrics::PAGE_INSET))
-        .gap_2()
+        .px_n(metrics::PAGE_INSET)
+        .gap_n(space::_8)
         .items_center()
         .overflow_hidden()
-        .text_sm()
-        .border_b_1()
-        .border_color(row_border)
-        .hover(|el| el.bg(cx.theme().list_hover))
+        .type_style(style::CHAT)
+        .hover(|el| el.bg(ink_alpha(c::ACCENT, 0.72, cx)))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap_n(space::_2)
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_n(space::_6)
                         .child(
                             div()
                                 .id(("ruleset-name", ix))
@@ -433,45 +453,78 @@ pub(super) fn render_rule_set_row(
                                     Tooltip::new(title_tip.clone()).build(window, cx)
                                 })
                                 .min_w_0()
-                                .truncate()
-                                .font_medium()
+                                .flex_shrink(1.)
                                 .cursor_pointer()
-                                .hover(|el| el.text_color(cx.theme().primary))
+                                .hover(|el| el.opacity(0.75))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     open_rule_set_detail_by_id(this, &detail_id, window, cx);
                                 }))
-                                .child(title),
+                                .child(cell_bridge::fade_text(
+                                    title,
+                                    style::BASE,
+                                    false,
+                                    ink(c::FOREGROUND, cx),
+                                    cx,
+                                )),
                         )
-                        .child(tag_pill(
-                            tr(
+                        .child(
+                            Badge::new(tr(
                                 lang,
                                 if is_builtin {
                                     "rules.ruleset.badge.builtin"
                                 } else {
                                     "rules.ruleset.badge.custom"
                                 },
-                            ),
-                            !is_builtin,
-                            cx,
-                        ))
+                            ))
+                            .variant(if is_builtin {
+                                BadgeVariant::Secondary
+                            } else {
+                                BadgeVariant::Tinted
+                            }),
+                        )
                         .when(!category.is_empty(), |el| {
-                            el.child(tag_pill(category, false, cx))
+                            el.child(Badge::new(category).variant(BadgeVariant::Secondary))
                         }),
                 )
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_2()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
+                        .gap_n(space::_6)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(meta_summary),
+                            cell_bridge::fade_text(
+                                meta_summary,
+                                style::CAPTION,
+                                true,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )
+                            .flex_shrink(1.),
                         )
+                        .when_some(source_loc, |el, loc| {
+                            let tip = loc.clone();
+                            el.child(div().flex_shrink_0().child("·")).child(
+                                div()
+                                    .id(("ruleset-loc", ix))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        cell_bridge::fade_text_tail(
+                                            loc,
+                                            style::CAPTION,
+                                            true,
+                                            ink(c::MUTED_FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    ),
+                            )
+                        })
                         .when_some(refs_label, |el, label| {
                             let tip = refs_tip.unwrap_or_default();
                             el.child(
@@ -479,7 +532,7 @@ pub(super) fn render_rule_set_row(
                                     .id(("ruleset-refs", ix))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .font_features(appearance::tabular_nums())
+                                    .type_style(style::CAPTION.tabular())
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     })
@@ -491,40 +544,37 @@ pub(super) fn render_rule_set_row(
         .child(
             div()
                 .id(("ruleset-source", ix))
-                .w(px(COL_SOURCE_WIDTH))
+                .w_n(COL_SOURCE_WIDTH)
                 .flex_shrink_0()
                 .overflow_hidden()
                 .tooltip(move |window, cx| Tooltip::new(source_tip.clone()).build(window, cx))
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(source.label()),
-                ),
+                .child(cell_bridge::fade_text(
+                    source.label(),
+                    style::CAPTION,
+                    true,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
             div()
                 .id(("ruleset-status", ix))
                 .debug_selector(move || format!("ruleset-status-{ix}"))
-                .w(px(COL_STATUS_WIDTH))
+                .w_n(COL_STATUS_WIDTH)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .tooltip(move |window, cx| Tooltip::new(status_tip).build(window, cx))
-                .child(target_badge(status_label, status_color, cx)),
+                .child(target_badge(status_label, status_tone, cx)),
         )
         .child(
             div()
                 .id(("ruleset-count", ix))
-                .w(px(COL_COUNT_WIDTH))
+                .w_n(COL_COUNT_WIDTH)
                 .flex_shrink_0()
                 .text_right()
-                .text_xs()
-                .font_medium()
-                .font_features(appearance::tabular_nums())
-                .when(count_muted, |el| el.text_color(cx.theme().muted_foreground))
+                .type_style(style::CAPTION.tabular())
+                .when(count_muted, |el| el.muted_fg(cx))
                 .when_some(count_tip, |el, tip| {
                     el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 })
@@ -532,96 +582,131 @@ pub(super) fn render_rule_set_row(
         )
         .child(
             div()
-                .w(px(COL_UPDATED_WIDTH))
+                .w_n(COL_UPDATED_WIDTH)
                 .flex_shrink_0()
-                .truncate()
-                .text_xs()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
-                .child(updated_text),
+                .child(cell_bridge::fade_text(
+                    updated_text,
+                    style::CAPTION.tabular(),
+                    false,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
             h_flex()
-                .w(px(COL_ACTIONS_WIDTH))
+                .w_n(COL_ACTIONS_WIDTH)
                 .flex_shrink_0()
                 .items_center()
                 .justify_end()
-                .gap_1()
+                .gap_n(space::_4)
                 .child(
-                    Button::new(("ruleset-detail", ix))
+                    div()
+                        .id(("ruleset-detail-wrap", ix))
                         .debug_selector(move || format!("ruleset-detail-{ix}"))
-                        .ghost()
-                        .xsmall()
-                        .w(px(24.))
-                        .h(px(24.))
-                        .cursor_pointer()
-                        .icon(IconName::Eye)
-                        .tooltip(tr(lang, "rules.ruleset.view_detail"))
-                        .accessibility_label(tr(lang, "rules.ruleset.view_detail"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            open_rule_set_detail_by_id(this, &detail_btn_id, window, cx);
-                        })),
+                        .flex_none()
+                        .tooltip(move |window, cx| Tooltip::new(detail_tip).build(window, cx))
+                        .child(
+                            CellButton::new(("ruleset-detail", ix))
+                                .variant(ButtonVariant::Icon)
+                                .icon(CellIcon::Eye)
+                                .icon_size(I::MD)
+                                .on_click(move |_, window, cx| {
+                                    let _ = detail_entity.update(cx, |this, cx| {
+                                        open_rule_set_detail_by_id(
+                                            this,
+                                            &detail_btn_id,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
                 )
-                .child(
-                    Button::new(("ruleset-update", ix))
-                        .debug_selector(move || format!("ruleset-update-{ix}"))
-                        .ghost()
-                        .xsmall()
-                        .w(px(24.))
-                        .h(px(24.))
-                        .icon(IconName::RotateCw)
-                        .tooltip(update_tip)
-                        .accessibility_label(tr(lang, "rules.update"))
-                        .loading(updatable_in_runtime && row.updating)
+                .child({
+                    let btn = CellButton::new(("ruleset-update", ix))
+                        .variant(ButtonVariant::Icon)
                         .disabled(update_disabled)
-                        .when(!update_disabled, |btn| btn.cursor_pointer())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dispatch(
-                                UiAction::UpdateProvider {
-                                    kind: ProviderKind::Rule,
-                                    name: update_id.clone(),
-                                },
-                                cx,
-                            );
-                        })),
-                )
+                        .on_click(move |_, _, cx| {
+                            let _ = update_entity.update(cx, |this, cx| {
+                                this.dispatch(
+                                    UiAction::UpdateProvider {
+                                        kind: ProviderKind::Rule,
+                                        name: update_id.clone(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        });
+                    let btn = if show_update_spin {
+                        btn.icon_slot(motion::spinner(
+                            ("ruleset-update-spin", ix),
+                            I::MD,
+                            ink(c::GLYPH, cx),
+                        ))
+                    } else {
+                        btn.icon(CellIcon::RotateCw).icon_size(I::MD)
+                    };
+                    div()
+                        .id(("ruleset-update-wrap", ix))
+                        .debug_selector(move || format!("ruleset-update-{ix}"))
+                        .flex_none()
+                        .tooltip(move |window, cx| Tooltip::new(update_tip).build(window, cx))
+                        .child(btn)
+                })
                 .when(!is_builtin, |actions| {
                     actions
                         .child(
-                            Button::new(("ruleset-edit", ix))
+                            div()
+                                .id(("ruleset-edit-wrap", ix))
                                 .debug_selector(move || format!("ruleset-edit-{ix}"))
-                                .ghost()
-                                .xsmall()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .icon(IconName::Settings2)
-                                .tooltip(tr(lang, "rules.ruleset.edit"))
-                                .accessibility_label(tr(lang, "rules.ruleset.edit"))
-                                .disabled(row.disconnected)
-                                .when(!row.disconnected, |btn| btn.cursor_pointer())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    open_rule_set_editor_by_id(this, &edit_id, window, cx);
-                                })),
+                                .flex_none()
+                                .tooltip(move |window, cx| Tooltip::new(edit_tip).build(window, cx))
+                                .child(
+                                    CellButton::new(("ruleset-edit", ix))
+                                        .variant(ButtonVariant::Icon)
+                                        .icon(CellIcon::Sliders)
+                                        .icon_size(I::MD)
+                                        .disabled(row.disconnected)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = edit_entity.update(cx, |this, cx| {
+                                                open_rule_set_editor_by_id(
+                                                    this, &edit_id, window, cx,
+                                                );
+                                            });
+                                        }),
+                                ),
                         )
                         .child(
-                            Button::new(("ruleset-delete", ix))
+                            div()
+                                .id(("ruleset-delete-wrap", ix))
                                 .debug_selector(move || format!("ruleset-delete-{ix}"))
-                                .ghost()
-                                .xsmall()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .icon(gpui_kit::assets::IconName::Trash)
-                                .tooltip(tr(lang, "rules.ruleset.delete"))
-                                .accessibility_label(tr(lang, "rules.ruleset.delete"))
-                                .disabled(row.disconnected)
-                                .when(!row.disconnected, |btn| {
-                                    btn.cursor_pointer().text_color(cx.theme().danger)
+                                .flex_none()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(delete_tip).build(window, cx)
                                 })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    open_delete_rule_set_by_id(this, &delete_id, window, cx);
-                                })),
+                                .child(
+                                    CellButton::new(("ruleset-delete", ix))
+                                        .variant(ButtonVariant::Icon)
+                                        .icon_slot(CellIcon::Trash.el(I::MD, trash_color))
+                                        .disabled(row.disconnected)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = delete_entity.update(cx, |this, cx| {
+                                                open_delete_rule_set_by_id(
+                                                    this, &delete_id, window, cx,
+                                                );
+                                            });
+                                        }),
+                                ),
                         )
                 }),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(cell_bridge::cell_list_divider(cx)),
         )
         .into_any_element()
 }
@@ -682,37 +767,23 @@ pub(super) fn open_delete_rule_set_by_id(
     open_delete_rule_set_dialog(view, rule_set, references, window, cx);
 }
 
-fn detail_section_label(text: &'static str, cx: &App) -> Div {
-    div()
-        .text_xs()
-        .font_medium()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-}
-
-fn detail_kv_row(
-    label: &'static str,
-    value: AnyElement,
-    hairline: Hsla,
-    first: bool,
-    cx: &App,
-) -> Div {
+fn detail_kv_row(label: &'static str, value: AnyElement, cx: &App) -> AnyElement {
     h_flex()
         .w_full()
         .items_center()
         .justify_between()
-        .gap_3()
-        .px_3()
-        .py(px(7.))
-        .when(!first, |row| row.border_t_1().border_color(hairline))
+        .gap_n(space::_12)
+        .px_n(space::_20)
+        .py_n(space::_8)
         .child(
             div()
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
                 .child(label),
         )
-        .child(div().min_w_0().child(value))
+        .child(div().min_w_0().flex_1().flex().justify_end().child(value))
+        .into_any_element()
 }
 
 fn open_rule_set_detail_dialog(
@@ -734,20 +805,17 @@ fn open_rule_set_detail_dialog(
     );
 
     window.open_dialog(cx, move |dialog, window, cx| {
-        let dark = cx.theme().is_dark();
-        let border = cx.theme().border.opacity(if dark { 0.8 } else { 0.85 });
-        let row_hairline = cx.theme().border.opacity(if dark { 0.45 } else { 0.55 });
-        let well_bg = cx.theme().muted.opacity(if dark { 0.45 } else { 0.55 });
-        let mono = cx.theme().mono_font_family.clone();
+        let dialog_bg = ink(c::BACKGROUND, cx);
+        let card_bg = ink(c::CARD, cx);
 
         let source = RuleSetSource::from_str_lossy(&rule_set.source);
         let runtime_loaded = runtime.is_some();
-        let (status_label, status_color) = if runtime_loaded {
-            (tr(lang, "rules.ruleset.status.loaded"), cx.theme().success)
+        let (status_label, status_tone) = if runtime_loaded {
+            (tr(lang, "rules.ruleset.status.loaded"), c::SUCCESS)
         } else {
             (
                 tr(lang, "rules.ruleset.status.unloaded"),
-                cx.theme().muted_foreground,
+                c::MUTED_FOREGROUND,
             )
         };
         let count_display = if let Some(provider) = &runtime {
@@ -771,227 +839,189 @@ fn open_rule_set_detail_dialog(
             .map_or_else(|| "—".into(), |secs| format::interval(lang, secs));
 
         let id_copy = rule_set.id.clone();
+        let copy_tip = tr(lang, "common.copy");
         let id_value = h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
-            .gap_1()
+            .justify_end()
+            .gap_n(space::_4)
             .child(
-                div()
-                    .text_xs()
-                    .font_family(mono.clone())
-                    .child(rule_set.id.clone()),
+                div().min_w_0().flex_shrink(1.).child(
+                    cell_bridge::fade_text_tail(
+                        rule_set.id.clone(),
+                        style::CAPTION.tabular(),
+                        true,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ),
+                ),
             )
             .child(
-                Button::new("ruleset-detail-copy-id")
-                    .ghost()
-                    .xsmall()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .cursor_pointer()
-                    .icon(IconName::Copy)
-                    .tooltip(tr(lang, "common.copy"))
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(id_copy.clone()));
-                        window.push_notification(
-                            Notification::success(tr(lang, "common.copied")),
-                            cx,
-                        );
-                    }),
+                div()
+                    .id("ruleset-detail-copy-id-wrap")
+                    .flex_none()
+                    .tooltip(move |window, cx| Tooltip::new(copy_tip).build(window, cx))
+                    .child(
+                        CellButton::new("ruleset-detail-copy-id")
+                            .variant(ButtonVariant::Icon)
+                            .icon(CellIcon::Copy)
+                            .icon_size(I::SM)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(id_copy.clone()));
+                                window.push_notification(
+                                    Notification::success(tr(lang, "common.copied")),
+                                    cx,
+                                );
+                            }),
+                    ),
             )
             .into_any_element();
 
         let mono_text = |value: String| {
-            div()
-                .text_xs()
-                .font_family(mono.clone())
-                .text_color(cx.theme().foreground)
-                .child(value)
+            cell_bridge::fade_text_tail(value, style::CAPTION, true, ink(c::FOREGROUND, cx), cx)
                 .into_any_element()
         };
         let plain_text = |value: String| {
-            div()
-                .text_xs()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().foreground)
-                .child(value)
-                .into_any_element()
+            cell_bridge::fade_text(
+                value,
+                style::CAPTION.tabular(),
+                false,
+                ink(c::FOREGROUND, cx),
+                cx,
+            )
+            .into_any_element()
         };
 
-        let meta_card = v_flex()
-            .w_full()
-            .rounded(px(8.))
-            .bg(well_bg)
-            .border_1()
-            .border_color(border)
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.id"),
-                id_value,
-                row_hairline,
-                true,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.category"),
-                plain_text(if rule_set.category.trim().is_empty() {
-                    "—".into()
-                } else {
-                    rule_set.category.clone()
-                }),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.behavior"),
-                mono_text(if rule_set.behavior.trim().is_empty() {
-                    "—".into()
-                } else {
-                    rule_set.behavior.clone()
-                }),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.format"),
-                mono_text(if rule_set.format.trim().is_empty() {
-                    "—".into()
-                } else {
-                    rule_set.format.clone()
-                }),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.interval"),
-                plain_text(interval_display),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.column.count"),
-                plain_text(count_display),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.column.updated"),
-                plain_text(updated_display),
-                row_hairline,
-                false,
-                cx,
-            ));
+        let meta_group = cell_bridge::cell_list_group(
+            Some(tr(lang, "rules.ruleset.detail.section_meta").into()),
+            None,
+            vec![
+                detail_kv_row(tr(lang, "rules.ruleset.detail.id"), id_value, cx),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.category"),
+                    plain_text(if rule_set.category.trim().is_empty() {
+                        "—".into()
+                    } else {
+                        rule_set.category.clone()
+                    }),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.behavior"),
+                    mono_text(if rule_set.behavior.trim().is_empty() {
+                        "—".into()
+                    } else {
+                        rule_set.behavior.clone()
+                    }),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.format"),
+                    mono_text(if rule_set.format.trim().is_empty() {
+                        "—".into()
+                    } else {
+                        rule_set.format.clone()
+                    }),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.interval"),
+                    plain_text(interval_display),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.column.count"),
+                    plain_text(count_display),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.column.updated"),
+                    plain_text(updated_display),
+                    cx,
+                ),
+            ],
+            cx,
+        );
 
         let source_section = match source {
             RuleSetSource::Http => {
                 let url = rule_set.url.clone().unwrap_or_default();
                 let copy_url = url.clone();
                 let display = if url.is_empty() { "—".into() } else { url };
-                v_flex()
-                    .w_full()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.url"),
+                let action = (!copy_url.is_empty()).then(|| {
+                    CellButton::new("ruleset-detail-copy-source")
+                        .variant(ButtonVariant::Ghost)
+                        .leading(CellIcon::Copy)
+                        .icon_size(I::SM)
+                        .label(tr(lang, "common.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
                                 cx,
-                            ))
-                            .when(!copy_url.is_empty(), |row| {
-                                row.child(
-                                    Button::new("ruleset-detail-copy-source")
-                                        .ghost()
-                                        .xsmall()
-                                        .cursor_pointer()
-                                        .icon(IconName::Copy)
-                                        .label(tr(lang, "common.copy"))
-                                        .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_url.clone(),
-                                            ));
-                                            window.push_notification(
-                                                Notification::success(tr(lang, "common.copied")),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
+                            );
+                        })
+                        .into_any_element()
+                });
+                cell_bridge::cell_list_group(
+                    Some(tr(lang, "rules.ruleset.detail.url").into()),
+                    action,
+                    vec![
                         div()
                             .w_full()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.))
-                            .bg(well_bg)
-                            .border_1()
-                            .border_color(border)
-                            .font_family(mono.clone())
-                            .text_xs()
+                            .px_n(space::_20)
+                            .py_n(space::_12)
+                            .type_style(style::CAPTION)
+                            .mono()
                             .child(selectable_text(
                                 format!("ruleset-detail-url-{}", rule_set.id),
                                 display,
-                            )),
-                    )
-                    .into_any_element()
+                            ))
+                            .into_any_element(),
+                    ],
+                    cx,
+                )
+                .into_any_element()
             }
             RuleSetSource::File => {
                 let path = rule_set.path.clone().unwrap_or_default();
                 let copy_path = path.clone();
                 let display = if path.is_empty() { "—".into() } else { path };
-                v_flex()
-                    .w_full()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.path"),
+                let action = (!copy_path.is_empty()).then(|| {
+                    CellButton::new("ruleset-detail-copy-source")
+                        .variant(ButtonVariant::Ghost)
+                        .leading(CellIcon::Copy)
+                        .icon_size(I::SM)
+                        .label(tr(lang, "common.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
                                 cx,
-                            ))
-                            .when(!copy_path.is_empty(), |row| {
-                                row.child(
-                                    Button::new("ruleset-detail-copy-source")
-                                        .ghost()
-                                        .xsmall()
-                                        .cursor_pointer()
-                                        .icon(IconName::Copy)
-                                        .label(tr(lang, "common.copy"))
-                                        .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_path.clone(),
-                                            ));
-                                            window.push_notification(
-                                                Notification::success(tr(lang, "common.copied")),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
+                            );
+                        })
+                        .into_any_element()
+                });
+                cell_bridge::cell_list_group(
+                    Some(tr(lang, "rules.ruleset.detail.path").into()),
+                    action,
+                    vec![
                         div()
                             .w_full()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.))
-                            .bg(well_bg)
-                            .border_1()
-                            .border_color(border)
-                            .font_family(mono.clone())
-                            .text_xs()
+                            .px_n(space::_20)
+                            .py_n(space::_12)
+                            .type_style(style::CAPTION)
+                            .mono()
                             .child(selectable_text(
                                 format!("ruleset-detail-path-{}", rule_set.id),
                                 display,
-                            )),
-                    )
-                    .into_any_element()
+                            ))
+                            .into_any_element(),
+                    ],
+                    cx,
+                )
+                .into_any_element()
             }
             RuleSetSource::Inline => {
                 let payload_text = rule_set.payload.join("\n");
@@ -1001,85 +1031,91 @@ fn open_rule_set_detail_dialog(
                     "rules.ruleset.detail.payload",
                     &[("count", &rule_set.payload.len().to_string())],
                 );
-                v_flex()
-                    .w_full()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(heading),
-                            )
-                            .when(!copy_payload.is_empty(), |row| {
-                                row.child(
-                                    Button::new("ruleset-detail-copy-source")
-                                        .ghost()
-                                        .xsmall()
-                                        .cursor_pointer()
-                                        .icon(IconName::Copy)
-                                        .label(tr(lang, "common.copy"))
-                                        .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_payload.clone(),
-                                            ));
-                                            window.push_notification(
-                                                Notification::success(tr(lang, "common.copied")),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
+                let action = (!copy_payload.is_empty()).then(|| {
+                    CellButton::new("ruleset-detail-copy-source")
+                        .variant(ButtonVariant::Ghost)
+                        .leading(CellIcon::Copy)
+                        .icon_size(I::SM)
+                        .label(tr(lang, "common.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
+                                cx,
+                            );
+                        })
+                        .into_any_element()
+                });
+                cell_bridge::cell_list_group(
+                    Some(heading.into()),
+                    action,
+                    vec![
                         div()
                             .w_full()
-                            .max_h(px(180.))
-                            .overflow_y_scrollbar()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.))
-                            .bg(well_bg)
-                            .border_1()
-                            .border_color(border)
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .child(selectable_text(
-                                format!("ruleset-detail-payload-{}", rule_set.id),
-                                if payload_text.is_empty() {
-                                    "—".into()
-                                } else {
-                                    payload_text
-                                },
-                            )),
-                    )
-                    .into_any_element()
+                            .max_h_n(180.)
+                            .child(
+                                ScrollBody::new(SharedString::from(format!(
+                                    "ruleset-detail-payload-scroll-{}",
+                                    rule_set.id
+                                )))
+                                .rims(card_bg)
+                                .bar()
+                                .max_h_n(180.)
+                                .w_full()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_n(space::_20)
+                                        .py_n(space::_12)
+                                        .type_style(style::CAPTION)
+                                        .mono()
+                                        .child(selectable_text(
+                                            format!("ruleset-detail-payload-{}", rule_set.id),
+                                            if payload_text.is_empty() {
+                                                "—".into()
+                                            } else {
+                                                payload_text
+                                            },
+                                        )),
+                                ),
+                            )
+                            .into_any_element(),
+                    ],
+                    cx,
+                )
+                .into_any_element()
             }
         };
 
-        let refs_section = if references.is_empty() {
+        let refs_content = if references.is_empty() {
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_12)
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
                 .child(tr(lang, "rules.ruleset.refs_none"))
                 .into_any_element()
         } else {
             h_flex()
                 .w_full()
+                .px_n(space::_20)
+                .py_n(space::_12)
                 .flex_wrap()
-                .gap_1p5()
+                .gap_n(space::_6)
                 .children(
                     references
                         .iter()
-                        .map(|name| tag_pill(name.clone(), false, cx)),
+                        .map(|name| Badge::new(name.clone()).variant(BadgeVariant::Secondary)),
                 )
                 .into_any_element()
         };
+        let refs_group = cell_bridge::cell_list_group(
+            Some(tr(lang, "rules.ruleset.detail.section_references").into()),
+            None,
+            vec![refs_content],
+            cx,
+        );
 
         let can_update =
             runtime.as_ref().is_some_and(ProviderSummary::is_updatable) && !disconnected;
@@ -1095,72 +1131,73 @@ fn open_rule_set_detail_dialog(
             .title(title.clone())
             .width(rems(36.).to_pixels(window.rem_size()))
             .child(
-                v_flex()
+                div()
                     .debug_selector(|| "ruleset-detail-dialog".into())
                     .w_full()
-                    .max_h(px(460.))
-                    .overflow_y_scrollbar()
-                    .gap_3()
+                    .max_h_n(460.)
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(tag_pill(
-                                tr(
-                                    lang,
-                                    if rule_set.builtin {
-                                        "rules.ruleset.badge.builtin"
-                                    } else {
-                                        "rules.ruleset.badge.custom"
+                        ScrollBody::new(SharedString::from(format!(
+                            "ruleset-detail-scroll-{}",
+                            rule_set.id
+                        )))
+                        .rims(dialog_bg)
+                        .bar()
+                        .w_full()
+                        .max_h_n(460.)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_n(space::_16)
+                                .pb_n(space::_8)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_n(space::_6)
+                                        .flex_wrap()
+                                        .child(
+                                            Badge::new(tr(
+                                                lang,
+                                                if rule_set.builtin {
+                                                    "rules.ruleset.badge.builtin"
+                                                } else {
+                                                    "rules.ruleset.badge.custom"
+                                                },
+                                            ))
+                                            .variant(if rule_set.builtin {
+                                                BadgeVariant::Secondary
+                                            } else {
+                                                BadgeVariant::Tinted
+                                            }),
+                                        )
+                                        .child(
+                                            Badge::new(source.label()).variant(BadgeVariant::Info),
+                                        )
+                                        .child(target_badge(status_label, status_tone, cx)),
+                                )
+                                .when(
+                                    !runtime_loaded && core_status != CoreStatus::Running,
+                                    |col| {
+                                        col.child(
+                                            div()
+                                                .type_style(style::CAPTION)
+                                                .muted_fg(cx)
+                                                .child(tr(lang, "rules.ruleset.core_offline_hint")),
+                                        )
                                     },
-                                ),
-                                !rule_set.builtin,
-                                cx,
-                            ))
-                            .child(tag_pill(source.label(), false, cx))
-                            .child(target_badge(status_label, status_color, cx)),
-                    )
-                    .when(
-                        !runtime_loaded && core_status != CoreStatus::Running,
-                        |col| {
-                            col.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "rules.ruleset.core_offline_hint")),
-                            )
-                        },
-                    )
-                    .when(rule_set.builtin, |col| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "rules.ruleset.detail.builtin_readonly")),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.section_meta"),
-                                cx,
-                            ))
-                            .child(meta_card),
-                    )
-                    .child(source_section)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.section_references"),
-                                cx,
-                            ))
-                            .child(refs_section),
+                                )
+                                .when(rule_set.builtin, |col| {
+                                    col.child(
+                                        div()
+                                            .type_style(style::CAPTION)
+                                            .muted_fg(cx)
+                                            .child(tr(lang, "rules.ruleset.detail.builtin_readonly")),
+                                    )
+                                })
+                                .child(meta_group)
+                                .child(source_section)
+                                .child(refs_group),
+                        ),
                     ),
             )
             .on_ok(|_, _, _| false)
@@ -1169,86 +1206,95 @@ fn open_rule_set_detail_dialog(
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_n(space::_8)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .when(can_update, |left| {
                                 left.child(
-                                    Button::new("ruleset-detail-update")
+                                    div()
                                         .debug_selector(|| "ruleset-detail-update".into())
-                                        .small()
-                                        .outline()
-                                        .cursor_pointer()
-                                        .icon(IconName::RotateCw)
-                                        .label(tr(lang, "rules.update"))
-                                        .on_click(move |_, _, cx| {
-                                            update_view.update(cx, |this, cx| {
-                                                this.dispatch(
-                                                    UiAction::UpdateProvider {
-                                                        kind: ProviderKind::Rule,
-                                                        name: update_name.clone(),
-                                                    },
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                        .flex_none()
+                                        .child(
+                                            CellButton::new("ruleset-detail-update")
+                                                .variant(ButtonVariant::Secondary)
+                                                .leading(CellIcon::RotateCw)
+                                                .icon_size(I::SM)
+                                                .label(tr(lang, "rules.update"))
+                                                .on_click(move |_, _, cx| {
+                                                    update_view.update(cx, |this, cx| {
+                                                        this.dispatch(
+                                                            UiAction::UpdateProvider {
+                                                                kind: ProviderKind::Rule,
+                                                                name: update_name.clone(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
                                 )
                             })
                             .when(!rule_set.builtin, |left| {
                                 left.child(
-                                    Button::new("ruleset-detail-edit")
+                                    div()
                                         .debug_selector(|| "ruleset-detail-edit".into())
-                                        .small()
-                                        .outline()
-                                        .disabled(disconnected)
-                                        .when(!disconnected, |b| b.cursor_pointer())
-                                        .label(tr(lang, "rules.ruleset.edit"))
-                                        .on_click(move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            let rs = edit_rs.clone();
-                                            edit_view.update(cx, |this, cx| {
-                                                open_rule_set_editor_dialog(
-                                                    this,
-                                                    Some(rs),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                        .flex_none()
+                                        .child(
+                                            CellButton::new("ruleset-detail-edit")
+                                                .variant(ButtonVariant::Secondary)
+                                                .disabled(disconnected)
+                                                .label(tr(lang, "rules.ruleset.edit"))
+                                                .on_click(move |_, window, cx| {
+                                                    window.close_dialog(cx);
+                                                    let rs = edit_rs.clone();
+                                                    edit_view.update(cx, |this, cx| {
+                                                        open_rule_set_editor_dialog(
+                                                            this,
+                                                            Some(rs),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("ruleset-detail-delete")
+                                    div()
                                         .debug_selector(|| "ruleset-detail-delete".into())
-                                        .small()
-                                        .danger()
-                                        .disabled(disconnected)
-                                        .when(!disconnected, |b| b.cursor_pointer())
-                                        .label(tr(lang, "rules.ruleset.delete"))
-                                        .on_click(move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            let rs = delete_rs.clone();
-                                            let refs = delete_refs.clone();
-                                            delete_view.update(cx, |this, cx| {
-                                                open_delete_rule_set_dialog(
-                                                    this, rs, refs, window, cx,
-                                                );
-                                            });
-                                        }),
+                                        .flex_none()
+                                        .child(
+                                            CellButton::new("ruleset-detail-delete")
+                                                .variant(ButtonVariant::Danger)
+                                                .disabled(disconnected)
+                                                .label(tr(lang, "rules.ruleset.delete"))
+                                                .on_click(move |_, window, cx| {
+                                                    window.close_dialog(cx);
+                                                    let rs = delete_rs.clone();
+                                                    let refs = delete_refs.clone();
+                                                    delete_view.update(cx, |this, cx| {
+                                                        open_delete_rule_set_dialog(
+                                                            this, rs, refs, window, cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
                                 )
                             }),
                     )
                     .child(
-                        Button::new("ruleset-detail-close")
+                        div()
                             .debug_selector(|| "ruleset-detail-close".into())
-                            .small()
-                            .outline()
-                            .cursor_pointer()
-                            .label(tr(lang, "common.close"))
-                            .on_click(|_, window, cx| {
-                                window.close_dialog(cx);
-                            }),
+                            .flex_none()
+                            .child(
+                                CellButton::new("ruleset-detail-close")
+                                    .variant(ButtonVariant::Secondary)
+                                    .label(tr(lang, "common.close"))
+                                    .on_click(|_, window, cx| {
+                                        window.close_dialog(cx);
+                                    }),
+                            ),
                     ),
             )
     });
@@ -1376,7 +1422,7 @@ pub(super) fn open_rule_set_editor_dialog(
 
     window.open_dialog(cx, move |dialog, window, cx| {
         let _observation = &observation;
-        let mono = cx.theme().mono_font_family.clone();
+        let mono = SharedString::new_static(typeface::MONO);
         let (
             id_input,
             name_input,
@@ -1420,55 +1466,67 @@ pub(super) fn open_rule_set_editor_dialog(
         }
 
         let source_buttons = h_flex()
-            .gap_1p5()
+            .gap_n(space::_6)
             .flex_wrap()
             .children(RuleSetSource::ALL.map(|option| {
                 let state_ref = dialog_state.clone();
                 let active = source == option;
-                Button::new(option.debug_id())
-                    .debug_selector(move || option.debug_id().into())
-                    .xsmall()
-                    .outline()
-                    .cursor_pointer()
-                    .selected(active)
-                    .label(option.label())
-                    .on_click(move |_, _, cx| {
-                        state_ref.update(cx, |s, cx| {
-                            s.source = option;
-                            if option == RuleSetSource::Inline
-                                && s.format.eq_ignore_ascii_case("mrs")
-                            {
-                                s.format = "yaml".into();
-                            }
-                            s.submission.update(cx, |sub, cx| {
-                                sub.error = None;
-                                cx.notify();
-                            });
-                            cx.notify();
-                        });
-                    })
+                let debug_id = option.debug_id();
+                div()
+                    .debug_selector(move || debug_id.into())
+                    .flex_none()
+                    .child(
+                        CellButton::new(debug_id)
+                            .variant(if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(option.label())
+                            .on_click(move |_, _, cx| {
+                                state_ref.update(cx, |s, cx| {
+                                    s.source = option;
+                                    if option == RuleSetSource::Inline
+                                        && s.format.eq_ignore_ascii_case("mrs")
+                                    {
+                                        s.format = "yaml".into();
+                                    }
+                                    s.submission.update(cx, |sub, cx| {
+                                        sub.error = None;
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    )
             }));
 
         let behavior_buttons = h_flex()
-            .gap_1p5()
+            .gap_n(space::_6)
             .flex_wrap()
             .children(BEHAVIOR_CHOICES.map(|choice| {
                 let state_ref = dialog_state.clone();
                 let active = behavior.eq_ignore_ascii_case(choice);
                 let debug = format!("ruleset-behavior-{choice}");
-                Button::new(debug.clone())
-                    .debug_selector(move || debug)
-                    .xsmall()
-                    .outline()
-                    .cursor_pointer()
-                    .selected(active)
-                    .label(choice)
-                    .on_click(move |_, _, cx| {
-                        state_ref.update(cx, |s, cx| {
-                            s.behavior = choice.into();
-                            cx.notify();
-                        });
-                    })
+                let btn_id = debug.clone();
+                div()
+                    .debug_selector(move || debug.clone())
+                    .flex_none()
+                    .child(
+                        CellButton::new(btn_id)
+                            .variant(if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(choice)
+                            .on_click(move |_, _, cx| {
+                                state_ref.update(cx, |s, cx| {
+                                    s.behavior = choice.into();
+                                    cx.notify();
+                                });
+                            }),
+                    )
             }));
 
         let format_choices: &[&str] = if source == RuleSetSource::Inline {
@@ -1478,25 +1536,31 @@ pub(super) fn open_rule_set_editor_dialog(
         };
         let format_buttons =
             h_flex()
-                .gap_1p5()
+                .gap_n(space::_6)
                 .flex_wrap()
                 .children(format_choices.iter().copied().map(|choice| {
                     let state_ref = dialog_state.clone();
                     let active = format_val.eq_ignore_ascii_case(choice);
                     let debug = format!("ruleset-format-{choice}");
-                    Button::new(debug.clone())
-                        .debug_selector(move || debug)
-                        .xsmall()
-                        .outline()
-                        .cursor_pointer()
-                        .selected(active)
-                        .label(choice)
-                        .on_click(move |_, _, cx| {
-                            state_ref.update(cx, |s, cx| {
-                                s.format = choice.into();
-                                cx.notify();
-                            });
-                        })
+                    let btn_id = debug.clone();
+                    div()
+                        .debug_selector(move || debug.clone())
+                        .flex_none()
+                        .child(
+                            CellButton::new(btn_id)
+                                .variant(if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                })
+                                .label(choice)
+                                .on_click(move |_, _, cx| {
+                                    state_ref.update(cx, |s, cx| {
+                                        s.format = choice.into();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
                 }));
 
         let id_field = if is_edit {
@@ -1505,18 +1569,24 @@ pub(super) fn open_rule_set_editor_dialog(
                 .child(
                     div()
                         .debug_selector(|| "ruleset-editor-id".into())
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .px_2p5()
-                        .rounded(px(6.))
-                        .bg(cx.theme().muted)
-                        .border_1()
-                        .border_color(cx.theme().border)
+                        .h_n(metrics::TOOLBAR_CONTROL_HEIGHT)
+                        .px_n(space::_10)
                         .flex()
                         .items_center()
-                        .text_xs()
-                        .font_family(mono.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(fixed_id),
+                        .min_w_0()
+                        .child(cell_bridge::fade_text_tail(
+                            fixed_id,
+                            style::CAPTION,
+                            true,
+                            ink(c::MUTED_FOREGROUND, cx),
+                            cx,
+                        ))
+                        .surface(
+                            Rounding::squircle(radius::MD),
+                            Look::new()
+                                .fill(ink(c::CARD, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx)),
+                        ),
                 )
         } else {
             field()
@@ -1526,13 +1596,13 @@ pub(super) fn open_rule_set_editor_dialog(
                 .child(
                     div()
                         .debug_selector(|| "ruleset-editor-id".into())
-                        .child(Input::new(&id_input).small()),
+                        .child(CellInput::new(&id_input)),
                 )
         };
 
         let mut form = v_form()
             .columns(2)
-            .gap_x(px(12.))
+            .gap_x(px(space::_12))
             .child(id_field)
             .child(
                 field()
@@ -1541,7 +1611,7 @@ pub(super) fn open_rule_set_editor_dialog(
                     .child(
                         div()
                             .debug_selector(|| "ruleset-editor-name".into())
-                            .child(Input::new(&name_input).small()),
+                            .child(CellInput::new(&name_input)),
                     ),
             )
             .child(
@@ -1550,7 +1620,7 @@ pub(super) fn open_rule_set_editor_dialog(
                     .child(
                         div()
                             .debug_selector(|| "ruleset-editor-category".into())
-                            .child(Input::new(&category_input).small()),
+                            .child(CellInput::new(&category_input)),
                     ),
             )
             .child(
@@ -1579,7 +1649,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-url".into())
-                                .child(Input::new(&url_input).small()),
+                                .child(CellInput::new(&url_input)),
                         ),
                 )
                 .child(
@@ -1589,7 +1659,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-interval".into())
-                                .child(Input::new(&interval_input).small()),
+                                .child(CellInput::new(&interval_input)),
                         ),
                 ),
             RuleSetSource::File => form
@@ -1601,7 +1671,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-path".into())
-                                .child(Input::new(&path_input).small()),
+                                .child(CellInput::new(&path_input)),
                         ),
                 )
                 .child(
@@ -1611,7 +1681,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-interval".into())
-                                .child(Input::new(&interval_input).small()),
+                                .child(CellInput::new(&interval_input)),
                         ),
                 ),
             RuleSetSource::Inline => form.child(
@@ -1658,38 +1728,47 @@ pub(super) fn open_rule_set_editor_dialog(
                         h_flex()
                             .w_full()
                             .justify_end()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .child(
-                                Button::new("ruleset-editor-cancel")
+                                div()
                                     .debug_selector(|| "ruleset-editor-cancel".into())
-                                    .small()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .label(tr(lang, "common.cancel"))
-                                    .on_click(move |_, window, cx| {
-                                        cancel_view.update(cx, |this, _| {
-                                            this.rule_layout.pending_dialog = None;
-                                        });
-                                        window.close_dialog(cx);
-                                    }),
+                                    .flex_none()
+                                    .child(
+                                        CellButton::new("ruleset-editor-cancel")
+                                            .variant(ButtonVariant::Secondary)
+                                            .label(tr(lang, "common.cancel"))
+                                            .on_click(move |_, window, cx| {
+                                                cancel_view.update(cx, |this, _| {
+                                                    this.rule_layout.pending_dialog = None;
+                                                });
+                                                window.close_dialog(cx);
+                                            }),
+                                    ),
                             )
                             .child(
-                                Button::new("ruleset-editor-submit")
+                                div()
                                     .debug_selector(|| "ruleset-editor-submit".into())
-                                    .small()
-                                    .primary()
-                                    .loading(pending)
-                                    .disabled(pending)
-                                    .when(!pending, |b| b.cursor_pointer())
-                                    .label(tr(
-                                        lang,
-                                        if is_edit {
-                                            "rules.ruleset.editor.submit_save"
-                                        } else {
-                                            "rules.ruleset.editor.submit_add"
-                                        },
-                                    ))
-                                    .on_click(move |_, _, cx| {
+                                    .flex_none()
+                                    .child(
+                                        CellButton::new("ruleset-editor-submit")
+                                            .variant(ButtonVariant::Primary)
+                                            .disabled(pending)
+                                            .when(pending, |btn| {
+                                                btn.icon_slot(motion::spinner(
+                                                    "ruleset-editor-submit-spin",
+                                                    I::SM,
+                                                    ink(c::PRIMARY_FOREGROUND, cx),
+                                                ))
+                                            })
+                                            .label(tr(
+                                                lang,
+                                                if is_edit {
+                                                    "rules.ruleset.editor.submit_save"
+                                                } else {
+                                                    "rules.ruleset.editor.submit_add"
+                                                },
+                                            ))
+                                            .on_click(move |_, _, cx| {
                                         let (draft, sub_entity) = {
                                             let state = submit_state.read(cx);
                                             let id = if state.is_edit {
@@ -1751,6 +1830,7 @@ pub(super) fn open_rule_set_editor_dialog(
                                             }
                                         });
                                     }),
+                                    ),
                             ),
                     ),
             )
@@ -1806,13 +1886,8 @@ fn open_delete_rule_set_dialog(
                 v_flex()
                     .debug_selector(|| "ruleset-delete-dialog".into())
                     .w_full()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .child(desc.clone()),
-                    )
+                    .gap_n(space::_12)
+                    .child(div().type_style(style::BASE).fg(cx).child(desc.clone()))
                     .when_some(ref_warning.clone(), |col, warning| {
                         col.child(Alert::warning("ruleset-delete-ref-warning", warning))
                     }),
@@ -1821,7 +1896,7 @@ fn open_delete_rule_set_dialog(
             .footer(
                 v_flex()
                     .w_full()
-                    .gap_2()
+                    .gap_n(space::_8)
                     .when_some(error, |footer, message| {
                         footer.child(
                             div()
@@ -1833,40 +1908,50 @@ fn open_delete_rule_set_dialog(
                         h_flex()
                             .w_full()
                             .justify_end()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .child(
-                                Button::new("ruleset-delete-cancel")
+                                div()
                                     .debug_selector(|| "ruleset-delete-cancel".into())
-                                    .small()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .label(tr(lang, "common.cancel"))
-                                    .on_click(move |_, window, cx| {
-                                        cancel_view.update(cx, |this, _| {
-                                            this.rule_layout.pending_dialog = None;
-                                        });
-                                        window.close_dialog(cx);
-                                    }),
+                                    .flex_none()
+                                    .child(
+                                        CellButton::new("ruleset-delete-cancel")
+                                            .variant(ButtonVariant::Secondary)
+                                            .label(tr(lang, "common.cancel"))
+                                            .on_click(move |_, window, cx| {
+                                                cancel_view.update(cx, |this, _| {
+                                                    this.rule_layout.pending_dialog = None;
+                                                });
+                                                window.close_dialog(cx);
+                                            }),
+                                    ),
                             )
                             .child(
-                                Button::new("ruleset-delete-confirm")
+                                div()
                                     .debug_selector(|| "ruleset-delete-confirm".into())
-                                    .small()
-                                    .danger()
-                                    .loading(pending)
-                                    .disabled(pending)
-                                    .when(!pending, |b| b.cursor_pointer())
-                                    .label(tr(lang, "rules.ruleset.delete"))
-                                    .on_click(move |_, _, cx| {
-                                        confirm_view.update(cx, |this, cx| {
-                                            this.submit_ruleset_dialog(
-                                                UiAction::DeleteRuleSet(delete_id.clone()),
-                                                &confirm_sub,
-                                                true,
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                                    .flex_none()
+                                    .child(
+                                        CellButton::new("ruleset-delete-confirm")
+                                            .variant(ButtonVariant::Danger)
+                                            .disabled(pending)
+                                            .when(pending, |btn| {
+                                                btn.icon_slot(motion::spinner(
+                                                    "ruleset-delete-confirm-spin",
+                                                    I::SM,
+                                                    ink(c::INVERSE, cx),
+                                                ))
+                                            })
+                                            .label(tr(lang, "rules.ruleset.delete"))
+                                            .on_click(move |_, _, cx| {
+                                                confirm_view.update(cx, |this, cx| {
+                                                    this.submit_ruleset_dialog(
+                                                        UiAction::DeleteRuleSet(delete_id.clone()),
+                                                        &confirm_sub,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
                             ),
                     ),
             )

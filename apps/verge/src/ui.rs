@@ -31,6 +31,7 @@ pub enum Page {
     Mitm,
     Logs,
     Settings,
+    DesignSystem,
 }
 
 #[cfg(test)]

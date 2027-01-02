@@ -1,20 +1,89 @@
-//! Per-digit odometer rolling transition for tabular KPI metrics (NumberFlow-inspired).
+// [INPUT]: 依赖 appearance::tabular_nums、cell_ui::{TwExt, TypeStyle, style, weight} 与 gpui_kit 的 ShapedLine::paint / Window::with_element_opacity / canvas 文本与绘制原语。
+// [OUTPUT]: 导出 NumberFlowState、FlowValue、NumericParts、RollDirection、SlotKey、render_number_flow 及缓动/包络纯函数 ease_out_quint、blur_envelope、edge_fade。
+// [POS]: pages/home 的 120Hz 等宽 KPI 计数滚动引擎与零硬边孤立高斯字形绘制器，仅由 pages/home/telemetry.rs 调用。
+// [PROTOCOL]: 变更时更新此头部，然后检查 GEMINI.md
+
+//! Per-digit isolated optical-blur count transition for tabular KPI metrics (NumberFlow).
 //!
-//! Pure state & GPUI layout/paint helper with zero timers and 0% idle CPU: callers only
-//! request animation frames while `sample(...)` reports active slots or cross-fades.
+//! Pure state & GPUI layout/paint helper with zero timers and 0% idle CPU/GPU: callers only
+//! request animation frames while `sample(...)` reports active slots or cross-fades. Moving
+//! glyphs are shaped once and painted in isolation through a normalized anisotropic multi-ring
+//! Gaussian kernel (`ShapedLine::paint` + `Window::with_element_opacity`) inside a single
+//! unclipped row-level `canvas`, eliminating framebuffer backdrop blur and all rectangular
+//! hard-edge clipping artifacts.
 
 use crate::appearance;
-use gpui_kit::component::{StyledExt as _, h_flex};
+use cell_ui::{TwExt as _, TypeStyle, style, weight};
 use gpui_kit::{
-    AnyElement, Font, FontWeight, Hsla, IntoElement as _, ParentElement as _, Pixels, SharedString,
-    Styled as _, TextRun, Window, div, px,
+    AnyElement, App, Font, Hsla, IntoElement as _, ParentElement as _, Pixels, Point, ShapedLine,
+    SharedString, Styled as _, TextAlign, TextRun, Window, canvas, div, point, px,
 };
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
-pub const ROLL_DURATION_MS: f64 = 380.0;
-pub const CROSSFADE_DURATION_MS: f64 = 200.0;
-const ENTER_EXIT_SLIDE_RATIO: f32 = 0.65;
+pub const ROLL_DURATION_MS: f64 = 420.0;
+pub const CROSSFADE_DURATION_MS: f64 = 240.0;
+const ENTER_EXIT_SLIDE_RATIO: f32 = 0.48;
+const TRAVEL_SCALE: f32 = 0.78;
+const APERTURE_CUTOFF: f32 = 0.72;
+const BLEED_X_PX: f32 = 12.0;
+const BLEED_Y_PX: f32 = 16.0;
+const BLUR_SIGMA_MIN: f32 = 2.1;
+const BLUR_SIGMA_MAX: f32 = 3.8;
+const BLUR_SIGMA_PRESENCE: f32 = 3.4;
+const BLUR_SIGMA_CROSSFADE: f32 = 3.0;
+const BLUR_REST_EPSILON: f32 = 0.05;
+const BLUR_RAMP_SPAN: f32 = 0.45;
+const KERNEL_SIGMA_X_SCALE: f32 = 0.42;
+const KERNEL_SIGMA_Y_SCALE: f32 = 1.35;
+const KERNEL_OPACITY_BOOST: f32 = 0.34;
+const OPACITY_EPSILON: f32 = 0.002;
+const TAP_ALPHA_MIN: f32 = 0.003;
 const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// 17-tap concentric Gaussian sample coordinates `(ux, uy)` in unit sigma space:
+/// center (1) + inner hex ring at `r = 0.55` (6) + outer octagonal ring at `r = 1.10` (8)
+/// + vertical motion-feather caps at `r = 1.55` (2).
+const KERNEL_TAPS: [(f32, f32); 17] = [
+    (0.0, 0.0),
+    // Inner hexagonal ring (r = 0.55, aligned to vertical motion spine).
+    (0.0, 0.55),
+    (0.0, -0.55),
+    (0.476_313_97, 0.275),
+    (-0.476_313_97, 0.275),
+    (0.476_313_97, -0.275),
+    (-0.476_313_97, -0.275),
+    // Outer octagonal ring (r = 1.10).
+    (1.10, 0.0),
+    (-1.10, 0.0),
+    (0.0, 1.10),
+    (0.0, -1.10),
+    (0.777_817_46, 0.777_817_46),
+    (-0.777_817_46, 0.777_817_46),
+    (0.777_817_46, -0.777_817_46),
+    (-0.777_817_46, -0.777_817_46),
+    // Vertical motion-blur feather caps (r = 1.55).
+    (0.0, 1.55),
+    (0.0, -1.55),
+];
+
+fn gaussian_kernel() -> &'static [(f32, f32, f32); 17] {
+    static KERNEL: OnceLock<[(f32, f32, f32); 17]> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let mut raw = [(0.0f32, 0.0f32, 0.0f32); 17];
+        let mut weight_sum = 0.0f32;
+        for (slot, &(ux, uy)) in raw.iter_mut().zip(KERNEL_TAPS.iter()) {
+            let r2 = ux * ux + uy * uy;
+            let w = (-0.5 * r2).exp();
+            *slot = (ux, uy, w);
+            weight_sum += w;
+        }
+        for slot in &mut raw {
+            slot.2 /= weight_sum;
+        }
+        raw
+    })
+}
 
 /// Smooth deceleration curve matching NumberFlow's brisk launch and gentle landing.
 pub fn ease_out_quint(t: f32) -> f32 {
@@ -27,11 +96,32 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-/// Soft vertical edge opacity roll-off inside a single-line clip box (`0.0` at center -> `1.0`).
+/// Asymmetric optical focus-pull bell (`0.0 -> 1.0 -> 0.0`): surges rapidly with launch
+/// velocity, peaks near `t ~= 0.28`, and resolves cleanly to `0.0` by `t = 0.92` so each
+/// arriving digit snaps into razor-sharp focus right as it lands.
+pub fn blur_envelope(t: f32) -> f32 {
+    let x = (t / 0.92).clamp(0.0, 1.0);
+    if x <= 0.0 || x >= 1.0 {
+        return 0.0;
+    }
+    let warped = x.powf(0.68);
+    (std::f32::consts::PI * warped)
+        .sin()
+        .max(0.0)
+        .powf(1.25)
+        .clamp(0.0, 1.0)
+}
+
+/// Soft vertical cylindrical aperture roll-off (`1.0` at center -> exact `0.0` at `|offset_ratio| >= 0.72`).
+/// Reaches zero strictly inside the unclipped vertical bleed zone so neither glyph ink nor
+/// Gaussian blur tails ever touch a clip boundary.
 pub fn edge_fade(offset_ratio: f32) -> f32 {
-    let clamped = offset_ratio.abs().clamp(0.0, 1.0);
-    let smooth = clamped * clamped * (3.0 - 2.0 * clamped);
-    (1.0 - smooth).clamp(0.0, 1.0)
+    let normalized = (offset_ratio.abs() / APERTURE_CUTOFF).clamp(0.0, 1.0);
+    if normalized >= 1.0 {
+        return 0.0;
+    }
+    let smooth = normalized * normalized * (3.0 - 2.0 * normalized);
+    (1.0 - smooth).clamp(0.0, 1.0).powf(1.15)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +282,8 @@ struct SlotAnim {
     from_slide: f32,
     to_slide: f32,
     current_slide: f32,
+    peak_blur_sigma: f32,
+    current_blur_sigma: f32,
     presence: SlotPresence,
     started_at_ms: f64,
     duration_ms: f64,
@@ -212,6 +304,8 @@ impl SlotAnim {
             from_slide: 0.0,
             to_slide: 0.0,
             current_slide: 0.0,
+            peak_blur_sigma: 0.0,
+            current_blur_sigma: 0.0,
             presence: SlotPresence::Present,
             started_at_ms: 0.0,
             duration_ms: 0.0,
@@ -236,6 +330,8 @@ impl SlotAnim {
             from_slide: enter_slide,
             to_slide: 0.0,
             current_slide: enter_slide,
+            peak_blur_sigma: BLUR_SIGMA_PRESENCE,
+            current_blur_sigma: 0.0,
             presence: SlotPresence::Entering,
             started_at_ms: now_ms,
             duration_ms: ROLL_DURATION_MS,
@@ -255,6 +351,7 @@ struct TextCrossFade {
     started_at_ms: f64,
     duration_ms: f64,
     progress: f32,
+    blur_sigma: f32,
 }
 
 impl TextCrossFade {
@@ -265,6 +362,7 @@ impl TextCrossFade {
             started_at_ms: now_ms,
             duration_ms: CROSSFADE_DURATION_MS,
             progress: 0.0,
+            blur_sigma: 0.0,
         }
     }
 
@@ -277,9 +375,11 @@ impl TextCrossFade {
         };
         if t >= 1.0 {
             self.progress = 1.0;
+            self.blur_sigma = 0.0;
             return false;
         }
         self.progress = ease_out_cubic(t);
+        self.blur_sigma = BLUR_SIGMA_CROSSFADE * blur_envelope(t);
         true
     }
 }
@@ -495,10 +595,26 @@ impl NumberFlowState {
                     slot.presence = SlotPresence::Present;
                 }
                 if changed {
+                    let travel = (slot.to_pos - slot.from_pos).abs();
+                    let presence_delta = (slot.to_presence - slot.from_presence).abs();
+                    let travel_sigma = if travel >= 0.001 {
+                        (BLUR_SIGMA_MIN + (travel.min(6.0) - 1.0).max(0.0) * 0.34)
+                            .clamp(BLUR_SIGMA_MIN, BLUR_SIGMA_MAX)
+                    } else {
+                        0.0
+                    };
+                    let presence_sigma = if presence_delta > 0.01 {
+                        BLUR_SIGMA_PRESENCE
+                    } else {
+                        0.0
+                    };
+                    slot.peak_blur_sigma = travel_sigma.max(presence_sigma);
                     slot.started_at_ms = now_ms;
                     slot.duration_ms = ROLL_DURATION_MS;
                     slot.animating = true;
                 } else {
+                    slot.peak_blur_sigma = 0.0;
+                    slot.current_blur_sigma = 0.0;
                     slot.animating = false;
                 }
                 next_slots.push(slot);
@@ -523,6 +639,7 @@ impl NumberFlowState {
             slot.to_presence = 0.0;
             slot.from_slide = slot.current_slide;
             slot.to_slide = exit_slide;
+            slot.peak_blur_sigma = BLUR_SIGMA_PRESENCE;
             slot.presence = SlotPresence::Exiting;
             slot.started_at_ms = now_ms;
             slot.duration_ms = ROLL_DURATION_MS;
@@ -561,6 +678,8 @@ impl NumberFlowState {
                 slot.from_presence = slot.to_presence;
                 slot.current_slide = slot.to_slide;
                 slot.from_slide = slot.to_slide;
+                slot.peak_blur_sigma = 0.0;
+                slot.current_blur_sigma = 0.0;
                 slot.animating = false;
                 if slot.presence == SlotPresence::Entering {
                     slot.presence = SlotPresence::Present;
@@ -571,6 +690,7 @@ impl NumberFlowState {
                 slot.current_presence =
                     slot.from_presence + (slot.to_presence - slot.from_presence) * eased;
                 slot.current_slide = slot.from_slide + (slot.to_slide - slot.from_slide) * eased;
+                slot.current_blur_sigma = slot.peak_blur_sigma * blur_envelope(t);
                 active = true;
             }
         }
@@ -633,6 +753,14 @@ impl NumberFlowState {
     }
 
     #[cfg(test)]
+    pub(crate) fn slot_blur_sigma(&self, key: SlotKey) -> Option<f32> {
+        self.slots
+            .iter()
+            .find(|slot| slot.key == key)
+            .map(|slot| slot.current_blur_sigma)
+    }
+
+    #[cfg(test)]
     pub(crate) fn last_direction(&self) -> Option<RollDirection> {
         self.last_direction
     }
@@ -645,14 +773,26 @@ struct GlyphMetrics {
     sign_width: f32,
 }
 
+fn flow_type_style(font_size: Pixels, line_height: Pixels) -> TypeStyle {
+    TypeStyle {
+        size: f32::from(font_size),
+        line: f32::from(line_height),
+        ..style::PAGE.tabular()
+    }
+}
+
+fn flow_font(font_family: SharedString, window: &Window) -> Font {
+    Font {
+        family: font_family,
+        features: appearance::tabular_nums(),
+        fallbacks: window.text_style().font_fallbacks,
+        weight: weight::REGULAR,
+        ..Default::default()
+    }
+}
+
 impl GlyphMetrics {
-    fn measure(font_family: &SharedString, font_size: Pixels, window: &Window) -> Self {
-        let font = Font {
-            family: font_family.clone(),
-            features: appearance::tabular_nums(),
-            weight: FontWeight::SEMIBOLD,
-            ..Default::default()
-        };
+    fn measure(font: &Font, font_size: Pixels, window: &Window) -> Self {
         let measure_char = |text: &'static str, fallback_ratio: f32| -> f32 {
             let run = TextRun {
                 len: text.len(),
@@ -682,6 +822,22 @@ impl GlyphMetrics {
     }
 }
 
+struct GlyphOp {
+    text: SharedString,
+    slot_x: f32,
+    center_in_width: Option<f32>,
+    offset_y: f32,
+    opacity: f32,
+    blur_sigma: f32,
+}
+
+struct PreparedGlyph {
+    shaped: ShapedLine,
+    origin_offset: Point<Pixels>,
+    opacity: f32,
+    blur_sigma: f32,
+}
+
 /// Renders a `NumberFlowState` using the caller's theme font, sizing, and semantic color.
 pub fn render_number_flow(
     state: &NumberFlowState,
@@ -691,45 +847,46 @@ pub fn render_number_flow(
     color: Hsla,
     window: &Window,
 ) -> AnyElement {
+    let line_h = f32::from(line_height);
+
     if let Some(fade) = &state.mode_fade {
-        let incoming = match &state.target {
+        let font = flow_font(font_family, window);
+        let slide_px = line_h * 0.16;
+        let mut ops = Vec::with_capacity(state.slots.len() + 3);
+        push_glyph_op(
+            &mut ops,
+            SharedString::from(fade.from.clone()),
+            0.0,
+            None,
+            -fade.progress * slide_px,
+            1.0 - fade.progress,
+            fade.blur_sigma,
+        );
+        match &state.target {
             FlowValue::Numeric(parts) => {
-                let glyphs = GlyphMetrics::measure(&font_family, font_size, window);
-                render_numeric_row(state, parts, glyphs, line_height)
-                    .opacity(fade.progress)
-                    .into_any_element()
+                let glyphs = GlyphMetrics::measure(&font, font_size, window);
+                for mut op in collect_numeric_ops(state, parts, glyphs, line_h) {
+                    op.offset_y += (1.0 - fade.progress) * slide_px;
+                    op.opacity = (op.opacity * fade.progress).clamp(0.0, 1.0);
+                    op.blur_sigma = op.blur_sigma.max(fade.blur_sigma);
+                    if op.opacity > OPACITY_EPSILON {
+                        ops.push(op);
+                    }
+                }
             }
-            FlowValue::Text(text) => div()
-                .h(line_height)
-                .truncate()
-                .opacity(fade.progress)
-                .child(text.clone())
-                .into_any_element(),
-        };
-        return div()
-            .relative()
-            .min_w_0()
-            .w_full()
-            .h(line_height)
-            .overflow_hidden()
-            .font_family(font_family)
-            .text_size(font_size)
-            .line_height(line_height)
-            .font_semibold()
-            .font_features(appearance::tabular_nums())
-            .text_color(color)
-            .child(incoming)
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .h(line_height)
-                    .whitespace_nowrap()
-                    .opacity(1.0 - fade.progress)
-                    .child(fade.from.clone()),
-            )
-            .into_any_element();
+            FlowValue::Text(text) => {
+                push_glyph_op(
+                    &mut ops,
+                    SharedString::from(text.clone()),
+                    0.0,
+                    None,
+                    (1.0 - fade.progress) * slide_px,
+                    fade.progress,
+                    fade.blur_sigma,
+                );
+            }
+        }
+        return render_glyph_canvas(ops, font, font_size, line_height, color);
     }
 
     match &state.target {
@@ -738,41 +895,51 @@ pub fn render_number_flow(
             .w_full()
             .h(line_height)
             .font_family(font_family)
-            .text_size(font_size)
-            .line_height(line_height)
-            .font_semibold()
-            .font_features(appearance::tabular_nums())
+            .type_style(flow_type_style(font_size, line_height))
             .truncate()
             .text_color(color)
             .child(text.clone())
             .into_any_element(),
         FlowValue::Numeric(parts) => {
-            let glyphs = GlyphMetrics::measure(&font_family, font_size, window);
-            render_numeric_row(state, parts, glyphs, line_height)
-                .font_family(font_family)
-                .text_size(font_size)
-                .line_height(line_height)
-                .font_semibold()
-                .font_features(appearance::tabular_nums())
-                .text_color(color)
-                .into_any_element()
+            let font = flow_font(font_family, window);
+            let glyphs = GlyphMetrics::measure(&font, font_size, window);
+            let ops = collect_numeric_ops(state, parts, glyphs, line_h);
+            render_glyph_canvas(ops, font, font_size, line_height, color)
         }
     }
 }
 
-fn render_numeric_row(
+fn push_glyph_op(
+    ops: &mut Vec<GlyphOp>,
+    text: SharedString,
+    slot_x: f32,
+    center_in_width: Option<f32>,
+    offset_y: f32,
+    opacity: f32,
+    blur_sigma: f32,
+) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if text.is_empty() || opacity <= OPACITY_EPSILON {
+        return;
+    }
+    ops.push(GlyphOp {
+        text,
+        slot_x,
+        center_in_width,
+        offset_y,
+        opacity,
+        blur_sigma: blur_sigma.max(0.0),
+    });
+}
+
+fn collect_numeric_ops(
     state: &NumberFlowState,
     parts: &NumericParts,
     glyphs: GlyphMetrics,
-    line_height: Pixels,
-) -> gpui_kit::Div {
-    let line_h = f32::from(line_height);
-    let mut row = h_flex()
-        .min_w_0()
-        .w_full()
-        .h(line_height)
-        .items_center()
-        .overflow_hidden();
+    line_h: f32,
+) -> Vec<GlyphOp> {
+    let mut ops = Vec::with_capacity(state.slots.len() * 2 + 2);
+    let mut cursor_x = 0.0f32;
 
     for slot in &state.slots {
         let base_width = match slot.key {
@@ -780,34 +947,25 @@ fn render_numeric_row(
             SlotKey::Decimal => glyphs.decimal_width,
             SlotKey::Sign => glyphs.sign_width,
         };
-        let width = (base_width * slot.current_presence).max(0.0);
-        if width < 0.1 && slot.current_presence < 0.01 {
+        let slot_width = (base_width * slot.current_presence).max(0.0);
+        if slot_width < 0.1 && slot.current_presence < 0.01 {
             continue;
         }
 
-        let mut cell = div()
-            .relative()
-            .w(px(width))
-            .h(line_height)
-            .flex_shrink_0()
-            .overflow_hidden();
+        let blur_sigma = slot.current_blur_sigma;
 
         match slot.key {
             SlotKey::Sign | SlotKey::Decimal => {
                 let ch = if slot.key == SlotKey::Sign { "-" } else { "." };
                 let alpha = slot.current_presence * edge_fade(slot.current_slide);
-                cell = cell.child(
-                    div()
-                        .absolute()
-                        .top(px(slot.current_slide * line_h))
-                        .left_0()
-                        .w(px(base_width))
-                        .h(line_height)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(alpha)
-                        .child(ch),
+                push_glyph_op(
+                    &mut ops,
+                    SharedString::new_static(ch),
+                    cursor_x,
+                    Some(slot_width),
+                    slot.current_slide * line_h * TRAVEL_SCALE,
+                    alpha,
+                    blur_sigma,
                 );
             }
             SlotKey::Int(_) | SlotKey::Frac(_) => {
@@ -819,104 +977,226 @@ fn render_numeric_row(
 
                 if frac < 0.001 {
                     let alpha = slot.current_presence * edge_fade(slot.current_slide);
-                    cell = cell.child(digit_layer(
-                        DIGITS[digit_a],
-                        slot.current_slide * line_h,
-                        base_width,
-                        line_height,
+                    push_glyph_op(
+                        &mut ops,
+                        SharedString::new_static(DIGITS[digit_a]),
+                        cursor_x,
+                        Some(slot_width),
+                        slot.current_slide * line_h * TRAVEL_SCALE,
                         alpha,
-                    ));
+                        blur_sigma,
+                    );
                 } else if frac > 0.999 {
                     let alpha = slot.current_presence * edge_fade(slot.current_slide);
-                    cell = cell.child(digit_layer(
-                        DIGITS[digit_b],
-                        slot.current_slide * line_h,
-                        base_width,
-                        line_height,
+                    push_glyph_op(
+                        &mut ops,
+                        SharedString::new_static(DIGITS[digit_b]),
+                        cursor_x,
+                        Some(slot_width),
+                        slot.current_slide * line_h * TRAVEL_SCALE,
                         alpha,
-                    ));
+                        blur_sigma,
+                    );
                 } else {
                     let offset_a = -frac + slot.current_slide;
                     let offset_b = (1.0 - frac) + slot.current_slide;
                     let alpha_a = slot.current_presence * edge_fade(offset_a);
                     let alpha_b = slot.current_presence * edge_fade(offset_b);
-                    cell = cell
-                        .child(digit_layer(
-                            DIGITS[digit_a],
-                            offset_a * line_h,
-                            base_width,
-                            line_height,
-                            alpha_a,
-                        ))
-                        .child(digit_layer(
-                            DIGITS[digit_b],
-                            offset_b * line_h,
-                            base_width,
-                            line_height,
-                            alpha_b,
-                        ));
+                    push_glyph_op(
+                        &mut ops,
+                        SharedString::new_static(DIGITS[digit_a]),
+                        cursor_x,
+                        Some(slot_width),
+                        offset_a * line_h * TRAVEL_SCALE,
+                        alpha_a,
+                        blur_sigma,
+                    );
+                    push_glyph_op(
+                        &mut ops,
+                        SharedString::new_static(DIGITS[digit_b]),
+                        cursor_x,
+                        Some(slot_width),
+                        offset_b * line_h * TRAVEL_SCALE,
+                        alpha_b,
+                        blur_sigma,
+                    );
                 }
             }
         }
-        row = row.child(cell);
+        cursor_x += slot_width;
     }
 
     if let Some(fade) = &state.suffix_fade {
-        row = row.child(
-            div()
-                .relative()
-                .h(line_height)
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .child(
-                    div()
-                        .h(line_height)
-                        .whitespace_nowrap()
-                        .opacity(fade.progress)
-                        .child(fade.to.clone()),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h(line_height)
-                        .whitespace_nowrap()
-                        .opacity(1.0 - fade.progress)
-                        .child(fade.from.clone()),
-                ),
+        let slide_px = line_h * 0.14;
+        push_glyph_op(
+            &mut ops,
+            SharedString::from(fade.to.clone()),
+            cursor_x,
+            None,
+            (1.0 - fade.progress) * slide_px,
+            fade.progress,
+            fade.blur_sigma,
+        );
+        push_glyph_op(
+            &mut ops,
+            SharedString::from(fade.from.clone()),
+            cursor_x,
+            None,
+            -fade.progress * slide_px,
+            1.0 - fade.progress,
+            fade.blur_sigma,
         );
     } else if !parts.suffix.is_empty() {
-        row = row.child(
-            div()
-                .h(line_height)
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .child(parts.suffix.clone()),
+        push_glyph_op(
+            &mut ops,
+            SharedString::from(parts.suffix.clone()),
+            cursor_x,
+            None,
+            0.0,
+            1.0,
+            0.0,
         );
     }
 
-    row
+    ops
 }
 
-fn digit_layer(
-    digit: &'static str,
-    offset_y_px: f32,
-    width_px: f32,
+/// Paints all glyphs for one KPI row inside a single unclipped `canvas` with generous
+/// horizontal (`±12px`) and vertical (`±16px`) bleed while preserving strict `line_height`
+/// layout geometry. Each moving glyph is blurred in isolation through the 17-tap analytical
+/// anisotropic Gaussian kernel with zero framebuffer blur and zero neighbor bleed.
+fn render_glyph_canvas(
+    ops: Vec<GlyphOp>,
+    font: Font,
+    font_size: Pixels,
     line_height: Pixels,
-    opacity: f32,
-) -> gpui_kit::Div {
+    color: Hsla,
+) -> AnyElement {
     div()
-        .absolute()
-        .top(px(offset_y_px))
-        .left_0()
-        .w(px(width_px))
+        .relative()
+        .min_w_0()
+        .w_full()
         .h(line_height)
-        .flex()
-        .items_center()
-        .justify_center()
-        .opacity(opacity.clamp(0.0, 1.0))
-        .child(digit)
+        .child(
+            canvas(
+                move |_bounds, window, _cx| {
+                    let mut prepared = Vec::with_capacity(ops.len());
+                    for op in ops {
+                        let run = TextRun {
+                            len: op.text.len(),
+                            font: font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window
+                            .text_system()
+                            .shape_line(op.text, font_size, &[run], None);
+                        let x = match op.center_in_width {
+                            Some(width) => op.slot_x + (width - f32::from(shaped.width())) * 0.5,
+                            None => op.slot_x,
+                        };
+                        prepared.push(PreparedGlyph {
+                            shaped,
+                            origin_offset: point(px(x), px(op.offset_y)),
+                            opacity: op.opacity,
+                            blur_sigma: op.blur_sigma,
+                        });
+                    }
+                    prepared
+                },
+                move |bounds, prepared, window, cx| {
+                    let reduce_motion = cx.reduce_motion();
+                    let row_origin = point(
+                        bounds.origin.x + px(BLEED_X_PX),
+                        bounds.origin.y + px(BLEED_Y_PX),
+                    );
+                    for glyph in &prepared {
+                        paint_isolated_gaussian_glyph(
+                            glyph,
+                            row_origin,
+                            line_height,
+                            reduce_motion,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
+            .absolute()
+            .top(px(-BLEED_Y_PX))
+            .bottom(px(-BLEED_Y_PX))
+            .left(px(-BLEED_X_PX))
+            .right(px(-BLEED_X_PX)),
+        )
+        .into_any_element()
+}
+
+fn paint_isolated_gaussian_glyph(
+    glyph: &PreparedGlyph,
+    row_origin: Point<Pixels>,
+    line_height: Pixels,
+    reduce_motion: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if glyph.opacity <= OPACITY_EPSILON {
+        return;
+    }
+    let base_origin = point(
+        row_origin.x + glyph.origin_offset.x,
+        row_origin.y + glyph.origin_offset.y,
+    );
+    let effective_sigma = if reduce_motion { 0.0 } else { glyph.blur_sigma };
+
+    if effective_sigma <= BLUR_REST_EPSILON {
+        let opacity_arg = (glyph.opacity < 0.999).then_some(glyph.opacity);
+        window.with_element_opacity(opacity_arg, |window| {
+            let _ = glyph.shaped.paint(
+                base_origin,
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        });
+        return;
+    }
+
+    let ramp = ((effective_sigma - BLUR_REST_EPSILON) / BLUR_RAMP_SPAN).clamp(0.0, 1.0);
+    let blend = ramp * ramp * (3.0 - 2.0 * ramp);
+    let sigma_x = effective_sigma * KERNEL_SIGMA_X_SCALE;
+    let sigma_y = effective_sigma * KERNEL_SIGMA_Y_SCALE;
+    let boost = 1.0 + KERNEL_OPACITY_BOOST * blend;
+    let kernel = gaussian_kernel();
+
+    for (index, &(ux, uy, base_weight)) in kernel.iter().enumerate() {
+        let weight = if index == 0 {
+            (1.0 - blend) + blend * base_weight
+        } else {
+            blend * base_weight
+        };
+        let tap_alpha = (glyph.opacity * weight * boost).min(1.0);
+        if tap_alpha < TAP_ALPHA_MIN {
+            continue;
+        }
+        let tap_origin = point(
+            base_origin.x + px(ux * sigma_x),
+            base_origin.y + px(uy * sigma_y),
+        );
+        window.with_element_opacity(Some(tap_alpha), |window| {
+            let _ = glyph.shaped.paint(
+                tap_origin,
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1109,5 +1389,57 @@ mod tests {
         assert!(!flow.is_animating());
         assert_eq!(flow.slot_pos(SlotKey::Int(1)), Some(8.0));
         assert_eq!(flow.slot_pos(SlotKey::Int(0)), Some(8.0));
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(0)), Some(0.0));
+    }
+
+    #[test]
+    fn optical_blur_peaks_in_flight_and_clears_on_arrival() {
+        assert_eq!(blur_envelope(0.0), 0.0);
+        assert!(blur_envelope(0.28) > 0.95);
+        assert_eq!(blur_envelope(0.92), 0.0);
+        assert_eq!(blur_envelope(1.0), 0.0);
+
+        let mut flow = NumberFlowState::new();
+        flow.set_target("12", Some(12.0), 0.0, true);
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(0)), Some(0.0));
+        flow.set_target("19", Some(19.0), 100.0, true);
+        assert!(flow.sample(100.0 + ROLL_DURATION_MS * 0.28, false));
+        // Stationary tens digit stays razor sharp (0.0 blur), moving ones digit blurs optically.
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(1)), Some(0.0));
+        let mid_sigma = flow.slot_blur_sigma(SlotKey::Int(0)).unwrap();
+        assert!(
+            mid_sigma >= BLUR_SIGMA_MIN && mid_sigma <= BLUR_SIGMA_MAX + 0.01,
+            "expected peak optical blur in flight, got {mid_sigma}"
+        );
+        assert!(!flow.sample(100.0 + ROLL_DURATION_MS + 1.0, false));
+        assert_eq!(flow.slot_blur_sigma(SlotKey::Int(0)), Some(0.0));
+    }
+
+    #[test]
+    fn edge_fade_reaches_exact_zero_inside_aperture() {
+        assert_eq!(edge_fade(0.0), 1.0);
+        assert!((edge_fade(0.35) - edge_fade(-0.35)).abs() < 1e-6);
+        assert!(edge_fade(0.25) > edge_fade(0.50));
+        assert!(edge_fade(0.50) > edge_fade(0.65));
+        assert!(edge_fade(0.65) > 0.0);
+        assert_eq!(edge_fade(APERTURE_CUTOFF), 0.0);
+        assert_eq!(edge_fade(-APERTURE_CUTOFF), 0.0);
+        assert_eq!(edge_fade(0.85), 0.0);
+        assert_eq!(edge_fade(1.0), 0.0);
+    }
+
+    #[test]
+    fn anisotropic_gaussian_kernel_is_normalized_symmetric_and_regular_weight() {
+        let kernel = gaussian_kernel();
+        assert_eq!(kernel.len(), 17);
+        let weight_sum: f32 = kernel.iter().map(|(_, _, w)| *w).sum();
+        assert!((weight_sum - 1.0).abs() < 1e-5, "kernel sum = {weight_sum}");
+        let mean_x: f32 = kernel.iter().map(|(ux, _, w)| ux * w).sum();
+        let mean_y: f32 = kernel.iter().map(|(_, uy, w)| uy * w).sum();
+        assert!(mean_x.abs() < 1e-5, "non-zero x centroid drift: {mean_x}");
+        assert!(mean_y.abs() < 1e-5, "non-zero y centroid drift: {mean_y}");
+        assert!(KERNEL_SIGMA_Y_SCALE > KERNEL_SIGMA_X_SCALE);
+        assert_eq!(flow_type_style(px(28.), px(36.)), style::PAGE.tabular());
+        assert_eq!(flow_type_style(px(28.), px(36.)).weight, weight::REGULAR.0);
     }
 }

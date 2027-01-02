@@ -1,27 +1,42 @@
 use super::{
-    MIDDLE_PANE_LEFT_INSET, NODE_CELL_RIGHT_INSET, ProxyPage,
+    ProxyPage,
     model::{NODE_ROW_HEIGHT, NodeRow},
 };
 use crate::{
-    appearance::{self, metrics},
+    cell_bridge,
     domain::{AppError, TAILSCALE_PROXY, TailscaleOutboundMode, TailscaleStatus},
     i18n::{Lang, fmt, tr},
     ui::UiAction,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{
+    Badge, BadgeVariant, Icon as CellIcon, Look, Menu as CellMenu, MenuItem, TwExt as _,
+    TwSurfaceExt as _, ink, ink_alpha,
+};
+use cell_ui::theme::is_dark;
+use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::{motion, skin, tip};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    h_flex,
-    menu::{ContextMenuExt as _, PopupMenuItem},
-    tooltip::Tooltip,
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+
+fn delay_semantic_tone(delay_ms: u32) -> cell_ui::Tone {
+    match delay_ms {
+        0 => c::DESTRUCTIVE,
+        1..200 => c::SUCCESS,
+        200..800 => c::WARNING,
+        _ => c::PRIMARY,
+    }
+}
 
 pub(super) struct TailnetStatusPresentation {
     pub(super) label: String,
     pub(super) tooltip: String,
     pub(super) dot_color: Hsla,
+    pub(super) badge_variant: BadgeVariant,
 }
 
 pub(super) fn tailnet_status_presentation(
@@ -40,35 +55,40 @@ pub(super) fn tailnet_status_presentation(
                         "proxies.tailscale_authorized_ip_tooltip",
                         &[("ip", &ip.to_string())],
                     ),
-                    dot_color: cx.theme().success,
+                    dot_color: ink(c::SUCCESS, cx),
+                    badge_variant: BadgeVariant::Success,
                 };
             }
             TailscaleStatus::Authorized { ipv4: None } => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_tailnet_only").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_authorized_tooltip").to_owned(),
-                    dot_color: cx.theme().success,
+                    dot_color: ink(c::SUCCESS, cx),
+                    badge_variant: BadgeVariant::Success,
                 };
             }
             TailscaleStatus::SignIn(_) => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_sign_in").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_sign_in_tooltip").to_owned(),
-                    dot_color: cx.theme().warning,
+                    dot_color: ink(c::WARNING, cx),
+                    badge_variant: BadgeVariant::Warning,
                 };
             }
             TailscaleStatus::AwaitingApproval => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_approval").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_approval_tooltip").to_owned(),
-                    dot_color: cx.theme().warning,
+                    dot_color: ink(c::WARNING, cx),
+                    badge_variant: BadgeVariant::Warning,
                 };
             }
             TailscaleStatus::Unconfirmed => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_unconfirmed").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_unconfirmed_tooltip").to_owned(),
-                    dot_color: cx.theme().warning,
+                    dot_color: ink(c::WARNING, cx),
+                    badge_variant: BadgeVariant::Warning,
                 };
             }
             TailscaleStatus::Unchecked => {}
@@ -77,7 +97,8 @@ pub(super) fn tailnet_status_presentation(
     TailnetStatusPresentation {
         label: tr(lang, "proxies.tailscale_tailnet_only").to_owned(),
         tooltip: tr(lang, "proxies.tailscale_tailnet_tooltip").to_owned(),
-        dot_color: cx.theme().muted_foreground.opacity(0.65),
+        dot_color: ink_alpha(c::MUTED_FOREGROUND, 0.65, cx),
+        badge_variant: BadgeVariant::Secondary,
     }
 }
 
@@ -118,37 +139,18 @@ pub(super) fn render_tailnet_status_badge(
     id: impl Into<SharedString>,
     debug_id: String,
     status: TailnetStatusPresentation,
-    cx: &App,
+    _cx: &App,
 ) -> AnyElement {
     let tooltip = status.tooltip.clone();
-    h_flex()
+    div()
         .id(id.into())
         .debug_selector(move || debug_id)
-        .h(px(metrics::COMPACT_CONTROL))
-        .px_2()
-        .gap_1p5()
-        .items_center()
-        .justify_center()
         .flex_shrink_0()
-        .rounded(px(6.))
-        .bg(appearance::well_background(cx))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.8))
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .tooltip(tip(tooltip))
         .child(
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(status.dot_color),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_medium()
-                .whitespace_nowrap()
-                .text_color(cx.theme().muted_foreground)
-                .child(status.label),
+            Badge::new(status.label)
+                .variant(status.badge_variant)
+                .dot(true),
         )
         .into_any_element()
 }
@@ -158,7 +160,7 @@ pub(super) fn render_group_nav_row(
     active: bool,
     compact: bool,
     page: &ProxyPage,
-    hairline: Hsla,
+    _hairline: Hsla,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let group = &page.snapshot.groups[ix];
@@ -179,39 +181,26 @@ pub(super) fn render_group_nav_row(
         Some(route) if route.chained => format!("{selected_label} → {}", route.leaf),
         _ => selected_label.clone(),
     };
-    let dark = cx.theme().is_dark();
     let label_id = format!("proxy-group-{ix}");
-    let delay_pill_width = px(if compact { 48. } else { 52. });
+    let delay_pill_width = px(if compact { 48. } else { 56. });
 
     let right_pill = if active_tailnet_only {
         let leaf = route.as_ref().map_or("", |r| r.leaf.as_str());
         let status = tailnet_status_presentation(leaf, &page.tailscale_status, page.lang, cx);
-        let tip = status.tooltip.clone();
+        let tip_text = status.tooltip.clone();
         h_flex()
             .id(SharedString::from(format!("group-delay-{ix}")))
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
             .min_w(delay_pill_width)
-            .h(px(20.))
-            .gap_1()
+            .h_n(20.)
             .items_center()
             .justify_end()
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tooltip(tip(tip_text))
             .child(
-                div()
-                    .size(px(5.))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(status.dot_color),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(10.5))
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(status.label),
+                Badge::new(status.label)
+                    .variant(status.badge_variant)
+                    .dot(true),
             )
             .into_any_element()
     } else if let Some(delay_view) = delay_view {
@@ -233,12 +222,11 @@ pub(super) fn render_group_nav_row(
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
             .min_w(delay_pill_width)
-            .h(px(20.))
+            .h_n(20.)
             .items_center()
             .justify_end()
-            .text_size(px(DELAY_TEXT_SIZE))
-            .font_semibold()
-            .font_features(appearance::tabular_nums())
+            .mono()
+            .type_style(style::CAPTION.tabular())
             .text_color(color)
             .whitespace_nowrap()
             .child(pill_text)
@@ -248,8 +236,18 @@ pub(super) fn render_group_nav_row(
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
             .w(delay_pill_width)
-            .h(px(20.))
+            .h_n(20.)
             .into_any_element()
+    };
+
+    let row_look = if active {
+        Look::new()
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .shadows(skin::selected(cx))
+    } else {
+        Look::new()
+            .hover(ink(c::ACCENT, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
     };
 
     div()
@@ -260,78 +258,68 @@ pub(super) fn render_group_nav_row(
         .aria_selected(active)
         .relative()
         .w_full()
-        .pl(px(metrics::PAGE_INSET))
-        .pr(px(if compact { 12. } else { 14. }))
-        .py(px(10.))
-        .border_b_1()
-        .border_color(hairline)
+        .pxy(if compact { space::_10 } else { space::_12 }, space::_8)
         .cursor_pointer()
-        .when(active, |row| row.bg(cx.theme().list_active))
-        .when(!active, |row| row.hover(|s| s.bg(cx.theme().list_hover)))
         .on_click(cx.listener(move |this, _, _, cx| this.select_group(ix, cx)))
-        .when(active, |row| {
-            row.child(
+        .when(active, |d| {
+            d.child(
                 div()
                     .absolute()
-                    .left_0()
+                    .left(px(3.))
                     .top_0()
                     .bottom_0()
-                    .w(px(3.))
-                    .bg(cx.theme().primary),
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .h(px(14.))
+                            .round_full()
+                            .bg(cx.theme().primary),
+                    ),
             )
         })
         .child(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(px(5.))
+                .gap_n(space::_4)
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_n(space::_8)
                         .child(
                             div()
                                 .id(SharedString::from(format!("group-nav-name-{ix}")))
                                 .debug_selector(move || format!("group-nav-name-{ix}"))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
-                                .when(active, |t| t.font_semibold())
-                                .when(!active, |t| t.font_medium())
-                                .text_color(if active {
-                                    cx.theme().accent_foreground
-                                } else {
-                                    cx.theme().foreground
-                                })
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(group_name_tip.clone()).build(window, cx)
-                                })
-                                .child(group_name),
+                                .grow()
+                                .tooltip(tip(group_name_tip))
+                                .child(
+                                    cell_bridge::fade_text(
+                                        group_name,
+                                        style::LABEL,
+                                        false,
+                                        ink(c::FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .w_full(),
+                                ),
                         )
                         .child(
                             div()
                                 .debug_selector(move || format!("group-type-{ix}"))
                                 .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(if active {
-                                    cx.theme().primary.opacity(if dark { 0.2 } else { 0.12 })
-                                } else {
-                                    cx.theme().muted.opacity(0.8)
-                                })
-                                .text_size(px(10.5))
-                                .line_height(px(14.))
-                                .text_color(if active {
-                                    cx.theme().accent_foreground
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(group_type_label(&group.kind, page.lang)),
+                                .child(
+                                    Badge::new(group_type_label(&group.kind, page.lang)).variant(
+                                        if active {
+                                            BadgeVariant::Tinted
+                                        } else {
+                                            BadgeVariant::Secondary
+                                        },
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -340,24 +328,27 @@ pub(super) fn render_group_nav_row(
                         .min_w_0()
                         .items_center()
                         .justify_between()
-                        .gap_1p5()
+                        .gap_n(space::_8)
                         .child(
                             div()
                                 .id(SharedString::from(format!("group-nav-sel-{ix}")))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .text_color(cx.theme().muted_foreground)
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(selected_tip.clone()).build(window, cx)
-                                })
-                                .child(selected_label),
+                                .grow()
+                                .tooltip(tip(selected_tip))
+                                .child(
+                                    cell_bridge::fade_text(
+                                        selected_label,
+                                        style::CAPTION,
+                                        false,
+                                        ink(c::MUTED_FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .w_full(),
+                                ),
                         )
                         .child(right_pill),
                 ),
         )
+        .squircle_look(radius::CONTROL, row_look)
         .into_any_element()
 }
 
@@ -377,51 +368,48 @@ pub(super) fn render_group_strip_pill(
             tailnet_status_presentation(&route.leaf, &page.tailscale_status, page.lang, cx)
                 .dot_color
         }
-        Some(route) if route.error.is_some() || route.delay == Some(0) => cx.theme().danger,
+        Some(route) if route.error.is_some() || route.delay == Some(0) => {
+            ink(c::DESTRUCTIVE, cx)
+        }
         Some(route) => match route.delay {
-            Some(ms) => appearance::delay_color(ms, cx),
-            None => cx.theme().muted_foreground.opacity(0.45),
+            Some(ms) => ink(delay_semantic_tone(ms), cx),
+            None => ink_alpha(c::MUTED_FOREGROUND, 0.45, cx),
         },
-        None => cx.theme().muted_foreground.opacity(0.45),
+        None => ink_alpha(c::MUTED_FOREGROUND, 0.45, cx),
     };
     let label_id = format!("proxy-group-{ix}");
+    let pill_look = if active {
+        Look::new()
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .shadows(skin::selected(cx))
+    } else {
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .hover(ink(c::ACCENT, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
+    };
     h_flex()
         .id(SharedString::from(label_id.clone()))
         .debug_selector(move || label_id)
         .flex_shrink_0()
-        .h(px(28.))
-        .px_2p5()
-        .gap_1p5()
+        .h_n(28.)
+        .px_n(space::_10)
+        .gap_n(space::_6)
         .items_center()
-        .rounded(px(6.))
-        .border_1()
         .cursor_pointer()
-        .when(active, |pill| {
-            pill.bg(cx.theme().list_active)
-                .border_color(cx.theme().list_active_border)
-                .text_color(cx.theme().accent_foreground)
-        })
-        .when(!active, |pill| {
-            pill.bg(cx.theme().group_box)
-                .border_color(cx.theme().border)
-                .text_color(cx.theme().foreground)
-                .hover(|s| s.bg(cx.theme().list_hover))
-        })
         .on_click(cx.listener(move |this, _, _, cx| this.select_group(ix, cx)))
+        .child(div().sq(6.).round_full().bg(dot_color))
         .child(
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(dot_color),
+            cell_bridge::fade_text(
+                group.name.clone(),
+                style::LABEL,
+                false,
+                ink(c::FOREGROUND, cx),
+                cx,
+            )
+            .max_w_n(180.),
         )
-        .child(
-            div()
-                .text_xs()
-                .font_medium()
-                .whitespace_nowrap()
-                .child(group.name.clone()),
-        )
+        .squircle_look(radius::CONTROL, pill_look)
         .into_any_element()
 }
 
@@ -429,31 +417,24 @@ pub(super) fn render_node_row(
     row: &NodeRow,
     page: &ProxyPage,
     cursor: Option<(usize, usize)>,
-    hairline: Hsla,
+    _hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let cols = page.columns.max(1);
-    let mut line = h_flex()
-        .w_full()
-        .h(px(NODE_ROW_HEIGHT))
-        .border_b_1()
-        .border_color(hairline)
-        .items_stretch();
+    let mut line = h_flex().w_full().h_n(NODE_ROW_HEIGHT).items_stretch();
     for col in 0..cols {
-        let has_right_hairline = col + 1 < cols;
         if let Some(&member) = row.members.get(col) {
             line = line.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .when(has_right_hairline, |slot| {
-                        slot.border_r_1().border_color(hairline)
-                    })
-                    .child(card(row.group, member, page, cursor, cx)),
+                    .p_n(space::_4)
+                    .child(card(row.group, member, page, cursor, window, cx)),
             );
         } else {
-            line = line.child(div().flex_1().min_w_0().h_full());
+            line = line.child(div().flex_1().min_w_0().h_full().p_n(space::_4));
         }
     }
     line.into_any_element()
@@ -470,6 +451,7 @@ fn card(
     member: usize,
     page: &ProxyPage,
     cursor: Option<(usize, usize)>,
+    window: &mut Window,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let entry = &page.snapshot.groups[group];
@@ -543,8 +525,11 @@ fn card(
         entry.name.len(),
         entry.name.clone() + proxy
     );
-    let mut meta_parts: Vec<&str> = Vec::with_capacity(6);
-    meta_parts.push(detail.map_or("Unknown", |p| p.kind.as_str()));
+    let protocol_label: SharedString = detail
+        .map_or("Unknown", |p| p.kind.as_str())
+        .to_owned()
+        .into();
+    let mut cap_tags: Vec<&'static str> = Vec::with_capacity(5);
     if let Some(details) = detail {
         for (enabled, label) in [
             (details.udp == Some(true), "UDP"),
@@ -554,37 +539,41 @@ fn card(
             (details.smux, "SMUX"),
         ] {
             if enabled {
-                meta_parts.push(label);
+                cap_tags.push(label);
             }
         }
     }
-    let meta_text = meta_parts.join(" · ");
-    let meta_color = cx.theme().muted_foreground.opacity(0.75);
     let metadata = h_flex()
         .debug_selector(move || format!("proxy-meta-{group}-{member}"))
-        .gap_1()
+        .gap_n(space::_4)
         .items_center()
+        .flex_nowrap()
         .min_w_0()
         .overflow_hidden()
         .child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .line_height(px(15.))
-                .text_color(meta_color)
-                .child(meta_text),
+                .flex_shrink_0()
+                .child(Badge::new(protocol_label).variant(BadgeVariant::Secondary)),
         )
+        .children(cap_tags.into_iter().map(|label| {
+            let variant = if label == "UDP" {
+                BadgeVariant::Info
+            } else {
+                BadgeVariant::Secondary
+            };
+            div()
+                .flex_shrink_0()
+                .child(Badge::new(label).variant(variant))
+        }))
         .when_some(tailnet_ip, |row, ip| {
             row.child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_xs()
-                    .line_height(px(15.))
-                    .font_features(appearance::tabular_nums())
-                    .text_color(meta_color)
-                    .child(format!("· {ip}")),
+                    .mono()
+                    .type_style(style::CAPTION.tabular())
+                    .faint_fg(cx)
+                    .child(ip),
             )
         });
     let full_name = proxy.clone();
@@ -598,7 +587,35 @@ fn card(
     let select_label = tr(page.lang, "proxies.select_node");
     let test_label = tr(page.lang, "proxies.test_delay");
     let jump_label = tr(page.lang, "proxies.jump_to_group");
-    gpui_kit::base::Button::new(SharedString::from(id))
+    let card_look = if selected {
+        Look::new()
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .shadows(skin::selected(cx))
+            .clip()
+    } else if located {
+        Look::new()
+            .fill(ink(c::ACCENT, cx))
+            .border(1.5, cx.theme().primary)
+            .clip()
+    } else if selectable {
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .hover(ink(c::ACCENT, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
+            .clip()
+    } else {
+        Look::new()
+            .fill(ink(c::MUTED, cx))
+            .clip()
+    };
+    let name_color = if failed && !selected {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
+    let surface_id = format!("{id}-surface");
+    let ctx_id = format!("{id}-ctx");
+    let card_button = gpui_kit::base::Button::new(SharedString::from(id))
         .role(Role::RadioButton)
         .accessibility_label(format!("{}: {}", entry.name, proxy))
         .aria_selected(selected)
@@ -612,8 +629,12 @@ fn card(
         .when(cursor == Some((group, member)), |button| {
             button.track_focus(&page.node_focus)
         })
-        .focus_visible(|s| s.border_2().border_color(cx.theme().ring))
-        .tooltip(move |window, cx| Tooltip::new(full_name.clone()).build(window, cx))
+        .focus_visible(|s| {
+            s.border_2()
+                .border_color(ink(c::RING, cx))
+                .rounded(px(radius::CARD))
+        })
+        .tooltip(tip(full_name))
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             if event.keystroke.modifiers.platform && event.keystroke.key == "c" {
                 cx.write_to_clipboard(ClipboardItem::new_string(keyboard_name.clone()));
@@ -631,33 +652,10 @@ fn card(
         .overflow_hidden()
         .size_full()
         .min_w_0()
-        .pl(px(MIDDLE_PANE_LEFT_INSET))
-        .pr(px(NODE_CELL_RIGHT_INSET))
-        .gap(px(metrics::ITEM_GAP))
-        .when(selected, |this| this.bg(cx.theme().list_active))
-        .when(!selected && located, |this| {
-            this.bg(cx.theme().accent.opacity(0.65))
-        })
-        .when(located, |this| {
-            this.border_1()
-                .border_color(cx.theme().primary.opacity(0.75))
-        })
-        .when(selected, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(3.))
-                    .bg(selection_color(cx)),
-            )
-        })
-        .when(selectable, |this| {
-            this.cursor_pointer().when(!selected, |this| {
-                this.hover(|this| this.bg(cx.theme().list_hover))
-            })
-        })
+        .pl_n(space::_14)
+        .pr_n(space::_12)
+        .gap_n(space::_10)
+        .when(selectable, |this| this.cursor_pointer())
         .on_click(cx.listener(move |this, _, window, cx| {
             if selectable {
                 this.cursor = Some((group, member));
@@ -672,27 +670,43 @@ fn card(
                 );
             }
         }))
+        .when(selected, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .h(px(20.))
+                            .round_full()
+                            .bg(cx.theme().primary),
+                    ),
+            )
+        })
         .child(
             v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
+                .grow()
+                .gap_n(space::_2)
                 .child(
                     div()
                         .debug_selector(move || format!("proxy-name-{group}-{member}"))
                         .w_full()
                         .min_w_0()
-                        .text_size(px(13.5))
-                        .line_height(px(18.))
-                        .when(selected, |title| title.font_semibold())
-                        .when(!selected, |title| title.font_medium())
-                        .text_color(if failed && !selected {
-                            cx.theme().muted_foreground
-                        } else {
-                            cx.theme().foreground
-                        })
-                        .truncate()
-                        .child(proxy.clone()),
+                        .child(
+                            cell_bridge::fade_text(
+                                proxy.clone(),
+                                style::BASE,
+                                false,
+                                name_color,
+                                cx,
+                            )
+                            .w_full(),
+                        ),
                 )
                 .child(metadata),
         )
@@ -714,99 +728,153 @@ fn card(
                 .debug_selector(move || format!("delay-{group}-{member}"))
                 .accessibility_label(format!("{}: {}", proxy, delay_view.label))
                 .xsmall()
-                .h(px(DELAY_BUTTON_HEIGHT))
-                .px(px(DELAY_BUTTON_PADDING_X))
+                .h_n(DELAY_BUTTON_HEIGHT)
+                .px_n(DELAY_BUTTON_PADDING_X)
                 .justify_center()
                 .flex_shrink_0()
-                .rounded(px(5.))
+                .rounded(px(radius::FULL))
                 .custom(delay_view.button_style(cx))
-                // Keep the foreground on the content as well: pointer/disabled styles
-                // must never replace the color of a newly received measurement.
-                .child(delay_view.content(group, member))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_n(space::_4)
+                        .when(effective_pending, |row| {
+                            row.child(motion::spin(
+                                CellIcon::Spinner.el(I::XS, delay_view.color),
+                                SharedString::from(format!("delay-spin-{group}-{member}")),
+                            ))
+                        })
+                        .child(delay_view.content(group, member)),
+                )
                 .when(detail.is_some() && !effective_pending, |button| {
                     button.cursor_pointer()
                 })
                 .disabled(detail.is_none())
-                .loading(effective_pending)
-                .when_some(failure_tooltip, |this, tip| this.tooltip(tip))
+                .when_some(failure_tooltip, |this, tip_text| this.tooltip(tip_text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.dispatch(this.delay_action(&test_proxy), cx);
                 }))
                 .into_any_element()
-        })
-        .context_menu(move |menu, _, _| {
-            let name = copy_name.clone();
-            let mut menu = menu;
+        });
+
+    let card_surface = div()
+        .id(SharedString::from(surface_id))
+        .w_full()
+        .h_n(NODE_ROW_HEIGHT - space::_8)
+        .min_w_0()
+        .child(card_button)
+        .squircle_look(radius::CARD, card_look);
+
+    cell_bridge::cell_context_menu(
+        SharedString::from(ctx_id),
+        card_surface,
+        window,
+        cx,
+        move |dismiss| {
+            let mut menu = CellMenu::new(SharedString::from(format!(
+                "proxy-ctx-menu-{group}-{member}"
+            )))
+            .width(196.);
             if selectable && !selected {
                 let entity = menu_entity.clone();
                 let group_name = menu_group.clone();
                 let proxy_name = menu_proxy.clone();
-                menu = menu.item(PopupMenuItem::new(select_label).on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch(
-                            UiAction::SelectProxy {
-                                group: group_name.clone(),
-                                proxy: proxy_name.clone(),
-                            },
-                            cx,
-                        );
-                    });
-                }));
+                let dismiss_item = dismiss.clone();
+                menu = menu.item(
+                    MenuItem::new(
+                        SharedString::from(format!("ctx-select-{group}-{member}")),
+                        select_label,
+                    )
+                    .icon(CellIcon::Check)
+                    .on_click(move |_, window, cx| {
+                        dismiss_item(window, cx);
+                        let _ = entity.update(cx, |this, cx| {
+                            this.dispatch(
+                                UiAction::SelectProxy {
+                                    group: group_name.clone(),
+                                    proxy: proxy_name.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                    }),
+                );
             }
             if can_test_delay {
                 let entity = menu_entity.clone();
                 let proxy_name = menu_test_proxy.clone();
-                menu = menu.item(PopupMenuItem::new(test_label).on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch(this.delay_action(&proxy_name), cx);
-                    });
-                }));
+                let dismiss_item = dismiss.clone();
+                menu = menu.item(
+                    MenuItem::new(
+                        SharedString::from(format!("ctx-test-{group}-{member}")),
+                        test_label,
+                    )
+                    .icon(CellIcon::Bolt)
+                    .on_click(move |_, window, cx| {
+                        dismiss_item(window, cx);
+                        let _ = entity.update(cx, |this, cx| {
+                            this.dispatch(this.delay_action(&proxy_name), cx);
+                        });
+                    }),
+                );
             }
             if let Some(target_group) = nested_group {
                 let entity = menu_entity.clone();
+                let dismiss_item = dismiss.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(jump_label).on_click(move |_, window, cx| {
+                    MenuItem::new(
+                        SharedString::from(format!("ctx-jump-{group}-{member}")),
+                        jump_label,
+                    )
+                    .icon(CellIcon::Globe)
+                    .on_click(move |_, window, cx| {
+                        dismiss_item(window, cx);
                         let _ = entity.update(cx, |this, cx| {
                             this.jump_to_group(target_group, window, cx);
                         });
                     }),
                 );
             }
-            menu.item(PopupMenuItem::new(copy_label).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-            }))
-        })
-        .into_any_element()
+            let name = copy_name.clone();
+            let dismiss_item = dismiss.clone();
+            menu.item(
+                MenuItem::new(
+                    SharedString::from(format!("ctx-copy-{group}-{member}")),
+                    copy_label,
+                )
+                .icon(CellIcon::Copy)
+                .on_click(move |_, window, cx| {
+                    dismiss_item(window, cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                }),
+            )
+        },
+    )
 }
 
-fn selection_color(cx: &App) -> Hsla {
-    cx.theme().primary
-}
-
-pub(super) const DELAY_BUTTON_HEIGHT: f32 = 20.0;
-const DELAY_BUTTON_PADDING_X: f32 = 3.0;
-const DELAY_TEXT_SIZE: f32 = 11.0;
+pub(super) const DELAY_BUTTON_HEIGHT: f32 = 22.0;
+const DELAY_BUTTON_PADDING_X: f32 = space::_8;
+const DELAY_TEXT_STYLE: style::TypeStyle = style::CAPTION.tabular().in_line(14.);
+const DELAY_COMPACT_TEXT_STYLE: style::TypeStyle = style::TypeStyle {
+    size: 10.0,
+    ..DELAY_TEXT_STYLE
+};
 
 pub(super) fn delay_button_hover_bg(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    cx.theme()
-        .foreground
-        .opacity(if dark { 0.14 } else { 0.09 })
+    ink(c::ACCENT, cx)
 }
 
 pub(super) fn delay_button_active_bg(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    cx.theme()
-        .foreground
-        .opacity(if dark { 0.22 } else { 0.15 })
+    ink(c::ACCENT_PRESSED, cx)
 }
 
 /// Text and color are derived together, including while the pointer stays on the button.
 pub(super) struct DelayPresentation {
     pub(super) label: String,
     pub(super) color: Hsla,
-    text_size: f32,
+    pill_bg: Hsla,
+    text_style: style::TypeStyle,
 }
 
 impl DelayPresentation {
@@ -817,37 +885,68 @@ impl DelayPresentation {
         lang: crate::i18n::Lang,
         cx: &App,
     ) -> Self {
-        let neutral = crate::appearance::delay_neutral(cx);
-        let (key, color) = if pending {
-            ("proxies.testing", neutral)
+        let dark = is_dark(cx);
+        let neutral = ink(c::MUTED_FOREGROUND, cx);
+        let danger_tone = c::DESTRUCTIVE;
+        let tint_alpha = if dark { 0.16 } else { 0.11 };
+        let (key, color, pill_bg) = if pending {
+            ("proxies.testing", neutral, transparent_black())
         } else if let Some(error) = error {
             let key = if error.code == crate::domain::ErrorCode::RequestTimeout {
                 "proxies.timeout"
             } else {
                 "proxies.delay_failed"
             };
-            (key, cx.theme().danger)
+            (
+                key,
+                ink(danger_tone, cx),
+                ink_alpha(danger_tone, tint_alpha, cx),
+            )
         } else {
             match delay {
-                Some(0) => ("proxies.timeout", cx.theme().danger),
+                Some(0) => (
+                    "proxies.timeout",
+                    ink(danger_tone, cx),
+                    ink_alpha(danger_tone, tint_alpha, cx),
+                ),
                 Some(ms) => {
+                    let (color, pill_bg) = match cell_bridge::delay_badge_variant(ms) {
+                        BadgeVariant::Danger => (
+                            ink(c::DESTRUCTIVE_TEXT, cx),
+                            ink_alpha(c::DESTRUCTIVE, tint_alpha, cx),
+                        ),
+                        BadgeVariant::Success => (
+                            ink(c::SUCCESS, cx),
+                            ink_alpha(c::SUCCESS, tint_alpha, cx),
+                        ),
+                        BadgeVariant::Warning => (
+                            ink(c::WARNING, cx),
+                            ink_alpha(c::WARNING, tint_alpha, cx),
+                        ),
+                        _ => {
+                            let primary = cx.theme().primary;
+                            (primary, primary.opacity(tint_alpha))
+                        }
+                    };
                     return Self {
                         label: format!("{ms} ms"),
-                        color: appearance::delay_color(ms, cx),
-                        text_size: DELAY_TEXT_SIZE,
+                        color,
+                        pill_bg,
+                        text_style: DELAY_TEXT_STYLE,
                     };
                 }
-                None => ("proxies.test_delay", neutral),
+                None => ("proxies.test_delay", neutral, transparent_black()),
             }
         };
         let label = tr(lang, key);
         Self {
             label: label.into(),
             color,
-            text_size: if label.is_ascii() && label.len() > 6 {
-                10.
+            pill_bg,
+            text_style: if label.is_ascii() && label.len() > 6 {
+                DELAY_COMPACT_TEXT_STYLE
             } else {
-                DELAY_TEXT_SIZE
+                DELAY_TEXT_STYLE
             },
         }
     }
@@ -857,10 +956,8 @@ impl DelayPresentation {
             .debug_selector(move || format!("delay-label-{group}-{member}"))
             .flex_shrink_0()
             .whitespace_nowrap()
-            .text_size(px(self.text_size))
-            .line_height(px(14.))
-            .font_semibold()
-            .font_features(appearance::tabular_nums())
+            .mono()
+            .type_style(self.text_style)
             .text_color(self.color)
             .child(self.label.clone())
     }
@@ -868,7 +965,7 @@ impl DelayPresentation {
     pub(super) fn button_style(&self, cx: &App) -> ButtonCustomVariant {
         ButtonCustomVariant::new(cx)
             .foreground(self.color)
-            .color(transparent_black())
+            .color(self.pill_bg)
             .hover(delay_button_hover_bg(cx))
             .active(delay_button_active_bg(cx))
     }
@@ -893,7 +990,7 @@ mod tests {
             Button::new("delay-probe")
                 .debug_selector(|| "delay-probe".into())
                 .w(px(120.))
-                .h(px(metrics::COMPACT_CONTROL))
+                .h_n(DELAY_BUTTON_HEIGHT)
                 .custom(presentation.button_style(cx))
                 .loading(self.pending)
                 .label(presentation.label)
@@ -932,7 +1029,7 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        let expected = cx.update(|_, cx| cx.theme().success);
+        let expected = cx.update(|_, cx| ink(delay_semantic_tone(42), cx));
         assert_eq!(*color.borrow(), Some(expected));
         cx.simulate_mouse_down(bounds.center(), MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -955,12 +1052,12 @@ mod tests {
                 crate::appearance::apply(mode, cx);
                 let normal = DelayPresentation::new(false, Some(76), None, Lang::En, cx);
                 assert_eq!(normal.label, "76 ms");
-                assert_eq!(normal.text_size, DELAY_TEXT_SIZE);
+                assert_eq!(normal.text_style, DELAY_TEXT_STYLE);
                 let timeout = DelayPresentation::new(false, Some(0), None, Lang::ZhCn, cx);
-                assert_eq!(timeout.text_size, normal.text_size);
-                assert_eq!(timeout.color, cx.theme().danger);
+                assert_eq!(timeout.text_style, normal.text_style);
+                assert_eq!(timeout.color, ink(c::DESTRUCTIVE, cx));
                 let english = DelayPresentation::new(false, Some(0), None, Lang::En, cx);
-                assert!(english.text_size < normal.text_size);
+                assert!(english.text_style.size < normal.text_style.size);
 
                 let failed_err = AppError::new(
                     crate::domain::ErrorCode::ProxyDelayFailed,
@@ -968,17 +1065,16 @@ mod tests {
                 );
                 let failed = DelayPresentation::new(false, None, Some(&failed_err), Lang::En, cx);
                 assert_eq!(failed.label, "Failed");
-                assert_eq!(failed.color, cx.theme().danger);
+                assert_eq!(failed.color, ink(c::DESTRUCTIVE, cx));
 
                 let hover = delay_button_hover_bg(cx);
                 let active = delay_button_active_bg(cx);
-                assert!(hover.a >= 0.08);
-                assert!(active.a > hover.a);
+                assert_ne!(hover, active);
                 assert_eq!(
                     normal.button_style(cx),
                     ButtonCustomVariant::new(cx)
                         .foreground(normal.color)
-                        .color(transparent_black())
+                        .color(normal.pill_bg)
                         .hover(hover)
                         .active(active)
                 );

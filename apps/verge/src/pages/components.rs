@@ -1,17 +1,24 @@
-//! Value-like visual components; retained behavior belongs to feature entities.
-use crate::appearance::{self, metrics};
-use gpui_kit::component::{ActiveTheme as _, InteractiveElementExt as _, StyledExt as _, h_flex};
+//! Value-like visual components aligned with Cell Desktop primitives (`cell_ui`).
+use crate::appearance::metrics;
+use crate::cell_bridge;
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
+use cell_ui::tokens::space;
+use cell_ui::{Badge, BadgeVariant, SegmentItem, Segmented, TwExt as _, style};
+use gpui_kit::component::{ActiveTheme as _, InteractiveElementExt as _, h_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 /// Keep the switch at its confirmed value until macOS has applied the change.
 pub(super) fn proxy_switch_progress(cx: &App) -> Div {
-    use gpui_kit::component::{Sizable as _, Size, spinner::Spinner};
     div()
         .debug_selector(|| "system-proxy-progress".into())
         .size(px(14.))
         .flex_shrink_0()
-        .text_color(cx.theme().primary)
-        .child(Spinner::new().with_size(Size::Size(px(14.))))
+        .child(cell_ui::motion::spinner(
+            "system-proxy-progress-spin",
+            14.,
+            ink(c::PRIMARY, cx),
+        ))
 }
 
 struct WindowDragState {
@@ -70,157 +77,90 @@ pub fn window_drag_region(
         }))
 }
 
-/// Paints four non-interactive outer corner spandrels inside `content-pane` before its rounded
-/// border renders. GPUI's `overflow_hidden()` clips children to an unrounded rectangle, so opaque
-/// flush children (full-bleed backgrounds, scrolled rows, highlights) would otherwise poke out past
-/// the `CONTENT_RADIUS` corners.
-pub fn content_pane_corner_mask(mask_color: Hsla, outer_radius: Pixels) -> impl IntoElement {
+/// Zero-paint marker retained for layout selector compatibility now that `content-pane`
+/// uses GPU squircle clipping via `cell_ui::Surface` (`Rounding::squircle` + `Look::clip`).
+pub fn content_pane_corner_mask(_mask_color: Hsla, _outer_radius: Pixels) -> impl IntoElement {
     div()
         .debug_selector(|| "content-pane-corner-mask".into())
         .absolute()
         .inset_0()
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let left = f32::from(bounds.left()) - 0.5;
-                    let top = f32::from(bounds.top()) - 0.5;
-                    let right = f32::from(bounds.right()) + 0.5;
-                    let bottom = f32::from(bounds.bottom()) + 0.5;
-                    let max_radius = ((right - left) * 0.5).min((bottom - top) * 0.5);
-                    let radius = (f32::from(outer_radius) - 0.5).max(0.).min(max_radius);
-                    if radius <= 0. {
-                        return;
-                    }
-                    let kappa = radius * 0.552_284_8;
-
-                    let mut top_left = PathBuilder::fill();
-                    top_left.move_to(point(px(left), px(top)));
-                    top_left.line_to(point(px(left), px(top + radius)));
-                    top_left.cubic_bezier_to(
-                        point(px(left + radius), px(top)),
-                        point(px(left), px(top + radius - kappa)),
-                        point(px(left + radius - kappa), px(top)),
-                    );
-                    top_left.close();
-                    if let Ok(path) = top_left.build() {
-                        window.paint_path(path, mask_color);
-                    }
-
-                    let mut top_right = PathBuilder::fill();
-                    top_right.move_to(point(px(right), px(top)));
-                    top_right.line_to(point(px(right - radius), px(top)));
-                    top_right.cubic_bezier_to(
-                        point(px(right), px(top + radius)),
-                        point(px(right - radius + kappa), px(top)),
-                        point(px(right), px(top + radius - kappa)),
-                    );
-                    top_right.close();
-                    if let Ok(path) = top_right.build() {
-                        window.paint_path(path, mask_color);
-                    }
-
-                    let mut bottom_right = PathBuilder::fill();
-                    bottom_right.move_to(point(px(right), px(bottom)));
-                    bottom_right.line_to(point(px(right), px(bottom - radius)));
-                    bottom_right.cubic_bezier_to(
-                        point(px(right - radius), px(bottom)),
-                        point(px(right), px(bottom - radius + kappa)),
-                        point(px(right - radius + kappa), px(bottom)),
-                    );
-                    bottom_right.close();
-                    if let Ok(path) = bottom_right.build() {
-                        window.paint_path(path, mask_color);
-                    }
-
-                    let mut bottom_left = PathBuilder::fill();
-                    bottom_left.move_to(point(px(left), px(bottom)));
-                    bottom_left.line_to(point(px(left + radius), px(bottom)));
-                    bottom_left.cubic_bezier_to(
-                        point(px(left), px(bottom - radius)),
-                        point(px(left + radius - kappa), px(bottom)),
-                        point(px(left), px(bottom - radius + kappa)),
-                    );
-                    bottom_left.close();
-                    if let Ok(path) = bottom_left.build() {
-                        window.paint_path(path, mask_color);
-                    }
-                },
-            )
-            .size_full(),
-        )
 }
 
 pub fn full_bleed_topbar(debug_id: &'static str, hairline: Hsla) -> Div {
     h_flex()
+        .relative()
         .debug_selector(move || debug_id.into())
         .w_full()
         .h(px(metrics::FULL_BLEED_HEADER_HEIGHT))
         .flex_shrink_0()
         .items_center()
         .px(px(metrics::FULL_BLEED_HEADER_PX))
-        .rounded_t(px(metrics::CONTENT_INNER_RADIUS))
         .border_b_1()
         .border_color(hairline)
 }
 
-pub fn status_pill(color: Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
+/// Frosted sticky variant of `full_bleed_topbar` wearing `cell_bridge::top_frost`
+/// so content scrolling beneath melts smoothly under the header without harsh cuts.
+#[allow(dead_code)]
+pub fn full_bleed_topbar_frosted(
+    debug_id: &'static str,
+    tone: Hsla,
+    scrolled: f32,
+    hairline: Hsla,
+    cx: &App,
+) -> Div {
+    let active = scrolled > 0.5;
     h_flex()
+        .relative()
+        .debug_selector(move || debug_id.into())
+        .w_full()
+        .h(px(metrics::FULL_BLEED_HEADER_HEIGHT))
         .flex_shrink_0()
-        .gap_1p5()
-        .px_2p5()
-        .h(px(22.))
-        .rounded_full()
-        .bg(color.opacity(if dark { 0.14 } else { 0.08 }))
-        .border_1()
-        .border_color(color.opacity(if dark { 0.32 } else { 0.22 }))
-        .text_xs()
-        .font_medium()
-        .text_color(color)
-        .child(
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(color)
-                .shadow(vec![BoxShadow {
-                    color: color.opacity(if dark { 0.55 } else { 0.3 }),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }]),
-        )
-        .child(label.into())
+        .items_center()
+        .px(px(metrics::FULL_BLEED_HEADER_PX))
+        .bg(if active { tone.opacity(0.92) } else { tone })
+        .border_b_1()
+        .border_color(if active { hairline } else { hairline.opacity(0.6) })
+        .child(cell_bridge::top_frost(tone, scrolled, cx))
 }
 
-pub fn tag_pill(text: impl Into<SharedString>, accented: bool, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
+fn badge_variant_for_status_color(color: Hsla, cx: &App) -> BadgeVariant {
+    let theme = cx.theme();
+    if color == theme.success || color == ink(c::SUCCESS, cx) {
+        BadgeVariant::Success
+    } else if color == theme.warning || color == ink(c::WARNING, cx) {
+        BadgeVariant::Warning
+    } else if color == theme.danger
+        || color == ink(c::DESTRUCTIVE, cx)
+        || color == ink(c::DESTRUCTIVE_TEXT, cx)
+    {
+        BadgeVariant::Danger
+    } else if color == ink(c::INFO, cx) || color == theme.chart_2 {
+        BadgeVariant::Info
+    } else if color == theme.primary || color == ink(c::PRIMARY, cx) {
+        BadgeVariant::Tinted
+    } else {
+        BadgeVariant::Secondary
+    }
+}
+
+/// Cell-styled semantic status badge with crisp 6px leading dot (`Div` wrapper preserves caller chains).
+pub fn status_pill(color: Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
+    let variant = badge_variant_for_status_color(color, cx);
     div()
         .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(11.))
-        .line_height(px(16.))
-        .font_medium()
-        .border_1()
-        .when(accented, |this| {
-            this.bg(cx.theme().accent)
-                .border_color(
-                    cx.theme()
-                        .list_active_border
-                        .opacity(if dark { 0.55 } else { 0.75 }),
-                )
-                .text_color(cx.theme().accent_foreground)
-        })
-        .when(!accented, |this| {
-            this.bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
-                .border_color(cx.theme().border.opacity(0.6))
-                .text_color(cx.theme().muted_foreground)
-        })
-        .child(text.into())
+        .child(status_badge(variant, label))
+}
+
+/// Direct constructor for Cell quiet status `Badge` with 6px semantic indicator dot.
+pub fn status_badge(variant: BadgeVariant, label: impl Into<SharedString>) -> Badge {
+    Badge::new(label).variant(variant).dot(true)
+}
+
+/// Direct constructor for canonical Cell `Badge` components.
+#[allow(dead_code)]
+pub fn cell_badge(label: impl Into<SharedString>, variant: BadgeVariant) -> Badge {
+    Badge::new(label).variant(variant)
 }
 
 /// Single-line title with optional trailing actions. No reserved subtitle space.
@@ -260,20 +200,23 @@ impl RenderOnce for PageHeader {
             .w_full()
             .h(px(metrics::CONTROL))
             .flex_shrink_0()
-            .gap_2()
+            .gap(px(space::_12))
             .items_center()
             .child(
                 h_flex()
                     .min_w_0()
                     .items_center()
-                    .gap_2p5()
+                    .gap(px(space::_10))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(metrics::PAGE_TITLE))
-                            .line_height(px(metrics::CONTROL))
-                            .font_semibold()
-                            .child(self.title),
+                        cell_bridge::fade_text(
+                            self.title,
+                            style::PROSE.in_line(metrics::CONTROL),
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        )
+                        .flex_shrink_1()
+                        .pr(px(space::_4)),
                     )
                     .when_some(self.title_suffix, |row, suffix| row.child(suffix)),
             )
@@ -282,14 +225,14 @@ impl RenderOnce for PageHeader {
                     .debug_selector(|| "page-header-drag".into())
                     .flex_1()
                     .h_full()
-                    .min_w(px(8.)),
+                    .min_w(px(space::_8)),
             )
             .when(has_actions, |row| {
                 row.child(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
-                        .gap_2()
+                        .gap(px(space::_8))
                         .children(self.actions),
                 )
             })
@@ -310,57 +253,67 @@ pub fn mode_selector_full_width(
     mode_selector_sized(view, true, cx)
 }
 
+fn mode_key(mode: crate::domain::RunMode) -> &'static str {
+    match mode {
+        crate::domain::RunMode::Rule => "rule",
+        crate::domain::RunMode::Global => "global",
+        crate::domain::RunMode::Direct => "direct",
+    }
+}
+
 fn mode_selector_sized(
     view: &crate::view::MainView,
     full_width: bool,
     cx: &mut Context<crate::view::MainView>,
 ) -> impl IntoElement {
     use crate::{domain::RunMode, ui::UiAction};
-    use gpui_kit::component::{
-        Disableable as _, Selectable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-    };
     const MODES: [RunMode; 3] = [RunMode::Rule, RunMode::Global, RunMode::Direct];
+    let lang = view.lang();
     let disabled = view.state.mode.is_none() || view.is_pending(&["mode"]);
-    h_flex()
+    let current = view.state.mode.map_or("", mode_key);
+    let items: Vec<SegmentItem> = MODES
+        .into_iter()
+        .map(|mode| SegmentItem::new(mode_key(mode), super::home::mode_label(lang, mode)))
+        .collect();
+    let entity = cx.entity();
+    let seg_id = if full_width {
+        "mode-group-full-segmented"
+    } else {
+        "mode-group-segmented"
+    };
+    let segmented = Segmented::new(seg_id, items, current)
+        .glass(true)
+        .full_width()
+        .disabled(disabled)
+        .on_change(move |value, _, cx| {
+            let next = match value.as_ref() {
+                "global" => RunMode::Global,
+                "direct" => RunMode::Direct,
+                _ => RunMode::Rule,
+            };
+            entity.update(cx, |this, cx| {
+                this.dispatch(UiAction::SetMode(next), cx);
+            });
+        });
+
+    div()
         .id("mode-group")
-        .when(full_width, |group| group.w_full())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(MODES.map(|mode| {
-            let active = view.state.mode == Some(mode);
-            Button::new(format!("mode-{mode:?}"))
-                .debug_selector(move || format!("mode-{mode:?}"))
-                .ghost()
-                .small()
-                .label(super::home::mode_label(view.lang(), mode))
-                .when(full_width, |button| button.flex_1().min_w_0())
-                .when(!full_width, |button| button.min_w(px(64.)))
-                .h_full()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .disabled(disabled)
-                .when(!disabled, |button| button.cursor_pointer())
-                .selected(active)
-                .when(!active, |button| {
-                    button.text_color(cx.theme().muted_foreground)
-                })
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dispatch(UiAction::SetMode(mode), cx);
-                }))
-        }))
+        .debug_selector(|| "mode-group".into())
+        .relative()
+        .when(full_width, |el| el.w_full())
+        .when(!full_width, |el| el.flex_shrink_0().w(px(204.)))
+        .child(segmented)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(MODES.map(|mode| {
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || format!("mode-{mode:?}"))
+                })),
+        )
 }

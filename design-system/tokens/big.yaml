@@ -1,0 +1,906 @@
+# [INPUT]: 依赖 common.yaml 的锚（scale 含宽度阶 width、mobile、radius、iconSize、avatarSize、constant）与路径引用。
+# [OUTPUT]: 大端令牌：color（含对方气泡皮色族 bubble-incoming 的大端一份、输入托 field-well、选中底 sidebar-selected 的大端一份、键帽底 rail-key、滚动条三态与 excite-wash）、厚度配方 depth 的大端一份（Cell 按钮三副）、组件尺寸档 componentSize（modal · logo）、圆角阶 radius、图标阶 iconSize 与字形线宽增量 iconStroke、头像阶 avatarSize（各是大端一半）、fontSize（含过程字 trail）、曲线表 ease 的大端一份（全站单调曲线 monotone）、lineHeight、文字样式 textStyle、大端对 mobile · home · discover · bubble · chat 的覆写、角色 role（大端一份，形态由本文件定，不带 big 子键）、motion（三档地基、命名范式 paradigm、转圈 spin 与转场登记表）、rail、mediaViewer、shellLayout、panel，与 web、桌面都读的其余叶。
+# [POS]: 令牌源里两个大端共用的一份；本文件的段出到 web 与桌面；展开的折叠屏 iPhone 画大端的壳，它的壳宽与转场经 shellSwift 按大端形态读这里。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 大端色（color 段在大端的一份）：只出 web 与桌面，写法与颜色律同 common 的 color 段。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+color:
+  avatar-hairline: { light: 'rgba(0, 0, 0, 0.1)', dark: 'rgba(255, 255, 255, 0.12)' }
+  avatar-bevel-top: { light: 'rgba(255, 255, 255, 0.22)', dark: 'rgba(255, 255, 255, 0.08)' }
+  avatar-porthole-lit: { light: 'rgba(255, 255, 255, 0.9)', dark: 'rgba(255, 255, 255, 0.16)' }
+  avatar-porthole-shade: { light: 'rgba(0, 0, 0, 0.1)', dark: 'rgba(0, 0, 0, 0.4)' }
+  # 页面底（大端一份）：统一取第二档次白 paper.1，让最浅卡片 card/panel（paper.0 #fafafa）清晰凸显；暗色 night.1 托起 night.3 卡片。
+  background: { light: '{ramp.paper.1}', dark: '{ramp.night.1}' }
+  # 输入面（大端一份）：亮色同最浅卡面 paper.0，暗色同 accent；小端一份在 small.yaml。
+  field: { light: '{ramp.paper.0}', dark: var(--accent) }
+  # 悬停底 paper.2 / night.3：轻柔悬停洗色，与选中底差一档。
+  hover: { light: '{ramp.paper.2}', dark: '{ramp.night.3}' }
+  # 侧栏与行的选中底：比 hover 深一档。
+  sidebar-selected: { light: '{ramp.paper.3}', dark: '{ramp.night.4}' }
+  # 导航轨键帽的底（CellCode rail-key）：选中铺满，悬停铺六成。
+  rail-key: { light: '{ramp.paper.4}', dark: '{ramp.night.4}' }
+  # 危险钮的按下态：destructive 降到 82%（CellCode 同值）。
+  destructive-pressed: { light: 'color-mix(in srgb, var(--destructive) 82%, transparent)' }
+  # 滚动条三态（CellCode scrollbar*）：前景墨的淡层，常态极淡，悬停微显，拖拽稳重。
+  scrollbar: { light: 'color-mix(in srgb, var(--foreground) 12%, transparent)', dark: 'color-mix(in srgb, var(--foreground) 13%, transparent)' }
+  scrollbar-hover: { light: 'color-mix(in srgb, var(--foreground) 22%, transparent)', dark: 'color-mix(in srgb, var(--foreground) 24%, transparent)' }
+  scrollbar-active: { light: 'color-mix(in srgb, var(--foreground) 32%, transparent)', dark: 'color-mix(in srgb, var(--foreground) 34%, transparent)' }
+  # 品牌强调洗色：最淡一档主题粉底。
+  excite-wash: { light: 'color-mix(in oklab, var(--neon) 12%, var(--card))', dark: 'color-mix(in oklab, var(--neon) 18%, var(--card))' }
+  # 被提到或被跳到的那一条：气泡叠上这层洗底，无气泡的 @ 片也垫它。
+  mention-wash: { light: 'color-mix(in srgb, var(--excite) 14%, transparent)', dark: 'color-mix(in srgb, var(--excite) 10%, transparent)' }
+  # 大端的明度阶（CellCode 同名同值）：从左到右依次变浅。窗底 → 票 → dashboard；选中的票抬到 paper.0 / night.4。
+  window: { light: '{ramp.paper.3}', dark: '{ramp.night.1}' }
+  panel: { light: '{ramp.paper.0}', dark: '{ramp.night.3}' }
+  # 那一栏（Cell 独有）：窗底与 dashboard 之间唯一的一档，亮 paper.1、暗 night.2。它只贴着 dashboard 与窗卡的边，不与票相邻。
+  pane: { light: '{ramp.paper.1}', dark: '{ramp.night.2}' }
+  # 票的卡面：悬停态（常态 sidebar-card 在 desktop.yaml，选中态在 web.yaml）。
+  sidebar-card-hover: { light: '{ramp.paper.1}', dark: '{ramp.night.3}' }
+  # 侧栏票里选中的会话行（对齐 Gemini surface-container-high，去除暖黄底）：亮色贴在 paper.1 选中票面上；暗色在 night.2 之上。
+  row-selected-warm: { light: '{ramp.paper.3}', dark: '{ramp.night.4}' }
+  # 媒体查看器只在大端画的几层：只给一个值即日夜同色。
+  media-backdrop: { light: 'rgba(0, 0, 0, 0.92)' }
+  # 白钮：静止透明，悬停铺 control，按下铺 control-hover。
+  media-control: { light: 'rgba(255, 255, 255, 0.16)' }
+  media-control-hover: { light: 'rgba(255, 255, 255, 0.28)' }
+  media-track-buffered: { light: 'rgba(255, 255, 255, 0.48)' }
+  # 总长、计数与静止的倍速字样
+  media-foreground-muted: { light: 'rgba(255, 255, 255, 0.72)' }
+  primary-hover: { light: '{ramp.paper.14}', dark: '{ramp.night.14}' }
+  primary-pressed: { light: '{ramp.paper.13}', dark: '{ramp.night.13}' }
+  secondary-hover: { light: '{ramp.paper.2}', dark: '{ramp.night.5}' }
+  secondary-pressed: { light: '{ramp.paper.4}', dark: '{ramp.night.6}' }
+  # 关着的开关钮：退到深描边一档。
+  glyph-off: { light: '{ramp.paper.8}', dark: '{ramp.night.7}' }
+  excite-strong: { light: 'var(--neon-type)', dark: 'var(--neon-light)' }
+  # 对方气泡皮（大端一份，small.yaml 写小端同名的一份；五色皮）：
+  # 上下线性底从最浅卡面 paper.0 落到 paper.2，贴轮廓一道纯白亮线，外沿 paper.6 暗线，字是墨。我方缺省为 common 的素灰皮 bubble-outgoing。
+  bubble-incoming:
+    top: { light: '{ramp.paper.0}', dark: '{ramp.night.5}' }
+    bottom: { light: '{ramp.paper.2}', dark: '{ramp.night.4}' }
+    lit: { light: '{ramp.paper.0}', dark: '{ramp.night.6}' }
+    edge: { light: '{ramp.paper.6}', dark: '{ramp.night.1}' }
+    ink: { light: '{ramp.paper.15}', dark: '{ramp.night.15}' }
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 厚度配方的大端一份（写法同 common 的 depth）：只出 web 与桌面。
+# Cell 按钮微厚度（CellCode ui/surface.rs 的受光阴影）：顶 1 点内高光、底 1.5 点内压暗唇、两道纯黑贴身短影（第二道浓度是第一道的 0.65）。
+# blur 写 CSS 的 2σ：CellCode 的 σ 2 与 4 落成 4 与 8。受光渐变底与环的混色在 role.bevel。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+depth:
+  raised:
+    light: [[0, 1, 6, 0, ink, 0.08], [0, 1, 4, 0, ink, 0.04], [0, -1, 0, 0, ink, 0.04, inset]]
+    dark: [[0, 1, 4, 0, black, 0.5], [0, 1, 0, 0, white, 0.07, inset]]
+  primary:
+    light: [[0, 1, 4, 0, ink, 0.16], [0, 1, 0, 0, white, 0.14, inset], [0, -1, 0, 0, black, 0.25, inset]]
+    dark: [[0, 1, 4, 0, black, 0.5], [0, -1, 0, 0, black, 0.14, inset]]
+  float:
+    light: [[0, 1, 0, 0, white, 0.7, inset], [0, -1, 0, 0, ink, 0.05, inset], [0, 1, 4, 0, ink, 0.05], [0, 4, 24, -2, ink, 0.06], [0, 16, 64, -8, ink, 0.10]]
+    dark: [[0, 1, 0, 0, white, 0.07, inset], [0, -1, 0, 0, black, 0.35, inset], [0, 1, 4, 0, black, 0.4], [0, 2, 12, 0, black, 0.25]]
+  modal:
+    light: [[0, 1, 0, 0, white, 0.8, inset], [0, -1, 0, 0, ink, 0.06, inset], [0, 1, 4, 0, ink, 0.06], [0, 8, 48, -4, ink, 0.10], [0, 24, 128, -12, ink, 0.18]]
+    dark: [[0, 1, 0, 0, white, 0.09, inset], [0, -1, 0, 0, black, 0.4, inset], [0, 1, 4, 0, black, 0.5], [0, 12, 64, -6, black, 0.45], [0, 32, 160, -16, black, 0.35]]
+  popover:
+    light: [[0, 1, 4, 0, ink, 0.06], [0, 12, 64, -6, ink, 0.14]]
+    # 暗色不投墨（暗色的墨是近白，会投一圈白晕）：取 float 暗色的两道纯黑贴身影，近黑地板上不投大影。
+    dark: [[0, 1, 4, 0, black, 0.4], [0, 2, 12, 0, black, 0.25]]
+  card:
+    light: [[0, 1, 4, 0, ink, 0.05], [0, 2, 16, 0, ink, 0.04]]
+    dark: [[0, 1, 4, 0, black, 0.35], [0, 0, 2, 0, black, 0.25], [0, 1, 0, 0, white, 0.04, inset]]
+  toast:
+    light: [[0, 0, 0, 2, card, 1], [0, 8, 48, 0, black, 0.08]]
+    dark: [[0, 0, 0, 2, card, 1], [0, 8, 48, 0, black, 0.4]]
+
+  cellPrimary:
+    light: [[0, 1, 0, 0, white, 0.24, inset], [0, -1.5, 0, 0, black, 0.28, inset], [0, 1, 4, 0, black, 0.16], [0, 2, 8, -1, black, 0.104]]
+    dark: [[0, 1, 0, 0, white, 0.92, inset], [0, -1.5, 0, 0, black, 0.12, inset], [0, 1, 4, 0, black, 0.34], [0, 2, 8, -1, black, 0.221]]
+  cellSecondary:
+    light: [[0, 1, 0, 0, white, 0.94, inset], [0, -1.5, 0, 0, black, 0.045, inset], [0, 1, 4, 0, black, 0.04], [0, 2, 8, -1, black, 0.026]]
+    dark: [[0, 1, 0, 0, white, 0.11, inset], [0, -1.5, 0, 0, black, 0.36, inset], [0, 1, 4, 0, black, 0.32], [0, 2, 8, -1, black, 0.208]]
+  cellDestructive:
+    light: [[0, 1, 0, 0, white, 0.28, inset], [0, -1.5, 0, 0, black, 0.24, inset], [0, 1, 4, 0, black, 0.16], [0, 2, 8, -1, black, 0.104]]
+    dark: [[0, 1, 0, 0, white, 0.28, inset], [0, -1.5, 0, 0, black, 0.24, inset], [0, 1, 4, 0, black, 0.42], [0, 2, 8, -1, black, 0.273]]
+  # Cell 按钮触感悬停与按下影：4 层结构与静止态同构，平滑插值不跳变（0 浓度层占位）
+  cellPrimaryHover:
+    light: [[0, 1, 0, 0, white, 0.28, inset], [0, -1.5, 0, 0, ink, 0.30, inset], [0, 1, 2, 0, ink, 0.20], [0, 8, 16, -5, ink, 0.32]]
+    dark: [[0, 1, 0, 0, white, 0.96, inset], [0, -1.5, 0, 0, black, 0.14, inset], [0, 1, 2, 0, black, 0.36], [0, 8, 16, -5, black, 0.44]]
+  cellPrimaryActive:
+    light: [[0, 1, 2, 0, ink, 0.42, inset], [0, 0, 0, 0, ink, 0, inset], [0, 1, 1, 0, ink, 0.20], [0, 0, 0, 0, ink, 0]]
+    dark: [[0, 1, 2, 0, black, 0.22, inset], [0, 0, 0, 0, black, 0, inset], [0, 1, 1, 0, black, 0.30], [0, 0, 0, 0, black, 0]]
+  cellSecondaryHover:
+    light: [[0, 1, 0, 0, white, 0.98, inset], [0, -1.5, 0, 0, ink, 0.055, inset], [0, 1, 2, 0, ink, 0.06], [0, 8, 16, -5, ink, 0.11]]
+    dark: [[0, 1, 0, 0, white, 0.16, inset], [0, -1.5, 0, 0, black, 0.38, inset], [0, 1, 2, 0, black, 0.34], [0, 8, 16, -5, black, 0.44]]
+  cellSecondaryActive:
+    light: [[0, 1, 2, 0, ink, 0.14, inset], [0, 0, 0, 0, ink, 0, inset], [0, 1, 1, 0, ink, 0.06], [0, 1, 0, 0, white, 0.90]]
+    dark: [[0, 1, 2, 0, black, 0.42, inset], [0, 0, 0, 0, black, 0, inset], [0, 1, 1, 0, black, 0.28], [0, 0, 0, 0, black, 0]]
+  cellDestructiveHover:
+    light: [[0, 1, 0, 0, white, 0.34, inset], [0, -1.5, 0, 0, ink, 0.26, inset], [0, 1, 2, 0, ink, 0.20], [0, 8, 16, -5, ink, 0.30]]
+    dark: [[0, 1, 0, 0, white, 0.34, inset], [0, -1.5, 0, 0, black, 0.26, inset], [0, 1, 2, 0, black, 0.20], [0, 8, 16, -5, black, 0.30]]
+  cellDestructiveActive:
+    light: [[0, 1, 2, 0, ink, 0.38, inset], [0, 0, 0, 0, ink, 0, inset], [0, 1, 1, 0, ink, 0.22], [0, 0, 0, 0, ink, 0]]
+    dark: [[0, 1, 2, 0, black, 0.38, inset], [0, 0, 0, 0, black, 0, inset], [0, 1, 1, 0, black, 0.22], [0, 0, 0, 0, black, 0]]
+  # 非受光面轻量按钮（ghost · muted · selected · glass）与墨皮圆钮（round-ink）触感影
+  btnIdle:
+    light: [[0, 0, 0, 0, ink, 0, inset], [0, 0, 0, 0, ink, 0]]
+  btnGhostActive:
+    light: [[0, 1, 2, 0, ink, 0.14, inset], [0, 1, 0, 0, white, 0.85]]
+    dark: [[0, 1, 2, 0, black, 0.40, inset], [0, 0, 0, 0, black, 0]]
+  btnMutedHover:
+    light: [[0, 1, 0, 0, white, 0.70, inset], [0, 6, 14, -5, ink, 0.10]]
+    dark: [[0, 1, 0, 0, white, 0.10, inset], [0, 6, 14, -5, black, 0.36]]
+  btnMutedActive:
+    light: [[0, 1, 2, 0, ink, 0.15, inset], [0, 1, 0, 0, white, 0.85]]
+    dark: [[0, 1, 2, 0, black, 0.42, inset], [0, 0, 0, 0, black, 0]]
+  btnSelectedHover:
+    light: [[0, 1, 0, 0, white, 0.65, inset], [0, 6, 14, -5, ink, 0.12]]
+    dark: [[0, 1, 0, 0, white, 0.65, inset], [0, 6, 14, -5, black, 0.12]]
+  btnSelectedActive:
+    light: [[0, 1, 2, 0, ink, 0.16, inset], [0, 1, 1, 0, ink, 0.08]]
+    dark: [[0, 1, 2, 0, black, 0.16, inset], [0, 1, 1, 0, black, 0.08]]
+  btnGlassHover:
+    light: [[0, 1, 0, 0, white, 0.40, inset], [0, 6, 14, -5, ink, 0.12]]
+    dark: [[0, 1, 0, 0, white, 0.40, inset], [0, 6, 14, -5, black, 0.12]]
+  btnGlassActive:
+    light: [[0, 1, 2, 0, ink, 0.18, inset], [0, 1, 1, 0, ink, 0.08]]
+    dark: [[0, 1, 2, 0, black, 0.18, inset], [0, 1, 1, 0, black, 0.08]]
+  roundInkHover:
+    light: [[0, 1, 0, 0, white, 0.24, inset], [0, 1, 2, 0, ink, 0.20], [0, 8, 16, -5, ink, 0.30]]
+    dark: [[0, 1, 0, 0, white, 0.24, inset], [0, 1, 2, 0, black, 0.20], [0, 8, 16, -5, black, 0.30]]
+  roundInkActive:
+    light: [[0, 1, 2, 0, ink, 0.40, inset], [0, 1, 1, 0, ink, 0.20], [0, 0, 0, 0, ink, 0]]
+    dark: [[0, 1, 2, 0, black, 0.40, inset], [0, 1, 1, 0, black, 0.20], [0, 0, 0, 0, black, 0]]
+  # 3D 硬件拟物开关（CNC 铣槽凹轨 · 凸面陶瓷拨钮 · 微凹指肚点；开态霓虹光晕在 web.yaml shadow-switch-track-checked）
+  switchTrack:
+    light: [[0, 1.5, 3.5, 0, ink, 0.24, inset], [0, 0.5, 1, 0, ink, 0.18, inset], [0, 1, 0, 0, white, 0.65]]
+    dark: [[0, 2, 4.5, 0, black, 0.78, inset], [0, 0.5, 1, 0, black, 0.58, inset], [0, 1, 0, 0, white, 0.09]]
+  switchThumb:
+    light: [[0, 1, 1, 0, white, 0.96, inset], [0, -1, 1.5, 0, ink, 0.16, inset], [0, 2, 4, 0, ink, 0.36], [0, 0.5, 1, 0, ink, 0.26]]
+    dark: [[0, 1, 1, 0, white, 0.96, inset], [0, -1, 1.5, 0, black, 0.16, inset], [0, 2, 4, 0, black, 0.36], [0, 0.5, 1, 0, black, 0.26]]
+  switchDimple:
+    light: [[0, 0.5, 1, 0, ink, 0.14, inset]]
+    dark: [[0, 0.5, 1, 0, black, 0.14, inset]]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 圆角阶的大端一半：平滑角半径（corner.smoothing 0.6），单位 px；档名与 small.yaml 的小端一半同名。web 经 corner.squircle 换算成 CSS squircle 半径。
+# 组件只引阶上的档，不写私有圆角数；气泡与对话页几何豁免。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+radius:
+  xs: &bigXs 2
+  sm: &bigSm 4
+  md: &bigMd 6
+  lg: &bigLg 10
+  xl: &bigXl 14
+  2xl: &big2xl 16
+  3xl: &big3xl 24
+  4xl: &big4xl 32
+  full: 9999
+  # 别名：卡 · 面 · 控件。阶与 CellCode 同值（lg 10、xl 14、3xl 24），别名只指阶上的档。
+  # 卡形的面同一个角 card（CellCode 的 radius.card = xl 14）：面板、窗卡、模态、资料卡、分组卡同取。大圆角面 surface（3xl 24）供外层卡壳与面板容器复用。
+  card: *bigXl
+  surface: *big3xl
+  peer: *bigLg
+  # 控件的平滑角（CellCode 按钮的 radius.lg 10）。
+  control: *bigLg
+
+# 图标阶的大端一半：图标边长，单位 px。字形本身的视觉大小归 icons/AGENTS.md；插画级大字形不是图标。
+iconSize:
+  xs: &iconBigXs 12
+  sm: &iconBigSm 14
+  md: &iconBigMd 16
+  lg: &iconBigLg 18
+  xl: &iconBigXl 20
+  2xl: &iconBig2xl 24
+  # 别名：行内 · 行 · 页首大砖。
+  inline: *iconBigSm
+  row: *iconBigMd
+  hero: *iconBigXl
+
+# 大端字形线宽增量（gen-icons 读）：0 = 去掉人为加粗描边，还原精细字形（描线件统一收细至 1.15）。
+iconStroke: 0
+
+# 头像阶的大端一半：头像边长，单位 px。按功能的头像叶是角色，留在各段，值引这里的锚。
+avatarSize:
+  inline: &avatarBigInline 16
+  menu: &avatarBigMenu 20
+  compact: &avatarBigCompact 24
+  card: &avatarBigCard 28
+  small: &avatarBigSmall 32
+  account: &avatarBigAccount 36
+  medium: &avatarBigMedium 42
+  panel: &avatarBigPanel 48
+  stage: &avatarBigStage 56
+  large: &avatarBigLarge 72
+  poster: &avatarBigPoster 108
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 字号阶：整数 px（全部文字整数，字阶整数律守门），对齐 Telegram Desktop 大端密度基线（fsize 13px / base 14px）：
+# xs 11（微元信息）· sm 12（次要正文/预览/时间）· chat/trail 13（对话气泡与过程字）· base 14（全局标准正文/会话昵称/侧栏与设置项）· lg 16 · xl 18 · 2xl 22 · display 24 · 3xl 28 · 4xl 36 · 5xl 48。
+# 全大端共享同一字体梯度范式，任何组件不私自发明或覆写特例字号。行高走下方 lineHeight。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+fontSize: { xs: &fsXs 11, sm: &fsSm 12, chat: &fsChat 13, trail: *fsChat, base: &fsBase 14, lg: &fsLg 16, xl: &fsXl 18, 2xl: &fs2xl 22, display: &fsDisplay 24, 3xl: &fs3xl 28, 4xl: &fs4xl 36, 5xl: &fs5xl 48 }
+
+# 大端另给的行高五档，名沿用 Tailwind；tight 1.25 让 64px 会话行内的 14px 名字 + 2 行 12px 预览（共 3 行 ≈ 48px）与 42×46 舷窗头像严丝合缝。
+lineHeight: { none: 1, tight: 1.25, snug: 1.4, normal: 1.55, relaxed: 1.6 }
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 文字样式的大端一份：一个名字同时定下字号、行高、拉丁字距与许用的字重。单位 px，字距是 em。
+# caption 时刻与角标 · label 单行或截断的小字 · note 会换行的说明与代码块 · chat 对话 · base 列表与按钮 · body 段落 · prose 长文 · title 分节与卡片标题 · head 栏标题 · page 页首 · hero 价格与展示
+# 一套行高服务全部文字：同一段对话混排中英，行高不随界面语言变。字距只给拉丁文界面，中日韩一律 0。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+textStyle:
+  caption: { size: 11, line: 16, tracking: 0, weights: [regular, medium] }
+  label: { size: 12, line: 16, tracking: 0, weights: [regular, medium] }
+  note: { size: 12, line: 18, tracking: 0, weights: [regular] }
+  chat: { size: 13, line: 20, tracking: 0, weights: [regular, medium] }
+  base: { size: 14, line: 20, tracking: 0, weights: [regular, medium] }
+  body: { size: 14, line: 22, tracking: 0, weights: [regular] }
+  prose: { size: 16, line: 26, tracking: 0, weights: [regular] }
+  title: { size: 16, line: 22, tracking: 0, weights: [medium] }
+  head: { size: 22, line: 28, tracking: -0.01, weights: *largeTitleWeights }
+  page: { size: 28, line: 36, tracking: -0.02, weights: *largeTitleWeights }
+  hero: { size: 36, line: 44, tracking: -0.02, weights: *largeTitleWeights }
+
+# 曲线表 ease 的大端一份（common 的曲线五端共读，这里的叶只到 web 与桌面）。
+# monotone 是 CellCode 的全站单调曲线 paradigm::EASE：零过冲、先快后慢；大端落档转场的缺省（motion.web.curve），小端的键盘曲线 keyboard 不动。
+ease:
+  monotone: [0.22, 0.90, 0.24, 1.0]
+
+# 大端读的头像叶、气泡与对话密度（照 Telegram 桌面：气泡矮、内距紧、时间与末行同一行、日期与系统行是居中小药丸）。
+# 同一路径在 small.yaml 是小端的值：叶即形态，大小两端各读各的。
+# 单行气泡高 = 2 × cornerRadius = 正文行框 20 + 上下各 paddingV，即 34（Telegram 桌面单行约 34）。
+# 组尾的楔伸出下沿约 0.19 H（≈ 6.6），排版在下面让出；组间的体距 = 它 + groupSpacing ≈ 10.6，组内的体距 = stackSpacing 3。
+# 组内相接的一侧收成 joinRadius 的小角，只有组尾挂楔（照 Telegram：bubbleRadiusSmall）。
+# 群聊行照 Discord（不画气泡）：名字小一档（nameSize 取 chat 14）；舷窗脸取大端头像小档 32、贴组首行顶，脸与正文缝 16。
+mobile:
+  number:
+    avatarBevel: *stroke1
+    avatarHairline: *stroke0_5
+    avatarPersonPortholeFrame: 0.02
+    avatarPersonPortholeLight: 0.5
+    avatarPortholeFrameAngle: 145
+    avatarPortholeLight: 0.55
+    # 大端骨架是整块呼吸（CellCode ui/skeleton.rs）：前景墨的不透明度在 low 与 high 之间按余弦起伏，相邻条错相 phase 成由上而下的波。
+    skeletonBreathLow: 0.065
+    skeletonBreathHigh: 0.145
+    skeletonBreathPhase: 0.08
+  seconds:
+    # 呼吸一周的秒数（CellCode motion.agent.shine）。
+    skeletonBreath: 1.6
+home:
+  number:
+    segIcon: *iconBigMd
+    searchRecentIcon: 22
+    # 数字角标照 CellCode ui/badge.rs 的 badge · badge-pad：高 16、左右 4；字取 caption 的 medium。
+    badgeHeight: *size16
+    badgePadH: *space4
+    badgeInset: 5
+discover:
+  number:
+    # 地图底部面板的内距；首次有位置时以本人为中心落图（Web 墨卡托瓦片级）。
+    mapPanelPad: *space12
+    mapMeZoom: 14
+    commentAvatar: *avatarBigSmall
+    replyAvatar: *avatarBigSmall
+    summaryIcon: *iconBigSm
+    summaryIconGap: *space6
+    mediaRadius: 9.04
+    # ━━━ 地图段（Zenly 式好友位置图，只有界面，不接位置共享后端）━━━
+    # 页头与分类栏浮在地图上，状态胶囊、定位钮、本人落点与底部面板。
+    mapPillTop: *space8
+bubble:
+  number:
+    cornerRadius: 17
+    joinRadius: *bigMd
+    paddingH: *space12
+    paddingV: 7
+    minWidth: *size48
+    stackSpacing: 3
+    groupSpacing: *space4
+chat:
+  number:
+    voiceDot: *size8
+    voiceDotGap: *space8
+    blockSpacing: *space8
+    dividerPaddingV: *space8
+    notePaddingV: *space4
+    imageRadius: *big2xl
+    imageMaxWidth: 220
+    imageMaxHeight: 260
+    # 相册的格缝；拼法是内核的规则。
+    albumGap: 1
+    groupAvatar: *avatarBigSmall
+    # 头像到气泡左壁：侧尾伸出约 5.3，留 10 让尾尖贴住头像右侧。
+    groupAvatarGap: *space10
+    # Lucy 回复的气泡最宽 = 对话面板宽 × 此比；下限是人的气泡上限 role.pane.width，面板更窄时取面板内宽。
+    lucyBubbleMaxRatio: 0.618
+    # 任务卡头行：标题与右端状态之间至少留这么宽。
+    cardTrailingMin: *space8
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 组件尺寸档（componentSize）：大端两端只收档名，web 出 size-tokens.ts，桌面出 tokens::modal_width 与 tokens::logo_size。
+# 模态卡宽档 modal；品牌标档 logo（Logo、LivingLogo 与 AppMark）。头像档是 avatarSize
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+componentSize:
+  modal:
+    confirm: *width480
+    xs: *width380
+    sm: *width400
+    md: *width420
+    lg: *width440
+    xl: *width460
+    form: *width480
+    2xl: 500
+    3xl: *width520
+    4xl: *width560
+    5xl: *width640
+    6xl: 720
+  logo:
+    inline: *size16
+    header: 26
+    footer: 30
+    face: *size32
+    badge: *size40
+    hero: *size48
+    stage: *size56
+    poster: *size72
+    splash: 88
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 角色：跨页面的用途，一种用途全仓一个名字，页面段与组件只引角色。
+# 这是大端的一份（px），数照参考产品量定、引阶上的档；同值同义的写路径引用。交互态 state 在 common。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+role:
+  # 对话页头的名片：标题与副行最宽；reach 是名片下沿离面板顶多远（顶距 6，加头像压着两行字的名片高 82），消息列从它下面起。
+  chatHeader:
+    labelMax: 260
+    reach: 88
+  # 每个页面自己的侧栏（窗卡里 dashboard 左侧那一栏）。
+  pane:
+    width: *width320
+    padX: *space8
+    padTop: *space16
+    fade: *space8
+    listGap: *space2
+    labelPadTop: *space12
+    labelPadBottom: *space6
+  # dashboard 的内容列：proseMax 是正文行宽上限，blockGap 是页里块与块的距。
+  page:
+    contentMax: *width768
+    contentPadX: *space32
+    contentPadTop: 56
+    contentPadBottom: *space64
+    heroTile: *size48
+    heroGap: *space20
+    sectionGap: *space16
+    rowIcon: *iconBigMd
+  # 私聊里对话右侧的对方资料列（Discord 式，属于 dashboard，不另开一栏）。
+  peer:
+    width: *width320
+    pad: *space8
+    padX: *space16
+  # 跨页面的线：发丝 hairline 与窗卡框线 frame。发丝 1（CellCode 一律 1），小端的线不读这一份。
+  line:
+    hairline: *stroke1
+    frame: *stroke1
+  # 页头行高：panel 是面板页头（含下沿分隔线，与模态页头同高，留足 36px 圆形按钮上下呼吸），shell 是桌面主窗的整窗页头行（tabbarControl 36 + 上下各 rail.navPadH 6 = 48）。
+  header:
+    panel: *size48
+    shell: *size48
+  # 控件外沿高三档（大端无超小号按钮：起步 36，三档 36 / 40 / 48）；large 自窗宽 1280 起取 largeWide（web 是 Tailwind 的 xl 断点，桌面是 desktop.yaml 的 wideFrom）。控件的角是 radius.control。
+  control:
+    small: *size36
+    medium: *size40
+    large: *size48
+    largeWide: *size48
+  # Cell 按钮受光渐变与环（CellCode ui/surface.rs）：底色顶边按 lift 混白、底边按 shade 压黑；
+  # hover* 是悬停换上的一副；环是底色先混 ringLift 的白、再压 ringShade 的黑。影在 depth 的 cell*。
+  bevel:
+    primary:
+      lift: { light: 0.15, dark: 0.65 }
+      shade: { light: 0, dark: 0.06 }
+      hoverLift: { light: 0.28, dark: 0.85 }
+      hoverShade: { light: 0, dark: 0.03 }
+      ringLift: { light: 0, dark: 0.14 }
+      ringShade: { light: 0.12, dark: 0 }
+    secondary:
+      lift: { light: 0.72, dark: 0.07 }
+      shade: { light: 0.035, dark: 0.05 }
+      hoverLift: { light: 0.88, dark: 0.11 }
+      hoverShade: { light: 0.02, dark: 0.03 }
+    destructive:
+      lift: 0.15
+      hoverLift: 0.28
+      ringShade: 0.14
+  # 行高（照 CellCode）：item 侧栏行、菜单行、紧凑列表行与页名行（CellCode 只有 28 高、角 6 的一种行）；group 分组卡的行（CellCode kit::row 的 control.medium + 16）；chat 会话行（脸加上下各 8）。
+  row:
+    item:
+      height: '{role.control.small}'
+      radius: *bigMd
+      padX: *space8
+      gap: *space6
+      # 带脸的名单行 FaceRow（会话、联系人、Lucy 与细胞、工作台）：行高 face。
+      face: *size44
+    group:
+      height: *size48
+    chat:
+      height: *size64
+  # 分组卡（资料页、群组设定、Lucy 与细胞设定与设置窗的组，照 CellCode preferences/kit 的 group 与 row）：卡离页沿 inset、卡角是 radius.card、卡距 gap、
+  # 行内距 rowInset（kit::row 的 px 12）、行首字形 icon（icon.md）与字形到字 iconGap；组名在卡外，离卡 labelGap、左右缩 labelInset（kit::group 的 gap 6 · px 4）。
+  group:
+    inset: *space16
+    gap: *space20
+    rowInset: *space12
+    icon: *iconBigMd
+    iconGap: *space8
+    labelGap: *space6
+  # 焦点环一份配方，色取 color 段的 ring。
+  focus:
+    width: *stroke2
+  # 开关（web ui/switch.tsx 与桌面 components/switch.rs 三档统一：inset 4，small 36×20/12 · medium 44×24/16 · large 52×28/20）。
+  switch:
+    inset: *space4
+    small:
+      w: *size36
+      h: *size20
+      knob: *size12
+    medium:
+      w: *size44
+      h: *size24
+      knob: *size16
+    large:
+      w: *size52
+      h: *size28
+      knob: *size20
+  # 模态、查看器与侧拉面板身后压暗的浓度（色取 background）。
+  scrim:
+    opacity: 0.85
+    # 媒体缩略图角标（时长、张数）的黑底浓度。
+    badge: 0.45
+  # 居中模态卡的卡高上限，占视口高的黄金比。
+  modal:
+    maxHeight: *golden
+  # 磨砂玻璃的材质（四面律第四面）：模糊，厚度只有顶高光与底压暗两道内影。
+  material:
+    blur: *blur20
+    highlight: { light: 0.6, dark: 0.08 }
+    shade: { light: 0.08, dark: 0.4 }
+  # 浮层层序（web 的 z-index，无单位），桌面同序。
+  layer:
+    base: 1
+    raised: 10
+    sticky: 100
+    modal: 1000
+    menu: 1500
+    viewer: 2000
+    toast: 3000
+  # 桌面侧栏（照 CellCode workspace/sidebar.rs，逐值）：宽 width 落在窗口底上，可经页头行的侧栏开关收起（轨不收）；字与图标从块沿让出 inset。
+  # 壳的几何链与缝律窗左沿到键帽、键帽到票、票到窗卡都是 rail.navPadH。
+  sidebar:
+    width: 264
+  # 侧栏的票（照 CellCode workspace/ticket.rs 的通行证，逐值）：卡内缩 pad 的票头 band，其下撕线 perf（两端半径 notch 的票孔、
+  # 虚线 dash 实 dashGap 空、离孔 tearInset）；卡角 radius，卡里的段缝 gap。
+  # 票头标题 title 15（CellCode text_default 14.9 ≈ BASE），票里会话行的名字同档。展开的票至少 collapsed + openMin 高：窗矮到放不下时侧栏滚动，展开的票不被挤扁。
+  # 导出几何 key · band · bandTop · face · collapsed · head · bandRadius 由生成器（tokens-source 的 ticketGeometry） 几何链推出并进这一组的生成物；这里写同名叶即报错。
+  # 票头右端是工具钮（搜索 · 「+」），钮距 toolGap。
+  ticket:
+    title: *fsBase
+    pad: *space4
+    gap: *space2
+    perf: *space8
+    radius: '{radius.control}'
+    notch: 5
+    dash: *space2
+    toolGap: *space6
+  # 壳的几何（页面范式）。缝律：壳里的缝、内距与件距一律 6，与 rail.navPadH 同值。
+  # titlebar 是 web 的顶条与桌面迎新窗的窗顶一行；整窗页头行的高是 header.shell。
+  shell:
+    titlebar: *size48
+    titlebarPadX: *space6
+    # 窗卡离窗右沿与窗底、窗卡与停靠的 Agent 卡之间。
+    cardInset: *space6
+    # 页头的高不进令牌：head = line.frame + ticket.pad + band + ticket.gap + ticket.perf ÷ 2，即票顶到撕线（ 几何链）。
+    tabbarPadX: *space6
+    tabbarGap: *space6
+    # 页头里的件对齐大端 36px 统一标准：标题盒与圆形图标钮同高 36（与分段胶囊齐平）。
+    tabbarTitle: *size36
+    tabbarTitlePadX: *space6
+    tabbarControl: *size36
+    # 会话行的行内左右距与对话消息行的左右沿：私聊、群聊、接待房与 Agent 栏同一副。
+    rowPad: *space6
+    # 对话输入卡离对话列左右沿与下沿。
+    dockPad: *space6
+    # 消息页与 Agent 停靠 board 的对话：上下两道软边露出的比例，取对话页软边的一半。
+    chatEdge: 0.5
+  # 下载弹窗（Discord 式，壳的 DownloadModal）。
+  download:
+    width: '{componentSize.modal.3xl}'
+    labelGap: *space12
+    sectionGap: *space24
+  # 桌面登录窗：居中、定宽定高、不可缩放。
+  signInWindow:
+    width: *width1280
+    height: 720
+  # 弹出菜单与命令面板的宽：default 缺省，narrow 窄一档；离窗沿 gutter。
+  menu:
+    width: { default: *width240, compact: 208, narrow: 176, slim: 140 }
+    gutter: *space8
+  # 应用页（AppPane 与桌面 apps/page.rs）：机身边宽 bezel、上沿带高 band、带里一排钮高 row；代码与管理页的左列 nav、栏距 gap 与正文列上限 bodyMax。
+  appPage:
+    bezel: *space10
+    band: *size48
+    row: *size36
+    nav: *width240
+    gap: *space8
+    bodyMax: *width1024
+  # 浮动滚动条（桌面 effects/kinetic_scroll 的 bar，照 CellCode scroll_view）：条宽 width、离视口右沿与上下 inset、拇指最短 minThumb；角取 radius.xs。
+  scrollbar:
+    width: *space4
+    inset: *space4
+    minThumb: *size28
+  # 代码查看器（AppCode 与桌面 apps/code.rs）：一行高 line、行号栏宽 gutter。
+  code:
+    line: *size20
+    gutter: *size48
+    gutterPad: *space16
+  # 应用工具条的路由胶囊（RoutePill 与桌面 apps/route.rs）：高 height、最小宽 minWidth、字形 icon。
+  route:
+    height: *size36
+    minWidth: 224
+    icon: *iconBigXl
+  # Party：名单行的封面 rowCover、详情页大封面 cover、举办页的封面卡 coverCard。
+  party:
+    rowCover: *size72
+    cover: *width320
+    coverCard: *width240
+  # 空态（动态流、Maker 面板与应用管理页）：高一档 minHeightTall。
+  empty:
+    minHeightTall: *width380
+  # 「问 AI」在钮上方弹出的磨砂卡宽（web im/ChatComposer 与桌面 home/chat/tools.rs）。
+  assist:
+    width: 512
+  # 提问面卡里那块输入：左右 padX、上 padTop、下 padBottom。
+  ask:
+    padX: *space20
+    padTop: *space16
+    padBottom: *space4
+  # 资料页（web profile/ 与 cell-ui 的资料件，桌面 profile/ 与同名组件）：子页内容列上限 column、页底留白 pageBottom；
+  # 页头下的动作瓦片 cardAction*（角取 radius.card）；
+  # 资料行名字到灰字 infoLabelGap；分段到内容 shelfGap；共享内容四栏 shared*。
+  profile:
+    column: 600
+    pageBottom: *space24
+    cardActionMargin: *space28
+    infoLabelGap: *space2
+    shelfGap: *space8
+    sharedGap: *space2
+    sharedRowHeight: *size64
+    sharedTile: *size44
+    sharedTileRadius: *bigXl
+    # 头骨架的灰字条宽。
+    statusBone: 144
+  # 表单输入面（TextField）：脚注离输入面。查询框有字时尾部的清空钮：圆面边长 clear。
+  field:
+    footerGap: *space8
+    clear: *size20
+  # 工具胶囊点开的入参与输出（web task/ToolCapsule 与桌面 apps/maker/trail.rs）：最高 outputMax，再长即区内滚动。
+  toolCapsule:
+    outputMax: 192
+  # 定时任务（trigger）编辑表单（web contact/sections/Triggers 与桌面 profile/triggers.rs）的定宽件：频率 · cron · 时区 wide、来信的三项 pick、日期 date、星期与间隔 narrow、钟点 time。
+  trigger:
+    wide: 224
+    pick: 288
+    date: 176
+    narrow: 128
+    time: 144
+  # Toast 卡宽与叠放参数（CellCode ui/toast.rs）。
+  toast:
+    border: *stroke2
+    badge: *size40
+    glyph: 22
+    width: *width360
+    inset: *space20
+    gap: *space12
+    step: 0.1
+    limit: 3
+    rise: 1.5
+    ring: 17
+    message: 0.68
+  # dashboard 里的定列表，定宽列按用途命名。
+  column:
+    row: *size44
+    face: *size32
+  # 内容 board 页头的额外标签条：定宽 width、高 control.small、件距 gap、角 radius、关闭钮 close、分割线 rule。
+  tabStrip:
+    width: 132
+    height: '{role.control.small}'
+    gap: *space6
+    radius: *bigLg
+    close: 18
+    rule: '{role.line.hairline}'
+  # 内容 board 的网页标签：加载中工具条底沿一道 progress 高的蜂蜜发丝。
+  browser:
+    progress: *stroke2
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 动效：大端三档地基与命名范式、转圈、光标、呼吸、转场登记表，以及只桌面读的开屏与涟漪。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+motion:
+  # ── 大端动效三档与范式（web 与桌面）开始 ──────────────────────────────────────────────
+  # 三档地基 + 命名范式。大端三档 = 手机的全局三档 × speed：quick 原地弹出，base 换页与壳布局，panel 长行程。
+  # 缺省曲线一条 curve：大端曲线表的全站单调曲线 monotone（CellCode paradigm::EASE）；转场落哪一档、走哪组范式登记在下面 transitions，两端以名取。
+  web:
+    speed: 0.7
+    quick: *motionLow
+    base: *motionBase
+    panel: *motionHigh
+    curve: monotone
+  # 大端弹簧：三档同阻尼比与质量，刚度由生成器按 settle 解出；可打断、保留速度。
+  spring: { damping: *motionDamping, mass: 1, settle: 0.001 }
+  # 光标动画：web 与桌面的缺省光标，物理照搬 Zed 的 cursor_animation，四角各一副临界阻尼弹簧。
+  # 时长按跳距与方向分角，后沿拉出拖尾；减弱动态效果时直接到位、无拖尾。
+  caret:
+    length: 0.125
+    shortLength: 0.05
+    snapLength: 0.02
+    resetThreshold: 0.075
+    trailSize: 1.0
+    rankFactors: [1.0, 0.9, 0.5, 0.3]
+    leadingAlignment: 0.5
+    shortMoveCells: 8
+    maxFrame: 0.033
+    maxTrail: 100
+    epsilon: { reset: 0.001, active: 0.01, corner: 0.5, geometry: 0.01 }
+    width: 2
+    blink: 0.5
+  # 呼吸：Agent 在干活的一切字的唯一动效，曲线照搬 Zed 的 pulsating_between。
+  pulse:
+    period: 2
+    min: 0.4
+    max: 0.8
+  # 桌面端一切纵向滚动面的轻阻尼滚动（桌面 GPUI 的 effects/kinetic_scroll，照 CellCode，零视差零模糊）：
+  # 鼠标滚轮走高阻尼短尾消化（λ=24，松手只微动一点点）；触控板双指 1:1 跟手 + 轻柔惯性。
+  # nestedGuard 是嵌套防劫持窗（秒）：外层刚滚过这么久之内，内层不夺滚轮。barActive 是浮动滚动条的活跃窗（秒）：刚滚过这么久之内取 scrollbar-active。
+  kineticScroll:
+    decelNormal: 0.996
+    maxVelocity: 8000
+    minCoastVel: 12
+    wheelPxPerLine: 48
+    wheelDrainRate: 24
+    nestedGuard: 0.24
+    barActive: 0.9
+  # 命名范式（CellCode ui/motion/paradigm 的中央表）：一组 = 感知秒数 seconds、弹性 bounce、快出初速 launch、带微过冲的贝塞尔 ease。
+  # 秒数是一个固有周期，不是落定时长：桌面解出弹簧 ω = 2π / seconds、ζ = 1 − bounce、质量 1；换目标且静止时给初速 = 行程 × launch。
+  # web 只吃秒数与贝塞尔（CSS 表达不了弹簧）。生成器过闸：先快后慢（x = 0.25 处过半）；bounce > 0 的入场曲线与弹簧过冲都在 (1, 1.12)；
+  # bounce = 0 的退场 launch 必须是 0，曲线全程不出 0..1。
+  paradigm:
+    # 全站锚点：换页与主视图转场。
+    page: { seconds: 0.28, bounce: 0.08, launch: 1.4, ease: [0.20, 0.98, 0.22, 1.06] }
+    # 弹出菜单与浮层入场。
+    menu: { seconds: 0.22, bounce: 0.10, launch: 1.6, ease: [0.18, 1.00, 0.22, 1.09] }
+    # 模态卡入场。
+    modal: { seconds: 0.26, bounce: 0.09, launch: 1.5, ease: [0.20, 0.98, 0.22, 1.08] }
+    # 卡与浮层退场：临界阻尼，零回弹。
+    modalClose: { seconds: 0.18, bounce: 0, launch: 0, ease: [0.26, 0.92, 0.24, 1.0] }
+    # 分段滑块。
+    segment: { seconds: 0.24, bounce: 0.11, launch: 1.7, ease: [0.18, 1.00, 0.22, 1.10] }
+    # Toast 的位移与叠放。
+    toast: { seconds: 0.34, bounce: 0.12, launch: 1.3, ease: [0.20, 0.98, 0.22, 1.10] }
+    # Toast 的透明度与正文。
+    toastBody: { seconds: 0.22, bounce: 0.04, launch: 0.8, ease: [0.20, 0.96, 0.24, 1.02] }
+    # Toast 退场：临界阻尼，零回弹。
+    sheetClose: { seconds: 0.26, bounce: 0, launch: 0, ease: [0.24, 0.92, 0.24, 1.0] }
+    # 侧栏与壳布局的补位。
+    sidebar: { seconds: 0.36, bounce: 0.09, launch: 1.2, ease: [0.20, 0.98, 0.22, 1.08] }
+    # 小控件悬停、选中与轻淡入。
+    control: { seconds: 0.18, bounce: 0.12, launch: 1.1, ease: [0.20, 0.95, 0.24, 1.04] }
+    # 停靠区换位的水平避让（CellCode dock.rs 的 bouncy(0.38, 0.10)）：只经 nudge 平移、目标恒 0，不注初速。
+    dock: { seconds: 0.38, bounce: 0.10, launch: 0, ease: [0.20, 0.98, 0.22, 1.08] }
+  # 转圈一周的秒数（CellCode motion.agent.spin）：全应用同相位，帧率封顶 STEP_FPS。
+  spin: 0.9
+  # 大端转场登记表：名 → 手机全局三档，可另挂一组范式，生成器逐条解析，两端以名取。
+  # 一条三种写法：`名: *motionX` 的曲线取 motion.web.curve；`名: { tier: *motionX, ease: <曲线表的名> }` 另指一条曲线；
+  # `名: { tier: *motionX, paradigm: <范式名>, close: <范式名> }` 桌面入场走 paradigm、退场走 close（缺省同 paradigm，须 bounce 0），web 仍落 tier。
+  transitions:
+    # 换页：维度、设置页、搜索页、资料栈与二级页。整屏页的退场走 modalClose。
+    page: { tier: *motionBase, paradigm: page, close: modalClose }
+    # 壳布局：主从进退、资料栏开合、对话列让位。
+    layout: { tier: *motionBase, paradigm: sidebar }
+    # 从右侧进来的栏：并排 AI 面板与覆盖面板。
+    side: { tier: *motionBase, paradigm: page, close: modalClose }
+    # 分段滑块：滑块位移与视野跟随。
+    segment: { tier: *motionBase, paradigm: segment }
+    # 淡出：显隐的隐，CSS ease-in-out。
+    fadeOut: { tier: *motionBase, ease: sweep }
+    # 菜单与子菜单的进场。
+    menu: { tier: *motionLow, paradigm: menu, close: modalClose }
+    # 提示的进场。
+    tip: *motionLow
+    # 模态的遮罩与卡。
+    modal: { tier: *motionLow, paradigm: modal, close: modalClose }
+    # 新到的消息行升起。
+    appear: *motionLow
+    # 原地拔起：对话自下方升到位，拔起一程。
+    rise: { tier: *motionBase, paradigm: page }
+    # 淡入：显隐的显，线性。
+    fadeIn: { tier: *motionLow, ease: linear }
+    # 小控件与悬停、按下的回应。
+    control: { tier: *motionLow, paradigm: control }
+    # 停靠区与额外标签条的换位避让：桌面经 Spring::nudge 走 dock 范式，web 落 base 档。
+    dock: { tier: *motionBase, paradigm: dock }
+    # Toast 的进出与叠放：位移走 toast，退场走 sheetClose。
+    toast: { tier: *motionHigh, paradigm: toast, close: sheetClose }
+    # Toast 的透明度与正文。
+    toastBody: { tier: *motionLow, paradigm: toastBody }
+    # 失败横抖。
+    shake: *motionHigh
+    # 桌面矢量地图的相机滑行。
+    map: *motionHigh
+  # 大端动效的位移（px），两端同读。
+  offset:
+    # 换页：新页从行进方向的后沿移入 24。
+    page: *big3xl
+    # 并排 AI 面板从右侧移入。
+    side: *space12
+    # 菜单升起。
+    menu: *space8
+    # 子菜单从左横移。
+    submenu: *space10
+    # 模态卡升起，代 web 的 0.9 → 1 缩放。
+    modal: *space4
+    # 原地拔起：对话从下方这么远升到位。
+    rise: *space8
+    # Toast 升起（桌面量不到高，取这一段）。
+    toast: *space48
+    # 新到的消息行升起。
+    appear: '{chat.number.appearRise}'
+  # 大端例外转场：不落三档的具名转场，每条 { seconds, ease }。秒数等于任一档即报错，改登记进 transitions。
+  exceptions:
+    # 媒体查看器的锚点形变：开与合。
+    viewerOpen: { seconds: '{mediaViewer.openDuration}', ease: viewer }
+    viewerClose: { seconds: '{mediaViewer.closeDuration}', ease: viewer }
+    # 载入细线（应用工具条的路由胶囊）：从左长到 85% 的秒数；假进度。
+    loadLine: { seconds: 2.4, ease: keyboard }
+    # 问 Lucy 光场的入场与退场。
+    auraIn: { seconds: '{mobile.seconds.auraIn}', ease: aura }
+    auraOut: { seconds: '{mobile.seconds.auraOut}', ease: aura }
+  # ── 大端动效三档与范式结束 ────────────────────────────────────────────────────────────
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 壳的图标列（web 与桌面的 sidebar 同读）：几何是壳的图标轨，无底无卡，直接落在窗口底上。
+# 头槽 → 树目录 → 底留；web 与桌面同构。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+rail:
+  itemGap: *space6
+  brandRadiusRatio: 0.25
+  # 大端的图标导航轨：只有图标，一摞竖直居中，名字只经墨色提示报；键帽见方 36（轨宽 48 减两侧 6）。
+  # 键帽的角照 CellCode rail.rs 现行的 radius.xl：平滑角 14（CSS 24.8，超椭圆近乎圆）；选中铺浅灰满底、字形换实心墨。
+  navWidth: 48
+  navPadH: *space6
+  navTipOffset: *space12
+  navTipPadV: *space6
+  navTipPadH: *space16
+
+mediaViewer:
+  radius: *big4xl
+  openDuration: *motionHigh
+  closeDuration: *motionHigh
+  ease: '{ease.viewer}'
+  # 顶部一行、两侧圆钮与缩放胶囊离视口（chromeButton 40，barButton 36，保持 4px 同心差）。
+  chromeInset: *space16
+  chromeButton: '{role.control.medium}'
+  chromeIcon: *iconBigXl
+  # 控制卡：离舞台三边，同心圆角 = radius − barInset（平滑角 32 − 12 = 20）。
+  barInset: *space12
+  barRadius: 20
+  barPadding: *space8
+  barBlur: *blur24
+  # 卡内钮的边长、钮距与最小宽；低于 compact 宽音量不展开。
+  barButton: '{role.control.small}'
+  barIcon: *iconBigXl
+  barButtonGap: *space4
+  barClusterGap: *space8
+  barMinWidth: *width320
+  barCompactWidth: *width400
+  # 进度行：轨两端内缩 = (barButton − barIcon) / 2。
+  scrubRow: *size20
+  scrubInset: *space8
+  track: 3
+  trackHover: 5
+  thumb: 12
+  thumbDrag: 14
+  tipGap: *space8
+  # 音量条展开宽、倍速钮内距与中央大播放钮。
+  volumeWidth: *size64
+  speedPadH: *space8
+  centerPlay: *size64
+  # 唤醒的指针位移 px；隐去与转圈延迟在 architecture/truth/timing。
+  revealDistance: 5
+  # 键盘：J / L 的步长、↑ / ↓ 一步音量。
+  seekStepLong: 10
+  volumeStep: 0.1
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 壳的栏：列表栏 | dashboard（| 资料栏），栏间只有一道 divider 宽的发丝竖线；Maker 面板那一道兼拖宽把手。
+# 两端同一内容预算；gap 是 maker 栏竖线的拖宽命中区，浮层离窗沿也留它。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+shellLayout:
+  # 页面侧栏同宽 role.pane.width；panelMin 是 web 读不到 --pane-width 时的退路。
+  panelMin: '{role.pane.width}'
+  dashboardMin: *width480
+  divider: '{role.line.frame}'
+  gap: *space6
+  makerPanel: *width380
+  makerPanelMin: *width320
+  makerPanelMax: *width640
+  # 拖宽热区 resizeHandle 骑在 board 的缝上，一半在外（CellCode resize-handle 的骑缝范式）。
+  resizeHandle: *space8
+  # Lucy 停靠 board 的缺省宽 = role.sidebar.width ÷ lucyRatio，取整到整点（264 ÷ 0.618 ≈ 427），所有维度同一条。
+  # 可拖宽，存宽入本机偏好，下限 role.pane.width；内容 board 收起或被窄窗藏起时该 board 吃余宽，下限同。
+  lucyRatio: 0.618
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 面板（web 的右侧面板、dashboard、资料栏、设置页、停靠对话与模态；桌面同读）：几何取面板与页头的范式。
+# 面有卡、栏与单三形；栏不铺底、无边、无圆角、无影；窗卡四角 radius、四边 border 发丝、无影。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+panel:
+  border: '{role.line.frame}'
+  # 页头的钮一律是 CellCode icon_button：24 见方、radius.md、透明底，悬停铺 accent（桌面 TabBar::button）；搜索页头的放大镜取 actionIcon。
+  actionIcon: *iconBigMd
+  listTop: *space8
+  listBottom: *space24
+  # 标题随滚动淡入的行程：内容滚过这么远，页头标题从透明走到不透明。
+  titleFade: *space24
+
+# edgeBlur 段里web 与桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+edgeBlur:
+  big:
+    # 叠层数：半径台阶 = radius ÷ layers。
+    layers: 6
+    # 滚动列表上下软边的最高（CellCode edge.list）：随藏着的内容长到此高，贴边静止时为零。
+    list: 14
+    # 一行字溢出时右端淡出的宽（CellCode edge.text）：代替省略号。
+    text: 40
+
+# subpage 段里大端的一份（CellCode edge.fade · edge.alpha）：页顶软边收紧到 28 高、承托 0.72，不压首屏标题与正文。小端的一份在 common。
+subpage:
+  big:
+    edgeFade: 28
+
+# chatVoice 段里web 与桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chatVoice:
+  number:
+    # web / 桌面的行内播放器：播停钮、进度轨、圆点与倍速签。
+    inlinePlay: *size40
+    inlineGlyph: 18
+    inlineGap: *space10
+    inlineTrack: *stroke3
+    inlineTrackWash: 0.25
+    inlineThumb: 10
+    inlineScrubRow: *size16
+    audioMinWidth: *width240
+    audioMaxWidth: *width320
+    speedChipHeight: 18
+    speedChipPadH: *space6
+    speedChipWash: *opacity0_12
+  rates:
+    voiceRates: [1, 1.5, 2]
+
+# chatBar 段里web 与桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chatBar:
+  number:
+    barRadius: *big3xl
+    barIcon: *iconBig2xl
+    # web 与桌面：输入胶囊浮在对话列下沿，上方留白；列表栏底 tabbar 同读。
+    barDockTop: *space8
+    listGap: *space16
+    # 听写与录音药丸：音量点那一行的高、点距与停止钮的方块边长（桌面画方块，web 用 StopGlyph）。
+    meterDots: *size16
+    meterDotGap: 3
+    # 药丸的高与前缘内距（高 36 容纳 36px 正圆停止/放弃钮）；音量条的宽（也是静息高）与随音量长高的幅度；录音点的边长。桌面 meter_pill 与 web MeterPill 同读。
+    meterPill: *size36
+    meterPillPadL: *space2
+    meterBar: *space4
+    meterRise: *space12
+    meterRecDot: *size8

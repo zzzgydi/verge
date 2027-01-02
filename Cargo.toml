@@ -3,9 +3,11 @@ resolver = "2"
 members = [
     "apps/verge",
     "apps/verge-helper",
+    "crates/cell-ui",
+    "crates/cell-ui/fx",
     "crates/verge-helper-protocol",
 ]
-exclude = ["crates/gpui-fast-stubs/*"]
+exclude = ["crates/gpui-fast-stubs/*", "crates/cell-ui/vendor/*"]
 
 [workspace.package]
 rust-version = "1.100"
@@ -18,14 +20,19 @@ option_as_ref_cloned = "deny"
 redundant_clone = "deny"
 or_fun_call = "deny"
 
-# Work around Cargo resolving disabled optional gpui-fast deps (icu_properties ^2.4)
-# against boa_engine 0.22 (icu_properties ~2.3) while verge uses the default official
-# gpui 0.3.0 backend. Remove these patches and crates/gpui-fast-stubs/ once boa_engine
-# updates past icu_properties ~2.3.
+# Cell GPUI 补丁：超椭圆角、圆角内容遮罩、液态玻璃、渐进模糊与帧看门狗（全量本地复制，零外部路径引用）
 [patch.crates-io]
-gpui-fast = { path = "crates/gpui-fast-stubs/gpui-fast" }
-gpui-fast-platform = { path = "crates/gpui-fast-stubs/gpui-fast-platform" }
-gpui-fast-web = { path = "crates/gpui-fast-stubs/gpui-fast-web" }
+gpui-pre = { path = "crates/cell-ui/vendor/gpui-pre" }
+gpui-pre-apple = { path = "crates/cell-ui/vendor/gpui-pre-apple" }
+gpui-pre-macos = { path = "crates/cell-ui/vendor/gpui-pre-macos" }
+gpui-pre-windows = { path = "crates/cell-ui/vendor/gpui-pre-windows" }
+gpui-pre-wgpu = { path = "crates/cell-ui/vendor/gpui-pre-wgpu" }
+
+# 逐像素特效核与核心渲染热路径开发档提速
+[profile.dev.package.cell-ui-fx]
+opt-level = 3
+[profile.dev.package.cell-ui]
+opt-level = 1
 
 [profile.release]
 opt-level = "z"

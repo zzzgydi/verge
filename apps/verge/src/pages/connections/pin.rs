@@ -1,19 +1,19 @@
 use crate::{
-    appearance,
+    cell_bridge,
     domain::{Connection, ConnectionPinCandidates, PinMatchKind, PinRuleRequest},
     i18n::{self, tr},
     ui::UiAction,
     view::MainView,
 };
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    notification::Notification,
-    v_flex,
+use cell_ui::{
+    Button as CellButton, ButtonVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _,
+    palette as c,
+    theme::{ink, ink_alpha, is_dark},
+    tip,
+    tokens::{icon as I, radius, role::line, space, style},
 };
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::component::{WindowExt as _, h_flex, notification::Notification, v_flex};
+use gpui_kit::*;
 
 struct PinDialogState {
     candidates: ConnectionPinCandidates,
@@ -102,16 +102,22 @@ impl MainView {
         let view_for_close = cx.entity().downgrade();
         let rule_for_action = rule.clone();
         let rule_for_close = rule;
-        let base = match kind {
-            PinnedRuleNoticeKind::Normal => Notification::success(message),
+        let accent_tone = match kind {
+            PinnedRuleNoticeKind::Normal => c::SUCCESS,
             PinnedRuleNoticeKind::MergeDisabled | PinnedRuleNoticeKind::ScriptPrecedence => {
-                Notification::warning(message)
+                c::WARNING
             }
         };
-        let note = base
+        let status_icon = match kind {
+            PinnedRuleNoticeKind::Normal => CellIcon::Shield,
+            PinnedRuleNoticeKind::MergeDisabled | PinnedRuleNoticeKind::ScriptPrecedence => {
+                CellIcon::TriangleAlert
+            }
+        };
+        let note = Notification::new()
             .id::<PinnedRuleToast>()
-            .title(title)
-            .action(move |_note, _window, cx| {
+            .autohide(false)
+            .content(move |_note, _window, cx| {
                 let pending = view_for_action.upgrade().is_none_or(|entity| {
                     let v = entity.read(cx);
                     v.is_pending(&["profile_write"])
@@ -120,28 +126,82 @@ impl MainView {
                 });
                 let view_for_click = view_for_action.clone();
                 let rule_for_click = rule_for_action.clone();
-                Button::new("connections-undo-pin-rule")
-                    .debug_selector(|| "connections-undo-pin-rule".into())
-                    .label(tr(lang, "connections.pin_route.undo"))
-                    .icon(IconName::ArrowLeft)
-                    .outline()
-                    .disabled(pending)
-                    .when(!pending, |b| b.cursor_pointer())
-                    .on_click(cx.listener(move |_note, _, _window, cx| {
-                        let _ = view_for_click.update(cx, |v, cx| {
-                            let busy = v.is_pending(&["profile_write"])
-                                || v.state.connection_notice.is_some()
-                                || v.state.last_pinned_rule.as_deref()
-                                    != Some(rule_for_click.as_str());
-                            if !busy {
-                                v.dispatch(UiAction::UndoLastPinnedRule, cx);
-                            }
-                        });
-                        // Keep the toast open (with Undo disabled while `profile_write` is pending)
-                        // until `UndoLastPinnedRule` succeeds or returns Conflict so dropped/failed
-                        // attempts remain retryable.
-                        cx.notify();
-                    }))
+                let note_entity = cx.entity().downgrade();
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_n(space::_12)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_start()
+                            .gap_n(space::_8)
+                            .child(
+                                div()
+                                    .mt_n(space::_2)
+                                    .fixed_box()
+                                    .child(status_icon.el(I::MD, ink(accent_tone, cx))),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_n(space::_2)
+                                    .child(
+                                        div()
+                                            .type_style(style::LABEL)
+                                            .fg(cx)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pin-toast-msg")
+                                            .w_full()
+                                            .min_w_0()
+                                            .tooltip(tip(message.clone()))
+                                            .child(
+                                                cell_bridge::fade_text_tail(
+                                                    message.clone(),
+                                                    style::CAPTION,
+                                                    true,
+                                                    ink(c::MUTED_FOREGROUND, cx),
+                                                    cx,
+                                                )
+                                                .w_full(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .fixed_box()
+                            .debug_selector(|| "connections-undo-pin-rule".into())
+                            .child(
+                                CellButton::new("connections-undo-pin-rule")
+                                    .variant(ButtonVariant::Secondary)
+                                    .leading(CellIcon::Undo)
+                                    .label(tr(lang, "connections.pin_route.undo"))
+                                    .disabled(pending)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view_for_click.update(cx, |v, cx| {
+                                            let busy = v.is_pending(&["profile_write"])
+                                                || v.state.connection_notice.is_some()
+                                                || v.state.last_pinned_rule.as_deref()
+                                                    != Some(rule_for_click.as_str());
+                                            if !busy {
+                                                v.dispatch(UiAction::UndoLastPinnedRule, cx);
+                                            }
+                                        });
+                                        // Keep the toast open (with Undo disabled while `profile_write` is pending)
+                                        // until `UndoLastPinnedRule` succeeds or returns Conflict so dropped/failed
+                                        // attempts remain retryable.
+                                        let _ = note_entity.update(cx, |_, cx| cx.notify());
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
             })
             .on_close(move |_, cx| {
                 let _ = view_for_close.update(cx, |v, cx| {
@@ -222,124 +282,190 @@ impl MainView {
             let scope_hint_key = "connections.pin_route.scope_profile";
             let scope_hint_selector = "pin-route-scope-profile";
 
+            let dark = is_dark(cx);
             dialog
                 .title(tr(lang, "connections.pin_route.title"))
                 .width(rems(32.).to_pixels(window.rem_size()))
                 .child(
                     v_flex()
-                        .gap_3p5()
+                        .gap_n(space::_14)
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .type_style(style::NOTE)
+                                .muted_fg(cx)
                                 .whitespace_normal()
                                 .child(tr(lang, "connections.pin_route.desc")),
                         )
                         .child(
                             v_flex()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
+                                        .type_style(style::LABEL)
+                                        .fg(cx)
                                         .child(tr(lang, "connections.pin_route.match_type")),
                                 )
-                                .child(h_flex().gap_1p5().flex_wrap().children(kinds.map(
+                                .child(h_flex().gap_n(space::_6).flex_wrap().children(kinds.map(
                                     |(kind, id, label_key, pattern)| {
                                         let active = selected_kind == kind;
                                         let state_handle = dialog_state.clone();
-                                        Button::new(id)
+                                        let look = if active {
+                                            Look::new()
+                                                .fill(ink_alpha(
+                                                    c::PRIMARY,
+                                                    if dark { 0.18 } else { 0.10 },
+                                                    cx,
+                                                ))
+                                                .border(line::HAIRLINE, ink(c::PRIMARY, cx))
+                                        } else {
+                                            Look::new()
+                                                .fill(ink(c::CARD, cx))
+                                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                                .hover(ink(c::ACCENT, cx))
+                                                .press(ink(c::ACCENT_PRESSED, cx))
+                                        };
+                                        let fg = if active {
+                                            ink(c::PRIMARY, cx)
+                                        } else {
+                                            ink(c::FOREGROUND, cx)
+                                        };
+                                        let chip_label =
+                                            format!("{}: {pattern}", tr(lang, label_key));
+                                        div()
+                                            .id(id)
                                             .debug_selector(move || id.into())
-                                            .small()
-                                            .outline()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .h_n(space::_28)
+                                            .px_n(space::_10)
+                                            .centered()
                                             .cursor_pointer()
-                                            .selected(active)
-                                            .when(active, |b| {
-                                                b.bg(cx.theme().primary.opacity(0.12))
-                                                    .border_color(cx.theme().primary)
-                                                    .text_color(cx.theme().primary)
-                                            })
-                                            .label(format!("{}: {pattern}", tr(lang, label_key)))
+                                            .tooltip(tip(chip_label.clone()))
+                                            .child(cell_bridge::fade_text_tail(
+                                                chip_label,
+                                                style::LABEL,
+                                                false,
+                                                fg,
+                                                cx,
+                                            ))
                                             .on_click(move |_, _, cx| {
                                                 state_handle.update(cx, |state, cx| {
                                                     state.selected_kind = kind;
                                                     cx.notify();
                                                 });
                                             })
+                                            .squircle_look(radius::CONTROL, look)
                                     },
                                 ))),
                         )
                         .child(
                             v_flex()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
+                                        .type_style(style::LABEL)
+                                        .fg(cx)
                                         .child(tr(lang, "connections.pin_route.target")),
                                 )
-                                .child(h_flex().gap_1p5().flex_wrap().children(
+                                .child(h_flex().gap_n(space::_6).flex_wrap().children(
                                     targets.into_iter().enumerate().map(|(ix, target)| {
                                         let active = selected_target == target;
                                         let state_handle = dialog_state.clone();
                                         let target_click = target.clone();
-                                        Button::new(SharedString::from(format!(
-                                            "pin-route-target-{ix}"
-                                        )))
-                                        .debug_selector(move || format!("pin-route-target-{ix}"))
-                                        .small()
-                                        .outline()
-                                        .cursor_pointer()
-                                        .selected(active)
-                                        .when(active, |b| {
-                                            b.bg(cx.theme().primary.opacity(0.12))
-                                                .border_color(cx.theme().primary)
-                                                .text_color(cx.theme().primary)
-                                        })
-                                        .label(target)
-                                        .on_click(
-                                            move |_, _, cx| {
+                                        let look = if active {
+                                            Look::new()
+                                                .fill(ink_alpha(
+                                                    c::PRIMARY,
+                                                    if dark { 0.18 } else { 0.10 },
+                                                    cx,
+                                                ))
+                                                .border(line::HAIRLINE, ink(c::PRIMARY, cx))
+                                        } else {
+                                            Look::new()
+                                                .fill(ink(c::CARD, cx))
+                                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                                .hover(ink(c::ACCENT, cx))
+                                                .press(ink(c::ACCENT_PRESSED, cx))
+                                        };
+                                        let fg = if active {
+                                            ink(c::PRIMARY, cx)
+                                        } else {
+                                            ink(c::FOREGROUND, cx)
+                                        };
+                                        let target_tip = target.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "pin-route-target-{ix}"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("pin-route-target-{ix}")
+                                            })
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .h_n(space::_28)
+                                            .px_n(space::_10)
+                                            .centered()
+                                            .cursor_pointer()
+                                            .tooltip(tip(target_tip))
+                                            .child(cell_bridge::fade_text(
+                                                target,
+                                                style::LABEL,
+                                                false,
+                                                fg,
+                                                cx,
+                                            ))
+                                            .on_click(move |_, _, cx| {
                                                 state_handle.update(cx, |state, cx| {
                                                     state.selected_target = target_click.clone();
                                                     cx.notify();
                                                 });
-                                            },
-                                        )
+                                            })
+                                            .squircle_look(radius::CONTROL, look)
                                     }),
                                 )),
                         )
                         .child(
                             v_flex()
-                                .gap_1()
-                                .p_2p5()
-                                .rounded(px(8.))
-                                .bg(appearance::well_background(cx))
-                                .border_1()
-                                .border_color(cx.theme().border)
+                                .p_n(space::_14)
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::CAPTION)
+                                        .muted_fg(cx)
                                         .child(tr(lang, "connections.pin_route.preview")),
                                 )
                                 .child(
                                     div()
+                                        .id("pin-route-preview-wrap")
                                         .debug_selector(|| "pin-route-preview".into())
-                                        .text_xs()
-                                        .font_medium()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(cx.theme().foreground)
-                                        .child(preview),
+                                        .w_full()
+                                        .min_w_0()
+                                        .tooltip(tip(preview.clone()))
+                                        .child(
+                                            cell_bridge::fade_text_tail(
+                                                preview,
+                                                style::LABEL,
+                                                true,
+                                                ink(c::FOREGROUND, cx),
+                                                cx,
+                                            )
+                                            .w_full(),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .debug_selector(move || scope_hint_selector.into())
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::CAPTION)
+                                        .muted_fg(cx)
                                         .whitespace_normal()
                                         .child(tr(lang, scope_hint_key)),
+                                )
+                                .squircle_look(
+                                    radius::CARD,
+                                    Look::new()
+                                        .fill(ink(c::CARD, cx))
+                                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                        .clip(),
                                 ),
                         ),
                 )
@@ -348,33 +474,35 @@ impl MainView {
                     h_flex()
                         .w_full()
                         .justify_end()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
-                            Button::new("pin-route-cancel")
+                            CellButton::new("pin-route-cancel")
+                                .variant(ButtonVariant::Secondary)
                                 .label(tr(lang, "common.cancel"))
-                                .small()
-                                .outline()
-                                .cursor_pointer()
                                 .on_click(|_, window, cx| {
                                     window.close_dialog(cx);
                                 }),
                         )
                         .child(
-                            Button::new("pin-route-confirm")
+                            div()
                                 .debug_selector(|| "pin-route-confirm".into())
-                                .label(tr(lang, "connections.pin_route.apply"))
-                                .small()
-                                .primary()
-                                .disabled(request.is_none())
-                                .when(request.is_some(), |b| b.cursor_pointer())
-                                .on_click(move |_, window, cx| {
-                                    if let Some(req) = request.clone() {
-                                        view.update(cx, |view, cx| {
-                                            view.dispatch(UiAction::PinConnectionRule(req), cx);
-                                        });
-                                        window.close_dialog(cx);
-                                    }
-                                }),
+                                .child(
+                                    CellButton::new("pin-route-confirm")
+                                        .variant(ButtonVariant::Primary)
+                                        .label(tr(lang, "connections.pin_route.apply"))
+                                        .disabled(request.is_none())
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(req) = request.clone() {
+                                                view.update(cx, |view, cx| {
+                                                    view.dispatch(
+                                                        UiAction::PinConnectionRule(req),
+                                                        cx,
+                                                    );
+                                                });
+                                                window.close_dialog(cx);
+                                            }
+                                        }),
+                                ),
                         )
                 })
         });

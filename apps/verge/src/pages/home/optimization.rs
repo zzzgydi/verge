@@ -2,6 +2,7 @@ mod presentation;
 mod sections;
 #[cfg(test)]
 mod tests;
+use crate::cell_bridge;
 use crate::{
     appearance::{self, metrics},
     i18n::{self, Lang, tr},
@@ -9,16 +10,14 @@ use crate::{
     ui::{Page, UiAction},
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::*;
+use cell_ui::theme::is_dark;
+use cell_ui::tokens::{icon as I, radius, role::line, space};
+use cell_ui::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, skin, style};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, IconName, Sizable as _,
-    Size as ComponentSize, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    notification::Notification,
-    scroll::ScrollableElement as _,
-    spinner::Spinner,
-    tooltip::Tooltip,
-    v_flex,
+    ActiveTheme as _, FocusTrapElement as _, StyledExt as _, WindowExt as _, h_flex,
+    notification::Notification, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use presentation::{
@@ -33,13 +32,13 @@ const OVERLAY_EXIT_DURATION_MS: f64 = 160.0;
 const OVERLAY_SLIDE_PX: f32 = 20.0;
 const OVERLAY_MARGIN_PX: f32 = 16.0;
 const OVERLAY_MAX_WIDTH_PX: f32 = 440.0;
-const OVERLAY_RADIUS_PX: f32 = 14.0;
+const OVERLAY_RADIUS_PX: f32 = radius::SURFACE;
 const OVERLAY_INNER_RADIUS_PX: f32 = OVERLAY_RADIUS_PX - 1.0;
 /// Aligns `optimization-topbar`'s bottom hairline flush with `home-topbar`'s bottom hairline
 /// by keeping a fixed gap between the content pane and the card on every platform.
 const OVERLAY_PANE_GAP_PX: f32 = OVERLAY_MARGIN_PX - metrics::WINDOW_INSET;
 const OVERLAY_TOPBAR_HEIGHT_PX: f32 = metrics::FULL_BLEED_HEADER_HEIGHT - OVERLAY_PANE_GAP_PX;
-const CARD_SHELL_RADIUS_PX: f32 = 10.0;
+const CARD_SHELL_RADIUS_PX: f32 = radius::CARD;
 const CARD_SHELL_INNER_RADIUS_PX: f32 = CARD_SHELL_RADIUS_PX - 1.0;
 
 fn ease_out_quint(t: f32) -> f32 {
@@ -262,21 +261,14 @@ fn overlay_scrim_color(cx: &App, progress: f32) -> Hsla {
     cx.theme().overlay.opacity(progress.clamp(0.0, 1.0))
 }
 
-fn floating_card_border(cx: &App) -> Hsla {
-    if cx.theme().is_dark() {
-        Hsla::white().opacity(0.13)
-    } else {
-        Hsla::from(rgb(0x0f172a)).opacity(0.12)
-    }
-}
-
 fn floating_card_shadows(cx: &App, progress: f32) -> Vec<BoxShadow> {
     let alpha = progress.clamp(0.0, 1.0);
-    if cx.theme().is_dark() {
-        let umbra = Hsla::from(rgb(0x03050a));
+    let umbra = ink(c::SCRIM, cx);
+    let highlight = ink(c::INVERSE, cx);
+    if is_dark(cx) {
         vec![
             BoxShadow {
-                color: Hsla::white().opacity(0.10 * alpha),
+                color: highlight.opacity(0.10 * alpha),
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(0.),
                 spread_radius: px(0.),
@@ -298,24 +290,23 @@ fn floating_card_shadows(cx: &App, progress: f32) -> Vec<BoxShadow> {
             },
         ]
     } else {
-        let slate = Hsla::from(rgb(0x0f172a));
         vec![
             BoxShadow {
-                color: Hsla::white().opacity(0.75 * alpha),
+                color: highlight.opacity(0.75 * alpha),
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(0.),
                 spread_radius: px(0.),
                 inset: true,
             },
             BoxShadow {
-                color: slate.opacity(0.09 * alpha),
+                color: umbra.opacity(0.09 * alpha),
                 offset: point(px(0.), px(2.)),
                 blur_radius: px(6.),
                 spread_radius: px(-1.),
                 inset: false,
             },
             BoxShadow {
-                color: slate.opacity(0.18 * alpha),
+                color: umbra.opacity(0.18 * alpha),
                 offset: point(px(0.), px(22.)),
                 blur_radius: px(48.),
                 spread_radius: px(-10.),
@@ -357,12 +348,10 @@ pub(crate) fn render_overlay(
                 .occlude()
                 .bg(overlay_scrim_color(cx, progress))
                 .when(cfg!(target_os = "linux"), |scrim| {
-                    let corners = gpui_kit::component::window_corner_radii(window, cx);
-                    scrim
-                        .rounded_bl(corners.bottom_left)
-                        .rounded_br(corners.bottom_right)
+                    let r = px(cell_ui::tokens::radius::SURFACE);
+                    scrim.rounded_bl(r).rounded_br(r)
                 })
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if event.button == MouseButton::Left {
@@ -384,13 +373,8 @@ pub(crate) fn render_overlay(
                 .occlude()
                 .tab_group()
                 .opacity(progress)
-                .rounded(px(OVERLAY_RADIUS_PX))
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(floating_card_border(cx))
-                .shadow(floating_card_shadows(cx, progress))
                 .overflow_hidden()
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -410,6 +394,14 @@ pub(crate) fn render_overlay(
                 .focus_trap(
                     "optimization-floating-card-trap",
                     view.optimization_overlay.focus_handle(),
+                )
+                .surface(
+                    Rounding::squircle(radius::SURFACE),
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(line::HAIRLINE, skin::hairline_strong(cx))
+                        .shadows(skin::shadows_at(skin::float(cx), progress))
+                        .clip(),
                 ),
         )
 }
@@ -679,68 +671,63 @@ impl MainView {
 fn state_color(state: VisualState, cx: &App) -> Hsla {
     match state {
         VisualState::Running => cx.theme().primary,
-        VisualState::Healthy => cx.theme().success,
-        VisualState::Attention => cx.theme().warning,
-        VisualState::Fault => cx.theme().danger,
-        VisualState::Ready => cx.theme().muted_foreground,
+        VisualState::Healthy => ink(c::SUCCESS, cx),
+        VisualState::Attention => ink(c::WARNING, cx),
+        VisualState::Fault => ink(c::DESTRUCTIVE, cx),
+        VisualState::Ready => ink(c::MUTED_FOREGROUND, cx),
     }
 }
 
 fn severity_color(severity: Severity, cx: &App) -> Hsla {
     match severity {
-        Severity::Pass => cx.theme().success,
-        Severity::Warning => cx.theme().danger,
-        Severity::Notice => cx.theme().warning,
-        Severity::Unknown => cx.theme().muted_foreground,
+        Severity::Pass => ink(c::SUCCESS, cx),
+        Severity::Warning => ink(c::DESTRUCTIVE, cx),
+        Severity::Notice => ink(c::WARNING, cx),
+        Severity::Unknown => ink(c::MUTED_FOREGROUND, cx),
     }
 }
 
 fn hero_surface(state: VisualState, cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    let base = cx.theme().popover;
+    let dark = is_dark(cx);
+    let base = ink(c::CARD, cx);
     match state {
-        VisualState::Healthy => {
-            base.blend(cx.theme().success.opacity(if dark { 0.11 } else { 0.06 }))
-        }
+        VisualState::Healthy => base.blend(ink_alpha(c::SUCCESS, if dark { 0.11 } else { 0.06 }, cx)),
         VisualState::Attention => {
-            base.blend(cx.theme().warning.opacity(if dark { 0.12 } else { 0.07 }))
+            base.blend(ink_alpha(c::WARNING, if dark { 0.12 } else { 0.07 }, cx))
         }
-        VisualState::Fault => base.blend(cx.theme().danger.opacity(if dark { 0.12 } else { 0.06 })),
-        VisualState::Running => {
-            base.blend(cx.theme().primary.opacity(if dark { 0.12 } else { 0.06 }))
+        VisualState::Fault => {
+            base.blend(ink_alpha(c::DESTRUCTIVE, if dark { 0.12 } else { 0.06 }, cx))
         }
+        VisualState::Running => base.blend(ink_alpha(c::PRIMARY, if dark { 0.12 } else { 0.06 }, cx)),
         VisualState::Ready => base,
     }
 }
 
 fn hero_border(state: VisualState, cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     match state {
-        VisualState::Healthy => cx.theme().success.opacity(if dark { 0.30 } else { 0.24 }),
-        VisualState::Attention => cx.theme().warning.opacity(if dark { 0.32 } else { 0.26 }),
-        VisualState::Fault => cx.theme().danger.opacity(if dark { 0.32 } else { 0.25 }),
-        VisualState::Running => cx.theme().primary.opacity(if dark { 0.30 } else { 0.24 }),
-        VisualState::Ready => cx.theme().border.opacity(if dark { 0.85 } else { 0.92 }),
+        VisualState::Healthy => ink_alpha(c::SUCCESS, if dark { 0.22 } else { 0.17 }, cx),
+        VisualState::Attention => ink_alpha(c::WARNING, if dark { 0.24 } else { 0.19 }, cx),
+        VisualState::Fault => ink_alpha(c::DESTRUCTIVE, if dark { 0.24 } else { 0.18 }, cx),
+        VisualState::Running => ink_alpha(c::PRIMARY, if dark { 0.22 } else { 0.17 }, cx),
+        VisualState::Ready => ink(c::HAIRLINE_SUBTLE, cx),
     }
 }
 
-fn card_shell(cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .rounded(px(CARD_SHELL_RADIUS_PX))
-        .bg(cx.theme().popover)
-        .border_1()
-        .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.9 }))
-        .overflow_hidden()
+fn card_shell(cx: &App) -> cell_ui::Surface<Div> {
+    v_flex().w_full().min_w_0().squircle_look(
+        CARD_SHELL_RADIUS_PX,
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+            .clip(),
+    )
 }
 
 fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .text_xs()
-        .line_height(px(18.))
-        .text_color(cx.theme().muted_foreground)
+        .type_style(style::LABEL.in_line(18.))
+        .muted_fg(cx)
         .whitespace_normal()
         .child(text.into())
 }
@@ -819,7 +806,7 @@ pub(crate) fn clear_optimization_error_notification(window: &mut Window, cx: &mu
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = v_flex()
             .relative()
             .flex_1()
@@ -835,20 +822,20 @@ impl Render for Panel {
                 div()
                     .px_4()
                     .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border.opacity(0.75))
+                    .hairline_b(cx)
                     .child(banner),
             );
         }
 
         let body = match self.subview {
-            SubView::Main => self.main_view(cx),
+            SubView::Main => self.main_view(window, cx),
             SubView::History => self.history(cx),
         };
         let scroll = match self.subview {
             SubView::Main => &self.main_scroll,
             SubView::History => &self.history_scroll,
         };
+        let card_tone = ink(c::CARD, cx);
         // The scrollbar layer must stay fixed while the inner view moves.
         root.child(
             div()
@@ -857,7 +844,7 @@ impl Render for Panel {
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(
+                .child(super::ScrollEdgeOverlay::page_frost(
                     v_flex()
                         .size_full()
                         .id(match self.subview {
@@ -868,7 +855,9 @@ impl Render for Panel {
                         .overflow_y_scroll()
                         .track_scroll(scroll)
                         .child(body),
-                )
+                    scroll.clone(),
+                    card_tone,
+                ))
                 .vertical_scrollbar(scroll),
         )
         .when_some(self.floating_error_toast(cx), |el, toast| el.child(toast))
@@ -878,7 +867,7 @@ impl Render for Panel {
 impl Panel {
     fn topbar(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
-        let dark = cx.theme().is_dark();
+        let weak = cx.entity().downgrade();
         let bar = h_flex()
             .debug_selector(|| "optimization-topbar".into())
             .w_full()
@@ -886,25 +875,43 @@ impl Panel {
             .h(px(OVERLAY_TOPBAR_HEIGHT_PX))
             .items_center()
             .justify_between()
-            .gap_2()
-            .px_4()
+            .gap_n(space::_8)
+            .px_n(space::_16)
             .rounded_t(px(OVERLAY_INNER_RADIUS_PX))
-            .border_b_1()
-            .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.9 }));
+            .bg_card(cx)
+            .hairline_b(cx);
 
+        let close_weak = weak.clone();
         let close_button = self.view.is_some().then(|| {
-            Button::new("optimization-close")
+            div()
+                .id("optimization-close-wrap")
                 .debug_selector(|| "optimization-close".into())
-                .ghost()
-                .xsmall()
-                .size(px(28.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .icon(IconName::Close)
-                .accessibility_label(tr(lang, "common.close"))
-                .tooltip(tr(lang, "common.close"))
-                .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+                .tooltip(tip(tr(lang, "common.close")))
+                .child(
+                    Button::new("optimization-close")
+                        .variant(ButtonVariant::Icon)
+                        .icon(Icon::Close)
+                        .on_click(move |_, window, cx| {
+                            if let Some(panel) = close_weak.upgrade() {
+                                panel.update(cx, |this, cx| this.close(window, cx));
+                            }
+                        }),
+                )
         });
+
+        let accent = ink(c::ACCENT, cx);
+        let pressed = ink(c::ACCENT_PRESSED, cx);
+        let ghost_pill = |id: &'static str, label: SharedString| {
+            click_row(id, space::_4)
+                .debug_selector(move || id.into())
+                .h_n(32.)
+                .px_n(space::_10)
+                .type_style(style::LABEL)
+                .muted_fg(cx)
+                .whitespace_nowrap()
+                .child(label)
+                .capsule_look(Look::new().hover(accent).press(pressed))
+        };
 
         match self.subview {
             SubView::Main => {
@@ -914,39 +921,30 @@ impl Panel {
                     "health.history_count",
                     &[("count", history_count.as_str())],
                 );
-                let left = h_flex().min_w_0().items_center().gap_2().child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(15.))
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(tr(lang, "health.title")),
+                let left = h_flex().min_w_0().items_center().gap_n(space::_8).child(
+                    cell_bridge::fade_text(
+                        tr(lang, "health.title"),
+                        style::PROSE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ),
                 );
 
                 let mut right = h_flex()
-                    .gap_1()
+                    .gap_n(space::_4)
                     .flex_shrink_0()
                     .items_center()
                     .child(
-                        Button::new("health-subview-history")
-                            .debug_selector(|| "health-subview-history".into())
-                            .label(history_label)
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        ghost_pill("health-subview-history", history_label.into()).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.set_subview(SubView::History, window, cx);
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("health-open-settings")
-                            .debug_selector(|| "health-open-settings".into())
-                            .label(tr(lang, "health.settings_btn"))
-                            .tooltip(tr(lang, "health.open_settings_tooltip"))
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
+                        ghost_pill("health-open-settings", tr(lang, "health.settings_btn").into())
+                            .tooltip(tip(tr(lang, "health.open_settings_tooltip")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.navigate_to_automation_settings(window, cx);
                             })),
@@ -955,10 +953,10 @@ impl Panel {
                     right = right
                         .child(
                             div()
-                                .w(px(1.))
-                                .h(px(14.))
-                                .mx(px(2.))
-                                .bg(cx.theme().border.opacity(0.85)),
+                                .w(px(line::HAIRLINE))
+                                .h_n(14.)
+                                .mx_n(space::_2)
+                                .bg(skin::hairline(cx)),
                         )
                         .child(close_btn);
                 }
@@ -966,56 +964,57 @@ impl Panel {
             }
             SubView::History => {
                 let subview_title = tr(lang, "health.tab_history");
+                let back_weak = weak;
                 let left = h_flex()
                     .min_w_0()
                     .items_center()
-                    .gap_1p5()
+                    .gap_n(space::_6)
                     .child(
-                        Button::new("health-subview-back")
+                        div()
+                            .id("health-subview-back-wrap")
                             .debug_selector(|| "health-subview-back".into())
-                            .icon(IconName::ArrowLeft)
-                            .accessibility_label(tr(lang, "health.back_to_main"))
-                            .tooltip(tr(lang, "health.back_to_main"))
-                            .size(px(28.))
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_subview(SubView::Main, window, cx);
-                            })),
+                            .tooltip(tip(tr(lang, "health.back_to_main")))
+                            .child(
+                                Button::new("health-subview-back")
+                                    .variant(ButtonVariant::Icon)
+                                    .icon(Icon::ArrowLeft)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(panel) = back_weak.upgrade() {
+                                            panel.update(cx, |this, cx| {
+                                                this.set_subview(SubView::Main, window, cx);
+                                            });
+                                        }
+                                    }),
+                            ),
                     )
                     .child(
                         div()
-                            .w(px(1.))
-                            .h(px(14.))
-                            .bg(cx.theme().border.opacity(0.85)),
+                            .w(px(line::HAIRLINE))
+                            .h_n(14.)
+                            .bg(skin::hairline(cx)),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(14.))
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child(subview_title),
-                    );
+                    .child(cell_bridge::fade_text(
+                        subview_title,
+                        style::BASE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ));
                 let has_reports =
                     self.snapshot.report.is_some() || !self.snapshot.history.is_empty();
+                let disabled = self.disabled();
                 let right = h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap_n(space::_6)
                     .when(has_reports, |row| {
                         row.child(
-                            Button::new("health-clear")
-                                .debug_selector(|| "health-clear".into())
-                                .label(tr(lang, "health.clear_history"))
-                                .xsmall()
-                                .ghost()
-                                .disabled(self.disabled())
-                                .when(!self.disabled(), |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send(Command::ClearHistory, cx)
-                                })),
+                            ghost_pill("health-clear", tr(lang, "health.clear_history").into())
+                                .when(disabled, |b| b.opacity(0.45).cursor_not_allowed())
+                                .when(!disabled, |b| {
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.send(Command::ClearHistory, cx)
+                                    }))
+                                }),
                         )
                     })
                     .when_some(close_button, |row, btn| row.child(btn));
@@ -1030,27 +1029,31 @@ impl Panel {
             return None;
         }
         Some(
-            v_flex().gap_1p5().child(
+            v_flex().gap_n(space::_6).child(
                 div()
-                    .px_2p5()
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().danger.opacity(0.35))
-                    .text_xs()
+                    .px_n(space::_10)
+                    .py_n(space::_6)
+                    .type_style(style::LABEL)
+                    .tone_fg(c::DESTRUCTIVE, cx)
                     .whitespace_normal()
-                    .text_color(cx.theme().danger)
-                    .child(tr(lang, "health.disconnected")),
+                    .child(tr(lang, "health.disconnected"))
+                    .squircle_look(
+                        radius::MD,
+                        Look::new()
+                            .fill(ink_alpha(c::DESTRUCTIVE, 0.08, cx))
+                            .border(line::HAIRLINE, ink_alpha(c::DESTRUCTIVE, 0.35, cx)),
+                    ),
             ),
         )
     }
 
     /// Floating bottom error card inside the optimization panel (zero layout shift on Main and History).
-    fn floating_error_toast(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn floating_error_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lang = self.lang;
         let error = self.active_error()?;
         let error_owned = error.to_owned();
-        let danger = cx.theme().danger;
+        let danger = ink(c::DESTRUCTIVE, cx);
+        let close_weak = cx.entity().downgrade();
         Some(
             h_flex()
                 .debug_selector(|| "health-operation-error".into())
@@ -1061,53 +1064,57 @@ impl Panel {
                 .right(px(16.))
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(metrics::PANEL_RADIUS))
-                .border_1()
-                .border_color(danger.opacity(0.4))
-                .bg(cx.theme().background)
-                .shadow(appearance::panel_shadows(cx))
+                .gap_n(space::_8)
+                .px_n(space::_12)
+                .py_n(space::_10)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .type_style(style::LABEL)
                         .whitespace_normal()
                         .text_color(danger)
                         .child(message(lang, error)),
                 )
                 .child(
                     Button::new("health-dismiss-error")
-                        .icon(IconName::Close)
-                        .xsmall()
-                        .ghost()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .accessibility_label(tr(lang, "common.close"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dismissed_error = Some(error_owned.clone());
-                            this.focus_overlay(window, cx);
-                            cx.notify();
-                        })),
-                ),
+                        .variant(ButtonVariant::Icon)
+                        .icon(Icon::Close)
+                        .icon_size(I::SM)
+                        .on_click(move |_, window, cx| {
+                            if let Some(panel) = close_weak.upgrade() {
+                                panel.update(cx, |this, cx| {
+                                    this.dismissed_error = Some(error_owned.clone());
+                                    this.focus_overlay(window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                )
+                .squircle_look(
+                    radius::CARD,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(line::HAIRLINE, ink_alpha(c::DESTRUCTIVE, 0.4, cx))
+                        .shadows(skin::float(cx)),
+                )
+                .into_any_element(),
         )
     }
 
-    fn main_view(&self, cx: &mut Context<Self>) -> Div {
+    fn main_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = v_flex()
             .w_full()
             .min_w_0()
             .px_4()
             .pt_4()
-            .pb(px(3.))
+            .pb_n(space::_4)
             .gap_3()
-            .child(self.hero_band(cx));
+            .child(self.hero_band(window, cx));
         let Some(report) = &self.snapshot.report else {
             return body.child(
                 card_shell(cx)
-                    .px(px(14.))
+                    .px_n(space::_14)
                     .py_3()
                     .child(note(tr(self.lang, "health.awaiting"), cx)),
             );
@@ -1127,9 +1134,8 @@ impl Panel {
         body.child(self.details_card(report, &passed, cx))
     }
 
-    fn hero_band(&self, cx: &mut Context<Self>) -> Div {
+    fn hero_band(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
-        let dark = cx.theme().is_dark();
         let verdict = summarize(&self.snapshot);
         let pending_start = self.pending && !self.snapshot.busy();
         let busy = self.snapshot.busy() || self.pending;
@@ -1138,14 +1144,14 @@ impl Panel {
         } else {
             verdict.state
         };
-        let accent = state_color(visual_state, cx);
         let summary_text = hero_summary(lang, &self.snapshot, &verdict, pending_start);
+        let weak = cx.entity().downgrade();
 
         let mut hero = v_flex()
             .debug_selector(|| "health-hero-card".into())
-            .gap_3()
-            .p_4()
-            .rounded(px(12.))
+            .gap_n(space::_12)
+            .p_n(space::_16)
+            .rounded(px(radius::CARD))
             .bg(hero_surface(visual_state, cx))
             .border_1()
             .border_color(hero_border(visual_state, cx));
@@ -1154,35 +1160,31 @@ impl Panel {
             hero = hero.child(strip);
         }
 
-        let status_pill = h_flex()
+        let status_variant = match visual_state {
+            VisualState::Running => BadgeVariant::Tinted,
+            VisualState::Healthy => BadgeVariant::Success,
+            VisualState::Attention => BadgeVariant::Warning,
+            VisualState::Fault => BadgeVariant::Danger,
+            VisualState::Ready => BadgeVariant::Secondary,
+        };
+        let status_pill = div()
             .debug_selector(|| "health-status-pill".into())
             .flex_shrink_0()
-            .items_center()
-            .gap_1p5()
-            .px(px(8.))
-            .py(px(2.5))
-            .rounded_full()
-            .bg(accent.opacity(if dark { 0.18 } else { 0.11 }))
-            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(accent))
             .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(14.))
-                    .font_semibold()
-                    .whitespace_nowrap()
-                    .text_color(accent)
-                    .child(tr(lang, visual_state.label_key())),
+                Badge::new(tr(lang, visual_state.label_key()))
+                    .variant(status_variant)
+                    .dot(true),
             );
 
         hero = hero.child(
             v_flex()
-                .gap_1p5()
+                .gap_n(space::_6)
                 .min_w_0()
                 .child(
                     h_flex()
                         .debug_selector(|| "health-headline-row".into())
                         .items_center()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .min_w_0()
                         .child(status_pill)
                         .child(
@@ -1190,11 +1192,9 @@ impl Panel {
                                 .debug_selector(|| "health-headline-title".into())
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(15.))
-                                .line_height(px(21.))
-                                .font_semibold()
+                                .type_style(style::PROSE)
                                 .whitespace_normal()
-                                .text_color(cx.theme().foreground)
+                                .fg(cx)
                                 .child(tr(
                                     lang,
                                     if pending_start {
@@ -1229,12 +1229,16 @@ impl Panel {
                     cx,
                 ));
             }
-            let mut actions = h_flex().gap_2().items_center().flex_wrap();
+            let mut actions = h_flex().gap_n(space::_8).items_center().flex_wrap();
             actions = actions.child(
                 h_flex()
-                    .gap_1p5()
+                    .gap_n(space::_6)
                     .items_center()
-                    .child(Spinner::new().with_size(ComponentSize::Size(px(14.))))
+                    .child(cell_ui::motion::spinner(
+                        "health-busy-spinner",
+                        I::SM,
+                        cx.theme().primary,
+                    ))
                     .child(note(
                         tr(
                             lang,
@@ -1248,15 +1252,23 @@ impl Panel {
                     )),
             );
             if self.snapshot.phase != Phase::Verifying {
+                let cancel_weak = weak;
+                let disabled = self.pending || self.disconnected;
                 actions = actions.child(
-                    Button::new("health-cancel")
+                    div()
                         .debug_selector(|| "health-cancel".into())
-                        .label(tr(lang, "common.cancel"))
-                        .small()
-                        .outline()
-                        .disabled(self.pending || self.disconnected)
-                        .when(!(self.pending || self.disconnected), |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _, _, cx| this.send(Command::Cancel, cx))),
+                        .child(
+                            Button::new("health-cancel")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .label(tr(lang, "common.cancel"))
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(panel) = cancel_weak.upgrade() {
+                                        panel.update(cx, |this, cx| this.send(Command::Cancel, cx));
+                                    }
+                                }),
+                        ),
                 );
             }
             return hero.child(actions);
@@ -1273,21 +1285,29 @@ impl Panel {
             && show_manual_replacement
             && (verdict.next == Next::Compare || self.optimize)
         {
-            return hero.child(self.inline_compare_bar(report, cx));
+            return hero.child(self.inline_compare_bar(report, window, cx));
         }
 
-        let mut actions = h_flex().gap_2().items_center().flex_wrap();
+        let mut actions = h_flex().gap_n(space::_8).items_center().flex_wrap();
+        let disabled = self.disabled();
         match verdict.next {
             Next::None => {
+                let run_weak = weak.clone();
                 actions = actions.child(
-                    Button::new("health-run")
+                    div()
                         .debug_selector(|| "health-primary".into())
-                        .label(tr(lang, "health.check_again"))
-                        .small()
-                        .outline()
-                        .disabled(self.disabled())
-                        .when(!self.disabled(), |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
+                        .child(
+                            Button::new("health-run")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .label(tr(lang, "health.check_again"))
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(panel) = run_weak.upgrade() {
+                                        panel.update(cx, |this, cx| this.request_check(cx));
+                                    }
+                                }),
+                        ),
                 );
                 if show_manual_replacement
                     && self
@@ -1296,19 +1316,26 @@ impl Panel {
                         .as_ref()
                         .is_some_and(|report| !report.groups.is_empty())
                 {
+                    let compare_weak = weak;
                     actions = actions.child(
-                        Button::new("health-open-compare")
+                        div()
                             .debug_selector(|| "health-open-compare".into())
-                            .label(tr(lang, "health.compare"))
-                            .small()
-                            .outline()
-                            .disabled(self.disabled())
-                            .when(!self.disabled(), |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.optimize = true;
-                                this.focus_overlay(window, cx);
-                                cx.notify();
-                            })),
+                            .child(
+                                Button::new("health-open-compare")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
+                                    .label(tr(lang, "health.compare"))
+                                    .disabled(disabled)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(panel) = compare_weak.upgrade() {
+                                            panel.update(cx, |this, cx| {
+                                                this.optimize = true;
+                                                this.focus_overlay(window, cx);
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            ),
                     );
                 }
             }
@@ -1318,39 +1345,57 @@ impl Panel {
                 } else {
                     "health.check_again"
                 };
+                let check_weak = weak;
                 actions = actions.child(
-                    Button::new("health-primary")
+                    div()
                         .debug_selector(|| "health-primary".into())
-                        .label(tr(lang, label))
-                        .small()
-                        .primary()
-                        .disabled(self.disabled())
-                        .when(!self.disabled(), |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
+                        .child(
+                            Button::new("health-primary")
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
+                                .label(tr(lang, label))
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(panel) = check_weak.upgrade() {
+                                        panel.update(cx, |this, cx| this.request_check(cx));
+                                    }
+                                }),
+                        ),
                 );
             }
             Next::Probe => {
+                let probe_weak = weak.clone();
+                let run_weak = weak;
                 actions = actions
                     .child(
-                        Button::new("health-primary")
+                        div()
                             .debug_selector(|| "health-primary".into())
-                            .label(tr(lang, "health.enable_and_probe"))
-                            .small()
-                            .primary()
-                            .disabled(self.disabled())
-                            .when(!self.disabled(), |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send(Command::AllowProbesAndCheck, cx);
-                            })),
+                            .child(
+                                Button::new("health-primary")
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ControlSize::Small)
+                                    .label(tr(lang, "health.enable_and_probe"))
+                                    .disabled(disabled)
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(panel) = probe_weak.upgrade() {
+                                            panel.update(cx, |this, cx| {
+                                                this.send(Command::AllowProbesAndCheck, cx);
+                                            });
+                                        }
+                                    }),
+                            ),
                     )
                     .child(
                         Button::new("health-run")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .label(tr(lang, "health.check_again"))
-                            .small()
-                            .outline()
-                            .disabled(self.disabled())
-                            .when(!self.disabled(), |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
+                            .disabled(disabled)
+                            .on_click(move |_, _, cx| {
+                                if let Some(panel) = run_weak.upgrade() {
+                                    panel.update(cx, |this, cx| this.request_check(cx));
+                                }
+                            }),
                     );
             }
             Next::Profiles | Next::Network | Next::Proxies | Next::Logs => {
@@ -1362,15 +1407,23 @@ impl Panel {
                     _ => unreachable!(),
                 };
                 let action_text = tr(lang, label);
+                let run_weak = weak;
+                let nav_fg = ink(c::PRIMARY_FOREGROUND, cx);
                 actions = actions
                     .child(
-                        Button::new("health-primary")
+                        click_row("health-primary", space::_6)
                             .debug_selector(|| "health-primary".into())
-                            .small()
-                            .primary()
-                            .disabled(self.disabled())
-                            .when(!self.disabled(), |b| b.cursor_pointer())
-                            .accessibility_label(action_text)
+                            .h_n(36.)
+                            .px_n(space::_20)
+                            .type_style(style::LABEL)
+                            .text_color(nav_fg)
+                            .aria_label(action_text)
+                            .when(disabled, |b| b.opacity(0.45).cursor_not_allowed())
+                            .when(!disabled, |b| {
+                                b.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate(page, window, cx)
+                                }))
+                            })
                             .child(
                                 div()
                                     .debug_selector(|| "health-primary-label".into())
@@ -1384,32 +1437,40 @@ impl Panel {
                                     .flex()
                                     .items_center()
                                     .flex_shrink_0()
-                                    .child(Icon::new(IconName::ChevronRight).size(px(12.))),
+                                    .child(Icon::ChevronRight.el(I::XS, nav_fg)),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.navigate(page, window, cx)
-                            })),
+                            .capsule_look(skin::primary_button(cx)),
                     )
                     .child(
                         Button::new("health-run")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .label(tr(lang, "health.check_again"))
-                            .small()
-                            .outline()
-                            .disabled(self.disabled())
-                            .when(!self.disabled(), |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
+                            .disabled(disabled)
+                            .on_click(move |_, _, cx| {
+                                if let Some(panel) = run_weak.upgrade() {
+                                    panel.update(cx, |this, cx| this.request_check(cx));
+                                }
+                            }),
                     );
             }
             Next::Compare => {
+                let check_weak = weak;
                 actions = actions.child(
-                    Button::new("health-primary")
+                    div()
                         .debug_selector(|| "health-primary".into())
-                        .label(tr(lang, "health.check_again"))
-                        .small()
-                        .primary()
-                        .disabled(self.disabled())
-                        .when(!self.disabled(), |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
+                        .child(
+                            Button::new("health-primary")
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
+                                .label(tr(lang, "health.check_again"))
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(panel) = check_weak.upgrade() {
+                                        panel.update(cx, |this, cx| this.request_check(cx));
+                                    }
+                                }),
+                        ),
                 );
             }
         }
@@ -1419,23 +1480,18 @@ impl Panel {
     fn node_results(&self, report: &Report, cx: &App) -> Div {
         let rows = nodes(report);
         let count = rows.len().to_string();
-        let total_rows = rows.len();
+        let fg_ink = ink(c::FOREGROUND, cx);
         let mut body = v_flex().w_full().min_w_0().child(
             h_flex()
-                .px(px(14.))
-                .py(px(10.))
+                .px_n(space::_14)
+                .py_n(space::_10)
                 .justify_between()
                 .items_center()
-                .gap_2()
-                .rounded_t(px(CARD_SHELL_INNER_RADIUS_PX))
-                .bg(cx.theme().table_head)
-                .border_b_1()
-                .border_color(cx.theme().border.opacity(0.7))
+                .gap_n(space::_8)
                 .child(
                     div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
+                        .type_style(style::LABEL)
+                        .fg(cx)
                         .child(i18n::fmt(
                             self.lang,
                             "health.nodes_count",
@@ -1444,93 +1500,86 @@ impl Panel {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child(tr(self.lang, "health.latest_probe")),
                 ),
         );
+        body = body.child(cell_bridge::cell_list_divider(cx));
         body = body.child(
             h_flex()
-                .gap_2()
-                .px(px(14.))
-                .py(px(6.))
+                .gap_n(space::_8)
+                .px_n(space::_14)
+                .py_n(space::_6)
                 .items_center()
-                .border_b_1()
-                .border_color(cx.theme().border.opacity(0.55))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child(tr(self.lang, "health.col_node")),
                 )
                 .child(
                     div()
-                        .w(px(74.))
+                        .w_n(74.)
                         .flex_shrink_0()
                         .text_right()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child("Google"),
                 )
                 .child(
                     div()
-                        .w(px(80.))
+                        .w_n(80.)
                         .flex_shrink_0()
                         .text_right()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child("Cloudflare"),
                 ),
         );
         for (index, (name, samples)) in rows.into_iter().enumerate() {
+            body = body.child(cell_bridge::cell_list_divider(cx));
             let full_name = name.to_owned();
             let mut row = h_flex()
-                .gap_2()
+                .gap_n(space::_8)
                 .items_center()
-                .px(px(14.))
-                .py(px(9.))
-                .when(index + 1 < total_rows, |r| {
-                    r.border_b_1().border_color(cx.theme().border.opacity(0.45))
-                })
+                .px_n(space::_14)
+                .py_n(9.)
                 .child(
-                    div()
+                    cell_bridge::fade_text(name.to_owned(), style::LABEL, false, fg_ink, cx)
                         .id(("health-node-name", index))
                         .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().foreground)
-                        .truncate()
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(full_name.clone()).build(window, cx)
-                        })
-                        .child(name.to_owned()),
+                        .tooltip(tip(full_name.clone())),
                 );
             for (target_idx, sample) in samples.into_iter().enumerate() {
-                let col_w = if target_idx == 0 { px(74.) } else { px(80.) };
+                let col_w = if target_idx == 0 { 74. } else { 80. };
                 let (label, text_color) = match sample {
                     Some(m) => match m.delay_ms {
-                        Some(ms) if ms > 0 => (format!("{ms} ms"), appearance::delay_color(ms, cx)),
+                        Some(ms) if ms > 0 => (
+                            format!("{ms} ms"),
+                            match cell_bridge::delay_badge_variant(ms) {
+                                BadgeVariant::Danger => ink(c::DESTRUCTIVE, cx),
+                                BadgeVariant::Success => ink(c::SUCCESS, cx),
+                                BadgeVariant::Warning => ink(c::WARNING, cx),
+                                _ => cx.theme().primary,
+                            },
+                        ),
                         _ => (
                             tr(self.lang, "health.unreachable").into(),
-                            cx.theme().danger,
+                            ink(c::DESTRUCTIVE, cx),
                         ),
                     },
-                    None => ("—".into(), cx.theme().muted_foreground),
+                    None => ("—".into(), ink(c::MUTED_FOREGROUND, cx)),
                 };
                 row = row.child(
                     div()
-                        .w(col_w)
+                        .w_n(col_w)
                         .flex_shrink_0()
                         .text_right()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::LABEL.tabular())
+                        .mono()
                         .text_color(text_color)
                         .child(label),
                 );

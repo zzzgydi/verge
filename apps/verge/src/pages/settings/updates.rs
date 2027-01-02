@@ -1,18 +1,20 @@
-use super::components::{SettingsSection, field};
+use super::components::{
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSection, cell_button_box, cell_switch_box, field,
+};
 use crate::{
-    appearance::metrics,
     domain::UpdateTarget,
     i18n::{self, Lang, tr},
     ui::UiAction,
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
+use cell_ui::tokens::{space, style as ts};
+use cell_ui::{Button, ButtonVariant, ControlSize, Switch, SwitchSize, TwExt as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    WindowExt as _, h_flex,
     notification::Notification,
     scroll::ScrollableElement as _,
-    switch::Switch,
     text::{SelectionFormat, TextView, TextViewState, TextViewStyle},
     v_flex,
 };
@@ -49,7 +51,7 @@ pub(super) fn check_button(
     target: UpdateTarget,
     view: &MainView,
     cx: &mut Context<MainView>,
-) -> Button {
+) -> Div {
     let installing = view.is_pending(&[match target {
         UpdateTarget::App => "app_update_write",
         UpdateTarget::Mihomo => "mihomo_write",
@@ -57,25 +59,24 @@ pub(super) fn check_button(
     }]);
     let busy = installing || view.is_pending(&[target.check_key()]);
     let disabled = busy || unavailable(view, target);
-    Button::new(id)
-        .debug_selector(move || id.into())
-        .label(tr(
-            view.lang(),
-            if installing {
-                "updates.installing"
-            } else {
-                "settings.app.check"
-            },
-        ))
-        .small()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .outline()
-        .loading(busy)
-        .disabled(disabled)
-        .when(!disabled, |b| b.cursor_pointer())
-        .on_click(
-            cx.listener(move |this, _, _, cx| this.dispatch(UiAction::CheckUpdate(target), cx)),
-        )
+    cell_button_box(
+        id,
+        Button::new(id)
+            .variant(ButtonVariant::Secondary)
+            .size(ControlSize::Small)
+            .label(tr(
+                view.lang(),
+                if installing {
+                    "updates.installing"
+                } else {
+                    "settings.app.check"
+                },
+            ))
+            .disabled(disabled)
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.dispatch(UiAction::CheckUpdate(target), cx)),
+            ),
+    )
 }
 
 pub(super) fn controls(
@@ -95,54 +96,69 @@ pub(super) fn controls(
         || view.is_pending(&["application_settings_write"])
         || (target == UpdateTarget::App && crate::identity::AppChannel::current().is_dev());
     let section = if target == UpdateTarget::App {
-        let beta = view.state.application_settings.as_ref().is_some_and(|snapshot| {
-            snapshot.settings.update_channel == crate::application::signed_update::Channel::Beta
-        });
+        let beta = view
+            .state
+            .application_settings
+            .as_ref()
+            .is_some_and(|snapshot| {
+                snapshot.settings.update_channel == crate::application::signed_update::Channel::Beta
+            });
+        let beta_owner = cx.entity();
         section.row(
             field()
                 .label(tr(lang, "updates.beta"))
                 .description(tr(lang, "updates.beta.desc"))
                 .keywords(&["beta", "stable", "更新通道", "测试版"])
-                .child(div().debug_selector(|| "beta-channel".into()).child(Switch::new("beta-channel")
-                    .accessibility_label(tr(lang, "updates.beta"))
-                    .checked(beta)
-                    .disabled(disabled || view.is_pending(&["app_update_write", target.check_key()]))
-                    .on_click(cx.listener(|this, enabled, _, cx| {
-                        use crate::application::signed_update::Channel;
-                        let Some(snapshot) = &this.state.application_settings else { return };
-                        let mut settings = snapshot.settings.clone();
-                        settings.update_channel = if *enabled { Channel::Beta } else { Channel::Stable };
-                        this.state.update_checks.remove(&UpdateTarget::App);
-                        this.dispatch(UiAction::UpdateSettings(settings), cx);
-                    }))))
+                .child(cell_switch_box(
+                    "beta-channel",
+                    Switch::new("beta-channel", beta)
+                        .size(SwitchSize::Medium)
+                        .disabled(
+                            disabled || view.is_pending(&["app_update_write", target.check_key()]),
+                        )
+                        .on_change(move |enabled, _, cx| {
+                            beta_owner.update(cx, |this, cx| {
+                                use crate::application::signed_update::Channel;
+                                let Some(snapshot) = &this.state.application_settings else {
+                                    return;
+                                };
+                                let mut settings = snapshot.settings.clone();
+                                settings.update_channel = if enabled {
+                                    Channel::Beta
+                                } else {
+                                    Channel::Stable
+                                };
+                                this.state.update_checks.remove(&UpdateTarget::App);
+                                this.dispatch(UiAction::UpdateSettings(settings), cx);
+                            });
+                        }),
+                )),
         )
-    } else {section};
+    } else {
+        section
+    };
+    let auto_owner = cx.entity();
     section.row(
         field()
             .label(tr(lang, "updates.auto"))
             .description(tr(lang, "updates.auto.desc"))
             .keywords(&["自动更新", "自动检查", "auto", "updates"])
-            .child(
-                div().debug_selector(move || switch_id.into()).child(
-                    Switch::new(switch_id)
-                        .accessibility_label(format!(
-                            "{} {}",
-                            target.name(),
-                            tr(lang, "updates.auto")
-                        ))
-                        .checked(checked)
-                        .disabled(disabled)
-                        .when(!disabled, |s| s.cursor_pointer())
-                        .on_click(cx.listener(move |this, enabled: &bool, _, cx| {
+            .child(cell_switch_box(
+                switch_id,
+                Switch::new(switch_id, checked)
+                    .size(SwitchSize::Medium)
+                    .disabled(disabled)
+                    .on_change(move |enabled, _, cx| {
+                        auto_owner.update(cx, |this, cx| {
                             let Some(snapshot) = &this.state.application_settings else {
                                 return;
                             };
                             let mut settings = snapshot.settings.clone();
-                            settings.auto_update_checks.set(target, *enabled);
+                            settings.auto_update_checks.set(target, enabled);
                             this.dispatch(UiAction::UpdateSettings(settings), cx);
-                        })),
-                ),
-            ),
+                        });
+                    }),
+            )),
     )
 }
 
@@ -275,7 +291,12 @@ impl MainView {
                 UpdateTarget::Tap => "updates.tap.impact",
             },
         );
-        let network_warning = target == UpdateTarget::App && self.state.network_settings.as_ref().is_some_and(|n| n.tun_enabled);
+        let network_warning = target == UpdateTarget::App
+            && self
+                .state
+                .network_settings
+                .as_ref()
+                .is_some_and(|n| n.tun_enabled);
         let capture_warning = target == UpdateTarget::App && self.state.tap_status.running;
         let document = release_notes(status.release_notes.as_deref(), lang, cx);
         let notes = TextView::new(&document)
@@ -289,72 +310,105 @@ impl MainView {
                         2 => px(16.),
                         _ => px(14.),
                     }),
-            )
-            // Don't load images or launch non-web URLs from upstream release notes.
-            .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
-            .link(|link, _| link.url.starts_with("https://").then(|| link.clone()));
+            );
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let owner = view.clone();
             let expected = version.clone();
+            let notes_scroll = window
+                .use_keyed_state("release-notes-scroll-handle", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
+            let notes_viewport = div()
+                .relative()
+                .w_full()
+                .max_h(px(240.))
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("release-notes-scroll")
+                        .w_full()
+                        .max_h(px(240.))
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&notes_scroll)
+                        .pr_n(space::_12)
+                        .type_style(ts::BASE)
+                        .child(notes.clone()),
+                )
+                .vertical_scrollbar(&notes_scroll);
             dialog
                 .title(title.clone())
                 .width(px(488.))
                 .child(
                     v_flex()
-                        .gap_3()
+                        .gap_n(space::_12)
                         .min_w_0()
                         .debug_selector(|| "update-release-notes".into())
+                        .child(div().type_style(ts::BASE).muted_fg(cx).child(impact))
+                        .when(network_warning, |stack| {
+                            stack.child(
+                                div()
+                                    .type_style(ts::BASE)
+                                    .destructive_fg(cx)
+                                    .child(tr(lang, "updates.tun")),
+                            )
+                        })
+                        .when(capture_warning, |stack| {
+                            stack.child(
+                                div()
+                                    .type_style(ts::BASE)
+                                    .destructive_fg(cx)
+                                    .child(tr(lang, "updates.capture")),
+                            )
+                        })
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(impact),
-                        )
-                        .when(network_warning, |stack| stack.child(div().text_sm().text_color(cx.theme().danger).child(tr(lang,"updates.tun"))))
-                        .when(capture_warning, |stack| stack.child(div().text_sm().text_color(cx.theme().danger).child(tr(lang,"updates.capture"))))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_style(ts::BASE)
+                                .fg(cx)
                                 .child(tr(lang, "updates.notes")),
                         )
-                        .child(
-                            div()
-                                .id("release-notes-scroll")
-                                .max_h(px(240.))
-                                .min_w_0()
-                                .overflow_y_scrollbar()
-                                .pr_3()
-                                .text_sm()
-                                .child(notes.clone()),
-                        ),
+                        .child(ScrollEdgeOverlay::new(
+                            notes_viewport,
+                            notes_scroll,
+                            ScrollEdgeMode::ListRims(ink(c::POPOVER, cx)),
+                        )),
                 )
                 .footer(
                     h_flex()
                         .justify_end()
-                        .gap_2()
-                        .child(
+                        .gap_n(space::_8)
+                        .child(cell_button_box(
+                            "cancel-update",
                             Button::new("cancel-update")
-                                .debug_selector(|| "cancel-update".into())
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.cancel"))
-                                .outline()
-                                .cursor_pointer()
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
+                        ))
+                        .child(cell_button_box(
+                            "install-update",
                             Button::new("install-update")
-                                .debug_selector(|| "install-update".into())
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "updates.install"))
-                                .primary()
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     owner.update(cx, |this, cx| {
                                         if target == UpdateTarget::App {
                                             this.stash_active_editor_draft(cx);
                                             let mitm = this.mitm_page.read(cx);
-                                            if !this.profiles_page.drafts.is_empty() || (mitm.rules_loaded && mitm.is_rules_dirty(cx)) {
-                                                window.push_notification(Notification::warning(tr(lang,"updates.unsaved")), cx);
+                                            if !this.profiles_page.drafts.is_empty()
+                                                || (mitm.rules_loaded && mitm.is_rules_dirty(cx))
+                                            {
+                                                window.push_notification(
+                                                    Notification::warning(tr(
+                                                        lang,
+                                                        "updates.unsaved",
+                                                    )),
+                                                    cx,
+                                                );
                                                 return;
                                             }
                                         }
@@ -362,7 +416,7 @@ impl MainView {
                                     });
                                     window.close_dialog(cx);
                                 }),
-                        ),
+                        )),
                 )
         });
     }
@@ -423,7 +477,10 @@ mod tests {
         let mut settings: ApplicationSettings = serde_json::from_value(old).unwrap();
         assert_eq!(settings.auto_update_checks, Default::default());
         for target in [UpdateTarget::App, UpdateTarget::Tap, UpdateTarget::Mihomo] {
-            assert_eq!(settings.auto_update_checks.enabled(target), target == UpdateTarget::App);
+            assert_eq!(
+                settings.auto_update_checks.enabled(target),
+                target == UpdateTarget::App
+            );
             settings.auto_update_checks.set(target, true);
             assert!(settings.auto_update_checks.enabled(target));
             let saved = serde_json::to_vec(&settings).unwrap();
@@ -440,11 +497,19 @@ mod tests {
                 CommandRisk::PrivilegedWrite
             );
         }
-        settings.update_channel=crate::application::signed_update::Channel::Beta;
+        settings.update_channel = crate::application::signed_update::Channel::Beta;
         let saved = serde_json::to_vec(&settings).unwrap();
-        assert_eq!(serde_json::from_slice::<ApplicationSettings>(&saved).unwrap().update_channel,crate::application::signed_update::Channel::Beta);
+        assert_eq!(
+            serde_json::from_slice::<ApplicationSettings>(&saved)
+                .unwrap()
+                .update_channel,
+            crate::application::signed_update::Channel::Beta
+        );
         settings.reset_scope(SettingsScope::System);
-        assert_eq!(settings.update_channel,crate::application::signed_update::Channel::Stable);
+        assert_eq!(
+            settings.update_channel,
+            crate::application::signed_update::Channel::Stable
+        );
         assert_eq!(settings.auto_update_checks, Default::default());
     }
 }

@@ -4,10 +4,9 @@ pub mod optimization;
 pub mod pipeline_beam;
 pub mod telemetry;
 
-use super::components::{
-    PageHeader, full_bleed_topbar, mode_selector_full_width, status_pill, tag_pill,
-};
-use crate::appearance::{self, metrics};
+use super::components::{PageHeader, full_bleed_topbar, mode_selector_full_width};
+use crate::appearance::metrics;
+use crate::cell_bridge;
 use crate::domain::{ProfileSource, ProxyGroup, RunMode};
 use crate::pages::settings::SettingsCategory;
 use crate::ui::{CoreStatus, Page, UiAction};
@@ -15,16 +14,16 @@ use crate::{
     i18n::{Lang, tr},
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::*;
+use cell_ui::theme::is_dark;
+use cell_ui::tokens::{icon as I, radius, role::line, space};
+use cell_ui::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Switch, SwitchSize, skin, style,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    notification::Notification,
-    scroll::ScrollableElement as _,
-    switch::Switch,
-    tooltip::Tooltip,
-    v_flex,
+    StyledExt as _, WindowExt as _, h_flex, notification::Notification,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::cell::Cell;
@@ -324,6 +323,9 @@ pub struct HomeOverlayState {
     latency_popover: PopoverTransition,
     optimization_popover: PopoverTransition,
     pillar_highlight: ScalarTransition,
+    body_scroll: ScrollHandle,
+    capsules_scroll: ScrollHandle,
+    latency_scroll: ScrollHandle,
     #[cfg(test)]
     test_time_offset_ms: f64,
     #[cfg(test)]
@@ -348,6 +350,9 @@ impl Default for HomeOverlayState {
             latency_popover: PopoverTransition::default(),
             optimization_popover: PopoverTransition::default(),
             pillar_highlight: ScalarTransition::default(),
+            body_scroll: ScrollHandle::new(),
+            capsules_scroll: ScrollHandle::new(),
+            latency_scroll: ScrollHandle::new(),
             #[cfg(test)]
             test_time_offset_ms: 0.0,
             #[cfg(test)]
@@ -714,7 +719,6 @@ pub fn mode_label(lang: Lang, mode: RunMode) -> &'static str {
 
 pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
     let sidebar_width = if view.sidebar_collapsed() {
         metrics::SIDEBAR_COLLAPSED_WIDTH
     } else {
@@ -723,7 +727,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
     let chrome_inset = metrics::WINDOW_INSET + 2.;
     let content_width = f32::from(window.bounds().size.width) - sidebar_width - chrome_inset;
     let compact = content_width < metrics::OVERVIEW_COMPACT_BREAKPOINT;
-    let hairline = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
+    let hairline = ink(c::HAIRLINE, cx);
 
     let primary_latency = telemetry::resolve_primary_latency(&view.state);
     view.telemetry_kpi.update(cx, |kpi, cx| {
@@ -743,27 +747,30 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
         );
     });
 
-    let (core_status, status_color) = match view.state.core_status {
-        CoreStatus::Running => (tr(lang, "home.core.running"), cx.theme().success),
-        CoreStatus::Offline => (tr(lang, "home.core.offline"), cx.theme().muted_foreground),
-        CoreStatus::Unknown => (tr(lang, "common.unknown"), cx.theme().muted_foreground),
+    let (core_status, core_variant) = match view.state.core_status {
+        CoreStatus::Running => (tr(lang, "home.core.running"), BadgeVariant::Success),
+        CoreStatus::Offline => (tr(lang, "home.core.offline"), BadgeVariant::Secondary),
+        CoreStatus::Unknown => (tr(lang, "common.unknown"), BadgeVariant::Secondary),
     };
     let is_offline = view.state.core_status == CoreStatus::Offline;
     let core_badge = div()
         .id("home-core-status")
         .debug_selector(|| "home-core-status".into())
         .flex_shrink_0()
-        .child(status_pill(status_color, core_status, cx))
+        .child(Badge::new(core_status).variant(core_variant).dot(true))
         .when(is_offline, |badge| {
-            badge.tooltip(move |window, cx| {
-                Tooltip::new(tr(lang, "home.core_offline_hint")).build(window, cx)
-            })
+            badge.tooltip(tip(tr(lang, "home.core_offline_hint")))
         });
 
     let title_suffix = h_flex()
         .gap_1p5()
         .when(crate::identity::AppChannel::current().is_dev(), |row| {
-            row.child(tag_pill("Dev", true, cx).debug_selector(|| "home-dev-tag".into()))
+            row.child(
+                div()
+                    .debug_selector(|| "home-dev-tag".into())
+                    .flex_shrink_0()
+                    .child(Badge::new("Dev").variant(BadgeVariant::Tinted)),
+            )
         })
         .child(core_badge);
 
@@ -774,6 +781,13 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
     let profile_col = profile_column(view, group_count, cx);
     let routes_col = routes_column(view, &groups, cx);
 
+    let col_divider = |cx: &App| {
+        div()
+            .w(px(line::HAIRLINE))
+            .my_n(space::_20)
+            .bg(ink(c::HAIRLINE_SUBTLE, cx))
+            .flex_shrink_0()
+    };
     let band_pipeline = if compact {
         v_flex()
             .debug_selector(|| "home-configuration".into())
@@ -784,10 +798,12 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                     .w_full()
                     .min_h(px(OVERVIEW_PIPELINE_HEIGHT))
                     .items_stretch()
-                    .child(local_col.border_r_1().border_color(hairline))
+                    .child(local_col)
+                    .child(col_divider(cx))
                     .child(routes_col),
             )
-            .child(profile_col.border_t_1().border_color(hairline))
+            .child(cell_bridge::cell_list_divider(cx))
+            .child(profile_col)
             .into_any_element()
     } else {
         div()
@@ -802,8 +818,10 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                     .w_full()
                     .min_h(px(OVERVIEW_PIPELINE_HEIGHT))
                     .items_stretch()
-                    .child(local_col.border_r_1().border_color(hairline))
-                    .child(profile_col.border_r_1().border_color(hairline))
+                    .child(local_col)
+                    .child(col_divider(cx))
+                    .child(profile_col)
+                    .child(col_divider(cx))
                     .child(routes_col),
             )
             .into_any_element()
@@ -835,6 +853,27 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
 
     let refreshing = view.is_pending(&["runtime_settings", "mode", "system_proxy"]);
     let disconnected = view.state.connection_notice.is_some();
+    let refresh_view = cx.entity().downgrade();
+    let diag_view = cx.entity().downgrade();
+    let refresh_btn = if refreshing {
+        Button::new("refresh-home")
+            .variant(ButtonVariant::Icon)
+            .icon_slot(cell_ui::motion::spinner(
+                "refresh-home-spin",
+                I::MD,
+                ink(c::GLYPH, cx),
+            ))
+            .disabled(true)
+    } else {
+        Button::new("refresh-home")
+            .variant(ButtonVariant::Icon)
+            .icon(Icon::RotateCw)
+            .on_click(move |_, _, cx| {
+                if let Some(view) = refresh_view.upgrade() {
+                    view.update(cx, |this, cx| this.dispatch(UiAction::RefreshHome, cx));
+                }
+            })
+    };
 
     v_flex()
         .flex_1()
@@ -844,91 +883,86 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
             full_bleed_topbar("home-topbar", hairline).child(
                 PageHeader::new(tr(lang, "home.title"))
                     .title_suffix(title_suffix)
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("refresh-home")
+                    .child(
+                        div()
+                            .id("refresh-home-wrap")
                             .debug_selector(|| "refresh-home".into())
-                            .ghost()
-                            .small()
-                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .when(!refreshing, |button| button.cursor_pointer())
-                            .accessibility_label(tr(lang, "common.refresh"))
-                            .tooltip(tr(lang, "common.refresh"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::RefreshHome, cx)
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::HomeRefresh,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::RotateCw,
-                        px(14.),
-                        None,
-                        false,
-                        refreshing,
-                    ))
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("home-health-check")
+                            .tooltip(tip(tr(lang, "common.refresh")))
+                            .child(refresh_btn),
+                    )
+                    .child(
+                        div()
+                            .id("home-health-check-wrap")
                             .debug_selector(|| "home-health-check".into())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .px_2p5()
-                            .text_size(px(12.))
-                            .primary()
-                            .when(!disconnected, |button| button.cursor_pointer())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_optimization(false, window, cx);
-                                let stale =
-                                    this.state
-                                        .optimization
-                                        .report
-                                        .as_ref()
-                                        .is_some_and(|report| {
-                                            report
-                                                .findings
-                                                .iter()
-                                                .any(|finding| finding.code == "stale")
-                                        });
-                                if !this.state.optimization.busy()
-                                    && !this.is_pending(&["optimization_write"])
-                                    && (this.state.optimization.report.is_none() || stale)
-                                {
-                                    this.dispatch(
-                                        UiAction::Optimization(crate::optimization::Command::Check),
-                                        cx,
-                                    );
-                                    this.sync_form_inputs(window, cx);
-                                }
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::HomeDiagnostics,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::Sparkles,
-                        px(14.),
-                        Some(tr(lang, "optimization.check").into()),
-                        disconnected,
-                        false,
-                    )),
+                            .child(
+                                Button::new("home-health-check")
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ControlSize::Small)
+                                    .leading(Icon::Activity)
+                                    .label(tr(lang, "optimization.check"))
+                                    .disabled(disconnected)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(view) = diag_view.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                this.open_optimization(false, window, cx);
+                                                let stale = this
+                                                    .state
+                                                    .optimization
+                                                    .report
+                                                    .as_ref()
+                                                    .is_some_and(|report| {
+                                                        report
+                                                            .findings
+                                                            .iter()
+                                                            .any(|finding| finding.code == "stale")
+                                                    });
+                                                if !this.state.optimization.busy()
+                                                    && !this.is_pending(&["optimization_write"])
+                                                    && (this.state.optimization.report.is_none()
+                                                        || stale)
+                                                {
+                                                    this.dispatch(
+                                                        UiAction::Optimization(
+                                                            crate::optimization::Command::Check,
+                                                        ),
+                                                        cx,
+                                                    );
+                                                    this.sync_form_inputs(window, cx);
+                                                }
+                                            });
+                                        }
+                                    }),
+                            ),
+                    ),
             ),
         )
         .child(
-            v_flex()
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scrollbar()
-                .id("home-body")
-                .debug_selector(|| "home-body".into())
-                .child(
+                .overflow_hidden()
+                .child(ScrollEdgeOverlay::page_frost(
                     v_flex()
-                        .debug_selector(|| "home-e2-panel".into())
-                        .w_full()
-                        .min_h_full()
-                        .child(band_kpi)
-                        .child(band_dashboard)
-                        .child(band_pipeline),
-                ),
+                        .id("home-body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&view.home_overlay.body_scroll)
+                        .debug_selector(|| "home-body".into())
+                        .child(
+                            v_flex()
+                                .debug_selector(|| "home-e2-panel".into())
+                                .w_full()
+                                .min_h_full()
+                                .child(band_kpi)
+                                .child(band_dashboard)
+                                .child(band_pipeline),
+                        ),
+                    view.home_overlay.body_scroll.clone(),
+                    ink(c::BACKGROUND, cx),
+                ))
+                .vertical_scrollbar(&view.home_overlay.body_scroll),
         )
         .into_any_element()
 }
@@ -1006,7 +1040,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
         tr(lang, "home.listen_port")
     );
     let unsupported_panel = (!desktop_proxy_supported).then(|| {
-        let dark = cx.theme().is_dark();
+        let dark = is_dark(cx);
         let summary = crate::pages::settings::system_proxy::unsupported_desktop_summary(
             &view.state.desktop_capabilities,
             lang,
@@ -1015,20 +1049,22 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
         let addr_disabled = addr_copy.is_none();
         let cmd_copy = proxy_env.clone();
         let cmd_disabled = cmd_copy.is_none();
+        let glyph_fg = ink(c::GLYPH, cx);
+        let secondary_fill = ink(c::CARD, cx);
+        let hover_bg = ink(c::ACCENT, cx);
+        let press_bg = ink(c::ACCENT_PRESSED, cx);
+        let fg_ink = ink(c::FOREGROUND, cx);
         v_flex()
             .debug_selector(|| "home-system-proxy-unsupported".into())
             .w_full()
-            .gap(px(6.))
-            .p(px(8.))
-            .rounded(px(6.))
-            .bg(cx.theme().warning.opacity(if dark { 0.10 } else { 0.08 }))
-            .border_1()
-            .border_color(cx.theme().warning.opacity(if dark { 0.30 } else { 0.25 }))
+            .gap_n(space::_6)
+            .p_n(space::_8)
+            .rounded(px(radius::MD))
+            .bg(ink_alpha(c::WARNING, if dark { 0.11 } else { 0.07 }, cx))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .text_color(cx.theme().foreground)
+                    .type_style(style::CAPTION.in_line(15.))
+                    .fg(cx)
                     .child(summary),
             )
             .child(
@@ -1036,90 +1072,131 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                     .w_full()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.))
+                    .gap_n(space::_4)
                     .child(
-                        Button::new("home-unsupported-copy-address")
+                        click_row("home-unsupported-copy-address", space::_4)
                             .debug_selector(|| "home-unsupported-copy-address".into())
-                            .outline()
-                            .xsmall()
-                            .h(px(22.))
-                            .px(px(6.))
-                            .icon(IconName::Copy)
-                            .label(tr(lang, "proxy.copy_address"))
-                            .tooltip(
+                            .h_n(22.)
+                            .px_n(space::_8)
+                            .type_style(style::CAPTION)
+                            .fg(cx)
+                            .tooltip(tip(
                                 addr_copy
                                     .clone()
                                     .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").into()),
-                            )
-                            .disabled(addr_disabled)
-                            .when(!addr_disabled, |b| b.cursor_pointer())
-                            .on_click(move |_, window, cx| {
-                                if let Some(address) = addr_copy.clone() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(address));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "proxy.address_copied")),
-                                        cx,
-                                    );
-                                }
-                            }),
+                            ))
+                            .when(addr_disabled, |b| b.opacity(0.45).cursor_not_allowed())
+                            .when(!addr_disabled, |b| {
+                                b.on_click(move |_, window, cx| {
+                                    if let Some(address) = addr_copy.clone() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(address));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "proxy.address_copied")),
+                                            cx,
+                                        );
+                                    }
+                                })
+                            })
+                            .child(Icon::Copy.el(I::XS, glyph_fg))
+                            .child(cell_bridge::fade_text(
+                                tr(lang, "proxy.copy_address"),
+                                style::CAPTION,
+                                false,
+                                fg_ink,
+                                cx,
+                            ))
+                            .capsule_look(
+                                Look::new()
+                                    .fill(secondary_fill)
+                                    .hover(hover_bg)
+                                    .press(press_bg),
+                            ),
                     )
                     .child(
-                        Button::new("home-unsupported-copy-env")
+                        click_row("home-unsupported-copy-env", space::_4)
                             .debug_selector(|| "home-unsupported-copy-env".into())
-                            .outline()
-                            .xsmall()
-                            .h(px(22.))
-                            .px(px(6.))
-                            .icon(IconName::Copy)
-                            .label(tr(lang, "proxy.unsupported_desktop.copy_command"))
-                            .tooltip(tr(lang, "proxy.unsupported_desktop.hint"))
-                            .disabled(cmd_disabled)
-                            .when(!cmd_disabled, |b| b.cursor_pointer())
-                            .on_click(move |_, window, cx| {
-                                if let Some(command) = cmd_copy.clone() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "proxy_env.copied")),
-                                        cx,
-                                    );
-                                }
-                            }),
+                            .h_n(22.)
+                            .px_n(space::_8)
+                            .type_style(style::CAPTION)
+                            .fg(cx)
+                            .tooltip(tip(tr(lang, "proxy.unsupported_desktop.hint")))
+                            .when(cmd_disabled, |b| b.opacity(0.45).cursor_not_allowed())
+                            .when(!cmd_disabled, |b| {
+                                b.on_click(move |_, window, cx| {
+                                    if let Some(command) = cmd_copy.clone() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(command));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "proxy_env.copied")),
+                                            cx,
+                                        );
+                                    }
+                                })
+                            })
+                            .child(Icon::Copy.el(I::XS, glyph_fg))
+                            .child(cell_bridge::fade_text(
+                                tr(lang, "proxy.unsupported_desktop.copy_command"),
+                                style::CAPTION,
+                                false,
+                                fg_ink,
+                                cx,
+                            ))
+                            .capsule_look(
+                                Look::new()
+                                    .fill(secondary_fill)
+                                    .hover(hover_bg)
+                                    .press(press_bg),
+                            ),
                     )
                     .child(
-                        Button::new("home-unsupported-open-tun")
+                        click_row("home-unsupported-open-tun", space::_4)
                             .debug_selector(|| "home-unsupported-open-tun".into())
-                            .outline()
-                            .xsmall()
-                            .h(px(22.))
-                            .px(px(6.))
-                            .label(tr(lang, "proxy.unsupported_desktop.open_tun"))
-                            .tooltip(tr(lang, "proxy.unsupported_desktop.tun_guidance"))
-                            .cursor_pointer()
+                            .h_n(22.)
+                            .px_n(space::_8)
+                            .type_style(style::CAPTION)
+                            .fg(cx)
+                            .tooltip(tip(tr(lang, "proxy.unsupported_desktop.tun_guidance")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.navigate_to_settings_category(SettingsCategory::Network, cx);
-                            })),
+                            }))
+                            .child(cell_bridge::fade_text(
+                                tr(lang, "proxy.unsupported_desktop.open_tun"),
+                                style::CAPTION,
+                                false,
+                                fg_ink,
+                                cx,
+                            ))
+                            .capsule_look(
+                                Look::new()
+                                    .fill(secondary_fill)
+                                    .hover(hover_bg)
+                                    .press(press_bg),
+                            ),
                     ),
             )
     });
+
+    let proxy_view = cx.entity().downgrade();
+    let accent = ink(c::ACCENT, cx);
+    let pressed = ink(c::ACCENT_PRESSED, cx);
+    let glyph_fg = ink(c::GLYPH, cx);
 
     v_flex()
         .flex_1()
         .min_w_0()
         .px(px(metrics::PAGE_INSET))
-        .py(px(18.))
+        .py_n(space::_16)
         .justify_between()
-        .gap(px(8.))
+        .gap_n(space::_8)
         .child(
             h_flex()
                 .h(px(18.))
                 .justify_between()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child(tr(lang, "home.local_proxy")),
                 ),
         )
@@ -1127,50 +1204,48 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
             v_flex()
                 .debug_selector(|| "home-controls".into())
                 .min_w_0()
-                .gap(px(14.))
+                .gap_n(space::_14)
                 .child(
                     h_flex()
                         .debug_selector(|| "home-system-proxy-row".into())
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .min_w_0()
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_sm()
-                                .line_height(px(20.))
-                                .font_semibold()
+                                .type_style(style::BASE)
+                                .fg(cx)
                                 .child(tr(lang, "home.system_proxy")),
                         )
                         .child(
                             h_flex()
                                 .flex_shrink_0()
                                 .items_center()
-                                .gap_2()
+                                .gap_n(space::_8)
                                 .when(view.state.system_proxy_switching(), |row| {
                                     row.child(super::components::proxy_switch_progress(cx))
                                 })
                                 .child(
-                                    Switch::new("system-proxy")
-                                        .accessibility_label(tr(lang, "home.system_proxy"))
-                                        .checked(
-                                            desktop_proxy_supported
-                                                && view.state.system_proxy_enabled(),
-                                        )
-                                        .disabled(system_proxy_disabled)
-                                        .when(!system_proxy_disabled, |switch| {
-                                            switch.cursor_pointer()
-                                        })
-                                        .on_click(cx.listener(
-                                            move |this, checked: &bool, _, cx| {
+                                    Switch::new(
+                                        "system-proxy",
+                                        desktop_proxy_supported
+                                            && view.state.system_proxy_enabled(),
+                                    )
+                                    .size(SwitchSize::Medium)
+                                    .disabled(system_proxy_disabled)
+                                    .on_change(move |checked, _, cx| {
+                                        if let Some(view) = proxy_view.upgrade() {
+                                            view.update(cx, |this, cx| {
                                                 this.dispatch(
-                                                    UiAction::SetSystemProxy { enabled: *checked },
+                                                    UiAction::SetSystemProxy { enabled: checked },
                                                     cx,
                                                 );
-                                            },
-                                        )),
+                                            });
+                                        }
+                                    }),
                                 ),
                         ),
                 )
@@ -1181,83 +1256,83 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                         .w_full()
                         .min_w_0()
                         .h(px(24.))
-                        .gap_2()
+                        .gap_n(space::_8)
                         .items_center()
                         .justify_between()
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_sm()
-                                .line_height(px(20.))
-                                .font_semibold()
+                                .type_style(style::BASE)
+                                .fg(cx)
                                 .child(tr(lang, "home.listen_port")),
                         )
                         .child(
                             h_flex()
                                 .min_w_0()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap_n(space::_4)
                                 .child(
-                                    Button::new("home-proxy-port")
+                                    click_row("home-proxy-port", 0.)
                                         .debug_selector(|| "home-proxy-port".into())
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(22.))
-                                        .px(px(4.))
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .accessibility_label(port_accessible)
-                                        .tooltip(port_hint)
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .font_features(appearance::tabular_nums())
-                                                .text_sm()
-                                                .line_height(px(20.))
-                                                .font_medium()
-                                                .text_color(if listen_port.is_some() {
-                                                    cx.theme().foreground
-                                                } else {
-                                                    cx.theme().muted_foreground
-                                                })
-                                                .child(port_display),
-                                        )
+                                        .h_n(22.)
+                                        .px_n(space::_4)
+                                        .aria_label(port_accessible)
+                                        .tooltip(tip(port_hint))
+                                        .child(cell_bridge::fade_text(
+                                            port_display,
+                                            style::BASE.tabular(),
+                                            true,
+                                            if listen_port.is_some() {
+                                                ink(c::FOREGROUND, cx)
+                                            } else {
+                                                ink(c::MUTED_FOREGROUND, cx)
+                                            },
+                                            cx,
+                                        ))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.navigate_to_settings_category(
                                                 SettingsCategory::Network,
                                                 cx,
                                             );
-                                        })),
+                                        }))
+                                        .squircle_look(
+                                            radius::SM,
+                                            Look::new().hover(accent).press(pressed),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("home-copy-proxy-env")
+                                    click_center_sq("home-copy-proxy-env", 22.)
                                         .debug_selector(|| "home-copy-proxy-env".into())
-                                        .ghost()
-                                        .xsmall()
-                                        .w(px(22.))
-                                        .h(px(22.))
-                                        .rounded(px(4.))
-                                        .icon(IconName::Copy)
-                                        .accessibility_label(tr(lang, "proxy_env.copy"))
-                                        .tooltip(copy_env_tooltip)
-                                        .disabled(copy_env_disabled)
-                                        .when(!copy_env_disabled, |button| button.cursor_pointer())
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(command) = proxy_env.clone() {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    command,
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success(tr(
-                                                        lang,
-                                                        "proxy_env.copied",
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        }),
+                                        .aria_label(tr(lang, "proxy_env.copy"))
+                                        .tooltip(tip(copy_env_tooltip))
+                                        .when(copy_env_disabled, |b| {
+                                            b.opacity(0.4).cursor_not_allowed()
+                                        })
+                                        .when(!copy_env_disabled, |b| {
+                                            b.on_click(move |_, window, cx| {
+                                                if let Some(command) = proxy_env.clone() {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(command),
+                                                    );
+                                                    window.push_notification(
+                                                        Notification::success(tr(
+                                                            lang,
+                                                            "proxy_env.copied",
+                                                        )),
+                                                        cx,
+                                                    );
+                                                }
+                                            })
+                                        })
+                                        .child(Icon::Copy.el(I::SM, glyph_fg))
+                                        .squircle_look(
+                                            radius::SM,
+                                            if copy_env_disabled {
+                                                Look::new()
+                                            } else {
+                                                Look::new().hover(accent).press(pressed)
+                                            },
+                                        ),
                                 ),
                         ),
                 ),
@@ -1307,10 +1382,11 @@ fn active_network_interface(view: &MainView, cx: &App) -> Option<String> {
 
 fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     let network = view.state.network_settings.as_ref();
     let hint = tr(lang, "home.network_settings_hint");
-    let neutral_border = cx.theme().border.opacity(if dark { 0.75 } else { 0.85 });
+    let hover_bg = ink(c::ACCENT, cx);
+    let press_bg = ink(c::ACCENT_PRESSED, cx);
 
     let interface_name = active_network_interface(view, cx);
     let interface_display = interface_name.clone().unwrap_or_else(|| "—".into());
@@ -1322,38 +1398,36 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
             .unwrap_or_else(|| tr(lang, "common.unknown")),
         tr(lang, "home.network_interface_hint"),
     );
-    let interface_pill = Button::new("home-net-interface")
+    let interface_pill = click_row("home-net-interface", 0.)
         .debug_selector(|| "home-net-interface".into())
-        .ghost()
-        .xsmall()
         .flex_shrink_0()
-        .h(px(24.))
-        .px(px(6.))
-        .rounded(px(5.))
-        .bg(cx.theme().group_box)
-        .border_1()
-        .border_color(neutral_border)
-        .cursor_pointer()
-        .accessibility_label(interface_tooltip.clone())
-        .tooltip(interface_tooltip)
+        .h_n(22.)
+        .px_n(space::_8)
+        .aria_label(interface_tooltip.clone())
+        .tooltip(tip(interface_tooltip))
         .child(
-            div()
-                .max_w(px(52.))
-                .truncate()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(11.))
-                .line_height(px(14.))
-                .font_medium()
-                .text_color(if interface_name.is_some() {
-                    cx.theme().foreground
+            cell_bridge::fade_text(
+                interface_display,
+                style::CAPTION,
+                true,
+                if interface_name.is_some() {
+                    ink(c::FOREGROUND, cx)
                 } else {
-                    cx.theme().muted_foreground
-                })
-                .child(interface_display),
+                    ink(c::MUTED_FOREGROUND, cx)
+                },
+                cx,
+            )
+            .max_w_n(52.),
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.navigate(Page::Test, cx);
-        }));
+        }))
+        .capsule_look(
+            Look::new()
+                .fill(ink(c::MUTED, cx))
+                .hover(hover_bg)
+                .press(press_bg),
+        );
 
     let items: [(&'static str, &'static str, Option<bool>); 3] = [
         ("home-net-tun", "TUN", network.map(|s| s.tun_enabled)),
@@ -1361,76 +1435,69 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
         ("home-net-ipv6", "IPv6", network.map(|s| s.ipv6_enabled)),
     ];
 
-    h_flex()
-        .debug_selector(|| "home-network-status".into())
+    div()
+        .relative()
+        .w_full()
         .min_w_0()
-        .flex_wrap()
-        .items_center()
-        .gap(px(5.))
-        .child(interface_pill)
-        .children(items.into_iter().map(|(id, label, active)| {
-            let (state_short, state_long) = match active {
-                Some(true) => (tr(lang, "home.pill_on"), tr(lang, "home.enabled")),
-                Some(false) => (tr(lang, "home.pill_off"), tr(lang, "home.disabled")),
-                None => ("—", tr(lang, "common.unknown")),
-            };
-            let warning = if id == "home-net-dns" {
-                view.tun_dns_notice()
-            } else {
-                None
-            };
-            let color = if warning.is_some() {
-                cx.theme().warning
-            } else {
-                cx.theme().success
-            };
-            let state_short = if warning.is_some() {
-                tr(lang, "tun.dns.check")
-            } else {
-                state_short
-            };
-            let tooltip_text = warning
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{label}: {state_long} · {hint}"));
-            let highlighted = warning.is_some() || active == Some(true);
-            let pill_bg = if highlighted {
-                color.opacity(if dark { 0.14 } else { 0.10 })
-            } else {
-                cx.theme().group_box
-            };
-            let pill_border = if highlighted {
-                color.opacity(if dark { 0.34 } else { 0.28 })
-            } else {
-                neutral_border
-            };
+        .overflow_hidden()
+        .child(ScrollEdgeOverlay::icon_rims_x(
+            h_flex()
+                .id("home-network-status")
+                .debug_selector(|| "home-network-status".into())
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .track_scroll(&view.home_overlay.capsules_scroll)
+                .items_center()
+                .gap_n(5.)
+                .child(interface_pill)
+                .children(items.into_iter().map(|(id, label, active)| {
+                    let (state_short, state_long) = match active {
+                        Some(true) => (tr(lang, "home.pill_on"), tr(lang, "home.enabled")),
+                        Some(false) => (tr(lang, "home.pill_off"), tr(lang, "home.disabled")),
+                        None => ("—", tr(lang, "common.unknown")),
+                    };
+                    let warning = if id == "home-net-dns" {
+                        view.tun_dns_notice()
+                    } else {
+                        None
+                    };
+                    let tone = if warning.is_some() {
+                        c::WARNING
+                    } else {
+                        c::SUCCESS
+                    };
+                    let color = ink(tone, cx);
+                    let state_short = if warning.is_some() {
+                        tr(lang, "tun.dns.check")
+                    } else {
+                        state_short
+                    };
+                    let tooltip_text = warning
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{label}: {state_long} · {hint}"));
+                    let highlighted = warning.is_some() || active == Some(true);
+                    let pill_bg = if highlighted {
+                        ink_alpha(tone, if dark { 0.14 } else { 0.09 }, cx)
+                    } else {
+                        ink(c::MUTED, cx)
+                    };
 
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .flex_shrink_0()
-                .h(px(24.))
-                .px(px(6.))
-                .rounded(px(5.))
-                .bg(pill_bg)
-                .border_1()
-                .border_color(pill_border)
-                .cursor_pointer()
-                .accessibility_label(tooltip_text.clone())
-                .tooltip(tooltip_text)
-                .child(
-                    h_flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .text_size(px(11.))
-                        .line_height(px(14.))
+                    click_row(id, space::_4)
+                        .debug_selector(move || id.into())
+                        .flex_shrink_0()
+                        .h_n(22.)
+                        .px_n(space::_8)
+                        .aria_label(tooltip_text.clone())
+                        .tooltip(tip(tooltip_text))
+                        .type_style(style::CAPTION)
                         .child(
                             div()
-                                .font_medium()
+                                .type_style(style::CAPTION)
                                 .text_color(if active == Some(true) {
-                                    cx.theme().foreground
+                                    ink(c::FOREGROUND, cx)
                                 } else {
-                                    cx.theme().muted_foreground
+                                    ink(c::MUTED_FOREGROUND, cx)
                                 })
                                 .child(label),
                         )
@@ -1439,15 +1506,18 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                                 .text_color(if highlighted {
                                     color
                                 } else {
-                                    cx.theme().muted_foreground
+                                    ink(c::MUTED_FOREGROUND, cx)
                                 })
                                 .child(state_short),
-                        ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.navigate_to_settings_category(SettingsCategory::Network, cx);
-                }))
-        }))
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.navigate_to_settings_category(SettingsCategory::Network, cx);
+                        }))
+                        .capsule_look(Look::new().fill(pill_bg).hover(hover_bg).press(press_bg))
+                })),
+            view.home_overlay.capsules_scroll.clone(),
+            ink(c::BACKGROUND, cx),
+        ))
 }
 
 fn profile_column(view: &MainView, group_count: usize, cx: &mut Context<MainView>) -> Div {
@@ -1470,21 +1540,20 @@ fn profile_column(view: &MainView, group_count: usize, cx: &mut Context<MainView
         .flex_1()
         .min_w_0()
         .px(px(metrics::PAGE_INSET))
-        .py(px(18.))
+        .py_n(space::_16)
         .justify_between()
-        .gap(px(10.))
+        .gap_n(space::_10)
         .child(
             h_flex()
                 .h(px(18.))
                 .justify_between()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child(tr(lang, "home.active_profile")),
                 )
                 .when_some(profile, |row, item| {
@@ -1492,62 +1561,59 @@ fn profile_column(view: &MainView, group_count: usize, cx: &mut Context<MainView
                         h_flex()
                             .min_w_0()
                             .items_center()
-                            .gap_1p5()
-                            .child(tag_pill(
-                                tr(
+                            .gap_n(space::_6)
+                            .child(
+                                Badge::new(tr(
                                     lang,
                                     match item.source {
                                         ProfileSource::Local => "profiles.source.local",
                                         ProfileSource::Composed => "profiles.composed_badge",
                                         ProfileSource::Remote { .. } => "profiles.source.remote",
                                     },
-                                ),
+                                ))
+                                .variant(BadgeVariant::Secondary),
+                            )
+                            .child(cell_bridge::fade_text(
+                                crate::format::updated_at(lang, item.updated_at),
+                                style::CAPTION,
                                 false,
+                                ink(c::MUTED_FOREGROUND, cx),
                                 cx,
-                            ))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(crate::format::updated_at(lang, item.updated_at)),
-                            ),
+                            )),
                     )
                 }),
         )
         .child(
             v_flex()
                 .min_w_0()
-                .gap(px(4.))
+                .gap_n(space::_4)
                 .child(
-                    div()
-                        .id("home-profile-name")
-                        .debug_selector(|| "home-profile-name".into())
-                        .text_size(px(15.))
-                        .line_height(px(21.))
-                        .font_semibold()
-                        .truncate()
-                        .child(profile_name.clone())
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(profile_name.clone()).build(window, cx)
-                        }),
+                    cell_bridge::fade_text(
+                        profile_name.clone(),
+                        style::PROSE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    )
+                    .id("home-profile-name")
+                    .debug_selector(|| "home-profile-name".into())
+                    .w_full()
+                    .tooltip(tip(profile_name.clone())),
                 )
                 .when(show_stats, |col| {
                     col.child(profile_resource_stats(view, group_count, cx))
                 })
                 .when(!show_stats, |col| {
                     col.child(
-                        div()
-                            .h(px(18.))
-                            .flex()
-                            .items_center()
-                            .text_xs()
-                            .line_height(px(16.))
-                            .truncate()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(tr(lang, "home.profile_hint")),
+                        cell_bridge::fade_text(
+                            tr(lang, "home.profile_hint"),
+                            style::LABEL,
+                            false,
+                            ink(c::MUTED_FOREGROUND, cx),
+                            cx,
+                        )
+                        .h(px(18.))
+                        .w_full(),
                     )
                 }),
         )
@@ -1569,38 +1635,32 @@ fn profile_resource_stats(
         let label = tr(lang, label_key);
         let tooltip = tr(lang, tooltip_key);
         let accessible = format!("{label} {count}");
-        Button::new(id)
+        click_row(id, space::_4)
             .debug_selector(move || id.into())
-            .ghost()
-            .xsmall()
-            .h(px(18.))
-            .px(px(4.))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .accessibility_label(accessible)
-            .tooltip(tooltip)
+            .h_n(18.)
+            .px_n(space::_4)
+            .aria_label(accessible)
+            .tooltip(tip(tooltip))
+            .type_style(style::LABEL.tabular())
+            .child(div().muted_fg(cx).child(label))
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_xs()
-                    .line_height(px(16.))
-                    .font_features(appearance::tabular_nums())
-                    .child(div().text_color(cx.theme().muted_foreground).child(label))
-                    .child(
-                        div()
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child(count.to_string()),
-                    ),
+                div()
+                    .type_style(style::LABEL.tabular())
+                    .fg(cx)
+                    .child(count.to_string()),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.navigate(target, cx)))
+            .squircle_look(
+                radius::SM,
+                Look::new()
+                    .hover(ink(c::ACCENT, cx))
+                    .press(ink(c::ACCENT_PRESSED, cx)),
+            )
     };
     let sep = |cx: &App| {
         div()
-            .text_xs()
-            .line_height(px(16.))
-            .text_color(cx.theme().border)
+            .type_style(style::LABEL)
+            .tone_fg(c::BORDER, cx)
             .child("·")
     };
 
@@ -1610,9 +1670,9 @@ fn profile_resource_stats(
         .min_w_0()
         .flex_wrap()
         .items_center()
-        .gap_x(px(2.))
-        .gap_y(px(2.))
-        .mx(px(-4.))
+        .gap_x_n(space::_2)
+        .gap_y_n(space::_2)
+        .mx_n(-space::_4)
         .child(item(
             "home-view-groups",
             "home.groups",
@@ -1652,21 +1712,17 @@ fn routes_column_dimmed(state: &crate::ui::UiState) -> bool {
 
 fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainView>) -> Div {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
     let dimmed = routes_column_dimmed(&view.state);
-    let card_border = cx.theme().border.opacity(if dark { 0.75 } else { 0.85 });
 
     let mut rows = v_flex()
         .min_w_0()
-        .min_h(px(OVERVIEW_ROUTES_LIST_HEIGHT))
-        .gap(px(OVERVIEW_ROUTE_CARD_GAP));
+        .min_h(px(OVERVIEW_ROUTES_LIST_HEIGHT));
     if groups.is_empty() {
         rows = rows.child(
             div()
                 .py_1()
-                .text_xs()
-                .line_height(px(18.))
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::LABEL.in_line(18.))
+                .muted_fg(cx)
                 .child(tr(
                     lang,
                     if view.state.mode == Some(RunMode::Direct) {
@@ -1677,7 +1733,17 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                 )),
         );
     } else {
+        let mut list = v_flex().w_full().min_w_0().squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        );
         for (index, group) in groups.iter().take(2).enumerate() {
+            if index > 0 {
+                list = list.child(cell_bridge::cell_list_divider(cx));
+            }
             let selected = group.selected.as_deref().unwrap_or("—");
             let details = view.state.proxies.proxies.get(selected);
             let leaf = group
@@ -1708,50 +1774,54 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                 Some(description) => format!("{selected} · {description}"),
                 None => selected.to_owned(),
             };
-            let hover_bg = cx.theme().list_hover;
+            let hover_bg = ink(c::ACCENT, cx);
+            let press_bg = ink(c::ACCENT_PRESSED, cx);
             let node_text_color = if dimmed {
-                cx.theme().muted_foreground
+                ink(c::MUTED_FOREGROUND, cx)
             } else {
-                cx.theme().foreground
+                ink(c::FOREGROUND, cx)
             };
+            let muted_fg = ink(c::MUTED_FOREGROUND, cx);
             let dot_color = if dimmed {
-                cx.theme().muted_foreground.opacity(0.45)
+                ink_alpha(c::MUTED_FOREGROUND, 0.45, cx)
             } else if let Some(ms) = delay {
-                appearance::delay_color(ms, cx)
+                match cell_bridge::delay_badge_variant(ms) {
+                    BadgeVariant::Danger => ink(c::DESTRUCTIVE, cx),
+                    BadgeVariant::Success => ink(c::SUCCESS, cx),
+                    BadgeVariant::Warning => ink(c::WARNING, cx),
+                    _ => ink(c::PRIMARY, cx),
+                }
             } else {
-                cx.theme().muted_foreground.opacity(0.6)
+                ink_alpha(c::MUTED_FOREGROUND, 0.6, cx)
             };
 
-            rows = rows.child(
+            list = list.child(
                 v_flex()
                     .id(("home-route-row", index))
                     .debug_selector(move || format!("home-route-{index}"))
                     .cursor_pointer()
+                    .w_full()
                     .min_w_0()
-                    .h(px(OVERVIEW_ROUTE_CARD_HEIGHT))
+                    .h(px(OVERVIEW_ROUTE_CARD_HEIGHT + 2.))
                     .justify_center()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(7.))
-                    .bg(cx.theme().group_box)
-                    .border_1()
-                    .border_color(card_border)
-                    .gap(px(2.))
-                    .hover(move |style| style.bg(hover_bg))
+                    .px_n(space::_12)
+                    .py_n(5.)
+                    .gap_n(space::_2)
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(press_bg))
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Proxies, cx)))
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .items_center()
                             .justify_between()
-                            .text_size(px(11.))
-                            .line_height(px(15.))
-                            .text_color(cx.theme().muted_foreground)
+                            .type_style(style::CAPTION.in_line(15.))
+                            .muted_fg(cx)
                             .child(
                                 h_flex()
                                     .min_w_0()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_n(space::_6)
                                     .child(
                                         div()
                                             .size(px(5.))
@@ -1760,21 +1830,21 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                                             .bg(dot_color),
                                     )
                                     .child(
-                                        div()
-                                            .id(("home-route-group", index))
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_medium()
-                                            .child(group.name.clone())
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(group_name.clone()).build(window, cx)
-                                            }),
+                                        cell_bridge::fade_text(
+                                            group.name.clone(),
+                                            style::CAPTION,
+                                            false,
+                                            muted_fg,
+                                            cx,
+                                        )
+                                        .id(("home-route-group", index))
+                                        .tooltip(tip(group_name.clone())),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .font_features(appearance::tabular_nums())
+                                    .type_style(style::CAPTION.tabular())
                                     .child(format!(
                                         "{} {}",
                                         group.members.len(),
@@ -1784,99 +1854,82 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .items_center()
-                            .line_height(px(19.))
                             .child(
-                                div()
-                                    .id(("home-route-node", index))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_medium()
-                                    .text_color(node_text_color)
-                                    .child(selected.to_owned())
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(selected_tooltip.clone()).build(window, cx)
-                                    }),
+                                cell_bridge::fade_text(
+                                    selected.to_owned(),
+                                    style::CHAT.in_line(19.),
+                                    false,
+                                    node_text_color,
+                                    cx,
+                                )
+                                .id(("home-route-node", index))
+                                .flex_1()
+                                .tooltip(tip(selected_tooltip.clone())),
                             )
                             .when(tailnet_only, |row| {
                                 row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(cx.theme().muted)
-                                        .text_size(px(11.))
-                                        .line_height(px(14.))
-                                        .font_medium()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(tr(lang, "proxies.tailscale_tailnet_only")),
+                                    Badge::new(tr(lang, "proxies.tailscale_tailnet_only"))
+                                        .variant(BadgeVariant::Secondary),
                                 )
                             })
                             .when_some(delay, |row, ms| {
-                                let color = appearance::delay_color(ms, cx);
                                 row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(color.opacity(if dark { 0.13 } else { 0.08 }))
-                                        .text_size(px(11.))
-                                        .line_height(px(14.))
-                                        .font_semibold()
-                                        .font_features(appearance::tabular_nums())
-                                        .text_color(color)
-                                        .child(if ms == 0 {
+                                    div().flex_shrink_0().child(
+                                        Badge::new(if ms == 0 {
                                             tr(lang, "proxies.timeout").into()
                                         } else {
                                             format!("{ms} ms")
-                                        }),
+                                        })
+                                        .variant(cell_bridge::delay_badge_variant(ms)),
+                                    ),
                                 )
                             }),
                     ),
             );
         }
+        rows = rows.child(list);
     }
 
+    let glyph_fg = ink(c::GLYPH, cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
     v_flex()
         .flex_1()
         .min_w_0()
         .px(px(metrics::PAGE_INSET))
-        .py(px(18.))
-        .gap(px(8.))
+        .py_n(space::_16)
+        .gap_n(space::_8)
         .child(
             h_flex()
                 .h(px(20.))
                 .justify_between()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION)
+                        .muted_fg(cx)
                         .child(tr(lang, "home.routes")),
                 )
                 .child(
-                    Button::new("home-view-routes")
+                    click_row("home-view-routes", space::_4)
                         .debug_selector(|| "home-view-routes".into())
-                        .xsmall()
-                        .ghost()
-                        .h(px(20.))
-                        .cursor_pointer()
-                        .accessibility_label(tr(lang, "proxies.title"))
-                        .tooltip(tr(lang, "proxies.title"))
+                        .h_n(22.)
+                        .px_n(space::_6)
+                        .type_style(style::LABEL)
+                        .muted_fg(cx)
+                        .aria_label(tr(lang, "proxies.title"))
+                        .tooltip(tip(tr(lang, "proxies.title")))
                         .child(
-                            div()
-                                .debug_selector(|| "home-view-routes-label".into())
-                                .min_w_0()
-                                .whitespace_nowrap()
-                                .child(tr(lang, "home.all_proxies")),
+                            cell_bridge::fade_text(
+                                tr(lang, "home.all_proxies"),
+                                style::LABEL,
+                                false,
+                                muted_fg,
+                                cx,
+                            )
+                            .debug_selector(|| "home-view-routes-label".into()),
                         )
                         .child(
                             div()
@@ -1884,12 +1937,158 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()
-                                .child(Icon::new(IconName::ChevronRight).xsmall()),
+                                .child(Icon::ChevronRight.el(I::XS, glyph_fg)),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Proxies, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Proxies, cx)))
+                        .capsule_look(
+                            Look::new()
+                                .hover(ink(c::ACCENT, cx))
+                                .press(ink(c::ACCENT_PRESSED, cx)),
+                        ),
                 ),
         )
         .child(rows)
+}
+
+#[derive(Clone, Copy)]
+enum ScrollEdgeKind {
+    PageFrost,
+    ListRims,
+    IconRimsX,
+}
+
+/// Paints CrommaCode progressive scroll blur rims (`top_frost`, `list_rims`, `icon_rims_x`)
+/// after child prepaint using the child's live `ScrollHandle` offset without extra layout boxes.
+pub(super) struct ScrollEdgeOverlay {
+    child: AnyElement,
+    scroll: ScrollHandle,
+    tone: Hsla,
+    kind: ScrollEdgeKind,
+}
+
+impl ScrollEdgeOverlay {
+    pub(super) fn page_frost(child: impl IntoElement, scroll: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            scroll,
+            tone,
+            kind: ScrollEdgeKind::PageFrost,
+        }
+    }
+
+    pub(super) fn list_rims(child: impl IntoElement, scroll: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            scroll,
+            tone,
+            kind: ScrollEdgeKind::ListRims,
+        }
+    }
+
+    pub(super) fn icon_rims_x(child: impl IntoElement, scroll: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            scroll,
+            tone,
+            kind: ScrollEdgeKind::IconRimsX,
+        }
+    }
+}
+
+impl IntoElement for ScrollEdgeOverlay {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ScrollEdgeOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let mut overlay = div().size_full();
+        match self.kind {
+            ScrollEdgeKind::PageFrost => {
+                let above = (-f32::from(self.scroll.offset().y)).max(0.);
+                let max = f32::from(self.scroll.max_offset().y).max(0.);
+                let rest = (max - above).max(0.);
+                overlay = overlay
+                    .child(cell_bridge::top_frost(self.tone, above, cx))
+                    .child(cell_bridge::list_rims(self.tone, 0., rest, cx));
+            }
+            ScrollEdgeKind::ListRims => {
+                let above = (-f32::from(self.scroll.offset().y)).max(0.);
+                let max = f32::from(self.scroll.max_offset().y).max(0.);
+                overlay = overlay.child(cell_bridge::list_rims(
+                    self.tone,
+                    above,
+                    (max - above).max(0.),
+                    cx,
+                ));
+            }
+            ScrollEdgeKind::IconRimsX => {
+                let scrolled = (-f32::from(self.scroll.offset().x)).max(0.);
+                let max = f32::from(self.scroll.max_offset().x).max(0.);
+                overlay = overlay.child(cell_bridge::icon_rims_x(
+                    self.tone,
+                    scrolled,
+                    (max - scrolled).max(0.),
+                    cx,
+                ));
+            }
+        }
+        let mut overlay = overlay.into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
 }
 
 fn health_rail(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> impl IntoElement {
@@ -1903,8 +2102,8 @@ fn health_rail(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> i
         .min_h_0()
         .border_l_1()
         .border_color(hairline)
-        .py(px(10.))
-        .gap(px(10.))
+        .py_n(space::_10)
+        .gap_n(space::_10)
         .items_center()
         .child(test_all_rail_button(view, &batch_state, cx))
         .child(nodes::render_pillar(view, &summary, &batch_state, cx))
@@ -1916,11 +2115,7 @@ fn test_all_rail_button(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
-    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::HomeTestAll,
-    );
-    let border_color = cx.theme().border.opacity(if dark { 0.8 } else { 0.9 });
+    let weak = cx.entity().downgrade();
 
     match batch_state {
         BatchTestState::RunningCancellable { done, total } => {
@@ -1929,25 +2124,22 @@ fn test_all_rail_button(
                 "proxies.testing_progress",
                 &[("done", &done.to_string()), ("total", &total.to_string())],
             );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("home-test-all-nodes")
-                    .debug_selector(|| "home-test-all-nodes".into())
-                    .small()
-                    .danger()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .accessibility_label(tooltip.clone())
-                    .tooltip(tooltip)
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_all_node_tests(cx))),
-                view.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::CircleStop,
-                px(15.),
-                None,
-                false,
-                false,
-            )
+            div()
+                .id("home-test-all-nodes-wrap")
+                .debug_selector(|| "home-test-all-nodes".into())
+                .tooltip(tip(tooltip))
+                .child(
+                    Button::new("home-test-all-nodes")
+                        .variant(ButtonVariant::Danger)
+                        .square()
+                        .icon(Icon::ToolKill)
+                        .icon_size(I::MD)
+                        .on_click(move |_, _, cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |this, cx| this.cancel_all_node_tests(cx));
+                            }
+                        }),
+                )
         }
         BatchTestState::RunningFinishing { done, total } => {
             let tooltip = crate::i18n::fmt(
@@ -1955,74 +2147,52 @@ fn test_all_rail_button(
                 "home.testing_finishing",
                 &[("done", &done.to_string()), ("total", &total.to_string())],
             );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("home-test-all-nodes")
-                    .debug_selector(|| "home-test-all-nodes".into())
-                    .small()
-                    .ghost()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .bg(cx.theme().group_box)
-                    .border_1()
-                    .border_color(border_color)
-                    .accessibility_label(tooltip.clone())
-                    .tooltip(tooltip),
-                view.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(15.),
-                None,
-                true,
-                true,
-            )
+            div()
+                .id("home-test-all-nodes-wrap")
+                .debug_selector(|| "home-test-all-nodes".into())
+                .tooltip(tip(tooltip))
+                .child(
+                    Button::new("home-test-all-nodes")
+                        .variant(ButtonVariant::Secondary)
+                        .square()
+                        .icon_slot(cell_ui::motion::spinner(
+                            "home-rail-test-spin",
+                            I::MD,
+                            ink(c::GLYPH, cx),
+                        ))
+                        .disabled(true),
+                )
         }
-        BatchTestState::Disabled { reason } => {
-            let tooltip = tr(lang, reason);
-            crate::kubai_icons::attach_kubai_button_icon(
+        BatchTestState::Disabled { reason } => div()
+            .id("home-test-all-nodes-wrap")
+            .debug_selector(|| "home-test-all-nodes".into())
+            .tooltip(tip(tr(lang, reason)))
+            .child(
                 Button::new("home-test-all-nodes")
-                    .debug_selector(|| "home-test-all-nodes".into())
-                    .small()
-                    .ghost()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .bg(cx.theme().group_box)
-                    .border_1()
-                    .border_color(border_color)
-                    .accessibility_label(tr(lang, "home.test_all_nodes"))
-                    .tooltip(tooltip),
-                view.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(15.),
-                None,
-                true,
-                false,
-            )
-        }
+                    .variant(ButtonVariant::Ghost)
+                    .square()
+                    .icon(Icon::Bolt)
+                    .icon_size(I::MD)
+                    .disabled(true),
+            ),
         BatchTestState::Idle => {
             let label = tr(lang, "home.test_all_nodes");
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("home-test-all-nodes")
-                    .debug_selector(|| "home-test-all-nodes".into())
-                    .small()
-                    .ghost()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .bg(cx.theme().group_box)
-                    .border_1()
-                    .border_color(border_color)
-                    .cursor_pointer()
-                    .accessibility_label(label)
-                    .tooltip(label)
-                    .on_click(cx.listener(|this, _, _, cx| this.test_all_nodes(cx))),
-                view.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(15.),
-                None,
-                false,
-                false,
-            )
+            div()
+                .id("home-test-all-nodes-wrap")
+                .debug_selector(|| "home-test-all-nodes".into())
+                .tooltip(tip(label))
+                .child(
+                    Button::new("home-test-all-nodes")
+                        .variant(ButtonVariant::Ghost)
+                        .square()
+                        .icon(Icon::Bolt)
+                        .icon_size(I::MD)
+                        .on_click(move |_, _, cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |this, cx| this.test_all_nodes(cx));
+                            }
+                        }),
+                )
         }
     }
 }

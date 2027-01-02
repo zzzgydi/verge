@@ -1,20 +1,29 @@
-//! Shared desktop dimensions; see DESIGN.md. All values are logical px.
+//! Shared desktop dimensions aligned with Cell Desktop tokens. All values are logical px.
 pub const REM: f32 = 16.;
-pub const BODY: f32 = 14.;
+pub const BODY: f32 = cell_ui::tokens::font::BASE;
 pub const PAGE_TITLE: f32 = 20.;
-pub const PAGE_INSET: f32 = 20.;
-pub const PANEL_RADIUS: f32 = 10.;
-pub const CONTENT_RADIUS: f32 = 12.;
+pub const PAGE_INSET: f32 = cell_ui::tokens::space::_20;
+pub const PANEL_RADIUS: f32 = cell_ui::tokens::radius::CARD;
+pub const CONTENT_RADIUS: f32 = cell_ui::tokens::radius::SURFACE;
 pub const CONTENT_INNER_RADIUS: f32 = CONTENT_RADIUS - 1.;
 pub const FULL_BLEED_HEADER_PX: f32 = PAGE_INSET;
-pub const FULL_BLEED_HEADER_PY: f32 = 12.;
+pub const FULL_BLEED_HEADER_PY: f32 = cell_ui::tokens::space::_12;
 pub const FULL_BLEED_HEADER_HEIGHT: f32 = CONTROL + FULL_BLEED_HEADER_PY * 2.;
-pub const WINDOW_INSET: f32 = 8.;
+pub const WINDOW_INSET: f32 = cell_ui::tokens::space::_8;
+/// Windows / Linux CSD unified titlebar height matching CrommaCode.
+pub const WINDOW_HEADER_HEIGHT: f32 = cell_ui::tokens::space::_48;
+/// Collapsed sidebar width clearing macOS traffic lights while centering rounded-rect nav items.
 pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.;
+pub const SIDEBAR_COLLAPSED_ITEM_W: f32 = 44.;
+pub const SIDEBAR_COLLAPSED_ITEM_H: f32 = 36.;
 pub const SIDEBAR_EXPANDED_WIDTH: f32 = 204.;
-pub const MACOS_TRAFFIC_LIGHT_OFFSET: f32 = 12.;
+/// macOS frameless sidebar traffic lights (no top header bar on macOS): 12 + 14 + 12 = 38pt safe height.
+pub const MACOS_TRAFFIC_LIGHT_X: f32 = cell_ui::tokens::space::_12;
+pub const MACOS_TRAFFIC_LIGHT_Y: f32 = cell_ui::tokens::space::_12;
+pub const MACOS_TRAFFIC_LIGHT_RESERVE_W: f32 = MACOS_TRAFFIC_LIGHT_X + 60. + 10.;
+pub const MACOS_TRAFFIC_LIGHT_OFFSET: f32 = MACOS_TRAFFIC_LIGHT_X;
 pub const MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT: f32 = 38.;
-pub const DESKTOP_TITLEBAR_HEIGHT: f32 = 32.;
+pub const DESKTOP_TITLEBAR_HEIGHT: f32 = WINDOW_HEADER_HEIGHT;
 pub const OVERVIEW_MIN_HEIGHT: f32 = 220.;
 pub const OVERVIEW_KPI_MIN_HEIGHT: f32 = 120.;
 pub const OVERVIEW_COMPACT_BREAKPOINT: f32 = 820.;
@@ -27,10 +36,10 @@ pub const PROXIES_COMPACT_BREAKPOINT: f32 = 820.;
 pub const PROXIES_NARROW_BREAKPOINT: f32 = 660.;
 pub const CONNECTIONS_INSPECTOR_WIDTH: f32 = 296.;
 pub const CONNECTIONS_NARROW_BREAKPOINT: f32 = 840.;
-pub const CONTROL: f32 = 32.;
-pub const COMPACT_CONTROL: f32 = 28.;
+pub const CONTROL: f32 = cell_ui::tokens::space::_32;
+pub const COMPACT_CONTROL: f32 = cell_ui::tokens::space::_28;
 pub const TOOLBAR_CONTROL_HEIGHT: f32 = COMPACT_CONTROL;
-pub const ITEM_INSET: f32 = 12.;
-pub const ITEM_GAP: f32 = 8.;
-pub const PROXY_ITEM: f32 = 64.;
-pub const NAV_ROW: f32 = 36.;
+pub const ITEM_INSET: f32 = cell_ui::tokens::space::_12;
+pub const ITEM_GAP: f32 = cell_ui::tokens::space::_8;
+pub const PROXY_ITEM: f32 = cell_ui::tokens::space::_64;
+pub const NAV_ROW: f32 = cell_ui::tokens::space::_32;

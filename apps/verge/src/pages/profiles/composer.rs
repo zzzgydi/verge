@@ -12,19 +12,24 @@ use crate::domain::{
 };
 use crate::i18n::{self, Lang, tr};
 use crate::mcp::backend::McpNodePoolEntry;
-use crate::pages::components::tag_pill;
 use crate::pages::filters::contains_ignore_case;
 use crate::ui::UiAction;
 use crate::view::MainView;
+use cell_ui::palette as c;
+use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::{
+    Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput, Menu as CellMenu,
+    MenuItem as CellMenuItem, Placement as CellPlacement, SearchField as CellSearchField,
+    Side as CellSide,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    scroll::ScrollableElement as _,
+    input::{Editor, EditorState, InputEvent, InputState},
     tooltip::Tooltip,
     v_flex,
 };
@@ -1855,8 +1860,7 @@ pub(crate) fn open(
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
-                                    .font_medium()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().foreground)
                                     .child(tr(lang, "profiles.nodepool.compose.name_label")),
                             )
@@ -1865,7 +1869,7 @@ pub(crate) fn open(
                                     .debug_selector(|| "nodepool-compose-name".into())
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&name_input).small().readonly(pending)),
+                                    .child(CellInput::new(&name_input).disabled(pending)),
                             ),
                     )
                     .child(stepper)
@@ -1890,62 +1894,78 @@ pub(crate) fn open(
                             .justify_between()
                             .gap_2()
                             .child(
-                                Button::new("composer-preview-btn")
+                                div()
+                                    .flex_none()
                                     .debug_selector(|| "composer-preview-btn".into())
-                                    .outline()
-                                    .icon(IconName::Eye)
-                                    .disabled(pending)
-                                    .when(!pending, |b| b.cursor_pointer())
-                                    .label(tr(lang, "profiles.composer.preview"))
-                                    .on_click(move |_, _, cx| {
-                                        dispatch_preview(&preview_state, &preview_view, cx);
-                                    }),
+                                    .child(
+                                        CellButton::new("composer-preview-btn")
+                                            .variant(CellButtonVariant::Secondary)
+                                            .leading(CellIcon::Eye)
+                                            .disabled(pending)
+                                            .label(tr(lang, "profiles.composer.preview"))
+                                            .on_click(move |_, _, cx| {
+                                                dispatch_preview(
+                                                    &preview_state,
+                                                    &preview_view,
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
                             )
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_n(space::_8)
                                     .child(
-                                        Button::new("nodepool-compose-cancel")
+                                        div()
+                                            .flex_none()
                                             .debug_selector(|| "nodepool-compose-cancel".into())
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label(tr(lang, "common.cancel"))
-                                            .on_click(|_, window, cx| {
-                                                window.close_dialog(cx);
-                                            }),
+                                            .child(
+                                                CellButton::new("nodepool-compose-cancel")
+                                                    .variant(CellButtonVariant::Secondary)
+                                                    .label(tr(lang, "common.cancel"))
+                                                    .on_click(|_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                    }),
+                                            ),
                                     )
                                     .when_some(step.prev(), |bar, prev_step| {
                                         bar.child(
-                                            Button::new("composer-prev-btn")
+                                            div()
+                                                .flex_none()
                                                 .debug_selector(|| "composer-prev-btn".into())
-                                                .outline()
-                                                .disabled(pending)
-                                                .when(!pending, |b| b.cursor_pointer())
-                                                .icon(IconName::ChevronLeft)
-                                                .label(tr(lang, "profiles.composer.prev"))
-                                                .on_click(move |_, _, cx| {
-                                                    prev_state.update(cx, |s, cx| {
-                                                        s.step = prev_step;
-                                                        cx.notify();
-                                                    });
-                                                }),
+                                                .child(
+                                                    CellButton::new("composer-prev-btn")
+                                                        .variant(CellButtonVariant::Secondary)
+                                                        .leading(CellIcon::Back)
+                                                        .disabled(pending)
+                                                        .label(tr(lang, "profiles.composer.prev"))
+                                                        .on_click(move |_, _, cx| {
+                                                            prev_state.update(cx, |s, cx| {
+                                                                s.step = prev_step;
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                ),
                                         )
                                     })
                                     .when_some(step.next(), |bar, next_step| {
                                         bar.child(
-                                            Button::new("composer-next-btn")
+                                            div()
+                                                .flex_none()
                                                 .debug_selector(|| "composer-next-btn".into())
-                                                .primary()
-                                                .disabled(pending)
-                                                .when(!pending, |b| b.cursor_pointer())
-                                                .label(tr(lang, "profiles.composer.next"))
-                                                .on_click(move |_, _, cx| {
-                                                    next_state.update(cx, |s, cx| {
-                                                        s.step = next_step;
-                                                        cx.notify();
-                                                    });
-                                                }),
+                                                .child(
+                                                    CellButton::new("composer-next-btn")
+                                                        .variant(CellButtonVariant::Primary)
+                                                        .disabled(pending)
+                                                        .label(tr(lang, "profiles.composer.next"))
+                                                        .on_click(move |_, _, cx| {
+                                                            next_state.update(cx, |s, cx| {
+                                                                s.step = next_step;
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                ),
                                         )
                                     })
                                     .child({
@@ -1977,25 +1997,25 @@ fn render_stepper(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let muted_bg = cx.theme().muted;
     let primary = cx.theme().primary;
     let badge_ink = appearance::contrasting_swatch_ink(primary);
 
     h_flex()
         .w_full()
-        .p(px(3.))
-        .gap(px(4.))
-        .rounded(px(8.))
-        .bg(muted_bg)
-        .border_1()
-        .border_color(border)
+        .p_n(space::_4)
+        .gap_n(space::_4)
+        .squircle_look(radius::CONTROL, Look::new().fill(ink(c::MUTED, cx)))
         .children(WizardStep::ALL.map(|step| {
             let idx = step.index();
             let selected = active_step == step;
             let count = counts[idx];
             let step_state = state_entity.clone();
             let id = step.id();
+            let label_fg = if selected {
+                ink(c::FOREGROUND, cx)
+            } else {
+                ink(c::MUTED_FOREGROUND, cx)
+            };
             h_flex()
                 .id(SharedString::from(id))
                 .debug_selector(move || id.into())
@@ -2006,18 +2026,18 @@ fn render_stepper(
                 .gap_1p5()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
-                .border_1()
                 .cursor_pointer()
-                .when(selected, |el| {
-                    el.bg(cx.theme().group_box)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                })
-                .when(!selected, |el| {
-                    el.border_color(transparent_black())
-                        .hover(|s| s.bg(cx.theme().background.opacity(0.5)))
-                })
+                .squircle_look(
+                    radius::SM,
+                    if selected {
+                        Look::new()
+                            .fill(ink(c::CARD, cx))
+                            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+                    } else {
+                        Look::new().hover(ink(c::CARD, cx).opacity(0.6))
+                    },
+                )
+                .when(selected, |el| el.shadow(appearance::elevated_pill_shadows(cx)))
                 .on_click(move |_, _, cx| {
                     step_state.update(cx, |s, cx| {
                         if s.step != step {
@@ -2033,34 +2053,25 @@ fn render_stepper(
                         .items_center()
                         .justify_center()
                         .rounded(px(9.))
-                        .text_size(px(10.5))
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::CAPTION.tabular())
                         .when(selected, |b| b.bg(primary).text_color(badge_ink))
                         .when(!selected, |b| {
-                            b.bg(cx.theme().background)
-                                .border_1()
-                                .border_color(border)
-                                .text_color(cx.theme().muted_foreground)
+                            b.bg(ink(c::CARD, cx))
+                                .text_color(ink(c::MUTED_FOREGROUND, cx))
                         })
                         .child((idx + 1).to_string()),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .when(selected, |t| {
-                            t.font_medium().text_color(cx.theme().foreground)
-                        })
-                        .when(!selected, |t| t.text_color(cx.theme().muted_foreground))
-                        .child(tr(lang, step.label_key())),
-                )
+                .child(crate::cell_bridge::fade_text(
+                    tr(lang, step.label_key()),
+                    style::LABEL,
+                    false,
+                    label_fg,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::CAPTION.tabular())
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("({count})")),
                 )
@@ -2074,8 +2085,6 @@ fn render_step_nodes(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let well_bg = appearance::well_background(cx);
     let mono = cx.theme().mono_font_family.clone();
 
     let state = state_entity.read(cx);
@@ -2129,24 +2138,25 @@ fn render_step_nodes(
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(
             v_flex()
                 .w_full()
                 .flex_shrink_0()
-                .p_2()
-                .gap_1p5()
+                .px_n(space::_12)
+                .py_n(space::_10)
+                .gap_n(space::_8)
                 .border_b_1()
-                .border_color(border)
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                 .child(
                     div()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(pool_header),
                 )
@@ -2154,92 +2164,90 @@ fn render_step_nodes(
                     div()
                         .debug_selector(|| "composer-node-search".into())
                         .w_full()
-                        .child(
-                            Input::new(&state.search_input)
-                                .small()
-                                .cleanable(true)
-                                .prefix(Icon::new(IconName::Search).size(px(13.))),
-                        ),
+                        .child(CellSearchField::new(&state.search_input)),
                 ),
         )
         .child(
-            div()
-                .id("composer-pool-list")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(if pool_empty {
+            super::FrostedScroll::vertical(
+                "composer-pool-list",
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .child(if pool_empty {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.nodes.empty_pool"))
                         .into_any_element()
                 } else if filtered_pool.is_empty() {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.nodes.empty_search"))
                         .into_any_element()
                 } else {
-                    v_flex()
-                        .w_full()
-                        .children(filtered_pool.iter().enumerate().map(|(idx, &pool_idx)| {
-                            let opt = &state.pool_nodes[pool_idx];
-                            let added_count =
-                                counts_by_id.get(opt.node_id.as_str()).copied().unwrap_or(0);
-                            let add_state = state_entity.clone();
-                            let add_id = opt.node_id.clone();
-                            let add_name = opt.name.clone();
-                            let btn_id = format!("composer-pool-add-{idx}");
-                            let dbg_id = btn_id.clone();
-                            let add_tip = if added_count > 0 {
-                                tr(lang, "profiles.composer.nodes.add_line")
-                            } else {
-                                tr(lang, "profiles.composer.nodes.add")
-                            };
-                            let proto = opt.protocol.to_ascii_uppercase();
+                    let mut rows = v_flex().w_full();
+                    for (idx, &pool_idx) in filtered_pool.iter().enumerate() {
+                        if idx > 0 {
+                            rows = rows.child(crate::cell_bridge::cell_list_divider(cx));
+                        }
+                        let opt = &state.pool_nodes[pool_idx];
+                        let added_count =
+                            counts_by_id.get(opt.node_id.as_str()).copied().unwrap_or(0);
+                        let add_state = state_entity.clone();
+                        let add_id = opt.node_id.clone();
+                        let add_name = opt.name.clone();
+                        let btn_id = format!("composer-pool-add-{idx}");
+                        let dbg_id = btn_id.clone();
+                        let add_tip = if added_count > 0 {
+                            tr(lang, "profiles.composer.nodes.add_line")
+                        } else {
+                            tr(lang, "profiles.composer.nodes.add")
+                        };
+                        let proto = opt.protocol.to_ascii_uppercase();
 
+                        rows = rows.child(
                             h_flex()
                                 .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .gap_2()
+                                .px_n(space::_12)
+                                .py_n(space::_8)
+                                .gap_n(space::_8)
                                 .items_center()
                                 .justify_between()
-                                .border_b_1()
-                                .border_color(border.opacity(0.6))
-                                .hover(|s| s.bg(cx.theme().background.opacity(0.55)))
+                                .hover(|s| s.bg(ink(c::ACCENT, cx)))
                                 .child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .gap(px(2.))
+                                        .gap_n(space::_2)
                                         .child(
                                             h_flex()
                                                 .w_full()
                                                 .min_w_0()
                                                 .items_center()
                                                 .gap_1()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(opt.name.clone()),
-                                                )
+                                                .child(crate::cell_bridge::fade_text(
+                                                    opt.name.clone(),
+                                                    style::LABEL,
+                                                    false,
+                                                    ink(c::FOREGROUND, cx),
+                                                    cx,
+                                                ))
                                                 .when(added_count > 0, |row| {
                                                     row.child(
-                                                        tag_pill(
-                                                            format!("×{added_count}"),
-                                                            true,
-                                                            cx,
-                                                        )
-                                                        .font_features(appearance::tabular_nums()),
+                                                        div()
+                                                            .font_features(
+                                                                appearance::tabular_nums(),
+                                                            )
+                                                            .child(
+                                                                CellBadge::new(format!(
+                                                                    "×{added_count}"
+                                                                ))
+                                                                .variant(CellBadgeVariant::Tinted),
+                                                            ),
                                                     )
                                                 }),
                                         )
@@ -2249,7 +2257,7 @@ fn render_step_nodes(
                                                 .min_w_0()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .text_size(px(10.5))
+                                                .type_style(style::CAPTION)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(
                                                     div()
@@ -2257,12 +2265,13 @@ fn render_step_nodes(
                                                         .font_family(mono.clone())
                                                         .child(proto),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(opt.source_label.clone()),
-                                                )
+                                                .child(crate::cell_bridge::fade_text(
+                                                    opt.source_label.clone(),
+                                                    style::CAPTION,
+                                                    false,
+                                                    ink(c::MUTED_FOREGROUND, cx),
+                                                    cx,
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
@@ -2272,29 +2281,33 @@ fn render_step_nodes(
                                         ),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(btn_id))
+                                    div()
+                                        .id(SharedString::from(format!("{btn_id}-wrap")))
+                                        .flex_none()
                                         .debug_selector(move || dbg_id)
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px(px(7.))
-                                        .outline()
-                                        .cursor_pointer()
-                                        .icon(IconName::Plus)
-                                        .tooltip(add_tip)
-                                        .accessibility_label(add_tip)
-                                        .on_click(move |_, window, cx| {
-                                            add_state.update(cx, |s, cx| {
-                                                s.add_node_instance(
-                                                    add_id.clone(),
-                                                    add_name.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                        }))
-                        .into_any_element()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(add_tip).build(window, cx)
+                                        })
+                                        .child(
+                                            CellButton::new(SharedString::from(btn_id))
+                                                .variant(CellButtonVariant::Icon)
+                                                .icon(CellIcon::Plus)
+                                                .icon_size(I::SM)
+                                                .on_click(move |_, window, cx| {
+                                                    add_state.update(cx, |s, cx| {
+                                                        s.add_node_instance(
+                                                            add_id.clone(),
+                                                            add_name.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
+                                ),
+                        );
+                    }
+                    rows.into_any_element()
                 }),
         );
 
@@ -2303,41 +2316,41 @@ fn render_step_nodes(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px_3()
-                .py_2()
+                .px_n(space::_16)
+                .py_n(space::_10)
                 .items_center()
                 .justify_between()
                 .border_b_1()
-                .border_color(border)
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                 .child(
                     div()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(selected_header),
                 ),
         )
         .child(
-            div()
-                .id("composer-selected-lines")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(if state.nodes.is_empty() {
+            super::FrostedScroll::vertical(
+                "composer-selected-lines",
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .child(if state.nodes.is_empty() {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.nodes.empty_selected"))
                         .into_any_element()
@@ -2382,6 +2395,7 @@ fn render_step_nodes(
                                     None
                                 };
 
+                                let dialer_active = node.dialer.is_some();
                                 let dialer_label: SharedString = match node.dialer.as_deref() {
                                     Some(d) => SharedString::from(d.to_owned()),
                                     None => SharedString::from(tr(
@@ -2408,11 +2422,11 @@ fn render_step_nodes(
 
                                 v_flex()
                                     .w_full()
-                                    .px_3()
-                                    .py_2()
-                                    .gap_1p5()
+                                    .px_n(space::_16)
+                                    .py_n(space::_10)
+                                    .gap_n(space::_6)
                                     .border_b_1()
-                                    .border_color(border.opacity(0.6))
+                                    .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                                     .child(
                                         h_flex()
                                             .w_full()
@@ -2429,31 +2443,27 @@ fn render_step_nodes(
                                                         div()
                                                             .flex_shrink_0()
                                                             .font_family(mono.clone())
-                                                            .text_size(px(10.5))
+                                                            .type_style(style::CAPTION)
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(node.node_id.clone()),
                                                     )
                                                     .when_some(source_desc, |row, desc| {
-                                                        row.child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_size(px(11.))
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
-                                                                )
-                                                                .child(desc),
-                                                        )
-                                                    })
-                                                    .when(pool_meta.is_none(), |row| {
-                                                        row.child(tag_pill(
-                                                            tr(
-                                                                lang,
-                                                                "profiles.composer.nodes.missing_pool",
-                                                            ),
+                                                        row.child(crate::cell_bridge::fade_text(
+                                                            desc,
+                                                            style::CAPTION,
                                                             false,
+                                                            ink(c::MUTED_FOREGROUND, cx),
                                                             cx,
                                                         ))
+                                                    })
+                                                    .when(pool_meta.is_none(), |row| {
+                                                        row.child(
+                                                            CellBadge::new(tr(
+                                                                lang,
+                                                                "profiles.composer.nodes.missing_pool",
+                                                            ))
+                                                            .variant(CellBadgeVariant::Warning),
+                                                        )
                                                     }),
                                             )
                                             .child(
@@ -2463,68 +2473,58 @@ fn render_step_nodes(
                                                     .gap_1()
                                                     .when(pool_meta.is_none(), |actions| {
                                                         actions.child(
-                                                            Button::new(SharedString::from(
-                                                                replace_id,
-                                                            ))
-                                                            .debug_selector(move || {
-                                                                replace_dbg
-                                                            })
-                                                            .xsmall()
-                                                            .h(px(22.))
-                                                            .px(px(6.))
-                                                            .outline()
-                                                            .dropdown_caret(true)
-                                                            .disabled(pool_empty)
-                                                            .when(!pool_empty, |b| {
-                                                                b.cursor_pointer()
-                                                            })
-                                                            .tooltip(tr(
-                                                                lang,
-                                                                "profiles.composer.nodes.replace_tip",
-                                                            ))
-                                                            .label(tr(
-                                                                lang,
-                                                                "profiles.composer.nodes.replace",
-                                                            ))
-                                                            .dropdown_menu(move |menu, _, cx| {
-                                                                let state = replace_state.read(cx);
-                                                                let mut menu = menu
-                                                                    .scrollable(true)
-                                                                    .max_h(px(240.));
-                                                                if state.pool_nodes.is_empty() {
-                                                                    return menu.item(
-                                                                        PopupMenuItem::new(tr(
-                                                                            lang,
-                                                                            "profiles.composer.nodes.empty_pool",
-                                                                        ))
-                                                                        .disabled(true),
-                                                                    );
-                                                                }
-                                                                for opt in &state.pool_nodes {
-                                                                    let display = if opt
-                                                                        .short_id
-                                                                        .is_empty()
-                                                                    {
-                                                                        format!(
-                                                                            "{} · {}",
-                                                                            opt.name,
-                                                                            opt.source_label
-                                                                        )
-                                                                    } else {
-                                                                        format!(
-                                                                            "{} · {} ({})",
-                                                                            opt.name,
-                                                                            opt.source_label,
-                                                                            opt.short_id
-                                                                        )
-                                                                    };
-                                                                    let next_id =
-                                                                        opt.node_id.clone();
-                                                                    let st = replace_state.clone();
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(display)
+                                                            ComposerDropdown::new(
+                                                                SharedString::from(replace_id),
+                                                                tr(
+                                                                    lang,
+                                                                    "profiles.composer.nodes.replace",
+                                                                ),
+                                                                move |cx| {
+                                                                    let state =
+                                                                        replace_state.read(cx);
+                                                                    if state.pool_nodes.is_empty() {
+                                                                        return vec![
+                                                                            ComposerMenuEntry::item(
+                                                                                tr(
+                                                                                    lang,
+                                                                                    "profiles.composer.nodes.empty_pool",
+                                                                                ),
+                                                                            )
+                                                                            .disabled(true),
+                                                                        ];
+                                                                    }
+                                                                    state
+                                                                        .pool_nodes
+                                                                        .iter()
+                                                                        .map(|opt| {
+                                                                            let display = if opt
+                                                                                .short_id
+                                                                                .is_empty()
+                                                                            {
+                                                                                format!(
+                                                                                    "{} · {}",
+                                                                                    opt.name,
+                                                                                    opt.source_label
+                                                                                )
+                                                                            } else {
+                                                                                format!(
+                                                                                    "{} · {} ({})",
+                                                                                    opt.name,
+                                                                                    opt.source_label,
+                                                                                    opt.short_id
+                                                                                )
+                                                                            };
+                                                                            let next_id =
+                                                                                opt.node_id.clone();
+                                                                            let st =
+                                                                                replace_state
+                                                                                    .clone();
+                                                                            ComposerMenuEntry::item(
+                                                                                display,
+                                                                            )
+                                                                            .icon(CellIcon::Network)
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, cx| {
                                                                                     st.update(
                                                                                         cx,
                                                                                         |s, cx| {
@@ -2536,61 +2536,93 @@ fn render_step_nodes(
                                                                                         },
                                                                                     );
                                                                                 },
-                                                                            ),
-                                                                    );
-                                                                }
-                                                                menu
-                                                            }),
+                                                                            )
+                                                                        })
+                                                                        .collect()
+                                                                },
+                                                            )
+                                                            .debug_id(SharedString::from(
+                                                                replace_dbg,
+                                                            ))
+                                                            .leading_icon(CellIcon::Swap)
+                                                            .disabled(pool_empty)
+                                                            .tooltip(tr(
+                                                                lang,
+                                                                "profiles.composer.nodes.replace_tip",
+                                                            ))
+                                                            .menu_width(240.),
                                                         )
                                                     })
                                                     .child(
-                                                        Button::new(SharedString::from(dup_id))
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "{dup_id}-wrap"
+                                                            )))
+                                                            .flex_none()
                                                             .debug_selector(move || dup_dbg)
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .w(px(22.))
-                                                            .h(px(22.))
-                                                            .icon(IconName::Plus)
-                                                            .tooltip(tr(
-                                                                lang,
-                                                                "profiles.composer.nodes.add_line",
-                                                            ))
-                                                            .accessibility_label(tr(
-                                                                lang,
-                                                                "profiles.composer.nodes.add_line",
-                                                            ))
-                                                            .cursor_pointer()
-                                                            .on_click(move |_, window, cx| {
-                                                                dup_state.update(cx, |s, cx| {
-                                                                    s.add_node_instance(
-                                                                        dup_node_id.clone(),
-                                                                        dup_base.clone(),
-                                                                        window,
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(tr(
+                                                                    lang,
+                                                                    "profiles.composer.nodes.add_line",
+                                                                ))
+                                                                .build(window, cx)
+                                                            })
+                                                            .child(
+                                                                CellButton::new(SharedString::from(
+                                                                    dup_id,
+                                                                ))
+                                                                .variant(CellButtonVariant::Icon)
+                                                                .icon(CellIcon::Plus)
+                                                                .icon_size(I::SM)
+                                                                .on_click(move |_, window, cx| {
+                                                                    dup_state.update(
                                                                         cx,
+                                                                        |s, cx| {
+                                                                            s.add_node_instance(
+                                                                                dup_node_id.clone(),
+                                                                                dup_base.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
                                                                     );
-                                                                });
-                                                            }),
+                                                                }),
+                                                            ),
                                                     )
                                                     .child(
-                                                        Button::new(SharedString::from(del_id))
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "{del_id}-wrap"
+                                                            )))
+                                                            .flex_none()
                                                             .debug_selector(move || del_dbg)
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .w(px(22.))
-                                                            .h(px(22.))
-                                                            .icon(gpui_kit::assets::IconName::Trash)
-                                                            .tooltip(tr(lang, "common.delete"))
-                                                            .accessibility_label(tr(
-                                                                lang,
-                                                                "common.delete",
-                                                            ))
-                                                            .text_color(cx.theme().danger)
-                                                            .cursor_pointer()
-                                                            .on_click(move |_, _, cx| {
-                                                                remove_state.update(cx, |s, cx| {
-                                                                    s.remove_node_line(uid, cx);
-                                                                });
-                                                            }),
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(tr(
+                                                                    lang,
+                                                                    "common.delete",
+                                                                ))
+                                                                .build(window, cx)
+                                                            })
+                                                            .child(
+                                                                CellButton::new(SharedString::from(
+                                                                    del_id,
+                                                                ))
+                                                                .variant(CellButtonVariant::Icon)
+                                                                .icon_slot(CellIcon::Trash.el(
+                                                                    I::SM,
+                                                                    ink(c::DESTRUCTIVE, cx),
+                                                                ))
+                                                                .on_click(move |_, _, cx| {
+                                                                    remove_state.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.remove_node_line(
+                                                                                uid, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            ),
                                                     ),
                                             ),
                                     )
@@ -2604,7 +2636,7 @@ fn render_step_nodes(
                                                     .debug_selector(move || alias_dbg)
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(Input::new(&node.alias_input).small()),
+                                                    .child(CellInput::new(&node.alias_input)),
                                             )
                                             .child(
                                                 h_flex()
@@ -2613,7 +2645,7 @@ fn render_step_nodes(
                                                     .gap_1()
                                                     .child(
                                                         div()
-                                                            .text_size(px(11.))
+                                                            .type_style(style::CAPTION)
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(tr(
                                                                 lang,
@@ -2621,19 +2653,10 @@ fn render_step_nodes(
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new(SharedString::from(dialer_id))
-                                                            .debug_selector(move || {
-                                                                dialer_dbg
-                                                            })
-                                                            .xsmall()
-                                                            .h(px(metrics::COMPACT_CONTROL))
-                                                            .w(px(136.))
-                                                            .outline()
-                                                            .dropdown_caret(true)
-                                                            .cursor_pointer()
-                                                            .tooltip(dialer_label.clone())
-                                                            .label(dialer_label)
-                                                            .dropdown_menu(move |menu, _, cx| {
+                                                        ComposerDropdown::new(
+                                                            SharedString::from(dialer_id),
+                                                            dialer_label.clone(),
+                                                            move |cx| {
                                                                 let state = dialer_state.read(cx);
                                                                 let dialer_current = state
                                                                     .nodes
@@ -2642,35 +2665,30 @@ fn render_step_nodes(
                                                                     .and_then(|n| {
                                                                         n.dialer.as_deref()
                                                                     });
-                                                                let mut menu = menu
-                                                                    .scrollable(true)
-                                                                    .max_h(px(240.))
-                                                                    .item(
-                                                                        PopupMenuItem::new(tr(
-                                                                            lang,
-                                                                            "profiles.composer.nodes.dialer_none",
-                                                                        ))
-                                                                        .checked(
-                                                                            dialer_current.is_none(),
-                                                                        )
-                                                                        .on_click({
-                                                                            let st =
-                                                                                dialer_state.clone();
-                                                                            move |_, _, cx| {
-                                                                                st.update(
-                                                                                    cx,
-                                                                                    |s, cx| {
-                                                                                        s.set_node_dialer(
-                                                                                            uid,
-                                                                                            None,
-                                                                                            cx,
-                                                                                        );
-                                                                                    },
-                                                                                );
-                                                                            }
-                                                                        }),
-                                                                    );
-                                                                let mut added_sep = false;
+                                                                let mut entries = vec![
+                                                                    ComposerMenuEntry::item(tr(
+                                                                        lang,
+                                                                        "profiles.composer.nodes.dialer_none",
+                                                                    ))
+                                                                    .active(
+                                                                        dialer_current.is_none(),
+                                                                    )
+                                                                    .on_click({
+                                                                        let st =
+                                                                            dialer_state.clone();
+                                                                        move |_, cx| {
+                                                                            st.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    s.set_node_dialer(
+                                                                                        uid, None,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                    }),
+                                                                ];
                                                                 let mut seen = HashSet::new();
                                                                 for other in &state.nodes {
                                                                     if other.uid == uid {
@@ -2692,38 +2710,39 @@ fn render_step_nodes(
                                                                     if !seen.insert(val.clone()) {
                                                                         continue;
                                                                     }
-                                                                    if !added_sep {
-                                                                        menu = menu.separator();
-                                                                        added_sep = true;
-                                                                    }
                                                                     let checked = dialer_current
                                                                         == Some(val.as_str());
                                                                     let st = dialer_state.clone();
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(
+                                                                    entries.push(
+                                                                        ComposerMenuEntry::item(
                                                                             val.clone(),
                                                                         )
-                                                                        .checked(checked)
-                                                                        .on_click(
-                                                                            move |_, _, cx| {
-                                                                                st.update(
-                                                                                    cx,
-                                                                                    |s, cx| {
-                                                                                        s.set_node_dialer(
-                                                                                            uid,
-                                                                                            Some(
-                                                                                                val.clone(),
-                                                                                            ),
-                                                                                            cx,
-                                                                                        );
-                                                                                    },
-                                                                                );
-                                                                            },
-                                                                        ),
+                                                                        .icon(CellIcon::Network)
+                                                                        .active(checked)
+                                                                        .on_click(move |_, cx| {
+                                                                            st.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    s.set_node_dialer(
+                                                                                        uid,
+                                                                                        Some(
+                                                                                            val.clone(),
+                                                                                        ),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        }),
                                                                     );
                                                                 }
-                                                                menu
-                                                            }),
+                                                                entries
+                                                            },
+                                                        )
+                                                        .debug_id(SharedString::from(dialer_dbg))
+                                                        .tooltip(dialer_label)
+                                                        .active(dialer_active)
+                                                        .max_w(px(136.))
+                                                        .menu_width(210.),
                                                     ),
                                             ),
                                     )
@@ -2731,7 +2750,7 @@ fn render_step_nodes(
                                         row.child(
                                             div()
                                                 .debug_selector(move || alias_err_dbg)
-                                                .text_size(px(11.))
+                                                .type_style(style::CAPTION)
                                                 .text_color(cx.theme().danger)
                                                 .child(message),
                                         )
@@ -2757,8 +2776,6 @@ fn render_step_groups(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let well_bg = appearance::well_background(cx);
     let mono = cx.theme().mono_font_family.clone();
 
     let state = state_entity.read(cx);
@@ -2791,136 +2808,136 @@ fn render_step_groups(
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px_2p5()
-                .py_2()
+                .px_n(space::_12)
+                .py_n(space::_10)
                 .items_center()
                 .justify_between()
                 .border_b_1()
-                .border_color(border)
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                 .child(
                     div()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(list_header),
                 )
                 .child(
-                    Button::new("composer-group-add")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "composer-group-add".into())
-                        .xsmall()
-                        .h(px(24.))
-                        .px(px(7.))
-                        .outline()
-                        .cursor_pointer()
-                        .icon(IconName::Plus)
-                        .label(tr(lang, "profiles.composer.groups.add"))
-                        .on_click(move |_, window, cx| {
-                            add_group_state.update(cx, |s, cx| s.add_group(window, cx));
-                        }),
+                        .child(
+                            CellButton::new("composer-group-add")
+                                .variant(CellButtonVariant::Secondary)
+                                .leading(CellIcon::Plus)
+                                .label(tr(lang, "profiles.composer.groups.add"))
+                                .on_click(move |_, window, cx| {
+                                    add_group_state.update(cx, |s, cx| s.add_group(window, cx));
+                                }),
+                        ),
                 ),
         )
         .child(
-            div()
-                .id("composer-groups-list")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(if state.groups.is_empty() {
+            super::FrostedScroll::vertical(
+                "composer-groups-list",
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .child(if state.groups.is_empty() {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.groups.empty"))
                         .into_any_element()
                 } else {
-                    v_flex()
-                        .w_full()
-                        .children(state.groups.iter().zip(&group_name_vals).enumerate().map(
-                            |(idx, (g, raw_name))| {
-                                let g_uid = g.uid;
-                                let g_name = {
-                                    let trimmed = raw_name.trim();
-                                    if trimmed.is_empty() {
-                                        g.last_name.as_str()
-                                    } else {
-                                        trimmed
-                                    }
-                                };
-                                let is_selected = selected_uid == Some(g_uid);
-                                let select_state = state_entity.clone();
-                                let up_state = state_entity.clone();
-                                let down_state = state_entity.clone();
-                                let del_state = state_entity.clone();
-                                let row_id = format!("composer-group-row-{idx}");
-                                let row_dbg = row_id.clone();
-                                let del_id = format!("composer-group-delete-{idx}");
-                                let del_dbg = del_id.clone();
+                    let mut rows = v_flex().w_full();
+                    for (idx, (g, raw_name)) in
+                        state.groups.iter().zip(&group_name_vals).enumerate()
+                    {
+                        if idx > 0 {
+                            rows = rows.child(crate::cell_bridge::cell_list_divider(cx));
+                        }
+                        let g_uid = g.uid;
+                        let g_name = {
+                            let trimmed = raw_name.trim();
+                            if trimmed.is_empty() {
+                                g.last_name.as_str()
+                            } else {
+                                trimmed
+                            }
+                        };
+                        let is_selected = selected_uid == Some(g_uid);
+                        let select_state = state_entity.clone();
+                        let up_state = state_entity.clone();
+                        let down_state = state_entity.clone();
+                        let del_state = state_entity.clone();
+                        let row_id = format!("composer-group-row-{idx}");
+                        let row_dbg = row_id.clone();
+                        let del_id = format!("composer-group-delete-{idx}");
+                        let del_dbg = del_id.clone();
 
-                                h_flex()
-                                    .id(SharedString::from(row_id))
-                                    .debug_selector(move || row_dbg)
-                                    .relative()
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_2()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(border.opacity(0.6))
-                                    .cursor_pointer()
-                                    .when(is_selected, |el| el.bg(cx.theme().accent.opacity(0.5)))
-                                    .when(!is_selected, |el| {
-                                        el.hover(|s| s.bg(cx.theme().background.opacity(0.55)))
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        select_state.update(cx, |s, cx| {
-                                            if s.selected_group_uid != Some(g_uid) {
-                                                s.selected_group_uid = Some(g_uid);
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .when(is_selected, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top_0()
-                                                .bottom_0()
-                                                .w(px(3.))
-                                                .bg(cx.theme().primary),
-                                        )
-                                    })
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(if g_name.is_empty() {
-                                                        "—".to_owned()
-                                                    } else {
-                                                        g_name.to_owned()
-                                                    }),
-                                            )
+                        rows = rows.child(
+                            h_flex()
+                                .id(SharedString::from(row_id))
+                                .debug_selector(move || row_dbg)
+                                .relative()
+                                .w_full()
+                                .px_n(space::_12)
+                                .py_n(space::_10)
+                                .gap_1p5()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .when(is_selected, |el| el.bg(ink(c::SIDEBAR_SELECTED, cx)))
+                                .when(!is_selected, |el| {
+                                    el.hover(|s| s.bg(ink(c::ACCENT, cx)))
+                                })
+                                .on_click(move |_, _, cx| {
+                                    select_state.update(cx, |s, cx| {
+                                        if s.selected_group_uid != Some(g_uid) {
+                                            s.selected_group_uid = Some(g_uid);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .when(is_selected, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(3.))
+                                            .bg(ink(c::PRIMARY, cx)),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_n(space::_2)
+                                        .child(crate::cell_bridge::fade_text(
+                                            if g_name.is_empty() {
+                                                "—".to_owned()
+                                            } else {
+                                                g_name.to_owned()
+                                            },
+                                            style::LABEL,
+                                            false,
+                                            ink(c::FOREGROUND, cx),
+                                            cx,
+                                        ))
                                             .child(
                                                 h_flex()
                                                     .items_center()
@@ -2928,16 +2945,13 @@ fn render_step_groups(
                                                     .child(
                                                         div()
                                                             .font_family(mono.clone())
-                                                            .text_size(px(10.5))
+                                                            .type_style(style::CAPTION)
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(g.group_type.clone()),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.5))
-                                                            .font_features(
-                                                                appearance::tabular_nums(),
-                                                            )
+                                                            .type_style(style::CAPTION.tabular())
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(format!(
                                                                 "· {}",
@@ -2953,22 +2967,19 @@ fn render_step_groups(
                                             )))
                                             .flex_shrink_0()
                                             .items_center()
-                                            .gap(px(2.))
+                                            .gap_n(space::_2)
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
                                             .on_click(|_, _, cx| cx.stop_propagation())
                                             .child(
-                                                Button::new(SharedString::from(format!(
+                                                CellButton::new(SharedString::from(format!(
                                                     "composer-group-up-{idx}"
                                                 )))
-                                                .ghost()
-                                                .xsmall()
-                                                .w(px(20.))
-                                                .h(px(20.))
-                                                .icon(IconName::ChevronUp)
+                                                .variant(CellButtonVariant::Icon)
+                                                .icon(CellIcon::ChevronUp)
+                                                .icon_size(I::SM)
                                                 .disabled(idx == 0)
-                                                .when(idx > 0, |b| b.cursor_pointer())
                                                 .on_click(move |_, _, cx| {
                                                     up_state.update(cx, |s, cx| {
                                                         s.move_group(g_uid, -1, cx);
@@ -2976,18 +2987,13 @@ fn render_step_groups(
                                                 }),
                                             )
                                             .child(
-                                                Button::new(SharedString::from(format!(
+                                                CellButton::new(SharedString::from(format!(
                                                     "composer-group-down-{idx}"
                                                 )))
-                                                .ghost()
-                                                .xsmall()
-                                                .w(px(20.))
-                                                .h(px(20.))
-                                                .icon(IconName::ChevronDown)
+                                                .variant(CellButtonVariant::Icon)
+                                                .icon(CellIcon::ChevronDown)
+                                                .icon_size(I::SM)
                                                 .disabled(idx + 1 >= total_groups)
-                                                .when(idx + 1 < total_groups, |b| {
-                                                    b.cursor_pointer()
-                                                })
                                                 .on_click(move |_, _, cx| {
                                                     down_state.update(cx, |s, cx| {
                                                         s.move_group(g_uid, 1, cx);
@@ -2995,27 +3001,34 @@ fn render_step_groups(
                                                 }),
                                             )
                                             .child(
-                                                Button::new(SharedString::from(del_id))
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "{del_id}-wrap"
+                                                    )))
+                                                    .flex_none()
                                                     .debug_selector(move || del_dbg)
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w(px(20.))
-                                                    .h(px(20.))
-                                                    .icon(gpui_kit::assets::IconName::Trash)
-                                                    .text_color(cx.theme().danger)
-                                                    .tooltip(tr(lang, "common.delete"))
-                                                    .accessibility_label(tr(lang, "common.delete"))
-                                                    .cursor_pointer()
-                                                    .on_click(move |_, _, cx| {
-                                                        del_state.update(cx, |s, cx| {
-                                                            s.remove_group(g_uid, cx);
-                                                        });
-                                                    }),
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tr(lang, "common.delete"))
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        CellButton::new(SharedString::from(del_id))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon_slot(CellIcon::Trash.el(
+                                                                I::SM,
+                                                                ink(c::DESTRUCTIVE, cx),
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                del_state.update(cx, |s, cx| {
+                                                                    s.remove_group(g_uid, cx);
+                                                                });
+                                                            }),
+                                                    ),
                                             ),
-                                    )
-                            },
-                        ))
-                        .into_any_element()
+                                    ),
+                        );
+                    }
+                    rows.into_any_element()
                 }),
         );
 
@@ -3035,15 +3048,17 @@ fn render_step_groups(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(match active_idx {
             None => div()
                 .p_3()
-                .text_xs()
+                .type_style(style::NOTE)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "profiles.composer.groups.empty"))
                 .into_any_element(),
@@ -3069,25 +3084,22 @@ fn render_step_groups(
                 let add_all_state = state_entity.clone();
                 let member_total = group.proxies.len();
 
-                div()
-                    .id("composer-group-editor-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .p_3()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_1()
+                super::FrostedScroll::vertical(
+                    "composer-group-editor-scroll",
+                    ink(c::CARD, cx),
+                    super::FrostedEdgeMode::TopFrost,
+                )
+                .scrollbar(true)
+                .px_n(space::_16)
+                .py_n(space::_14)
+                .gap_n(space::_12)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_medium()
+                                            .type_style(style::LABEL)
                                             .text_color(cx.theme().foreground)
                                             .child(tr(lang, "profiles.composer.groups.name_label")),
                                     )
@@ -3095,7 +3107,7 @@ fn render_step_groups(
                                         div()
                                             .debug_selector(|| "composer-group-name".into())
                                             .w_full()
-                                            .child(Input::new(&group.name_input).small()),
+                                            .child(CellInput::new(&group.name_input)),
                                     ),
                             )
                             .child(
@@ -3104,8 +3116,7 @@ fn render_step_groups(
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_medium()
+                                            .type_style(style::LABEL)
                                             .text_color(cx.theme().foreground)
                                             .child(tr(lang, "profiles.composer.groups.type_label")),
                                     )
@@ -3119,7 +3130,7 @@ fn render_step_groups(
                                                 .debug_selector(move || dbg)
                                                 .xsmall()
                                                 .h(px(metrics::COMPACT_CONTROL))
-                                                .px(px(9.))
+                                                .px_n(space::_10)
                                                 .outline()
                                                 .cursor_pointer()
                                                 .label(gt)
@@ -3127,7 +3138,6 @@ fn render_step_groups(
                                                     b.bg(cx.theme().accent)
                                                         .border_color(cx.theme().list_active_border)
                                                         .text_color(cx.theme().accent_foreground)
-                                                        .font_medium()
                                                 })
                                                 .on_click(move |_, window, cx| {
                                                     type_state.update(cx, |s, cx| {
@@ -3150,8 +3160,7 @@ fn render_step_groups(
                                                 .gap_1()
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_medium()
+                                                        .type_style(style::LABEL)
                                                         .text_color(cx.theme().foreground)
                                                         .child(tr(
                                                             lang,
@@ -3164,9 +3173,7 @@ fn render_step_groups(
                                                             "composer-group-url".into()
                                                         })
                                                         .w_full()
-                                                        .child(
-                                                            Input::new(&group.url_input).small(),
-                                                        ),
+                                                        .child(CellInput::new(&group.url_input)),
                                                 ),
                                         )
                                         .child(
@@ -3176,8 +3183,7 @@ fn render_step_groups(
                                                 .gap_1()
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_medium()
+                                                        .type_style(style::LABEL)
                                                         .text_color(cx.theme().foreground)
                                                         .child(tr(
                                                             lang,
@@ -3190,10 +3196,9 @@ fn render_step_groups(
                                                             "composer-group-interval".into()
                                                         })
                                                         .w_full()
-                                                        .child(
-                                                            Input::new(&group.interval_input)
-                                                                .small(),
-                                                        ),
+                                                        .child(CellInput::new(
+                                                            &group.interval_input,
+                                                        )),
                                                 ),
                                         ),
                                 )
@@ -3211,9 +3216,7 @@ fn render_step_groups(
                                             .flex_wrap()
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .font_features(appearance::tabular_nums())
+                                                    .type_style(style::LABEL.tabular())
                                                     .text_color(cx.theme().foreground)
                                                     .child(members_header),
                                             )
@@ -3229,7 +3232,7 @@ fn render_step_groups(
                                                             })
                                                             .xsmall()
                                                             .h(px(24.))
-                                                            .px(px(7.))
+                                                            .px_n(space::_8)
                                                             .ghost()
                                                             .disabled(!has_addable_nodes)
                                                             .when(has_addable_nodes, |b| {
@@ -3248,22 +3251,13 @@ fn render_step_groups(
                                                             }),
                                                     )
                                                     .child(
-                                                        Button::new("composer-member-add")
-                                                            .debug_selector(|| {
-                                                                "composer-member-add".into()
-                                                            })
-                                                            .xsmall()
-                                                            .h(px(24.))
-                                                            .px(px(8.))
-                                                            .outline()
-                                                            .dropdown_caret(true)
-                                                            .cursor_pointer()
-                                                            .icon(IconName::Plus)
-                                                            .label(tr(
+                                                        ComposerDropdown::new(
+                                                            "composer-member-add",
+                                                            tr(
                                                                 lang,
                                                                 "profiles.composer.groups.add_member",
-                                                            ))
-                                                            .dropdown_menu(move |menu, _, cx| {
+                                                            ),
+                                                            move |cx| {
                                                                 let state =
                                                                     add_member_state.read(cx);
                                                                 let Some(group) = state
@@ -3271,7 +3265,7 @@ fn render_step_groups(
                                                                     .iter()
                                                                     .find(|g| g.uid == uid)
                                                                 else {
-                                                                    return menu;
+                                                                    return Vec::new();
                                                                 };
                                                                 let current_name = group
                                                                     .name_input
@@ -3319,28 +3313,26 @@ fn render_step_groups(
                                                                     })
                                                                     .collect();
 
-                                                                let mut menu = menu
-                                                                    .scrollable(true)
-                                                                    .max_h(px(260.));
-                                                                let mut has_any = false;
+                                                                let mut entries = Vec::new();
                                                                 if !candidate_groups.is_empty() {
-                                                                    has_any = true;
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(tr(
-                                                                            lang,
-                                                                            "profiles.composer.groups.section_groups",
-                                                                        ))
-                                                                        .disabled(true),
+                                                                    entries.push(
+                                                                        ComposerMenuEntry::section(
+                                                                            tr(
+                                                                                lang,
+                                                                                "profiles.composer.groups.section_groups",
+                                                                            ),
+                                                                        ),
                                                                     );
                                                                     for gname in candidate_groups {
                                                                         let st =
                                                                             add_member_state.clone();
-                                                                        menu = menu.item(
-                                                                            PopupMenuItem::new(
+                                                                        entries.push(
+                                                                            ComposerMenuEntry::item(
                                                                                 gname.clone(),
                                                                             )
+                                                                            .icon(CellIcon::Layers)
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, cx| {
                                                                                     st.update(
                                                                                         cx,
                                                                                         |s, cx| {
@@ -3357,26 +3349,24 @@ fn render_step_groups(
                                                                     }
                                                                 }
                                                                 if !candidate_nodes.is_empty() {
-                                                                    if has_any {
-                                                                        menu = menu.separator();
-                                                                    }
-                                                                    has_any = true;
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(tr(
-                                                                            lang,
-                                                                            "profiles.composer.groups.section_nodes",
-                                                                        ))
-                                                                        .disabled(true),
+                                                                    entries.push(
+                                                                        ComposerMenuEntry::section(
+                                                                            tr(
+                                                                                lang,
+                                                                                "profiles.composer.groups.section_nodes",
+                                                                            ),
+                                                                        ),
                                                                     );
                                                                     for alias in candidate_nodes {
                                                                         let st =
                                                                             add_member_state.clone();
-                                                                        menu = menu.item(
-                                                                            PopupMenuItem::new(
+                                                                        entries.push(
+                                                                            ComposerMenuEntry::item(
                                                                                 alias.clone(),
                                                                             )
+                                                                            .icon(CellIcon::Network)
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, cx| {
                                                                                     st.update(
                                                                                         cx,
                                                                                         |s, cx| {
@@ -3393,28 +3383,26 @@ fn render_step_groups(
                                                                     }
                                                                 }
                                                                 if !candidate_builtins.is_empty() {
-                                                                    if has_any {
-                                                                        menu = menu.separator();
-                                                                    }
-                                                                    has_any = true;
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(tr(
-                                                                            lang,
-                                                                            "profiles.composer.groups.section_builtin",
-                                                                        ))
-                                                                        .disabled(true),
+                                                                    entries.push(
+                                                                        ComposerMenuEntry::section(
+                                                                            tr(
+                                                                                lang,
+                                                                                "profiles.composer.groups.section_builtin",
+                                                                            ),
+                                                                        ),
                                                                     );
                                                                     for builtin in
                                                                         candidate_builtins
                                                                     {
                                                                         let st =
                                                                             add_member_state.clone();
-                                                                        menu = menu.item(
-                                                                            PopupMenuItem::new(
+                                                                        entries.push(
+                                                                            ComposerMenuEntry::item(
                                                                                 builtin,
                                                                             )
+                                                                            .icon(CellIcon::Shield)
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, cx| {
                                                                                     st.update(
                                                                                         cx,
                                                                                         |s, cx| {
@@ -3430,30 +3418,42 @@ fn render_step_groups(
                                                                         );
                                                                     }
                                                                 }
-                                                                if !has_any {
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(tr(
-                                                                            lang,
-                                                                            "profiles.composer.groups.no_more_members",
-                                                                        ))
+                                                                if entries.is_empty() {
+                                                                    entries.push(
+                                                                        ComposerMenuEntry::item(
+                                                                            tr(
+                                                                                lang,
+                                                                                "profiles.composer.groups.no_more_members",
+                                                                            ),
+                                                                        )
                                                                         .disabled(true),
                                                                     );
                                                                 }
-                                                                menu
-                                                            }),
+                                                                entries
+                                                            },
+                                                        )
+                                                        .leading_icon(CellIcon::Plus)
+                                                        .placement(
+                                                            CellPlacement::new(
+                                                                CellSide::Below,
+                                                                CellAlign::End,
+                                                            )
+                                                            .gap(space::_6),
+                                                        )
+                                                        .menu_width(220.),
                                                     ),
                                             ),
                                     )
                                     .child(if group.proxies.is_empty() {
                                         div()
                                             .w_full()
-                                            .px_2p5()
-                                            .py_2()
-                                            .rounded(px(6.))
-                                            .bg(cx.theme().background)
-                                            .border_1()
-                                            .border_color(border)
-                                            .text_xs()
+                                            .px_n(space::_14)
+                                            .py_n(space::_10)
+                                            .squircle_look(
+                                                radius::CONTROL,
+                                                Look::new().fill(ink(c::MUTED, cx)),
+                                            )
+                                            .type_style(style::NOTE)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(tr(
                                                 lang,
@@ -3463,35 +3463,34 @@ fn render_step_groups(
                                     } else {
                                         v_flex()
                                             .w_full()
-                                            .rounded(px(6.))
-                                            .bg(cx.theme().background)
-                                            .border_1()
-                                            .border_color(border)
-                                            .overflow_hidden()
+                                            .squircle_look(
+                                                radius::CONTROL,
+                                                Look::new().fill(ink(c::MUTED, cx)).clip(),
+                                            )
                                             .children(group.proxies.iter().enumerate().map(
                                                 |(i, member)| {
-                                                    let (kind_key, accent) =
+                                                    let (kind_key, kind_variant) =
                                                         if group_set.contains(member.as_str()) {
                                                             (
                                                                 "profiles.composer.groups.kind_group",
-                                                                true,
+                                                                CellBadgeVariant::Tinted,
                                                             )
                                                         } else if node_set
                                                             .contains(member.as_str())
                                                         {
                                                             (
                                                                 "profiles.composer.groups.kind_node",
-                                                                false,
+                                                                CellBadgeVariant::Secondary,
                                                             )
                                                         } else if is_builtin_target(member) {
                                                             (
                                                                 "profiles.composer.groups.kind_builtin",
-                                                                false,
+                                                                CellBadgeVariant::Secondary,
                                                             )
                                                         } else {
                                                             (
                                                                 "profiles.composer.groups.kind_missing",
-                                                                false,
+                                                                CellBadgeVariant::Warning,
                                                             )
                                                         };
                                                     let up_st = state_entity.clone();
@@ -3507,14 +3506,16 @@ fn render_step_groups(
 
                                                     h_flex()
                                                         .w_full()
-                                                        .px_2p5()
-                                                        .py_1p5()
-                                                        .gap_2()
+                                                        .px_n(space::_12)
+                                                        .py_n(space::_8)
+                                                        .gap_n(space::_8)
                                                         .items_center()
                                                         .justify_between()
                                                         .when(i + 1 < member_total, |row| {
-                                                            row.border_b_1()
-                                                                .border_color(border.opacity(0.6))
+                                                            row.border_b_1().border_color(ink(
+                                                                c::HAIRLINE_SUBTLE,
+                                                                cx,
+                                                            ))
                                                         })
                                                         .child(
                                                             h_flex()
@@ -3527,10 +3528,10 @@ fn render_step_groups(
                                                                         .flex_shrink_0()
                                                                         .w(px(22.))
                                                                         .font_family(mono.clone())
-                                                                        .font_features(
-                                                                            appearance::tabular_nums(),
+                                                                        .type_style(
+                                                                            style::CAPTION
+                                                                                .tabular(),
                                                                         )
-                                                                        .text_size(px(10.5))
                                                                         .text_color(
                                                                             cx.theme()
                                                                                 .muted_foreground,
@@ -3541,114 +3542,134 @@ fn render_step_groups(
                                                                         )),
                                                                 )
                                                                 .child(
-                                                                    div()
-                                                                        .min_w_0()
-                                                                        .truncate()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            cx.theme().foreground,
-                                                                        )
-                                                                        .child(member.clone()),
+                                                                    crate::cell_bridge::fade_text(
+                                                                        member.clone(),
+                                                                        style::LABEL,
+                                                                        false,
+                                                                        ink(c::FOREGROUND, cx),
+                                                                        cx,
+                                                                    ),
                                                                 )
-                                                                .child(tag_pill(
-                                                                    tr(lang, kind_key),
-                                                                    accent,
-                                                                    cx,
-                                                                )),
+                                                                .child(
+                                                                    CellBadge::new(tr(
+                                                                        lang, kind_key,
+                                                                    ))
+                                                                    .variant(kind_variant),
+                                                                ),
                                                         )
                                                         .child(
                                                             h_flex()
                                                                 .flex_shrink_0()
                                                                 .items_center()
-                                                                .gap(px(2.))
+                                                                .gap_n(space::_2)
                                                                 .child(
-                                                                    Button::new(SharedString::from(
-                                                                        up_id,
-                                                                    ))
-                                                                    .debug_selector(move || {
-                                                                        up_dbg
-                                                                    })
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .w(px(22.))
-                                                                    .h(px(22.))
-                                                                    .icon(IconName::ChevronUp)
-                                                                    .disabled(i == 0)
-                                                                    .when(i > 0, |b| {
-                                                                        b.cursor_pointer()
-                                                                    })
-                                                                    .on_click(move |_, _, cx| {
-                                                                        up_st.update(
-                                                                            cx,
-                                                                            |s, cx| {
-                                                                                s.move_group_member(
-                                                                                    uid, i, -1, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .debug_selector(move || {
+                                                                            up_dbg
+                                                                        })
+                                                                        .child(
+                                                                            CellButton::new(
+                                                                                SharedString::from(
+                                                                                    up_id,
+                                                                                ),
+                                                                            )
+                                                                            .variant(
+                                                                                CellButtonVariant::Icon,
+                                                                            )
+                                                                            .icon(
+                                                                                CellIcon::ChevronUp,
+                                                                            )
+                                                                            .icon_size(I::SM)
+                                                                            .disabled(i == 0)
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    up_st.update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.move_group_member(
+                                                                                                uid, i, -1, cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        ),
                                                                 )
                                                                 .child(
-                                                                    Button::new(SharedString::from(
-                                                                        dn_id,
-                                                                    ))
-                                                                    .debug_selector(move || {
-                                                                        dn_dbg
-                                                                    })
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .w(px(22.))
-                                                                    .h(px(22.))
-                                                                    .icon(IconName::ChevronDown)
-                                                                    .disabled(
-                                                                        i + 1 >= member_total,
-                                                                    )
-                                                                    .when(
-                                                                        i + 1 < member_total,
-                                                                        |b| b.cursor_pointer(),
-                                                                    )
-                                                                    .on_click(move |_, _, cx| {
-                                                                        down_st.update(
-                                                                            cx,
-                                                                            |s, cx| {
-                                                                                s.move_group_member(
-                                                                                    uid, i, 1, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .debug_selector(move || {
+                                                                            dn_dbg
+                                                                        })
+                                                                        .child(
+                                                                            CellButton::new(
+                                                                                SharedString::from(
+                                                                                    dn_id,
+                                                                                ),
+                                                                            )
+                                                                            .variant(
+                                                                                CellButtonVariant::Icon,
+                                                                            )
+                                                                            .icon(
+                                                                                CellIcon::ChevronDown,
+                                                                            )
+                                                                            .icon_size(I::SM)
+                                                                            .disabled(
+                                                                                i + 1
+                                                                                    >= member_total,
+                                                                            )
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    down_st.update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.move_group_member(
+                                                                                                uid, i, 1, cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        ),
                                                                 )
                                                                 .child(
-                                                                    Button::new(SharedString::from(
-                                                                        rm_id,
-                                                                    ))
-                                                                    .debug_selector(move || {
-                                                                        rm_dbg
-                                                                    })
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .w(px(22.))
-                                                                    .h(px(22.))
-                                                                    .icon(IconName::Close)
-                                                                    .cursor_pointer()
-                                                                    .on_click(move |_, _, cx| {
-                                                                        rm_st.update(
-                                                                            cx,
-                                                                            |s, cx| {
-                                                                                s.remove_group_member(
-                                                                                    uid, i, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .debug_selector(move || {
+                                                                            rm_dbg
+                                                                        })
+                                                                        .child(
+                                                                            CellButton::new(
+                                                                                SharedString::from(
+                                                                                    rm_id,
+                                                                                ),
+                                                                            )
+                                                                            .variant(
+                                                                                CellButtonVariant::Icon,
+                                                                            )
+                                                                            .icon(CellIcon::Close)
+                                                                            .icon_size(I::SM)
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    rm_st.update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.remove_group_member(
+                                                                                                uid, i, cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        ),
                                                                 ),
                                                         )
                                                 },
                                             ))
                                             .into_any_element()
                                     }),
-                            ),
-                    )
+                            )
                     .into_any_element()
             }
         });
@@ -3663,6 +3684,239 @@ fn render_step_groups(
 }
 
 type ChoiceCallback<T> = Rc<dyn Fn(T, &mut App)>;
+type ComposerMenuClick = Rc<dyn Fn(&mut Window, &mut App)>;
+
+enum ComposerMenuEntry {
+    Section(SharedString),
+    Item {
+        label: SharedString,
+        icon: Option<CellIcon>,
+        active: bool,
+        disabled: bool,
+        on_click: Option<ComposerMenuClick>,
+    },
+}
+
+impl ComposerMenuEntry {
+    fn section(label: impl Into<SharedString>) -> Self {
+        Self::Section(label.into())
+    }
+
+    fn item(label: impl Into<SharedString>) -> Self {
+        Self::Item {
+            label: label.into(),
+            icon: None,
+            active: false,
+            disabled: false,
+            on_click: None,
+        }
+    }
+
+    fn icon(mut self, ic: CellIcon) -> Self {
+        if let Self::Item { icon, .. } = &mut self {
+            *icon = Some(ic);
+        }
+        self
+    }
+
+    fn active(mut self, on: bool) -> Self {
+        if let Self::Item { active, .. } = &mut self {
+            *active = on;
+        }
+        self
+    }
+
+    fn disabled(mut self, on: bool) -> Self {
+        if let Self::Item { disabled, .. } = &mut self {
+            *disabled = on;
+        }
+        self
+    }
+
+    fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        if let Self::Item { on_click, .. } = &mut self {
+            *on_click = Some(Rc::new(f));
+        }
+        self
+    }
+}
+
+#[derive(IntoElement)]
+struct ComposerDropdown {
+    id: SharedString,
+    debug_id: SharedString,
+    label: SharedString,
+    tooltip: Option<SharedString>,
+    leading_icon: Option<CellIcon>,
+    active: bool,
+    disabled: bool,
+    max_w: Option<Pixels>,
+    menu_width: f32,
+    placement: CellPlacement,
+    collect_entries: Box<dyn FnOnce(&App) -> Vec<ComposerMenuEntry>>,
+}
+
+impl ComposerDropdown {
+    fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        collect_entries: impl FnOnce(&App) -> Vec<ComposerMenuEntry> + 'static,
+    ) -> Self {
+        let id = id.into();
+        let debug_id = id.clone();
+        Self {
+            id,
+            debug_id,
+            label: label.into(),
+            tooltip: None,
+            leading_icon: None,
+            active: false,
+            disabled: false,
+            max_w: None,
+            menu_width: 220.,
+            placement: CellPlacement::new(CellSide::Below, CellAlign::Start).gap(space::_6),
+            collect_entries: Box::new(collect_entries),
+        }
+    }
+
+    fn debug_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.debug_id = id.into();
+        self
+    }
+
+    fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tip.into());
+        self
+    }
+
+    fn leading_icon(mut self, icon: CellIcon) -> Self {
+        self.leading_icon = Some(icon);
+        self
+    }
+
+    fn active(mut self, on: bool) -> Self {
+        self.active = on;
+        self
+    }
+
+    fn disabled(mut self, on: bool) -> Self {
+        self.disabled = on;
+        self
+    }
+
+    fn max_w(mut self, w: Pixels) -> Self {
+        self.max_w = Some(w);
+        self
+    }
+
+    fn menu_width(mut self, w: f32) -> Self {
+        self.menu_width = w;
+        self
+    }
+
+    fn placement(mut self, placement: CellPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+}
+
+impl RenderOnce for ComposerDropdown {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let debug_id = self.debug_id;
+        if self.disabled {
+            let mut btn = CellButton::new(self.id)
+                .variant(CellButtonVariant::Secondary)
+                .label(self.label)
+                .disabled(true);
+            if let Some(icon) = self.leading_icon {
+                btn = btn.leading(icon);
+            }
+            let wrap_id = SharedString::from(format!("{debug_id}-disabled-wrap"));
+            return div()
+                .id(wrap_id)
+                .flex_none()
+                .debug_selector(move || debug_id.to_string())
+                .when_some(self.tooltip, |d, tip| {
+                    d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
+                .child(btn)
+                .into_any_element();
+        }
+
+        let entries = (self.collect_entries)(cx);
+        let dd_id = SharedString::from(format!("{}-dd", self.id));
+        let wrap_id = SharedString::from(format!("{}-wrap", self.id));
+        let trigger_id = self.id.clone();
+        let menu_id = SharedString::from(format!("{}-menu", self.id));
+        let label = self.label;
+        let tooltip = self.tooltip;
+        let leading_icon = self.leading_icon;
+        let active = self.active;
+        let max_w = self.max_w;
+        let menu_width = self.menu_width;
+
+        crate::cell_bridge::cell_dropdown(
+            dd_id,
+            self.placement,
+            window,
+            cx,
+            move |is_open, toggle| {
+                let mut trigger =
+                    super::CellPillTrigger::new(trigger_id, label, active, is_open, toggle);
+                if let Some(icon) = leading_icon {
+                    trigger = trigger.icon(icon);
+                }
+                if let Some(w) = max_w {
+                    trigger = trigger.max_w(w);
+                }
+                div()
+                    .id(wrap_id)
+                    .flex_none()
+                    .debug_selector(move || debug_id.to_string())
+                    .when_some(tooltip, |d, tip| {
+                        d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .child(trigger)
+                    .into_any_element()
+            },
+            move |dismiss| {
+                let mut menu = CellMenu::new(menu_id.clone()).width(menu_width);
+                for (ix, entry) in entries.into_iter().enumerate() {
+                    match entry {
+                        ComposerMenuEntry::Section(title) => {
+                            menu = menu.label(title);
+                        }
+                        ComposerMenuEntry::Item {
+                            label,
+                            icon,
+                            active,
+                            disabled,
+                            on_click,
+                        } => {
+                            let item_id = SharedString::from(format!("{menu_id}-item-{ix}"));
+                            let mut item = CellMenuItem::new(item_id, label)
+                                .active(active)
+                                .disabled(disabled)
+                                .trailing(active.then_some(CellIcon::Check));
+                            if let Some(ic) = icon {
+                                item = item.icon(ic);
+                            }
+                            if let Some(cb) = on_click {
+                                let d = dismiss.clone();
+                                item = item.on_click(move |_, window, cx| {
+                                    d(window, cx);
+                                    cb(window, cx);
+                                });
+                            }
+                            menu = menu.item(item);
+                        }
+                    }
+                }
+                menu
+            },
+        )
+    }
+}
 
 fn render_target_dropdown(
     id: String,
@@ -3671,84 +3925,72 @@ fn render_target_dropdown(
     lang: Lang,
     on_select: ChoiceCallback<String>,
 ) -> impl IntoElement {
-    let dbg = id.clone();
     let label: SharedString = if current.is_empty() {
         SharedString::from("—")
     } else {
         SharedString::from(current.clone())
     };
-    Button::new(SharedString::from(id))
-        .debug_selector(move || dbg)
-        .xsmall()
-        .h(px(metrics::COMPACT_CONTROL))
-        .w(px(136.))
-        .outline()
-        .dropdown_caret(true)
-        .cursor_pointer()
-        .tooltip(label.clone())
-        .label(label)
-        .dropdown_menu(move |menu, _, cx| {
-            let (groups, nodes) = {
-                let state = state_entity.read(cx);
-                (
-                    state.dropdown_group_names(cx),
-                    state.dropdown_node_aliases(cx),
-                )
-            };
-            let mut menu = menu.scrollable(true).max_h(px(260.));
-            let mut has_prev = false;
-            if !groups.is_empty() {
-                has_prev = true;
-                menu = menu.item(
-                    PopupMenuItem::new(tr(lang, "profiles.composer.groups.section_groups"))
-                        .disabled(true),
-                );
-                for g in groups {
-                    let checked = current == g;
-                    let cb = on_select.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(g.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| cb(g.clone(), cx)),
-                    );
-                }
-            }
-            if !nodes.is_empty() {
-                if has_prev {
-                    menu = menu.separator();
-                }
-                has_prev = true;
-                menu = menu.item(
-                    PopupMenuItem::new(tr(lang, "profiles.composer.groups.section_nodes"))
-                        .disabled(true),
-                );
-                for n in nodes {
-                    let checked = current == n;
-                    let cb = on_select.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(n.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| cb(n.clone(), cx)),
-                    );
-                }
-            }
-            if has_prev {
-                menu = menu.separator();
-            }
-            menu = menu.item(
-                PopupMenuItem::new(tr(lang, "profiles.composer.groups.section_builtin"))
-                    .disabled(true),
-            );
-            for builtin in BUILTIN_TARGETS {
+    let active = !current.is_empty();
+    ComposerDropdown::new(SharedString::from(id), label.clone(), move |cx| {
+        let (groups, nodes) = {
+            let state = state_entity.read(cx);
+            (
+                state.dropdown_group_names(cx),
+                state.dropdown_node_aliases(cx),
+            )
+        };
+        let mut entries = Vec::new();
+        if !groups.is_empty() {
+            entries.push(ComposerMenuEntry::section(tr(
+                lang,
+                "profiles.composer.groups.section_groups",
+            )));
+            for g in groups {
+                let checked = current == g;
                 let cb = on_select.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(builtin)
-                        .checked(current == builtin)
-                        .on_click(move |_, _, cx| cb(builtin.to_owned(), cx)),
+                entries.push(
+                    ComposerMenuEntry::item(g.clone())
+                        .icon(CellIcon::Layers)
+                        .active(checked)
+                        .on_click(move |_, cx| cb(g.clone(), cx)),
                 );
             }
-            menu
-        })
+        }
+        if !nodes.is_empty() {
+            entries.push(ComposerMenuEntry::section(tr(
+                lang,
+                "profiles.composer.groups.section_nodes",
+            )));
+            for n in nodes {
+                let checked = current == n;
+                let cb = on_select.clone();
+                entries.push(
+                    ComposerMenuEntry::item(n.clone())
+                        .icon(CellIcon::Network)
+                        .active(checked)
+                        .on_click(move |_, cx| cb(n.clone(), cx)),
+                );
+            }
+        }
+        entries.push(ComposerMenuEntry::section(tr(
+            lang,
+            "profiles.composer.groups.section_builtin",
+        )));
+        for builtin in BUILTIN_TARGETS {
+            let cb = on_select.clone();
+            entries.push(
+                ComposerMenuEntry::item(builtin)
+                    .icon(CellIcon::Shield)
+                    .active(current == builtin)
+                    .on_click(move |_, cx| cb(builtin.to_owned(), cx)),
+            );
+        }
+        entries
+    })
+    .tooltip(label)
+    .active(active)
+    .max_w(px(136.))
+    .menu_width(216.)
 }
 
 fn render_optional_proxy_dropdown(
@@ -3760,75 +4002,76 @@ fn render_optional_proxy_dropdown(
     lang: Lang,
     on_select: ChoiceCallback<Option<String>>,
 ) -> impl IntoElement {
-    let dbg = id.clone();
     let label: SharedString = match current.as_deref() {
         Some(v) => SharedString::from(v.to_owned()),
         None => SharedString::from(none_label),
     };
-    Button::new(SharedString::from(id))
-        .debug_selector(move || dbg)
-        .xsmall()
-        .h(px(metrics::COMPACT_CONTROL))
-        .w(px(width))
-        .outline()
-        .dropdown_caret(true)
-        .cursor_pointer()
-        .tooltip(label.clone())
-        .label(label)
-        .dropdown_menu(move |menu, _, cx| {
-            let (groups, nodes) = {
-                let state = state_entity.read(cx);
-                (
-                    state.dropdown_group_names(cx),
-                    state.dropdown_node_aliases(cx),
-                )
-            };
-            let cb_none = on_select.clone();
-            let mut menu = menu.scrollable(true).max_h(px(260.)).item(
-                PopupMenuItem::new(none_label)
-                    .checked(current.is_none())
-                    .on_click(move |_, _, cx| cb_none(None, cx)),
-            );
-            if !groups.is_empty() {
-                menu = menu.separator().item(
-                    PopupMenuItem::new(tr(lang, "profiles.composer.groups.section_groups"))
-                        .disabled(true),
+    let active = current.is_some();
+    ComposerDropdown::new(SharedString::from(id), label.clone(), move |cx| {
+        let (groups, nodes) = {
+            let state = state_entity.read(cx);
+            (
+                state.dropdown_group_names(cx),
+                state.dropdown_node_aliases(cx),
+            )
+        };
+        let cb_none = on_select.clone();
+        let mut entries = vec![
+            ComposerMenuEntry::item(none_label)
+                .active(current.is_none())
+                .on_click(move |_, cx| cb_none(None, cx)),
+        ];
+        if !groups.is_empty() {
+            entries.push(ComposerMenuEntry::section(tr(
+                lang,
+                "profiles.composer.groups.section_groups",
+            )));
+            for g in groups {
+                let checked = current.as_deref() == Some(g.as_str());
+                let cb = on_select.clone();
+                entries.push(
+                    ComposerMenuEntry::item(g.clone())
+                        .icon(CellIcon::Layers)
+                        .active(checked)
+                        .on_click(move |_, cx| cb(Some(g.clone()), cx)),
                 );
-                for g in groups {
-                    let checked = current.as_deref() == Some(g.as_str());
-                    let cb = on_select.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(g.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| cb(Some(g.clone()), cx)),
-                    );
-                }
             }
-            if !nodes.is_empty() {
-                menu = menu.separator().item(
-                    PopupMenuItem::new(tr(lang, "profiles.composer.groups.section_nodes"))
-                        .disabled(true),
+        }
+        if !nodes.is_empty() {
+            entries.push(ComposerMenuEntry::section(tr(
+                lang,
+                "profiles.composer.groups.section_nodes",
+            )));
+            for n in nodes {
+                let checked = current.as_deref() == Some(n.as_str());
+                let cb = on_select.clone();
+                entries.push(
+                    ComposerMenuEntry::item(n.clone())
+                        .icon(CellIcon::Network)
+                        .active(checked)
+                        .on_click(move |_, cx| cb(Some(n.clone()), cx)),
                 );
-                for n in nodes {
-                    let checked = current.as_deref() == Some(n.as_str());
-                    let cb = on_select.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(n.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| cb(Some(n.clone()), cx)),
-                    );
-                }
             }
-            menu = menu.separator().item(
-                PopupMenuItem::new("DIRECT")
-                    .checked(current.as_deref() == Some("DIRECT"))
-                    .on_click({
-                        let cb = on_select.clone();
-                        move |_, _, cx| cb(Some("DIRECT".to_owned()), cx)
-                    }),
-            );
-            menu
-        })
+        }
+        entries.push(ComposerMenuEntry::section(tr(
+            lang,
+            "profiles.composer.groups.section_builtin",
+        )));
+        entries.push(
+            ComposerMenuEntry::item("DIRECT")
+                .icon(CellIcon::Shield)
+                .active(current.as_deref() == Some("DIRECT"))
+                .on_click({
+                    let cb = on_select.clone();
+                    move |_, cx| cb(Some("DIRECT".to_owned()), cx)
+                }),
+        );
+        entries
+    })
+    .tooltip(label)
+    .active(active)
+    .max_w(px(width))
+    .menu_width(216.)
 }
 
 fn render_step_routing(
@@ -3837,8 +4080,6 @@ fn render_step_routing(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let well_bg = appearance::well_background(cx);
     let mono = cx.theme().mono_font_family.clone();
 
     let state = state_entity.read(cx);
@@ -3914,8 +4155,7 @@ fn render_step_routing(
                         .flex_wrap()
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
+                                .type_style(style::LABEL)
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "profiles.composer.routing.templates")),
                         )
@@ -3930,7 +4170,7 @@ fn render_step_routing(
                                 .debug_selector(move || dbg)
                                 .xsmall()
                                 .h(px(metrics::COMPACT_CONTROL))
-                                .px(px(9.))
+                                .px_n(space::_10)
                                 .outline()
                                 .cursor_pointer()
                                 .label(template_label(lang, key))
@@ -3938,7 +4178,6 @@ fn render_step_routing(
                                     b.bg(cx.theme().accent)
                                         .border_color(cx.theme().list_active_border)
                                         .text_color(cx.theme().accent_foreground)
-                                        .font_medium()
                                 })
                                 .on_click(move |_, window, cx| {
                                     apply_state.update(cx, |s, cx| {
@@ -3952,15 +4191,18 @@ fn render_step_routing(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
+                .px_n(space::_16)
+                .py_n(space::_10)
+                .squircle_look(
+                    radius::CARD,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                        .clip(),
+                )
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_n(space::_12)
                 .flex_wrap()
                 .child(
                     h_flex()
@@ -3968,8 +4210,7 @@ fn render_step_routing(
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
+                                .type_style(style::LABEL)
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "profiles.composer.routing.download_proxy")),
                         )
@@ -3981,8 +4222,7 @@ fn render_step_routing(
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
+                                .type_style(style::LABEL)
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "profiles.composer.routing.fallback")),
                         )
@@ -3994,27 +4234,27 @@ fn render_step_routing(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .overflow_hidden()
+                .squircle_look(
+                    radius::CARD,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                        .clip(),
+                )
                 .child(
                     h_flex()
                         .w_full()
                         .flex_shrink_0()
-                        .px_3()
-                        .py_2()
+                        .px_n(space::_16)
+                        .py_n(space::_10)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .border_b_1()
-                        .border_color(border)
+                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
-                                .font_features(appearance::tabular_nums())
+                                .type_style(style::LABEL.tabular())
                                 .text_color(cx.theme().foreground)
                                 .child(rules_title),
                         )
@@ -4023,41 +4263,36 @@ fn render_step_routing(
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    Button::new("composer-route-add-ruleset")
-                                        .debug_selector(|| "composer-route-add-ruleset".into())
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .outline()
-                                        .dropdown_caret(true)
-                                        .cursor_pointer()
-                                        .icon(IconName::Plus)
-                                        .label(tr(lang, "profiles.composer.routing.add_ruleset"))
-                                        .dropdown_menu(move |menu, _, cx| {
+                                    ComposerDropdown::new(
+                                        "composer-route-add-ruleset",
+                                        tr(lang, "profiles.composer.routing.add_ruleset"),
+                                        move |cx| {
                                             let state = add_rs_state.read(cx);
-                                            let mut menu = menu.scrollable(true).max_h(px(280.));
                                             if state.rule_sets.is_empty() {
-                                                return menu.item(
-                                                    PopupMenuItem::new(tr(
+                                                return vec![
+                                                    ComposerMenuEntry::item(tr(
                                                         lang,
                                                         "profiles.composer.routing.no_rulesets",
                                                     ))
                                                     .disabled(true),
-                                                );
+                                                ];
                                             }
-                                            for rs in &state.rule_sets {
-                                                let display = if rs.name.trim().is_empty() {
-                                                    rs.id.clone()
-                                                } else if rs.category.trim().is_empty() {
-                                                    rs.name.clone()
-                                                } else {
-                                                    format!("{} · {}", rs.name, rs.category)
-                                                };
-                                                let rs_id = rs.id.clone();
-                                                let st = add_rs_state.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(display).on_click(
-                                                        move |_, window, cx| {
+                                            state
+                                                .rule_sets
+                                                .iter()
+                                                .map(|rs| {
+                                                    let display = if rs.name.trim().is_empty() {
+                                                        rs.id.clone()
+                                                    } else if rs.category.trim().is_empty() {
+                                                        rs.name.clone()
+                                                    } else {
+                                                        format!("{} · {}", rs.name, rs.category)
+                                                    };
+                                                    let rs_id = rs.id.clone();
+                                                    let st = add_rs_state.clone();
+                                                    ComposerMenuEntry::item(display)
+                                                        .icon(CellIcon::BookOpen)
+                                                        .on_click(move |window, cx| {
                                                             st.update(cx, |s, cx| {
                                                                 s.add_ruleset_route(
                                                                     rs_id.clone(),
@@ -4065,42 +4300,50 @@ fn render_step_routing(
                                                                     cx,
                                                                 );
                                                             });
-                                                        },
-                                                    ),
-                                                );
-                                            }
-                                            menu
-                                        }),
+                                                        })
+                                                })
+                                                .collect()
+                                        },
+                                    )
+                                    .leading_icon(CellIcon::Plus)
+                                    .placement(
+                                        CellPlacement::new(CellSide::Below, CellAlign::End)
+                                            .gap(space::_6),
+                                    )
+                                    .menu_width(240.),
                                 )
                                 .child(
-                                    Button::new("composer-route-add-custom")
+                                    div()
+                                        .flex_none()
                                         .debug_selector(|| "composer-route-add-custom".into())
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .outline()
-                                        .cursor_pointer()
-                                        .icon(IconName::Plus)
-                                        .label(tr(lang, "profiles.composer.routing.add_custom"))
-                                        .on_click(move |_, window, cx| {
-                                            add_custom_state.update(cx, |s, cx| {
-                                                s.add_custom_route(window, cx);
-                                            });
-                                        }),
+                                        .child(
+                                            CellButton::new("composer-route-add-custom")
+                                                .variant(CellButtonVariant::Secondary)
+                                                .leading(CellIcon::Plus)
+                                                .label(tr(
+                                                    lang,
+                                                    "profiles.composer.routing.add_custom",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    add_custom_state.update(cx, |s, cx| {
+                                                        s.add_custom_route(window, cx);
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
                 .child(
-                    div()
-                        .id("composer-routes-list")
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scrollbar()
-                        .child(if state.routes.is_empty() {
+                    super::FrostedScroll::vertical(
+                        "composer-routes-list",
+                        ink(c::CARD, cx),
+                        super::FrostedEdgeMode::ListRims,
+                    )
+                    .scrollbar(true)
+                    .child(if state.routes.is_empty() {
                             div()
                                 .p_3()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "profiles.composer.routing.empty_rules"))
                                 .into_any_element()
@@ -4183,90 +4426,85 @@ fn render_step_routing(
                                                 .gap_1p5()
                                                 .child(
                                                     div().flex_1().min_w_0().child(
-                                                        Button::new(SharedString::from(rs_btn_id))
-                                                            .debug_selector(move || {
-                                                                rs_btn_dbg
-                                                            })
-                                                            .xsmall()
-                                                            .h(px(metrics::COMPACT_CONTROL))
-                                                            .w_full()
-                                                            .outline()
-                                                            .dropdown_caret(true)
-                                                            .cursor_pointer()
-                                                            .tooltip(tip)
-                                                            .label(label)
-                                                            .dropdown_menu(move |menu, _, cx| {
+                                                        ComposerDropdown::new(
+                                                            SharedString::from(rs_btn_id),
+                                                            label,
+                                                            move |cx| {
                                                                 let state = rs_state.read(cx);
-                                                                let mut menu = menu
-                                                                    .scrollable(true)
-                                                                    .max_h(px(260.));
                                                                 if state.rule_sets.is_empty() {
-                                                                    return menu.item(
-                                                                        PopupMenuItem::new(
+                                                                    return vec![
+                                                                        ComposerMenuEntry::item(
                                                                             rs_current.clone(),
                                                                         )
-                                                                        .checked(true)
+                                                                        .active(true)
                                                                         .disabled(true),
-                                                                    );
+                                                                    ];
                                                                 }
-                                                                for opt in &state.rule_sets {
-                                                                    let text = if opt
-                                                                        .name
-                                                                        .trim()
-                                                                        .is_empty()
-                                                                    {
-                                                                        opt.id.clone()
-                                                                    } else if opt
-                                                                        .category
-                                                                        .trim()
-                                                                        .is_empty()
-                                                                    {
-                                                                        opt.name.clone()
-                                                                    } else {
-                                                                        format!(
-                                                                            "{} · {}",
-                                                                            opt.name, opt.category
-                                                                        )
-                                                                    };
-                                                                    let next_id = opt.id.clone();
-                                                                    let st = rs_state.clone();
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(text)
-                                                                            .checked(
-                                                                                rs_current
-                                                                                    == opt.id,
+                                                                state
+                                                                    .rule_sets
+                                                                    .iter()
+                                                                    .map(|opt| {
+                                                                        let text = if opt
+                                                                            .name
+                                                                            .trim()
+                                                                            .is_empty()
+                                                                        {
+                                                                            opt.id.clone()
+                                                                        } else if opt
+                                                                            .category
+                                                                            .trim()
+                                                                            .is_empty()
+                                                                        {
+                                                                            opt.name.clone()
+                                                                        } else {
+                                                                            format!(
+                                                                                "{} · {}",
+                                                                                opt.name,
+                                                                                opt.category
                                                                             )
-                                                                            .on_click(
-                                                                                move |_, _, cx| {
-                                                                                    st.update(
+                                                                        };
+                                                                        let next_id =
+                                                                            opt.id.clone();
+                                                                        let st = rs_state.clone();
+                                                                        ComposerMenuEntry::item(
+                                                                            text,
+                                                                        )
+                                                                        .icon(CellIcon::BookOpen)
+                                                                        .active(
+                                                                            rs_current == opt.id,
+                                                                        )
+                                                                        .on_click(move |_, cx| {
+                                                                            st.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    s.set_route_ruleset(
+                                                                                        uid,
+                                                                                        next_id.clone(),
                                                                                         cx,
-                                                                                        |s, cx| {
-                                                                                            s.set_route_ruleset(
-                                                                                                uid,
-                                                                                                next_id.clone(),
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
                                                                                     );
                                                                                 },
-                                                                            ),
-                                                                    );
-                                                                }
-                                                                menu
-                                                            }),
+                                                                            );
+                                                                        })
+                                                                    })
+                                                                    .collect()
+                                                            },
+                                                        )
+                                                        .debug_id(SharedString::from(rs_btn_dbg))
+                                                        .tooltip(tip)
+                                                        .active(true)
+                                                        .menu_width(248.),
                                                     ),
                                                 )
                                                 .when(
                                                     meta.is_some_and(|m| m.builtin),
                                                     |row| {
-                                                        row.child(tag_pill(
-                                                            tr(
+                                                        row.child(
+                                                            CellBadge::new(tr(
                                                                 lang,
                                                                 "profiles.composer.routing.builtin_badge",
-                                                            ),
-                                                            false,
-                                                            cx,
-                                                        ))
+                                                            ))
+                                                            .variant(CellBadgeVariant::Secondary),
+                                                        )
                                                     },
                                                 )
                                                 .child(
@@ -4296,20 +4534,19 @@ fn render_step_routing(
                                                 .min_w_0()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .child(tag_pill(
-                                                    tr(
+                                                .child(
+                                                    CellBadge::new(tr(
                                                         lang,
                                                         "profiles.composer.routing.custom_badge",
-                                                    ),
-                                                    false,
-                                                    cx,
-                                                ))
+                                                    ))
+                                                    .variant(CellBadgeVariant::Secondary),
+                                                )
                                                 .child(
                                                     div()
                                                         .debug_selector(move || dbg)
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .child(Input::new(input).small()),
+                                                        .child(CellInput::new(input)),
                                                 )
                                                 .into_any_element()
                                         }
@@ -4322,14 +4559,13 @@ fn render_step_routing(
                                         .gap_2()
                                         .items_center()
                                         .border_b_1()
-                                        .border_color(border.opacity(0.6))
+                                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                                         .child(
                                             div()
                                                 .flex_shrink_0()
                                                 .w(px(26.))
                                                 .font_family(mono.clone())
-                                                .font_features(appearance::tabular_nums())
-                                                .text_size(px(10.5))
+                                                .type_style(style::CAPTION.tabular())
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(format!("#{:02}", idx + 1)),
                                         )
@@ -4339,61 +4575,71 @@ fn render_step_routing(
                                             h_flex()
                                                 .flex_shrink_0()
                                                 .items_center()
-                                                .gap(px(2.))
+                                                .gap_n(space::_2)
                                                 .child(
-                                                    Button::new(SharedString::from(up_id))
+                                                    div()
+                                                        .flex_none()
                                                         .debug_selector(move || up_dbg)
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(22.))
-                                                        .h(px(22.))
-                                                        .icon(IconName::ChevronUp)
-                                                        .disabled(idx == 0)
-                                                        .when(idx > 0, |b| b.cursor_pointer())
-                                                        .on_click(move |_, _, cx| {
-                                                            up_state.update(cx, |s, cx| {
-                                                                s.move_route(uid, -1, cx);
-                                                            });
-                                                        }),
+                                                        .child(
+                                                            CellButton::new(SharedString::from(
+                                                                up_id,
+                                                            ))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon(CellIcon::ChevronUp)
+                                                            .icon_size(I::SM)
+                                                            .disabled(idx == 0)
+                                                            .on_click(move |_, _, cx| {
+                                                                up_state.update(cx, |s, cx| {
+                                                                    s.move_route(uid, -1, cx);
+                                                                });
+                                                            }),
+                                                        ),
                                                 )
                                                 .child(
-                                                    Button::new(SharedString::from(dn_id))
+                                                    div()
+                                                        .flex_none()
                                                         .debug_selector(move || dn_dbg)
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(22.))
-                                                        .h(px(22.))
-                                                        .icon(IconName::ChevronDown)
-                                                        .disabled(idx + 1 >= route_total)
-                                                        .when(idx + 1 < route_total, |b| {
-                                                            b.cursor_pointer()
-                                                        })
-                                                        .on_click(move |_, _, cx| {
-                                                            dn_state.update(cx, |s, cx| {
-                                                                s.move_route(uid, 1, cx);
-                                                            });
-                                                        }),
+                                                        .child(
+                                                            CellButton::new(SharedString::from(
+                                                                dn_id,
+                                                            ))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon(CellIcon::ChevronDown)
+                                                            .icon_size(I::SM)
+                                                            .disabled(idx + 1 >= route_total)
+                                                            .on_click(move |_, _, cx| {
+                                                                dn_state.update(cx, |s, cx| {
+                                                                    s.move_route(uid, 1, cx);
+                                                                });
+                                                            }),
+                                                        ),
                                                 )
                                                 .child(
-                                                    Button::new(SharedString::from(del_id))
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "{del_id}-wrap"
+                                                        )))
+                                                        .flex_none()
                                                         .debug_selector(move || del_dbg)
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(22.))
-                                                        .h(px(22.))
-                                                        .icon(gpui_kit::assets::IconName::Trash)
-                                                        .text_color(cx.theme().danger)
-                                                        .tooltip(tr(lang, "common.delete"))
-                                                        .accessibility_label(tr(
-                                                            lang,
-                                                            "common.delete",
-                                                        ))
-                                                        .cursor_pointer()
-                                                        .on_click(move |_, _, cx| {
-                                                            del_state.update(cx, |s, cx| {
-                                                                s.remove_route(uid, cx);
-                                                            });
-                                                        }),
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(tr(lang, "common.delete"))
+                                                                .build(window, cx)
+                                                        })
+                                                        .child(
+                                                            CellButton::new(SharedString::from(
+                                                                del_id,
+                                                            ))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon_slot(CellIcon::Trash.el(
+                                                                I::SM,
+                                                                ink(c::DESTRUCTIVE, cx),
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                del_state.update(cx, |s, cx| {
+                                                                    s.remove_route(uid, cx);
+                                                                });
+                                                            }),
+                                                        ),
                                                 ),
                                         )
                                 }))
@@ -4405,27 +4651,34 @@ fn render_step_routing(
             v_flex()
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(if merge_error.is_some() {
-                    cx.theme().danger
-                } else {
-                    border
-                })
-                .overflow_hidden()
+                .squircle_look(
+                    radius::CARD,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(
+                            line::HAIRLINE,
+                            if merge_error.is_some() {
+                                ink(c::DESTRUCTIVE, cx)
+                            } else {
+                                ink(c::HAIRLINE_SUBTLE, cx)
+                            },
+                        )
+                        .clip(),
+                )
                 .child(
                     h_flex()
                         .id("composer-merge-toggle")
                         .debug_selector(|| "composer-merge-toggle".into())
                         .w_full()
-                        .px_3()
-                        .py_1p5()
+                        .px_n(space::_16)
+                        .py_n(space::_8)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .cursor_pointer()
-                        .when(merge_expanded, |row| row.border_b_1().border_color(border))
+                        .when(merge_expanded, |row| {
+                            row.border_b_1().border_color(ink(c::HAIRLINE_SUBTLE, cx))
+                        })
                         .on_click(move |_, _, cx| {
                             toggle_merge_state.update(cx, |s, cx| {
                                 s.merge_expanded = !s.merge_expanded;
@@ -4437,50 +4690,43 @@ fn render_step_routing(
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    Icon::new(if merge_expanded {
-                                        IconName::ChevronDown
+                                    if merge_expanded {
+                                        CellIcon::ChevronDown
                                     } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size(px(13.))
-                                    .text_color(cx.theme().muted_foreground),
+                                        CellIcon::ChevronRight
+                                    }
+                                    .el(I::SM, ink(c::GLYPH, cx)),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
+                                        .type_style(style::LABEL)
                                         .text_color(cx.theme().foreground)
                                         .child(tr(lang, "profiles.composer.merge.title")),
                                 ),
                         )
                         .child(if merge_error.is_some() {
                             div()
+                                .flex_none()
                                 .debug_selector(|| "composer-merge-error-badge".into())
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(cx.theme().danger.opacity(0.14))
-                                .text_size(px(10.5))
-                                .font_medium()
-                                .text_color(cx.theme().danger)
-                                .child(tr(lang, "profiles.composer.merge.invalid_badge"))
+                                .child(
+                                    CellBadge::new(tr(
+                                        lang,
+                                        "profiles.composer.merge.invalid_badge",
+                                    ))
+                                    .variant(CellBadgeVariant::Danger),
+                                )
                                 .into_any_element()
                         } else if merge_key_count > 0 {
-                            tag_pill(
-                                i18n::fmt(
-                                    lang,
-                                    "profiles.composer.merge.keys_badge",
-                                    &[("count", &merge_key_count.to_string())],
-                                ),
-                                false,
-                                cx,
-                            )
+                            CellBadge::new(i18n::fmt(
+                                lang,
+                                "profiles.composer.merge.keys_badge",
+                                &[("count", &merge_key_count.to_string())],
+                            ))
+                            .variant(CellBadgeVariant::Secondary)
                             .into_any_element()
                         } else {
                             div()
-                                .text_size(px(10.5))
+                                .type_style(style::CAPTION)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "profiles.composer.merge.optional_badge"))
                                 .into_any_element()
@@ -4503,20 +4749,27 @@ fn render_step_routing(
                                     .w_full()
                                     .h(px(120.))
                                     .font_family(mono.clone())
-                                    .text_xs()
-                                    .border_1()
-                                    .border_color(if merge_error.is_some() {
-                                        cx.theme().danger
-                                    } else {
-                                        border
-                                    })
-                                    .rounded(px(6.))
+                                    .type_style(style::LABEL)
                                     .overflow_hidden()
                                     .child(
                                         Editor::new(&merge_editor)
                                             .bordered(false)
                                             .readonly(pending)
                                             .h_full(),
+                                    )
+                                    .squircle_look(
+                                        radius::CONTROL,
+                                        Look::new()
+                                            .fill(ink(c::BACKGROUND, cx))
+                                            .border(
+                                                line::HAIRLINE,
+                                                if merge_error.is_some() {
+                                                    ink(c::DESTRUCTIVE, cx)
+                                                } else {
+                                                    ink(c::HAIRLINE_SUBTLE, cx)
+                                                },
+                                            )
+                                            .clip(),
                                     ),
                             )
                             .child(
@@ -4527,18 +4780,25 @@ fn render_step_routing(
                                     .h(px(18.))
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.))
-                                    .text_color(if merge_error.is_some() {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
                                     .when_some(tooltip_err, |el, err| {
                                         el.tooltip(move |window, cx| {
                                             Tooltip::new(err.clone()).build(window, cx)
                                         })
                                     })
-                                    .child(div().w_full().truncate().child(status_text)),
+                                    .child(
+                                        crate::cell_bridge::fade_text(
+                                            status_text,
+                                            style::CAPTION,
+                                            false,
+                                            if merge_error.is_some() {
+                                                ink(c::DESTRUCTIVE, cx)
+                                            } else {
+                                                ink(c::MUTED_FOREGROUND, cx)
+                                            },
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    ),
                             ),
                     )
                 }),

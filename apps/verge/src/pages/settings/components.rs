@@ -1,6 +1,14 @@
 use std::ops::Range;
 
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style as ts};
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, Icon as CellIcon, Look, Segmented, Surface,
+    Switch as CellSwitch, Tone, TwExt as _, TwSurfaceExt as _, center_sq, col_full, hstack, tip,
+    vstack_full,
+};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 #[derive(Clone, Default)]
@@ -132,13 +140,8 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
         return text.clone().into_any_element();
     }
     let style = HighlightStyle {
-        color: Some(cx.theme().primary),
-        background_color: Some(cx.theme().primary.opacity(if cx.theme().is_dark() {
-            0.24
-        } else {
-            0.14
-        })),
-        font_weight: Some(FontWeight::SEMIBOLD),
+        color: Some(ink(c::PRIMARY, cx)),
+        background_color: Some(ink(c::SELECTION, cx)),
         ..Default::default()
     };
     div()
@@ -150,19 +153,284 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
         .into_any_element()
 }
 
-/// Softer secondary gray for row descriptions and section subtitles so titles
-/// separate cleanly from supporting copy in both Light and Dark themes.
+/// Cell secondary ink for row descriptions and section subtitles in both Light and Dark themes.
 pub(super) fn secondary_text_color(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    cx.theme()
-        .muted_foreground
-        .opacity(if dark { 0.72 } else { 0.74 })
+    ink(c::MUTED_FOREGROUND, cx)
+}
+
+/// Wraps a Cell `Button` with a `debug_selector` while preserving tight bounds.
+pub(super) fn cell_button_box(debug_id: impl Into<SharedString>, btn: CellButton) -> Div {
+    let debug_id = debug_id.into();
+    div()
+        .fixed_box()
+        .debug_selector(move || debug_id.to_string())
+        .child(btn)
+}
+
+/// Wraps a Cell `Button` with a Cell `tip(...)` tooltip and optional `debug_selector`.
+pub(super) fn cell_button_tip(
+    id: impl Into<ElementId>,
+    debug_id: Option<&'static str>,
+    tooltip: impl Into<SharedString>,
+    btn: CellButton,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .fixed_box()
+        .when_some(debug_id, |d, dbg| d.debug_selector(move || dbg.into()))
+        .tooltip(tip(tooltip))
+        .child(btn)
+}
+
+/// Wraps a Cell 3D CNC `Switch` with a `debug_selector`.
+pub(super) fn cell_switch_box(debug_id: impl Into<SharedString>, switch: CellSwitch) -> Div {
+    let debug_id = debug_id.into();
+    div()
+        .fixed_box()
+        .debug_selector(move || debug_id.to_string())
+        .child(switch)
+}
+
+/// Wraps a Cell `Segmented` control with a `debug_selector`, applying the Liquid Glass
+/// capsule track so the active thumb stays crisp against `c::MUTED` Settings cards.
+pub(super) fn cell_segmented_box(debug_id: impl Into<SharedString>, seg: Segmented) -> Div {
+    let debug_id = debug_id.into();
+    div()
+        .fixed_box()
+        .debug_selector(move || debug_id.to_string())
+        .child(seg.glass(true))
+}
+
+/// Dynamic progressive blur edge modes backed by `cell_bridge` (`top_frost`, `list_rims`, `icon_rims_x`).
+/// Reads live `ScrollHandle` offsets immediately after child prepaint (zero idle GPU cost at edges).
+#[derive(Clone, Copy)]
+pub(super) enum ScrollEdgeMode {
+    /// Sticky header frost (`top_frost`) at top seam + dynamic bottom `list_rims` (no duplicate top blur).
+    HeaderAndBottomRim(Hsla),
+    /// Dynamic top + bottom progressive blur rims (`list_rims`) for scrollable lists and dialogs.
+    ListRims(Hsla),
+    /// Dynamic left + right progressive blur rims (`icon_rims_x`) for horizontal scrollable strips.
+    StripRimsX(Hsla),
+}
+
+/// Non-intrusive scroll overlay element mirroring `cell_ui::ScrollBody`'s post-prepaint edge reader.
+pub(super) struct ScrollEdgeOverlay {
+    child: AnyElement,
+    handle: ScrollHandle,
+    mode: ScrollEdgeMode,
+}
+
+impl ScrollEdgeOverlay {
+    pub(super) fn new(
+        child: impl IntoElement,
+        handle: ScrollHandle,
+        mode: ScrollEdgeMode,
+    ) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            mode,
+        }
+    }
+}
+
+impl IntoElement for ScrollEdgeOverlay {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ScrollEdgeOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let overlay_div = match self.mode {
+            ScrollEdgeMode::HeaderAndBottomRim(tone) => {
+                let above = (-f32::from(self.handle.offset().y)).max(0.);
+                let max = f32::from(self.handle.max_offset().y);
+                let rest = (max - above).max(0.);
+                div()
+                    .size_full()
+                    .child(crate::cell_bridge::top_frost(tone, above, cx))
+                    .child(crate::cell_bridge::list_rims(tone, 0., rest, cx))
+            }
+            ScrollEdgeMode::ListRims(tone) => {
+                let above = (-f32::from(self.handle.offset().y)).max(0.);
+                let max = f32::from(self.handle.max_offset().y);
+                let rest = (max - above).max(0.);
+                div()
+                    .size_full()
+                    .child(crate::cell_bridge::list_rims(tone, above, rest, cx))
+            }
+            ScrollEdgeMode::StripRimsX(tone) => {
+                let scrolled = (-f32::from(self.handle.offset().x)).max(0.);
+                let max = f32::from(self.handle.max_offset().x);
+                let rest = (max - scrolled).max(0.);
+                div()
+                    .size_full()
+                    .child(crate::cell_bridge::icon_rims_x(tone, scrolled, rest, cx))
+            }
+        };
+        let mut overlay = overlay_div.into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
+/// Borderless tonal monospace value chip (`c::MUTED` well + smoothstep `fade_text`, zero nested border).
+pub(super) fn cell_mono_chip(
+    debug_id: Option<&'static str>,
+    text_id: impl Into<ElementId>,
+    text: String,
+    muted: bool,
+    cx: &App,
+) -> Surface<Div> {
+    let fg = if muted {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
+    div()
+        .when_some(debug_id, |d, dbg| d.debug_selector(move || dbg.into()))
+        .min_w_0()
+        .max_w(px(260.))
+        .pxy(space::_10, space::_4)
+        .child(
+            div()
+                .id(text_id)
+                .min_w_0()
+                .child(crate::cell_bridge::fade_text(
+                    text,
+                    ts::LABEL.tabular(),
+                    true,
+                    fg,
+                    cx,
+                )),
+        )
+        .squircle_look(radius::SM, Look::new().fill(ink(c::MUTED, cx)))
+}
+
+/// Borderless tonal monospace path/URL chip preserving the right-hand tail via `fade_text_tail`.
+pub(super) fn cell_mono_path_chip(
+    debug_id: Option<&'static str>,
+    text_id: impl Into<ElementId>,
+    text: String,
+    muted: bool,
+    max_width_px: f32,
+    cx: &App,
+) -> Surface<Div> {
+    let fg = if muted {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
+    div()
+        .when_some(debug_id, |d, dbg| d.debug_selector(move || dbg.into()))
+        .min_w_0()
+        .max_w(px(max_width_px))
+        .pxy(space::_10, space::_4)
+        .child(
+            div()
+                .id(text_id)
+                .min_w_0()
+                .child(crate::cell_bridge::fade_text_tail(
+                    text,
+                    ts::LABEL.tabular(),
+                    true,
+                    fg,
+                    cx,
+                )),
+        )
+        .squircle_look(radius::SM, Look::new().fill(ink(c::MUTED, cx)))
+}
+
+/// Borderless tonal status/error/warning notice surface (`radius::CARD` squircle + soft semantic wash).
+pub(super) fn cell_notice_banner(
+    debug_id: &'static str,
+    tone: Tone,
+    icon: Option<CellIcon>,
+    text: impl Into<SharedString>,
+    cx: &App,
+) -> Surface<Div> {
+    let tone_color = ink(tone, cx);
+    let bg_alpha = if cell_ui::theme::is_dark(cx) {
+        0.14
+    } else {
+        0.09
+    };
+    hstack(space::_8)
+        .debug_selector(move || debug_id.into())
+        .w_full()
+        .pxy(space::_12, space::_10)
+        .when_some(icon, |row, glyph| {
+            row.child(glyph.el(I::SM, tone_color))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .type_style(ts::NOTE)
+                .fg(cx)
+                .whitespace_normal()
+                .child(text.into()),
+        )
+        .squircle_look(radius::CARD, Look::new().fill(ink_alpha(tone, bg_alpha, cx)))
 }
 
 /// A settings row owns presentation only; input state stays in retained entities.
 #[derive(IntoElement, Default)]
 pub(super) struct SettingRow {
     debug_id: Option<SharedString>,
+    icon: Option<CellIcon>,
     label: SharedString,
     description: Option<SharedString>,
     description_mono: bool,
@@ -183,6 +451,10 @@ pub(super) fn field() -> SettingRow {
 impl SettingRow {
     pub fn debug_id(mut self, id: impl Into<SharedString>) -> Self {
         self.debug_id = Some(id.into());
+        self
+    }
+    pub fn icon(mut self, icon: CellIcon) -> Self {
+        self.icon = Some(icon);
         self
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -226,40 +498,48 @@ impl SettingRow {
         self
     }
 }
+
 impl ParentElement for SettingRow {
     fn extend(&mut self, children: impl IntoIterator<Item = AnyElement>) {
         self.children.extend(children);
     }
 }
+
 impl RenderOnce for SettingRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let description_color = secondary_text_color(cx);
+        let icon_color = ink(c::FOREGROUND, cx);
+        let fg_color = ink(c::FOREGROUND, cx);
+        let label_el = if self.highlight_terms.is_empty() {
+            crate::cell_bridge::fade_text(self.label, ts::BASE, false, fg_color, cx)
+        } else {
+            div()
+                .min_w_0()
+                .type_style(ts::BASE)
+                .text_color(fg_color)
+                .child(render_highlighted_text(
+                    &self.label,
+                    &self.highlight_terms,
+                    cx,
+                ))
+        };
         let label_column = v_flex()
             .flex_1()
-            .min_w_0()
-            .gap(px(3.))
-            .child(
-                div()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .font_semibold()
-                    .text_color(cx.theme().foreground)
-                    .child(render_highlighted_text(
-                        &self.label,
-                        &self.highlight_terms,
-                        cx,
-                    )),
-            )
+            .min_w(px(140.))
+            .gap_n(space::_4)
+            .child(label_el)
             .children(self.description.map(|text| {
-                div()
-                    .text_xs()
-                    .line_height(px(17.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(description_color)
-                    .when(self.description_mono, |desc| {
-                        desc.font_family(cx.theme().mono_font_family.clone())
-                    })
-                    .child(render_highlighted_text(&text, &self.highlight_terms, cx))
+                if self.description_mono && self.highlight_terms.is_empty() {
+                    crate::cell_bridge::fade_text_tail(text, ts::NOTE, true, description_color, cx)
+                } else {
+                    div()
+                        .min_w_0()
+                        .type_style(ts::NOTE)
+                        .text_color(description_color)
+                        .when(self.description_mono, |desc| desc.mono())
+                        .whitespace_normal()
+                        .child(render_highlighted_text(&text, &self.highlight_terms, cx))
+                }
             }));
 
         if self.in_dialog {
@@ -268,20 +548,26 @@ impl RenderOnce for SettingRow {
                     row.debug_selector(move || id.to_string())
                 })
                 .w_full()
-                .gap_4()
-                .py_3()
+                .min_h(px(52.))
+                .gap_n(space::_16)
+                .py_n(space::_12)
                 .items_center()
+                .flex_wrap()
                 .border_b_1()
-                .border_color(cx.theme().border.opacity(0.5))
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
+                .when_some(self.icon, |row, glyph| {
+                    row.child(center_sq(space::_20).child(glyph.el(I::XL, icon_color)))
+                })
                 .child(label_column)
                 .child(
                     h_flex()
-                        .min_w(px(220.))
-                        .max_w(px(310.))
+                        .min_w(px(160.))
+                        .max_w(px(320.))
                         .flex_shrink_0()
                         .items_center()
                         .justify_end()
-                        .gap_2()
+                        .flex_wrap()
+                        .gap_n(space::_8)
                         .children(self.children),
                 );
         }
@@ -291,23 +577,24 @@ impl RenderOnce for SettingRow {
                 row.debug_selector(move || id.to_string())
             })
             .w_full()
-            .pl(px(24.))
-            .pr(px(38.))
-            .py(px(12.))
-            .gap_4()
+            .min_h(px(54.))
+            .pxy(space::_20, space::_12)
+            .gap_n(space::_16)
             .items_center()
-            .bg(cx.theme().background)
-            .border_b_1()
-            .border_color(cx.theme().border.opacity(0.65))
+            .flex_wrap()
+            .when_some(self.icon, |row, glyph| {
+                row.child(center_sq(space::_20).child(glyph.el(I::XL, icon_color)))
+            })
             .child(label_column)
             .child(
                 h_flex()
-                    .min_w(px(220.))
-                    .max_w(px(360.))
+                    .min_w_0()
+                    .max_w_full()
                     .flex_shrink_0()
                     .items_center()
                     .justify_end()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_n(space::_8)
                     .children(self.children),
             )
     }
@@ -315,50 +602,6 @@ impl RenderOnce for SettingRow {
 
 pub(super) fn v_form() -> Div {
     v_flex().w_full()
-}
-
-pub(super) fn segmented_group(cx: &App) -> Div {
-    h_flex()
-        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(7.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-}
-
-pub(super) fn segmented_option(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    cx: &App,
-) -> gpui_kit::component::button::Button {
-    use gpui_kit::component::{
-        Selectable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-    };
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .h_full()
-        .px_2p5()
-        .rounded(px(5.))
-        .border_1()
-        .border_color(gpui_kit::transparent_black())
-        .label(label)
-        .selected(active)
-        .when(!active, |button| {
-            button.text_color(cx.theme().muted_foreground)
-        })
-        .when(active, |button| {
-            button
-                .bg(cx.theme().group_box)
-                .text_color(cx.theme().accent_foreground)
-                .border_color(cx.theme().list_active_border.opacity(0.75))
-                .shadow(crate::appearance::elevated_pill_shadows(cx))
-                .font_medium()
-        })
 }
 
 enum SectionEntry {
@@ -379,6 +622,7 @@ pub(super) struct SettingsSection {
     show_category_badge: bool,
     highlight_terms: Vec<String>,
 }
+
 impl SettingsSection {
     pub fn new() -> Self {
         Self::default()
@@ -495,89 +739,91 @@ impl SettingsSection {
         Some(self.into_any_element())
     }
 }
+
 impl RenderOnce for SettingsSection {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let border = cx.theme().border;
-        let row_border = border.opacity(0.65);
         let section_id = self.id.unwrap_or_else(|| "settings-section".into());
         let section_debug_id = section_id.clone();
         let badge_debug_id: SharedString = format!("{section_id}-category-badge").into();
-        v_flex()
+
+        // Editorial Cell SettingsSection header (style::PROSE + optional Badge + style::NOTE subtitle)
+        let header = v_flex()
             .w_full()
-            .id(section_id)
-            .debug_selector(move || section_debug_id.to_string())
+            .px_n(space::_4)
+            .gap_n(space::_4)
             .child(
-                v_flex()
-                    .w_full()
-                    .pl(px(24.))
-                    .pr(px(38.))
-                    .py(px(14.))
-                    .gap(px(3.))
-                    .bg(cx.theme().table_head)
-                    .border_b_1()
-                    .border_color(border)
+                h_flex()
+                    .items_center()
+                    .gap_n(space::_8)
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .line_height(px(22.))
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(render_highlighted_text(
-                                        &self.title,
-                                        &self.highlight_terms,
-                                        cx,
-                                    )),
-                            )
-                            .when(self.show_category_badge, |header| {
-                                header.when_some(self.category_label.clone(), |header, label| {
-                                    let badge_debug_id = badge_debug_id.clone();
-                                    header.child(
-                                        crate::pages::components::tag_pill(label, false, cx)
-                                            .bg(cx.theme().background)
-                                            .border_color(border)
-                                            .debug_selector(move || badge_debug_id.to_string()),
-                                    )
-                                })
-                            }),
+                        div()
+                            .type_style(ts::PROSE)
+                            .fg(cx)
+                            .child(render_highlighted_text(
+                                &self.title,
+                                &self.highlight_terms,
+                                cx,
+                            )),
                     )
-                    .when_some(self.subtitle, |header, subtitle| {
-                        let subtitle_color = secondary_text_color(cx);
-                        header.child(
-                            div()
-                                .text_xs()
-                                .line_height(px(17.))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(subtitle_color)
-                                .child(render_highlighted_text(
-                                    &subtitle,
-                                    &self.highlight_terms,
-                                    cx,
-                                )),
-                        )
+                    .when(self.show_category_badge, |header| {
+                        header.when_some(self.category_label.clone(), |header, label| {
+                            let badge_debug_id = badge_debug_id.clone();
+                            header.child(
+                                div()
+                                    .fixed_box()
+                                    .debug_selector(move || badge_debug_id.to_string())
+                                    .child(Badge::new(label).variant(BadgeVariant::Secondary)),
+                            )
+                        })
                     }),
             )
-            .child(
-                v_flex()
-                    .w_full()
-                    .children(self.entries.into_iter().map(|entry| {
-                        match entry {
-                            SectionEntry::Row(row) => row.into_any_element(),
-                            SectionEntry::Notice { element, .. } => div()
-                                .w_full()
-                                .pl(px(24.))
-                                .pr(px(38.))
-                                .py(px(12.))
-                                .border_b_1()
-                                .border_color(row_border)
-                                .child(element)
-                                .into_any_element(),
-                        }
-                    })),
-            )
+            .when_some(self.subtitle, |header, subtitle| {
+                header.child(
+                    div()
+                        .type_style(ts::NOTE)
+                        .muted_fg(cx)
+                        .child(render_highlighted_text(
+                            &subtitle,
+                            &self.highlight_terms,
+                            cx,
+                        )),
+                )
+            });
+
+        // Unified rounded list group (`radius::CARD`, `c::CARD`, single outer `HAIRLINE_SUBTLE`,
+        // inset `mx(20px)` hairline dividers between adjacent entries — zero nested border soup).
+        let mut card_body = col_full();
+        for (idx, entry) in self.entries.into_iter().enumerate() {
+            if idx > 0 {
+                card_body = card_body.child(crate::cell_bridge::cell_list_divider(cx));
+            }
+            match entry {
+                SectionEntry::Row(row) => {
+                    card_body = card_body.child(row);
+                }
+                SectionEntry::Notice { element, .. } => {
+                    card_body = card_body.child(
+                        div()
+                            .w_full()
+                            .pxy(space::_20, space::_12)
+                            .child(element),
+                    );
+                }
+            }
+        }
+        let card = card_body.squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        );
+
+        vstack_full(space::_10)
+            .id(section_id)
+            .debug_selector(move || section_debug_id.to_string())
+            .child(header)
+            .child(card)
     }
 }
 

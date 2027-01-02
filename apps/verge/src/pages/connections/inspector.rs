@@ -1,18 +1,19 @@
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    scroll::ScrollableElement as _,
-    tooltip::Tooltip,
-    v_flex,
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, EmptySize, Icon as CellIcon,
+    Look, ScrollBody, TwExt as _, TwSurfaceExt as _, palette as c,
+    theme::{ink, ink_alpha, is_dark},
+    tip,
+    tokens::{icon as I, radius, role::line, space, style},
 };
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::rc::Rc;
 #[cfg(not(test))]
 use std::time::Instant;
 
 use crate::{
-    appearance::{self, metrics},
+    appearance::metrics,
+    cell_bridge,
     domain::{Connection, ConnectionPinCandidates},
     format,
     i18n::{Lang, tr},
@@ -21,10 +22,10 @@ use crate::{
 };
 
 use super::{
-    ConnectionGroup, ConnectionOutboundKind, ConnectionSelection, ConnectionTab,
+    ConnectionGroup, ConnectionSelection, ConnectionTab,
     cards::{
         bandwidth_share_bar, connection_host_port, connection_rule, connection_target,
-        outbound_badge, outbound_color, outbound_kind, protocol_badge,
+        outbound_badge, outbound_badge_variant, outbound_color, outbound_kind, protocol_badge,
     },
 };
 
@@ -267,7 +268,7 @@ pub(super) fn render_inspector(
         return None;
     }
     let lang = view.lang();
-    let hairline = cx.theme().border;
+    let hairline = ink(c::HAIRLINE_SUBTLE, cx);
     let subject = {
         let table = view.connections_table.read(cx);
         let d = table.delegate();
@@ -332,17 +333,17 @@ pub(super) fn render_inspector(
     Some(
         div()
             .debug_selector(|| "connections-inspector".into())
-            .w(px(width * progress))
-            .flex_shrink_0()
+            .w_n(width * progress)
+            .shrink0()
             .h_full()
             .min_h_0()
             .overflow_hidden()
             .border_l_1()
             .border_color(hairline)
-            .bg(cx.theme().background)
+            .bg_pane(cx)
             .child(
                 v_flex()
-                    .w(px(width))
+                    .w_n(width)
                     .h_full()
                     .min_h_0()
                     .opacity(progress)
@@ -352,34 +353,18 @@ pub(super) fn render_inspector(
     )
 }
 
-fn render_empty_inspector(lang: Lang, cx: &App) -> AnyElement {
+fn render_empty_inspector(lang: Lang, _cx: &App) -> AnyElement {
     v_flex()
         .debug_selector(|| "connections-inspector-empty".into())
         .flex_1()
         .size_full()
         .items_center()
         .justify_center()
-        .px_6()
-        .gap_2()
         .child(
-            Icon::new(IconName::Network)
-                .size(px(22.))
-                .text_color(cx.theme().muted_foreground.opacity(0.65)),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_medium()
-                .text_color(cx.theme().foreground)
-                .child(tr(lang, "connections.inspector.empty_title")),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_center()
-                .whitespace_normal()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "connections.inspector.empty_desc")),
+            Empty::new(tr(lang, "connections.inspector.empty_title"))
+                .size(EmptySize::Small)
+                .icon(CellIcon::Network)
+                .description(tr(lang, "connections.inspector.empty_desc")),
         )
         .into_any_element()
 }
@@ -410,12 +395,12 @@ fn render_group_inspector(
         } else {
             first_hop.eq_ignore_ascii_case(crate::domain::TAILSCALE_PROXY)
         };
-        let pill_outbound = if direct {
-            ConnectionOutboundKind::Direct
+        let pill_variant = if direct {
+            BadgeVariant::Success
         } else if is_ts {
-            ConnectionOutboundKind::Tailscale
+            BadgeVariant::Warning
         } else {
-            ConnectionOutboundKind::Proxy
+            BadgeVariant::Tinted
         };
         let all_chains_tip = SharedString::from(group.chains.join("\n"));
         let extra = group.chains.len().saturating_sub(1);
@@ -424,12 +409,12 @@ fn render_group_inspector(
             .min_w_0()
             .items_center()
             .justify_end()
-            .gap_1()
+            .gap_n(space::_4)
             .child(inspector_value_pill(
                 "insp-group-chain-0".into(),
                 primary_chain.clone(),
                 all_chains_tip.clone(),
-                Some(outbound_color(pill_outbound, cx)),
+                pill_variant,
                 cx,
             ))
             .when(extra > 0, |row| {
@@ -437,14 +422,13 @@ fn render_group_inspector(
                     "insp-group-chain-more".into(),
                     extra,
                     all_chains_tip,
-                    cx,
                 ))
             })
             .into_any_element()
     } else {
         div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::CAPTION)
+            .muted_fg(cx)
             .child("—")
             .into_any_element()
     };
@@ -457,12 +441,12 @@ fn render_group_inspector(
             .min_w_0()
             .items_center()
             .justify_end()
-            .gap_1()
+            .gap_n(space::_4)
             .child(inspector_value_pill(
                 "insp-group-proc-0".into(),
                 primary_proc.clone(),
                 all_procs_tip.clone(),
-                None,
+                BadgeVariant::Secondary,
                 cx,
             ))
             .when(extra > 0, |row| {
@@ -470,18 +454,18 @@ fn render_group_inspector(
                     "insp-group-proc-more".into(),
                     extra,
                     all_procs_tip,
-                    cx,
                 ))
             })
             .into_any_element()
     } else {
         div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::CAPTION)
+            .muted_fg(cx)
             .child(tr(lang, "connections.unknown_process"))
             .into_any_element()
     };
 
+    let pane_bg = ink(c::PANE, cx);
     v_flex()
         .debug_selector(|| "connections-inspector-group".into())
         .flex_1()
@@ -490,22 +474,20 @@ fn render_group_inspector(
         .child(
             v_flex()
                 .debug_selector(|| "connections-inspector-group-header".into())
-                .flex_shrink_0()
-                .px_4()
-                .py_3()
-                .gap_1p5()
+                .shrink0()
+                .pxy(space::_14, space::_10)
+                .gap_n(space::_4)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
+                                .type_style(style::CAPTION)
+                                .muted_fg(cx)
                                 .child(tr(lang, "connections.inspector.group_eyebrow")),
                         )
                         .child(outbound_badge(group.outbound, lang, cx)),
@@ -514,116 +496,149 @@ fn render_group_inspector(
                     div()
                         .id("inspector-group-title")
                         .w_full()
-                        .truncate()
-                        .text_size(px(15.))
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(group.title.clone())
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(title_tip.clone()).build(window, cx)
-                        }),
+                        .min_w_0()
+                        .tooltip(tip(title_tip))
+                        .child(
+                            cell_bridge::fade_text_tail(
+                                group.title.clone(),
+                                style::PROSE,
+                                false,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            )
+                            .w_full(),
+                        ),
                 ),
         )
         .child(
-            v_flex()
-                .debug_selector(|| "connections-inspector-metrics".into())
-                .flex_shrink_0()
-                .px_4()
-                .py_2p5()
-                .gap_2()
-                .border_b_1()
-                .border_color(hairline)
-                .child(inspector_metric_row(
-                    "connections-inspector-live-speed",
-                    tr(lang, "connections.inspector.live_speed"),
-                    live_speed_value(is_active, group.upload_rate, group.download_rate, cx),
-                    cx,
-                ))
-                .child(inspector_metric_row(
-                    "connections-inspector-total-traffic",
-                    tr(lang, "connections.summary.total"),
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().foreground)
-                        .child(format::bytes(group.upload.saturating_add(group.download)))
-                        .into_any_element(),
-                    cx,
-                ))
-                .child(inspector_metric_row(
-                    "connections-inspector-share",
-                    tr(lang, "connections.inspector.share"),
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(bandwidth_share_bar(
-                            group.share_ratio,
-                            bar_color,
-                            Some(56.),
+            div()
+                .shrink0()
+                .pxy(space::_12, space::_10)
+                .child(
+                    v_flex()
+                        .debug_selector(|| "connections-inspector-metrics".into())
+                        .w_full()
+                        .child(inspector_metric_row(
+                            "connections-inspector-live-speed",
+                            tr(lang, "connections.inspector.live_speed"),
+                            live_speed_value(is_active, group.upload_rate, group.download_rate, cx),
                             cx,
                         ))
-                        .child(
+                        .child(inspector_divider(cx))
+                        .child(inspector_metric_row(
+                            "connections-inspector-total-traffic",
+                            tr(lang, "connections.summary.total"),
                             div()
-                                .text_xs()
-                                .font_semibold()
-                                .font_features(appearance::tabular_nums())
-                                .text_color(cx.theme().foreground)
-                                .child(format!("{pct}%")),
-                        )
-                        .into_any_element(),
-                    cx,
-                )),
+                                .type_style(style::LABEL.tabular())
+                                .mono()
+                                .fg(cx)
+                                .child(format::bytes(group.upload.saturating_add(group.download)))
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .child(inspector_divider(cx))
+                        .child(inspector_metric_row(
+                            "connections-inspector-share",
+                            tr(lang, "connections.inspector.share"),
+                            h_flex()
+                                .items_center()
+                                .gap_n(space::_8)
+                                .child(bandwidth_share_bar(
+                                    group.share_ratio,
+                                    bar_color,
+                                    Some(56.),
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .type_style(style::LABEL.tabular())
+                                        .mono()
+                                        .fg(cx)
+                                        .child(format!("{pct}%")),
+                                )
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .squircle_look(radius::CARD, inspector_card_look(cx)),
+                ),
         )
         .child(
-            v_flex()
-                .id("connections-inspector-group-scroll")
+            ScrollBody::new("connections-inspector-group-scroll")
+                .rims(pane_bg)
+                .bar()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .px_4()
-                .py_3()
-                .gap_3()
-                .child(inspector_meta_row(
-                    "connections-inspector-outbounds",
-                    tr(lang, "connections.inspector.outbounds"),
-                    outbound_value,
-                    cx,
-                ))
-                .child(inspector_meta_row(
-                    "connections-inspector-processes",
-                    tr(lang, "connections.inspector.processes"),
-                    processes_value,
-                    cx,
-                ))
-                .child(inspector_section(
-                    "connections-inspector-rules",
-                    tr(lang, "connections.inspector.rules"),
-                    if group.rules.is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("—")
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .children(group.rules.iter().map(|rule| {
+                .child(
+                    v_flex()
+                        .w_full()
+                        .px_n(space::_12)
+                        .pt_n(space::_2)
+                        .pb_n(space::_14)
+                        .gap_n(space::_14)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .child(inspector_meta_row(
+                                    "connections-inspector-outbounds",
+                                    tr(lang, "connections.inspector.outbounds"),
+                                    outbound_value,
+                                    cx,
+                                ))
+                                .child(inspector_divider(cx))
+                                .child(inspector_meta_row(
+                                    "connections-inspector-processes",
+                                    tr(lang, "connections.inspector.processes"),
+                                    processes_value,
+                                    cx,
+                                ))
+                                .squircle_look(radius::CARD, inspector_card_look(cx)),
+                        )
+                        .child(inspector_section(
+                            "connections-inspector-rules",
+                            tr(lang, "connections.inspector.rules"),
+                            if group.rules.is_empty() {
                                 div()
                                     .w_full()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().foreground)
-                                    .whitespace_normal()
-                                    .child(rule.clone())
-                            }))
-                            .into_any_element()
-                    },
-                    cx,
-                )),
+                                    .pxy(space::_12, space::_10)
+                                    .type_style(style::CAPTION)
+                                    .muted_fg(cx)
+                                    .child("—")
+                                    .squircle_look(radius::CARD, inspector_card_look(cx))
+                                    .into_any_element()
+                            } else {
+                                let mut list = v_flex().w_full().min_w_0();
+                                for (ix, rule) in group.rules.iter().enumerate() {
+                                    if ix > 0 {
+                                        list = list.child(inspector_divider(cx));
+                                    }
+                                    let rule_tip = rule.clone();
+                                    list = list.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "insp-group-rule-{ix}"
+                                            )))
+                                            .w_full()
+                                            .min_w_0()
+                                            .pxy(space::_12, space::_8)
+                                            .tooltip(tip(rule_tip))
+                                            .child(
+                                                cell_bridge::fade_text_tail(
+                                                    rule.clone(),
+                                                    style::CAPTION,
+                                                    true,
+                                                    ink(c::FOREGROUND, cx),
+                                                    cx,
+                                                )
+                                                .w_full(),
+                                            ),
+                                    );
+                                }
+                                list.squircle_look(radius::CARD, inspector_card_look(cx))
+                                    .into_any_element()
+                            },
+                            cx,
+                        )),
+                ),
         )
         .when(can_pin || can_close, |panel| {
             let add_route_label = tr(lang, "connections.inspector.add_route");
@@ -631,47 +646,57 @@ fn render_group_inspector(
             panel.child(
                 h_flex()
                     .debug_selector(|| "connections-inspector-actions".into())
-                    .flex_shrink_0()
+                    .shrink0()
                     .w_full()
-                    .px_3()
-                    .py_3()
-                    .gap_2()
+                    .p_n(space::_12)
+                    .gap_n(space::_8)
                     .items_center()
                     .border_t_1()
                     .border_color(hairline)
                     .when(can_pin, |actions| {
                         let conn = rep_connection.unwrap();
+                        let view_pin = cx.entity().downgrade();
                         actions.child(
-                            inspector_action_button(
-                                "connections-inspector-pin",
-                                "connections-inspector-pin",
-                                IconName::Plus,
-                                add_route_label,
-                                true,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.open_pin_route_dialog(conn.clone(), window, cx);
-                                },
-                            )),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "connections-inspector-pin".into())
+                                .child(
+                                    inspector_action_button(
+                                        "connections-inspector-pin",
+                                        CellIcon::Plus,
+                                        add_route_label,
+                                        true,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view_pin.update(cx, |view, cx| {
+                                            view.open_pin_route_dialog(conn.clone(), window, cx);
+                                        });
+                                    }),
+                                ),
                         )
                     })
                     .when(can_close, |actions| {
+                        let view_close = cx.entity().downgrade();
+                        let active_ids = group.active_ids.clone();
                         actions.child(
-                            inspector_action_button(
-                                "connections-inspector-close-group",
-                                "connections-inspector-close-group",
-                                IconName::Close,
-                                close_group_label,
-                                false,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.close_connection_group(&group.active_ids, cx);
-                                },
-                            )),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "connections-inspector-close-group".into())
+                                .child(
+                                    inspector_action_button(
+                                        "connections-inspector-close-group",
+                                        CellIcon::Close,
+                                        close_group_label,
+                                        false,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view_close.update(cx, |view, cx| {
+                                            view.close_connection_group(&active_ids, cx);
+                                        });
+                                    }),
+                                ),
                         )
                     }),
             )
@@ -721,10 +746,12 @@ fn render_connection_inspector(
     let close_id = connection.id.clone();
     let (up_rate, down_rate) = rate;
 
+    let outbound_variant = outbound_badge_variant(outbound);
+
     let process_value = if connection.process.is_empty() {
         div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::CAPTION)
+            .muted_fg(cx)
             .child(tr(lang, "connections.unknown_process"))
             .into_any_element()
     } else {
@@ -732,12 +759,13 @@ fn render_connection_inspector(
             "insp-conn-process".into(),
             connection.process.clone(),
             connection.process.clone(),
-            None,
+            BadgeVariant::Secondary,
             cx,
         )
         .into_any_element()
     };
 
+    let pane_bg = ink(c::PANE, cx);
     v_flex()
         .debug_selector(|| "connections-inspector-connection".into())
         .flex_1()
@@ -745,26 +773,24 @@ fn render_connection_inspector(
         .min_h_0()
         .child(
             v_flex()
-                .flex_shrink_0()
-                .px_4()
-                .py_3()
-                .gap_1p5()
+                .shrink0()
+                .pxy(space::_14, space::_10)
+                .gap_n(space::_4)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .gap_1p5()
+                        .gap_n(space::_6)
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::CAPTION)
+                                        .muted_fg(cx)
                                         .child(tr(
                                             lang,
                                             "connections.inspector.connection_eyebrow",
@@ -779,157 +805,195 @@ fn render_connection_inspector(
                         .w_full()
                         .min_w_0()
                         .items_center()
-                        .gap_1()
+                        .gap_n(space::_4)
                         .child(
                             div()
                                 .id("inspector-conn-title")
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(14.5))
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(host_port)
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(title_tip.clone()).build(window, cx)
-                                }),
+                                .tooltip(tip(title_tip))
+                                .child(
+                                    cell_bridge::fade_text_tail(
+                                        host_port,
+                                        style::BASE,
+                                        false,
+                                        ink(c::FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .w_full(),
+                                ),
                         )
                         .when(!target_copy.is_empty(), |row| {
                             row.child(
-                                Button::new("inspector-copy-target")
-                                    .icon(IconName::Copy)
-                                    .tooltip(tr(lang, "connections.copy_target"))
-                                    .accessibility_label(tr(lang, "connections.copy_target"))
-                                    .xsmall()
-                                    .ghost()
+                                div()
+                                    .id("inspector-copy-target")
+                                    .sq(24.)
+                                    .centered()
                                     .cursor_pointer()
-                                    .w(px(22.))
-                                    .h(px(22.))
+                                    .tooltip(tip(tr(lang, "connections.copy_target")))
+                                    .child(CellIcon::Copy.el(I::SM, ink(c::GLYPH, cx)))
                                     .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             target_copy.clone(),
                                         ));
-                                    }),
+                                    })
+                                    .capsule_look(
+                                        Look::new()
+                                            .hover(ink(c::ACCENT, cx))
+                                            .press(ink(c::ACCENT_PRESSED, cx)),
+                                    ),
                             )
                         }),
                 ),
         )
         .child(
-            v_flex()
-                .debug_selector(|| "connections-inspector-metrics".into())
-                .flex_shrink_0()
-                .px_4()
-                .py_2p5()
-                .gap_2()
-                .border_b_1()
-                .border_color(hairline)
-                .child(inspector_metric_row(
-                    "connections-inspector-live-speed",
-                    tr(lang, "connections.inspector.live_speed"),
-                    live_speed_value(is_active, up_rate, down_rate, cx),
-                    cx,
-                ))
-                .child(inspector_metric_row(
-                    "connections-inspector-total-traffic",
-                    tr(lang, "connections.summary.total"),
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().foreground)
-                        .whitespace_nowrap()
-                        .child(format!(
-                            "↑ {} · ↓ {}",
-                            format::bytes(connection.upload),
-                            format::bytes(connection.download)
+            div()
+                .shrink0()
+                .pxy(space::_12, space::_10)
+                .child(
+                    v_flex()
+                        .debug_selector(|| "connections-inspector-metrics".into())
+                        .w_full()
+                        .child(inspector_metric_row(
+                            "connections-inspector-live-speed",
+                            tr(lang, "connections.inspector.live_speed"),
+                            live_speed_value(is_active, up_rate, down_rate, cx),
+                            cx,
                         ))
-                        .into_any_element(),
-                    cx,
-                ))
-                .child(inspector_metric_row(
-                    "connections-inspector-duration",
-                    tr(lang, "connections.duration"),
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().foreground)
-                        .child(duration.unwrap_or_else(|| "—".into()))
-                        .into_any_element(),
-                    cx,
-                )),
+                        .child(inspector_divider(cx))
+                        .child(inspector_metric_row(
+                            "connections-inspector-total-traffic",
+                            tr(lang, "connections.summary.total"),
+                            div()
+                                .type_style(style::LABEL.tabular())
+                                .mono()
+                                .fg(cx)
+                                .whitespace_nowrap()
+                                .child(format!(
+                                    "↑ {} · ↓ {}",
+                                    format::bytes(connection.upload),
+                                    format::bytes(connection.download)
+                                ))
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .child(inspector_divider(cx))
+                        .child(inspector_metric_row(
+                            "connections-inspector-duration",
+                            tr(lang, "connections.duration"),
+                            div()
+                                .type_style(style::LABEL.tabular())
+                                .mono()
+                                .fg(cx)
+                                .child(duration.unwrap_or_else(|| "—".into()))
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .squircle_look(radius::CARD, inspector_card_look(cx)),
+                ),
         )
         .child(
-            v_flex()
-                .id("connections-inspector-conn-scroll")
+            ScrollBody::new("connections-inspector-conn-scroll")
+                .rims(pane_bg)
+                .bar()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .px_4()
-                .py_3()
-                .gap_3()
-                .child(inspector_meta_row(
-                    "connections-inspector-route",
-                    tr(lang, "connections.route"),
-                    inspector_value_pill(
-                        "insp-conn-route".into(),
-                        route_text.clone(),
-                        route_text,
-                        Some(outbound_color(outbound, cx)),
-                        cx,
-                    )
-                    .into_any_element(),
-                    cx,
-                ))
-                .child(inspector_meta_row(
-                    "connections-inspector-process",
-                    tr(lang, "connections.col.process"),
-                    process_value,
-                    cx,
-                ))
-                .child(inspector_section(
-                    "connections-inspector-rules",
-                    tr(lang, "connections.col.rule"),
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .whitespace_normal()
-                        .text_color(cx.theme().foreground)
-                        .child(if rule_text.is_empty() {
-                            "—".into()
-                        } else {
-                            rule_text
-                        })
-                        .into_any_element(),
-                    cx,
-                ))
-                .child(inspector_section(
-                    "connections-inspector-endpoints",
-                    tr(lang, "connections.inspector.endpoints"),
+                .child(
                     v_flex()
-                        .gap_1()
-                        .child(endpoint_row(
-                            tr(lang, "connections.source"),
-                            &connection.source,
+                        .w_full()
+                        .px_n(space::_12)
+                        .pt_n(space::_2)
+                        .pb_n(space::_14)
+                        .gap_n(space::_14)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .child(inspector_meta_row(
+                                    "connections-inspector-route",
+                                    tr(lang, "connections.route"),
+                                    inspector_value_pill(
+                                        "insp-conn-route".into(),
+                                        route_text.clone(),
+                                        route_text,
+                                        outbound_variant,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                    cx,
+                                ))
+                                .child(inspector_divider(cx))
+                                .child(inspector_meta_row(
+                                    "connections-inspector-process",
+                                    tr(lang, "connections.col.process"),
+                                    process_value,
+                                    cx,
+                                ))
+                                .squircle_look(radius::CARD, inspector_card_look(cx)),
+                        )
+                        .child(inspector_section(
+                            "connections-inspector-rules",
+                            tr(lang, "connections.col.rule"),
+                            {
+                                let rule_display = if rule_text.is_empty() {
+                                    "—".to_owned()
+                                } else {
+                                    rule_text
+                                };
+                                let rule_tip = rule_display.clone();
+                                div()
+                                    .id("insp-conn-rule")
+                                    .w_full()
+                                    .min_w_0()
+                                    .pxy(space::_12, space::_10)
+                                    .tooltip(tip(rule_tip))
+                                    .child(
+                                        cell_bridge::fade_text_tail(
+                                            rule_display,
+                                            style::CAPTION,
+                                            true,
+                                            ink(c::FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    )
+                                    .squircle_look(radius::CARD, inspector_card_look(cx))
+                                    .into_any_element()
+                            },
                             cx,
                         ))
-                        .child(endpoint_row(
-                            tr(lang, "connections.col.target"),
-                            &connection.destination,
+                        .child(inspector_section(
+                            "connections-inspector-endpoints",
+                            tr(lang, "connections.inspector.endpoints"),
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .child(endpoint_row(
+                                    "insp-endpoint-source",
+                                    tr(lang, "connections.source"),
+                                    &connection.source,
+                                    cx,
+                                ))
+                                .child(inspector_divider(cx))
+                                .child(endpoint_row(
+                                    "insp-endpoint-target",
+                                    tr(lang, "connections.col.target"),
+                                    &connection.destination,
+                                    cx,
+                                ))
+                                .when(!connection.start.is_empty(), |col| {
+                                    col.child(inspector_divider(cx)).child(endpoint_row(
+                                        "insp-endpoint-start",
+                                        tr(lang, "connections.started"),
+                                        &connection.start,
+                                        cx,
+                                    ))
+                                })
+                                .squircle_look(radius::CARD, inspector_card_look(cx))
+                                .into_any_element(),
                             cx,
-                        ))
-                        .when(!connection.start.is_empty(), |col| {
-                            col.child(endpoint_row(
-                                tr(lang, "connections.started"),
-                                &connection.start,
-                                cx,
-                            ))
-                        })
-                        .into_any_element(),
-                    cx,
-                )),
+                        )),
+                ),
         )
         .when(can_pin || (is_active && !close_id.is_empty()), |panel| {
             let add_route_label = tr(lang, "connections.inspector.add_route");
@@ -937,46 +1001,62 @@ fn render_connection_inspector(
             panel.child(
                 h_flex()
                     .debug_selector(|| "connections-inspector-actions".into())
-                    .flex_shrink_0()
+                    .shrink0()
                     .w_full()
-                    .px_3()
-                    .py_3()
-                    .gap_2()
+                    .p_n(space::_12)
+                    .gap_n(space::_8)
                     .items_center()
                     .border_t_1()
                     .border_color(hairline)
                     .when(can_pin, |actions| {
+                        let view_pin = cx.entity().downgrade();
                         actions.child(
-                            inspector_action_button(
-                                "connections-inspector-pin",
-                                "connections-inspector-pin",
-                                IconName::Plus,
-                                add_route_label,
-                                true,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.open_pin_route_dialog(pin_conn.clone(), window, cx);
-                                },
-                            )),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "connections-inspector-pin".into())
+                                .child(
+                                    inspector_action_button(
+                                        "connections-inspector-pin",
+                                        CellIcon::Plus,
+                                        add_route_label,
+                                        true,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view_pin.update(cx, |view, cx| {
+                                            view.open_pin_route_dialog(
+                                                pin_conn.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                ),
                         )
                     })
                     .when(is_active && !close_id.is_empty(), |actions| {
+                        let view_close = cx.entity().downgrade();
                         actions.child(
-                            inspector_action_button(
-                                "connections-inspector-close",
-                                "connections-inspector-close",
-                                IconName::Close,
-                                close_one_label,
-                                false,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.dispatch(UiAction::CloseConnection(close_id.clone()), cx);
-                                },
-                            )),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "connections-inspector-close".into())
+                                .child(
+                                    inspector_action_button(
+                                        "connections-inspector-close",
+                                        CellIcon::Close,
+                                        close_one_label,
+                                        false,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view_close.update(cx, |view, cx| {
+                                            view.dispatch(
+                                                UiAction::CloseConnection(close_id.clone()),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                ),
                         )
                     }),
             )
@@ -987,46 +1067,56 @@ fn render_connection_inspector(
 fn live_speed_value(is_active: bool, up_rate: u64, down_rate: u64, cx: &App) -> AnyElement {
     if !is_active {
         return div()
-            .text_xs()
-            .font_family(cx.theme().mono_font_family.clone())
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::CAPTION.tabular())
+            .mono()
+            .muted_fg(cx)
             .child("—")
             .into_any_element();
     }
     h_flex()
-        .flex_shrink_0()
+        .shrink0()
         .items_center()
-        .gap_1()
-        .text_xs()
-        .font_medium()
-        .font_family(cx.theme().mono_font_family.clone())
-        .font_features(appearance::tabular_nums())
+        .gap_n(space::_4)
+        .type_style(style::LABEL.tabular())
+        .mono()
         .child(
             div()
                 .whitespace_nowrap()
                 .text_color(if up_rate > 0 {
-                    cx.theme().chart_2
+                    ink(c::INFO, cx)
                 } else {
-                    cx.theme().muted_foreground
+                    ink(c::MUTED_FOREGROUND, cx)
                 })
                 .child(format!("↑ {}", format::rate(up_rate))),
         )
-        .child(
-            div()
-                .text_color(cx.theme().muted_foreground.opacity(0.6))
-                .child("·"),
-        )
+        .child(div().whisper_fg(cx).child("·"))
         .child(
             div()
                 .whitespace_nowrap()
                 .text_color(if down_rate > 0 {
-                    cx.theme().chart_1
+                    ink(c::PRIMARY, cx)
                 } else {
-                    cx.theme().muted_foreground
+                    ink(c::MUTED_FOREGROUND, cx)
                 })
                 .child(format!("↓ {}", format::rate(down_rate))),
         )
         .into_any_element()
+}
+
+fn inspector_card_look(cx: &App) -> Look {
+    Look::new()
+        .fill(ink(c::CARD, cx))
+        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+        .clip()
+}
+
+#[inline]
+fn inspector_divider(cx: &App) -> Div {
+    div()
+        .mx_n(space::_12)
+        .h_n(line::HAIRLINE)
+        .bg_tone(c::HAIRLINE_SUBTLE, cx)
+        .flex_shrink_0()
 }
 
 fn inspector_metric_row(
@@ -1039,15 +1129,16 @@ fn inspector_metric_row(
         .debug_selector(move || debug_id.into())
         .w_full()
         .min_w_0()
+        .pxy(space::_12, 6.5)
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap_n(space::_8)
         .child(
             div()
                 .debug_selector(move || format!("{debug_id}-label"))
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .text_color(cx.theme().muted_foreground)
+                .shrink0()
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
                 .child(label),
         )
         .child(
@@ -1070,16 +1161,16 @@ fn inspector_meta_row(
         .debug_selector(move || debug_id.into())
         .w_full()
         .min_w_0()
+        .pxy(space::_12, space::_8)
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap_n(space::_8)
         .child(
             div()
                 .debug_selector(move || format!("{debug_id}-label"))
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .font_medium()
-                .text_color(cx.theme().muted_foreground)
+                .shrink0()
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
                 .child(label),
         )
         .child(
@@ -1097,101 +1188,75 @@ fn inspector_value_pill(
     id: SharedString,
     label: impl Into<SharedString>,
     tooltip_text: impl Into<SharedString>,
-    accent: Option<Hsla>,
+    variant: BadgeVariant,
     cx: &App,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let tooltip_text = tooltip_text.into();
-    let dark = cx.theme().is_dark();
-    let (bg, border, fg) = match accent {
-        Some(color) => (
-            color.opacity(if dark { 0.16 } else { 0.09 }),
-            color.opacity(if dark { 0.34 } else { 0.24 }),
-            color,
+    let wash = if is_dark(cx) { 0.16 } else { 0.11 };
+    let (fg, bg) = match variant {
+        BadgeVariant::Success => (ink(c::SUCCESS, cx), ink_alpha(c::SUCCESS, wash, cx)),
+        BadgeVariant::Warning => (ink(c::WARNING, cx), ink_alpha(c::WARNING, wash, cx)),
+        BadgeVariant::Danger => (
+            ink(c::DESTRUCTIVE_TEXT, cx),
+            ink_alpha(c::DESTRUCTIVE, wash, cx),
         ),
-        None => (
-            cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }),
-            cx.theme().border.opacity(0.6),
-            cx.theme().muted_foreground,
-        ),
+        BadgeVariant::Info => (ink(c::INFO, cx), ink_alpha(c::INFO, wash, cx)),
+        BadgeVariant::Tinted => (ink(c::PRIMARY, cx), ink_alpha(c::PRIMARY, wash, cx)),
+        BadgeVariant::Primary => (ink(c::PRIMARY_FOREGROUND, cx), ink(c::PRIMARY, cx)),
+        _ => (ink(c::MUTED_FOREGROUND, cx), ink(c::MUTED, cx)),
     };
     div()
         .id(id)
-        .min_w_0()
         .max_w_full()
-        .truncate()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(11.))
-        .line_height(px(16.))
-        .font_medium()
-        .border_1()
-        .bg(bg)
-        .border_color(border)
-        .text_color(fg)
-        .child(label.into())
-        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .min_w_0()
+        .overflow_hidden()
+        .tooltip(tip(tooltip_text))
+        .child(
+            h_flex()
+                .max_w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .px_n(space::_8)
+                .py_n(space::_2)
+                .child(cell_bridge::fade_text_tail(
+                    label,
+                    style::CAPTION,
+                    false,
+                    fg,
+                    cx,
+                ))
+                .capsule_look(Look::new().fill(bg)),
+        )
 }
 
 fn inspector_overflow_pill(
     id: SharedString,
     extra_count: usize,
     tooltip_text: SharedString,
-    cx: &App,
-) -> Stateful<Div> {
-    let dark = cx.theme().is_dark();
+) -> impl IntoElement {
     div()
         .id(id)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_medium()
-        .font_features(appearance::tabular_nums())
-        .border_1()
-        .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
-        .border_color(cx.theme().border.opacity(0.6))
-        .text_color(cx.theme().muted_foreground)
-        .child(format!("+{extra_count}"))
-        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .flex_none()
+        .tooltip(tip(tooltip_text))
+        .child(Badge::new(format!("+{extra_count}")).variant(BadgeVariant::Secondary))
 }
 
 fn inspector_action_button(
     id: &'static str,
-    debug_id: &'static str,
-    icon: IconName,
+    icon: CellIcon,
     label: &'static str,
     primary: bool,
-    cx: &App,
-) -> Button {
-    Button::new(id)
-        .debug_selector(move || debug_id.into())
-        .flex_1()
-        .min_w_0()
-        .small()
-        .cursor_pointer()
-        .h(px(metrics::CONTROL))
-        .px(px(6.))
-        .when(primary, |btn| btn.primary())
-        .when(!primary, |btn| {
-            btn.outline()
-                .border_color(cx.theme().danger.opacity(0.35))
-                .text_color(cx.theme().danger)
+) -> CellButton {
+    CellButton::new(id)
+        .variant(if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Danger
         })
-        .icon(icon)
-        .accessibility_label(label)
-        .child(
-            div()
-                .min_w_0()
-                .text_xs()
-                .font_medium()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label),
-        )
+        .leading(icon)
+        .label(label)
+        .full_width()
 }
 
 fn inspector_section(
@@ -1204,13 +1269,13 @@ fn inspector_section(
         .debug_selector(move || debug_id.into())
         .w_full()
         .min_w_0()
-        .gap_1p5()
+        .gap_n(space::_6)
         .child(
             div()
                 .debug_selector(move || format!("{debug_id}-label"))
-                .text_size(px(11.5))
-                .font_medium()
-                .text_color(cx.theme().muted_foreground)
+                .px_n(space::_4)
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
                 .child(label),
         )
         .child(
@@ -1222,25 +1287,23 @@ fn inspector_section(
         )
 }
 
-fn endpoint_row(label: &'static str, value: &str, cx: &App) -> Div {
+fn endpoint_row(id: &'static str, label: &'static str, value: &str, cx: &App) -> Stateful<Div> {
+    let display = if value.trim().is_empty() {
+        "—".to_owned()
+    } else {
+        value.to_owned()
+    };
+    let tip_text = display.clone();
     v_flex()
-        .gap_0p5()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .pxy(space::_12, space::_8)
+        .gap_n(space::_2)
+        .tooltip(tip(tip_text))
+        .child(div().type_style(style::CAPTION).muted_fg(cx).child(label))
         .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_color(cx.theme().foreground)
-                .whitespace_normal()
-                .child(if value.trim().is_empty() {
-                    "—".to_owned()
-                } else {
-                    value.to_owned()
-                }),
+            cell_bridge::fade_text_tail(display, style::CAPTION, true, ink(c::FOREGROUND, cx), cx)
+                .w_full(),
         )
 }

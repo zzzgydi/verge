@@ -3,22 +3,29 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, Instant};
 
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::typeface;
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon,
+    Input as CellInput, SegmentItem, Segmented, TwExt, TwSurfaceExt,
+};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::InputState,
     notification::Notification,
-    scroll::ScrollableElement as _,
+    scroll::Scrollbar,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::{section_bar, semantic_pill};
-use crate::appearance::{self, metrics};
+use super::{ScrollRims, section_bar};
+use crate::cell_bridge;
 #[cfg(test)]
 use crate::domain::RuleEntry;
 use crate::domain::{AppError, RunMode, TapCaptureConfig, TapScopeMode};
@@ -52,6 +59,10 @@ const N4_LEFT_FRAC: f32 = N3_RIGHT_FRAC + G3_W;
 const N4_CX_FRAC: f32 = N4_LEFT_FRAC + N4_W * 0.5;
 
 const STAGE_PAD_X: f32 = 16.0;
+const NODE_CARD_GAP: f32 = 5.0;
+const PILL_PAD_Y: f32 = 1.0;
+const CONFLICT_PILL_PAD_X: f32 = 7.0;
+const QUICK_ADD_PAD_X: f32 = 18.0;
 const CARD_TOP: f32 = 24.0;
 const CARD_HEIGHT: f32 = 76.0;
 const CARD_BOTTOM: f32 = CARD_TOP + CARD_HEIGHT;
@@ -757,7 +768,7 @@ fn teal_color(cx: &App) -> Hsla {
 pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
     let hairline = cx.theme().border;
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
     let tap_status = &view.state.tap_status;
     let running = tap_status.running;
     let busy = view.state.tap_busy;
@@ -785,7 +796,14 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         });
 
     let now_utc = Utc::now();
-    let (quick_input, flow_activity_seq, captured_count, recent_flow_ts, req_per_min) = {
+    let (
+        quick_input,
+        flow_activity_seq,
+        captured_count,
+        recent_flow_ts,
+        req_per_min,
+        routing_scroll,
+    ) = {
         let page = view.mitm_page.read(cx);
         let captured = page.capture_count.max(page.flows.len() as i64);
         let (recent_ts, rate) = page
@@ -798,6 +816,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             captured,
             recent_ts,
             rate,
+            page.routing_scroll.clone(),
         )
     };
 
@@ -818,67 +837,75 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     let clean_rules = format_clean_routing_rules(&config);
     let sysproxy_bypass = active_system_proxy_bypass(view, system_proxy_enabled, tun_enabled);
     let weak_view = cx.entity().downgrade();
+    let routing_bg = cx.theme().background;
 
     div()
-        .id("mitm-routing-scroll")
-        .debug_selector(|| "mitm-routing-scroll".into())
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scrollbar()
-        .child(
-            v_flex()
-                .w_full()
-                .pb(px(28.))
+        .overflow_hidden()
+        .child(ScrollRims::page_frost(
+            div()
+                .id("mitm-routing-scroll")
+                .debug_selector(|| "mitm-routing-scroll".into())
+                .size_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&routing_scroll)
                 .child(
-                    section_bar(cx)
-                        .child(div().child(tr(lang, "mitm.routing.pipeline_title")))
-                        .child(render_upstream_quick_toggle(upstream_mode, busy, lang, cx)),
-                )
-                .child(render_flow_stage_section(
-                    visual_state,
-                    entry_mode,
-                    upstream_mode,
-                    run_mode,
-                    mixed_port,
-                    captured_count,
-                    req_per_min,
-                    epoch,
-                    live_until,
-                    weak_view,
-                    hairline,
-                    lang,
-                    &mono,
-                    cx,
-                ))
-                .child(
-                    section_bar(cx)
-                        .child(div().child(tr(lang, "mitm.routing.dsl_title")))
+                    v_flex()
+                        .w_full()
+                        .pb_n(space::_28)
                         .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::NORMAL)
-                                .font_features(appearance::tabular_nums())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(i18n::fmt(
-                                    lang,
-                                    "mitm.routing.rule_count",
-                                    &[("count", &clean_rules.len().to_string())],
-                                )),
-                        ),
-                )
-                .child(render_capture_rules_section(
-                    &config,
-                    &clean_rules,
-                    &sysproxy_bypass,
-                    quick_input,
-                    busy,
-                    hairline,
-                    lang,
-                    &mono,
-                    cx,
-                )),
-        )
+                            section_bar(cx)
+                                .child(div().child(tr(lang, "mitm.routing.pipeline_title")))
+                                .child(render_upstream_quick_toggle(upstream_mode, busy, lang, cx)),
+                        )
+                        .child(render_flow_stage_section(
+                            visual_state,
+                            entry_mode,
+                            upstream_mode,
+                            run_mode,
+                            mixed_port,
+                            captured_count,
+                            req_per_min,
+                            epoch,
+                            live_until,
+                            weak_view,
+                            hairline,
+                            lang,
+                            &mono,
+                            cx,
+                        ))
+                        .child(
+                            section_bar(cx)
+                                .child(div().child(tr(lang, "mitm.routing.dsl_title")))
+                                .child(
+                                    div()
+                                        .type_style(style::LABEL.tabular())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(i18n::fmt(
+                                            lang,
+                                            "mitm.routing.rule_count",
+                                            &[("count", &clean_rules.len().to_string())],
+                                        )),
+                                ),
+                        )
+                        .child(render_capture_rules_section(
+                            &config,
+                            &clean_rules,
+                            &sysproxy_bypass,
+                            quick_input,
+                            busy,
+                            lang,
+                            cx,
+                        )),
+                ),
+            routing_scroll.clone(),
+            routing_bg,
+        ))
+        .child(Scrollbar::vertical(&routing_scroll))
         .into_any_element()
 }
 
@@ -906,47 +933,50 @@ fn render_flow_stage_section(
         STAGE_HEIGHT_DIRECT
     };
 
-    let (entry_title, entry_sub, entry_badge, entry_badge_color, entry_mono_sub) =
-        entry_card_meta(entry_mode, mixed_port, lang, cx);
+    let (entry_title, entry_sub, entry_badge, entry_badge_variant, entry_mono_sub) =
+        entry_card_meta(entry_mode, mixed_port, lang);
     let entry_border = if entry_mode == TrafficEntryMode::None {
         cx.theme().danger.opacity(0.75)
     } else {
         cx.theme().border
     };
 
-    let (mihomo_badge, mihomo_badge_color, mihomo_border) = match run_mode {
+    let (mihomo_badge, mihomo_badge_variant, mihomo_border) = match run_mode {
         Some(RunMode::Global) => (
             tr(lang, "mitm.routing.mihomo_badge_global_conflict"),
-            cx.theme().danger,
+            BadgeVariant::Danger,
             cx.theme().danger.opacity(0.75),
         ),
         Some(RunMode::Direct) => (
             tr(lang, "mitm.routing.mihomo_badge_direct_conflict"),
-            cx.theme().danger,
+            BadgeVariant::Danger,
             cx.theme().danger.opacity(0.75),
         ),
         Some(RunMode::Rule) | None => (
             tr(lang, "mitm.routing.mihomo_badge_rule"),
-            cx.theme().primary,
+            BadgeVariant::Tinted,
             cx.theme().primary.opacity(0.36),
         ),
     };
 
     let teal = teal_color(cx);
-    let (tap_badge, tap_badge_color, tap_border) = match visual_state {
+    let (tap_badge, tap_badge_variant, tap_badge_dot, tap_border) = match visual_state {
         RoutingVisualState::Stopped => (
             tr(lang, "mitm.routing.tap_badge_stopped"),
-            cx.theme().muted_foreground,
+            BadgeVariant::Secondary,
+            false,
             cx.theme().border,
         ),
         RoutingVisualState::Live => (
             tr(lang, "mitm.routing.tap_badge_live"),
-            teal,
+            BadgeVariant::Success,
+            true,
             teal.opacity(0.45),
         ),
         RoutingVisualState::Idle | RoutingVisualState::Broken(_) => (
             tr(lang, "mitm.routing.tap_badge_idle"),
-            teal,
+            BadgeVariant::Info,
+            false,
             cx.theme().border,
         ),
     };
@@ -1021,7 +1051,7 @@ fn render_flow_stage_section(
                         .child(div().w(relative(N1_W)).h_full().min_w_0().child(node_card(
                             entry_title,
                             entry_sub,
-                            Some((entry_badge, entry_badge_color)),
+                            Some((entry_badge, entry_badge_variant, false)),
                             entry_border,
                             entry_mono_sub.then_some(mono),
                             cx,
@@ -1030,7 +1060,7 @@ fn render_flow_stage_section(
                         .child(div().w(relative(N2_W)).h_full().min_w_0().child(node_card(
                             "Verge Mihomo".to_owned(),
                             tr(lang, "mitm.routing.mihomo_sub").to_owned(),
-                            Some((mihomo_badge, mihomo_badge_color)),
+                            Some((mihomo_badge, mihomo_badge_variant, false)),
                             mihomo_border,
                             None,
                             cx,
@@ -1039,7 +1069,7 @@ fn render_flow_stage_section(
                         .child(div().w(relative(N3_W)).h_full().min_w_0().child(node_card(
                             CLEAN_TAP_DISPLAY_NAME.to_owned(),
                             tr(lang, "mitm.routing.tap_sub").to_owned(),
-                            Some((tap_badge, tap_badge_color)),
+                            Some((tap_badge, tap_badge_variant, tap_badge_dot)),
                             tap_border,
                             None,
                             cx,
@@ -1124,7 +1154,7 @@ fn render_flow_stage_section(
             div()
                 .w_full()
                 .px(px(STAGE_PAD_X))
-                .pb(px(12.))
+                .pb_n(space::_12)
                 .child(render_canvas_footnote(
                     visual_state,
                     captured_count,
@@ -1140,14 +1170,13 @@ fn entry_card_meta(
     entry_mode: TrafficEntryMode,
     mixed_port: Option<u16>,
     lang: Lang,
-    cx: &App,
-) -> (String, String, &'static str, Hsla, bool) {
+) -> (String, String, &'static str, BadgeVariant, bool) {
     match entry_mode {
         TrafficEntryMode::None => (
             tr(lang, "mitm.routing.entry_none_title").to_owned(),
             tr(lang, "mitm.routing.entry_none_sub").to_owned(),
             tr(lang, "mitm.routing.entry_broken_badge"),
-            cx.theme().danger,
+            BadgeVariant::Danger,
             false,
         ),
         TrafficEntryMode::SystemProxy => {
@@ -1158,7 +1187,7 @@ fn entry_card_meta(
                 tr(lang, "mitm.routing.entry_sysproxy_title").to_owned(),
                 sub,
                 tr(lang, "mitm.routing.entry_active_badge"),
-                cx.theme().success,
+                BadgeVariant::Success,
                 true,
             )
         }
@@ -1166,7 +1195,7 @@ fn entry_card_meta(
             tr(lang, "mitm.routing.entry_tun_title").to_owned(),
             tr(lang, "mitm.routing.entry_tun_sub").to_owned(),
             tr(lang, "mitm.routing.entry_active_badge"),
-            cx.theme().success,
+            BadgeVariant::Success,
             false,
         ),
         TrafficEntryMode::Both => {
@@ -1182,7 +1211,7 @@ fn entry_card_meta(
                 tr(lang, "mitm.routing.entry_both_title").to_owned(),
                 sub,
                 tr(lang, "mitm.routing.entry_active_badge"),
-                cx.theme().success,
+                BadgeVariant::Success,
                 false,
             )
         }
@@ -1192,33 +1221,34 @@ fn entry_card_meta(
 fn node_card(
     title: String,
     subtitle: String,
-    badge: Option<(&'static str, Hsla)>,
+    badge: Option<(&'static str, BadgeVariant, bool)>,
     border_color: Hsla,
     mono_subtitle: Option<&SharedString>,
     cx: &App,
 ) -> impl IntoElement {
-    let sub_el = div()
-        .w_full()
-        .min_w_0()
-        .truncate()
-        .text_size(px(11.))
-        .text_color(cx.theme().muted_foreground)
-        .when_some(mono_subtitle, |el, font| el.font_family(font.clone()))
-        .child(subtitle);
+    let sub_el = cell_bridge::fade_text(
+        subtitle,
+        style::CAPTION,
+        mono_subtitle.is_some(),
+        ink(c::MUTED_FOREGROUND, cx),
+        cx,
+    )
+    .w_full();
 
     v_flex()
         .size_full()
         .min_w_0()
-        .overflow_hidden()
         .justify_center()
-        .px(px(12.))
-        .py(px(10.))
-        .gap(px(5.))
-        .rounded(px(11.))
-        .bg(cx.theme().group_box)
-        .border_1()
-        .border_color(border_color)
-        .shadow(appearance::panel_shadows(cx))
+        .px_n(space::_12)
+        .py_n(space::_10)
+        .gap_n(NODE_CARD_GAP)
+        .squircle_look(
+            radius::CARD,
+            cell_ui::Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, border_color)
+                .clip(),
+        )
         .child(
             h_flex()
                 .w_full()
@@ -1227,17 +1257,11 @@ fn node_card(
                 .justify_between()
                 .gap_1p5()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(title),
+                    cell_bridge::fade_text(title, style::CHAT, false, ink(c::FOREGROUND, cx), cx)
+                        .flex_1(),
                 )
-                .when_some(badge, |row, (label, color)| {
-                    row.child(semantic_pill(label, color, cx))
+                .when_some(badge, |row, (label, variant, dot)| {
+                    row.child(Badge::new(label).variant(variant).dot(dot))
                 }),
         )
         .child(sub_el)
@@ -1247,15 +1271,13 @@ fn wire_pill(label: &'static str, color: Hsla, cx: &App) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(8.))
-        .py(px(1.))
+        .px_n(space::_8)
+        .py_n(PILL_PAD_Y)
         .rounded(px(999.))
         .bg(cx.theme().background)
         .border_1()
         .border_color(cx.theme().border)
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_medium()
+        .type_style(style::CAPTION)
         .text_color(color)
         .child(label)
 }
@@ -1915,24 +1937,33 @@ fn render_canvas_footnote(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let dark = cx.theme().is_dark();
+    let fg = ink(c::FOREGROUND, cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+    let danger_fg = ink(c::DESTRUCTIVE_TEXT, cx);
+    let calm_look = cell_ui::Look::new()
+        .fill(ink(c::CARD, cx))
+        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+        .clip();
+    let broken_look = cell_ui::Look::new()
+        .fill(ink_alpha(c::DESTRUCTIVE, if dark { 0.14 } else { 0.08 }, cx))
+        .border(line::HAIRLINE, ink_alpha(c::DESTRUCTIVE, 0.28, cx))
+        .clip();
     let base_row = h_flex()
         .debug_selector(|| "mitm-routing-footnote".into())
         .w_full()
-        .px(px(12.))
-        .py(px(8.))
+        .px_n(space::_16)
+        .py_n(space::_10)
         .gap_2p5()
         .items_center()
         .justify_between()
-        .rounded(px(8.))
-        .border_1()
-        .text_xs();
+        .type_style(style::LABEL);
 
     match visual_state {
         RoutingVisualState::Live => base_row
-            .bg(cx.theme().group_box)
-            .border_color(cx.theme().border)
+            .squircle_look(radius::CARD, calm_look)
             .child(
                 h_flex()
+                    .flex_1()
                     .min_w_0()
                     .items_center()
                     .gap_2()
@@ -1944,11 +1975,14 @@ fn render_canvas_footnote(
                             .flex_shrink_0(),
                     )
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(cx.theme().foreground)
-                            .child(tr(lang, "mitm.routing.footnote_live")),
+                        cell_bridge::fade_text(
+                            tr(lang, "mitm.routing.footnote_live"),
+                            style::LABEL,
+                            false,
+                            fg,
+                            cx,
+                        )
+                        .flex_1(),
                     ),
             )
             .child(
@@ -1957,9 +1991,8 @@ fn render_canvas_footnote(
                     .items_center()
                     .gap_3()
                     .font_family(mono.clone())
-                    .font_features(appearance::tabular_nums())
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::CAPTION.tabular())
+                    .text_color(muted_fg)
                     .child(i18n::fmt(
                         lang,
                         "mitm.routing.footnote_captured",
@@ -1972,40 +2005,44 @@ fn render_canvas_footnote(
                             &[("rate", &req_per_min.to_string())],
                         ))
                     }),
-            ),
+            )
+            .into_any_element(),
         RoutingVisualState::Idle => base_row
-            .bg(cx.theme().group_box)
-            .border_color(cx.theme().border)
+            .squircle_look(radius::CARD, calm_look)
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr(lang, "mitm.routing.footnote_idle")),
+                cell_bridge::fade_text(
+                    tr(lang, "mitm.routing.footnote_idle"),
+                    style::LABEL,
+                    false,
+                    muted_fg,
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
                 div()
                     .flex_shrink_0()
                     .font_family(mono.clone())
-                    .font_features(appearance::tabular_nums())
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::CAPTION.tabular())
+                    .text_color(muted_fg)
                     .child(i18n::fmt(
                         lang,
                         "mitm.routing.footnote_captured",
                         &[("count", &captured_count.to_string())],
                     )),
-            ),
+            )
+            .into_any_element(),
         RoutingVisualState::Broken(RoutingLinkError::NoEntry) => base_row
-            .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.09 }))
-            .border_color(cx.theme().danger.opacity(0.28))
+            .squircle_look(radius::CARD, broken_look)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().danger)
-                    .child(tr(lang, "mitm.routing.error_no_entry")),
+                cell_bridge::fade_text(
+                    tr(lang, "mitm.routing.error_no_entry"),
+                    style::LABEL,
+                    false,
+                    danger_fg,
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
                 Button::new("mitm-routing-fix-enable-sysproxy")
@@ -2017,17 +2054,19 @@ fn render_canvas_footnote(
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(UiAction::SetSystemProxy { enabled: true }, cx);
                     })),
-            ),
+            )
+            .into_any_element(),
         RoutingVisualState::Broken(RoutingLinkError::GlobalModeConflict) => base_row
-            .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.09 }))
-            .border_color(cx.theme().danger.opacity(0.28))
+            .squircle_look(radius::CARD, broken_look)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().danger)
-                    .child(tr(lang, "mitm.routing.error_global_mode")),
+                cell_bridge::fade_text(
+                    tr(lang, "mitm.routing.error_global_mode"),
+                    style::LABEL,
+                    false,
+                    danger_fg,
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
                 Button::new("mitm-routing-fix-rule-mode")
@@ -2039,17 +2078,19 @@ fn render_canvas_footnote(
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(UiAction::SetMode(RunMode::Rule), cx);
                     })),
-            ),
+            )
+            .into_any_element(),
         RoutingVisualState::Broken(RoutingLinkError::DirectModeConflict) => base_row
-            .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.09 }))
-            .border_color(cx.theme().danger.opacity(0.28))
+            .squircle_look(radius::CARD, broken_look)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().danger)
-                    .child(tr(lang, "mitm.routing.error_direct_mode")),
+                cell_bridge::fade_text(
+                    tr(lang, "mitm.routing.error_direct_mode"),
+                    style::LABEL,
+                    false,
+                    danger_fg,
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
                 Button::new("mitm-routing-fix-direct-rule-mode")
@@ -2061,25 +2102,29 @@ fn render_canvas_footnote(
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(UiAction::SetMode(RunMode::Rule), cx);
                     })),
-            ),
+            )
+            .into_any_element(),
         RoutingVisualState::Stopped => base_row
-            .bg(cx.theme().group_box)
-            .border_color(cx.theme().border)
+            .squircle_look(radius::CARD, calm_look)
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr(lang, "mitm.routing.footnote_stopped")),
+                cell_bridge::fade_text(
+                    tr(lang, "mitm.routing.footnote_stopped"),
+                    style::LABEL,
+                    false,
+                    muted_fg,
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
                 div()
                     .flex_shrink_0()
                     .font_family(mono.clone())
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::CAPTION)
+                    .text_color(muted_fg)
                     .child(tr(lang, "mitm.routing.footnote_stopped_tag")),
-            ),
+            )
+            .into_any_element(),
     }
 }
 
@@ -2090,54 +2135,62 @@ fn render_upstream_quick_toggle(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     const MODES: [TapUpstreamMode; 2] = [TapUpstreamMode::MihomoLoopback, TapUpstreamMode::Direct];
-    h_flex()
+    let mode_key = |mode: TapUpstreamMode| -> &'static str {
+        match mode {
+            TapUpstreamMode::MihomoLoopback => "loopback",
+            TapUpstreamMode::Direct => "direct",
+        }
+    };
+    let items: Vec<SegmentItem> = MODES
+        .into_iter()
+        .map(|mode| {
+            let label_key = match mode {
+                TapUpstreamMode::MihomoLoopback => "mitm.routing.upstream_loopback_short",
+                TapUpstreamMode::Direct => "mitm.routing.upstream_direct_short",
+            };
+            SegmentItem::new(mode_key(mode), tr(lang, label_key))
+        })
+        .collect();
+    let entity = cx.entity();
+    div()
         .id("mitm-routing-upstream-toggle")
         .debug_selector(|| "mitm-routing-upstream-toggle".into())
+        .relative()
         .flex_shrink_0()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().background)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(MODES.map(|mode| {
-            let active = current == mode;
-            let (id, label_key) = match mode {
-                TapUpstreamMode::MihomoLoopback => (
-                    "mitm-routing-upstream-loopback",
-                    "mitm.routing.upstream_loopback_short",
-                ),
-                TapUpstreamMode::Direct => (
-                    "mitm-routing-upstream-direct",
-                    "mitm.routing.upstream_direct_short",
-                ),
-            };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
+        .w(px(196.))
+        .child(
+            Segmented::new("mitm-routing-upstream-segmented", items, mode_key(current))
+                .glass(true)
+                .full_width()
                 .disabled(disabled)
-                .when(!disabled, |btn| btn.cursor_pointer())
-                .selected(active)
-                .label(tr(lang, label_key))
-                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
-                .when(active, |btn| {
-                    btn.bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    switch_upstream_mode(this, mode, window, cx);
-                }))
-        }))
+                .on_change(move |value, window, cx| {
+                    let mode = if value.as_ref() == "direct" {
+                        TapUpstreamMode::Direct
+                    } else {
+                        TapUpstreamMode::MihomoLoopback
+                    };
+                    entity.update(cx, |this, cx| {
+                        switch_upstream_mode(this, mode, window, cx);
+                    });
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(MODES.map(|mode| {
+                    let id = match mode {
+                        TapUpstreamMode::MihomoLoopback => "mitm-routing-upstream-loopback",
+                        TapUpstreamMode::Direct => "mitm-routing-upstream-direct",
+                    };
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2147,82 +2200,93 @@ fn render_capture_rules_section(
     sysproxy_bypass: &[String],
     quick_input: Entity<InputState>,
     busy: bool,
-    hairline: Hsla,
     lang: Lang,
-    mono: &SharedString,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let show_bypass_chips =
         config.scope_mode == TapScopeMode::AllHttp && !config.bypass_hosts.is_empty();
+    let entity = cx.entity();
+    let mut quick_rows: Vec<AnyElement> = Vec::with_capacity(2);
+    quick_rows.push(
+        h_flex()
+            .w_full()
+            .min_h(px(QUICK_ADD_CONTROL_HEIGHT))
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| "mitm-routing-quick-add-input".into())
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .child(CellInput::new(&quick_input).disabled(busy)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "mitm-routing-quick-add-btn".into())
+                    .flex_shrink_0()
+                    .child(
+                        CellButton::new("mitm-routing-quick-add-btn")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Small)
+                            .disabled(busy)
+                            .leading(CellIcon::Plus)
+                            .label(tr(lang, "mitm.routing.add_domain"))
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    quick_add_target_domain(this, window, cx);
+                                });
+                            }),
+                    ),
+            )
+            .into_any_element(),
+    );
+    if show_bypass_chips {
+        let mut chips = h_flex()
+            .w_full()
+            .px_n(space::_20)
+            .py_n(space::_10)
+            .items_center()
+            .gap_1p5()
+            .flex_wrap();
+        for bypass in &config.bypass_hosts {
+            chips = chips.child(
+                div()
+                    .max_w(px(220.))
+                    .px_n(space::_6)
+                    .py_n(space::_2)
+                    .squircle_look(
+                        radius::SM,
+                        cell_ui::Look::new().fill(ink(c::MUTED, cx)).clip(),
+                    )
+                    .child(cell_bridge::fade_text(
+                        format!("!{bypass}"),
+                        style::CAPTION,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
+            );
+        }
+        quick_rows.push(chips.into_any_element());
+    }
 
     v_flex()
         .debug_selector(|| "mitm-routing-quick-add".into())
         .w_full()
-        .px(px(18.))
-        .py(px(14.))
-        .gap_3()
-        .child(
-            h_flex()
-                .w_full()
-                .h(px(QUICK_ADD_CONTROL_HEIGHT))
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .debug_selector(|| "mitm-routing-quick-add-input".into())
-                        .flex()
-                        .items_center()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(QUICK_ADD_CONTROL_HEIGHT))
-                        .child(gpui_kit::Styled::h(
-                            Input::new(&quick_input).small().disabled(busy),
-                            px(QUICK_ADD_CONTROL_HEIGHT),
-                        )),
-                )
-                .child(
-                    Button::new("mitm-routing-quick-add-btn")
-                        .debug_selector(|| "mitm-routing-quick-add-btn".into())
-                        .primary()
-                        .small()
-                        .h(px(QUICK_ADD_CONTROL_HEIGHT))
-                        .px_3()
-                        .disabled(busy)
-                        .when(!busy, |btn| btn.cursor_pointer())
-                        .icon(IconName::Plus)
-                        .label(tr(lang, "mitm.routing.add_domain"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            quick_add_target_domain(this, window, cx);
-                        })),
-                ),
-        )
-        .when(show_bypass_chips, |col| {
-            let mut chips = h_flex().w_full().items_center().gap_1p5().flex_wrap();
-            for bypass in &config.bypass_hosts {
-                chips = chips.child(
-                    div()
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(px(6.))
-                        .bg(cx.theme().muted)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .font_family(mono.clone())
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("!{bypass}")),
-                );
-            }
-            col.child(chips)
-        })
+        .px_n(QUICK_ADD_PAD_X)
+        .py_n(space::_14)
+        .gap_n(space::_12)
+        .child(cell_bridge::cell_list_group(None, None, quick_rows, cx))
         .child(render_clean_rules_table(
             config,
             clean_rules,
             sysproxy_bypass,
             busy,
-            hairline,
             lang,
-            mono,
             cx,
         ))
 }
@@ -2233,55 +2297,47 @@ fn render_clean_rules_table(
     clean_rules: &[TapDslRule],
     sysproxy_bypass: &[String],
     busy: bool,
-    hairline: Hsla,
     lang: Lang,
-    mono: &SharedString,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
+    let fg = ink(c::FOREGROUND, cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+
     if clean_rules.is_empty() {
-        return v_flex()
-            .debug_selector(|| "mitm-routing-rules-list".into())
+        let empty_row = v_flex()
             .w_full()
-            .px(px(16.))
-            .py(px(18.))
+            .px_n(space::_20)
+            .py_n(space::_20)
             .gap_1()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(hairline)
-            .bg(cx.theme().group_box)
             .child(
                 div()
-                    .text_sm()
-                    .font_medium()
+                    .type_style(style::BASE)
+                    .text_color(fg)
                     .child(tr(lang, "mitm.routing.empty_rules_title")),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::NOTE)
+                    .text_color(muted_fg)
                     .child(tr(lang, "mitm.routing.empty_rules_desc")),
-            );
+            )
+            .into_any_element();
+        return v_flex()
+            .debug_selector(|| "mitm-routing-rules-list".into())
+            .w_full()
+            .child(cell_bridge::cell_list_group(None, None, vec![empty_row], cx));
     }
 
-    let last_idx = clean_rules.len().saturating_sub(1);
-    let mut table = v_flex()
-        .debug_selector(|| "mitm-routing-rules-list".into())
-        .w_full()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(hairline)
-        .bg(cx.theme().group_box)
-        .overflow_hidden();
-
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(clean_rules.len());
     for (idx, rule) in clean_rules.iter().enumerate() {
-        let tag_pill = match rule.kind {
-            TapDslRuleKind::QuicReject => semantic_pill("QUIC", cx.theme().warning, cx),
-            _ => semantic_pill(tr(lang, "mitm.routing.tag_capture"), cx.theme().primary, cx),
+        let rule_badge = match rule.kind {
+            TapDslRuleKind::QuicReject => Badge::new("QUIC").variant(BadgeVariant::Warning),
+            _ => Badge::new(tr(lang, "mitm.routing.tag_capture")).variant(BadgeVariant::Tinted),
         };
         let target_color = if rule.target == "REJECT" {
-            cx.theme().danger
+            ink(c::DESTRUCTIVE_TEXT, cx)
         } else {
-            cx.theme().primary
+            ink(c::PRIMARY, cx)
         };
         let removable = rule.raw_entry.clone().map(|entry| (rule.kind, entry));
         let quic_hint = (rule.kind == TapDslRuleKind::QuicReject)
@@ -2309,157 +2365,140 @@ fn render_clean_rules_table(
             Vec::new()
         };
 
-        let mut row = h_flex()
-            .w_full()
-            .px(px(12.))
-            .py(px(9.))
-            .gap_2p5()
-            .items_center()
-            .justify_between();
-        if idx < last_idx {
-            row = row.border_b_1().border_color(hairline.opacity(0.75));
-        }
-
-        table = table.child(
-            row.child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(tag_pill)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().foreground)
-                                    .child(rule.matcher.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("->"),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(target_color)
-                                    .child(rule.target.clone()),
-                            )
-                            .when_some(quic_hint, |r, hint| {
-                                r.child(
+        rows.push(
+            h_flex()
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_10)
+                .gap_2p5()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(rule_badge)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(cell_bridge::fade_text(
+                                    rule.matcher.clone(),
+                                    style::LABEL,
+                                    true,
+                                    fg,
+                                    cx,
+                                ))
+                                .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(hint),
+                                        .mono()
+                                        .type_style(style::LABEL)
+                                        .text_color(muted_fg)
+                                        .child("->"),
                                 )
-                            }),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1p5()
-                    .when_some(all_http_bypass_note, |r, note| {
-                        r.child(
-                            div()
-                                .px(px(7.))
-                                .py(px(1.))
-                                .rounded(px(999.))
-                                .bg(cx.theme().muted)
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(note),
-                        )
-                    })
-                    .children(conflicts.into_iter().enumerate().map(|(c_idx, conflict)| {
-                        let (badge_label, tooltip_text) = match conflict.kind {
-                            BypassConflictKind::SystemProxy => (
-                                tr(lang, "mitm.routing.conflict_sysproxy_badge"),
-                                i18n::fmt(
-                                    lang,
-                                    "mitm.routing.conflict_sysproxy_tooltip",
-                                    &[("pattern", &conflict.pattern)],
-                                ),
-                            ),
-                            BypassConflictKind::TapBypass => (
-                                tr(lang, "mitm.routing.conflict_tap_bypass_badge"),
-                                i18n::fmt(
-                                    lang,
-                                    "mitm.routing.conflict_tap_bypass_tooltip",
-                                    &[("pattern", &conflict.pattern)],
-                                ),
-                            ),
-                        };
-                        let warning = cx.theme().warning;
-                        let dark = cx.theme().is_dark();
-                        h_flex()
-                            .id(SharedString::from(format!(
-                                "mitm-routing-rule-conflict-{idx}-{c_idx}"
-                            )))
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1()
-                            .px(px(7.))
-                            .py(px(1.5))
-                            .rounded(px(999.))
-                            .bg(warning.opacity(if dark { 0.18 } else { 0.12 }))
-                            .border_1()
-                            .border_color(warning.opacity(if dark { 0.40 } else { 0.32 }))
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
-                            .font_semibold()
-                            .text_color(warning)
-                            .cursor_default()
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .size(px(11.))
-                                    .text_color(warning),
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .mono()
+                                        .type_style(style::LABEL)
+                                        .text_color(target_color)
+                                        .child(rule.target.clone()),
+                                )
+                                .when_some(quic_hint, |r, hint| {
+                                    r.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .type_style(style::CAPTION)
+                                            .text_color(muted_fg)
+                                            .child(hint),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(all_http_bypass_note, |r, note| {
+                            r.child(
+                                div()
+                                    .px_n(CONFLICT_PILL_PAD_X)
+                                    .py_n(PILL_PAD_Y)
+                                    .rounded(px(999.))
+                                    .bg(ink(c::MUTED, cx))
+                                    .type_style(style::CAPTION)
+                                    .text_color(muted_fg)
+                                    .child(note),
                             )
-                            .child(badge_label)
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip_text.clone()).build(window, cx)
-                            })
-                    }))
-                    .when_some(removable, |r, (kind, entry)| {
-                        let btn_id = format!("mitm-routing-remove-rule-{idx}");
-                        r.child(
-                            Button::new(SharedString::from(btn_id))
-                                .ghost()
-                                .xsmall()
-                                .h(px(22.))
-                                .w(px(22.))
-                                .disabled(busy)
-                                .when(!busy, |btn| btn.cursor_pointer())
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    remove_target_and_dispatch(this, kind, &entry, window, cx);
-                                })),
-                        )
-                    }),
-            ),
+                        })
+                        .children(conflicts.into_iter().enumerate().map(|(c_idx, conflict)| {
+                            let (badge_label, tooltip_text) = match conflict.kind {
+                                BypassConflictKind::SystemProxy => (
+                                    tr(lang, "mitm.routing.conflict_sysproxy_badge"),
+                                    i18n::fmt(
+                                        lang,
+                                        "mitm.routing.conflict_sysproxy_tooltip",
+                                        &[("pattern", &conflict.pattern)],
+                                    ),
+                                ),
+                                BypassConflictKind::TapBypass => (
+                                    tr(lang, "mitm.routing.conflict_tap_bypass_badge"),
+                                    i18n::fmt(
+                                        lang,
+                                        "mitm.routing.conflict_tap_bypass_tooltip",
+                                        &[("pattern", &conflict.pattern)],
+                                    ),
+                                ),
+                            };
+                            h_flex()
+                                .id(SharedString::from(format!(
+                                    "mitm-routing-rule-conflict-{idx}-{c_idx}"
+                                )))
+                                .flex_shrink_0()
+                                .cursor_default()
+                                .child(
+                                    Badge::new(badge_label)
+                                        .variant(BadgeVariant::Warning)
+                                        .icon(CellIcon::TriangleAlert),
+                                )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip_text.clone()).build(window, cx)
+                                })
+                        }))
+                        .when_some(removable, |r, (kind, entry)| {
+                            let btn_id = format!("mitm-routing-remove-rule-{idx}");
+                            let entity = cx.entity();
+                            r.child(
+                                CellButton::new(SharedString::from(btn_id))
+                                    .variant(ButtonVariant::Icon)
+                                    .icon(CellIcon::Close)
+                                    .icon_size(I::SM)
+                                    .disabled(busy)
+                                    .on_click(move |_, window, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            remove_target_and_dispatch(
+                                                this, kind, &entry, window, cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+                .into_any_element(),
         );
     }
 
-    table
+    v_flex()
+        .debug_selector(|| "mitm-routing-rules-list".into())
+        .w_full()
+        .child(cell_bridge::cell_list_group(None, None, rows, cx))
 }
 
 pub(super) fn quick_add_target_domain(

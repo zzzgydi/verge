@@ -1,0 +1,311 @@
+# [INPUT]: 依赖 common.yaml 与 big.yaml 的锚与路径引用。
+# [OUTPUT]: 提供只有 web 读的令牌：玻璃材质的阴影串、utilityShadows、字族、官网首屏的文字样式 poster、Tailwind 基数 tailwind、扫光配方 shimmer、遮罩 mask、内容色板色族 hue、管理塔的图表系列色族 series、云的例外转场与只 web 读的 role、rail、mediaViewer 叶。
+# [POS]: 令牌源里 web 一端的一份。本文件的段只出到 web。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 阴影（web 专用的 CSS 串；原生端的投影由组件按配方画）
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 面的厚度只来自 common.yaml 的 depth；这里只剩玻璃材质的两副
+shadow:
+  # 磨砂小牌 FrostedTitle 的厚度
+  shadow-frosted: { light: 'inset 0 1px 0 color-mix(in srgb, var(--inverse) 50%, transparent), inset 0 -1px 1px color-mix(in srgb, var(--scrim) 5%, transparent), 0 3px 10px color-mix(in srgb, var(--scrim) 7%, transparent)' }
+  # 磨砂玻璃的厚度（四面律的第四面）：顶边白高光与底边压暗两道内影，浓度读 role.material 的 --material-highlight-light · -dark 与 --material-shade-light · -dark；不投远影
+  shadow-glass: { light: 'inset 0 1px 0 rgb(255 255 255 / var(--material-highlight-light)), inset 0 -1px 0 color-mix(in srgb, var(--foreground) calc(var(--material-shade-light) * 100%), transparent)', dark: 'inset 0 1px 0 rgb(255 255 255 / var(--material-highlight-dark)), inset 0 -1px 0 rgb(0 0 0 / var(--material-shade-dark))' }
+  # 3D 硬件开关开态霓虹粉点亮轨影（含 --neon 外光晕，与 big.yaml depth.switchTrack 配对）
+  shadow-switch-track-checked: { light: 'inset 0 1.5px 3.5px color-mix(in srgb, var(--scrim) 34%, transparent), inset 0 -1px 2px color-mix(in srgb, var(--inverse) 32%, transparent), 0 0 10px color-mix(in srgb, var(--neon) 38%, transparent), 0 1px 0 color-mix(in srgb, var(--inverse) 12%, transparent)' }
+  # raised · primary · float · modal · popover · selected 等影由 common.yaml 的 depth 生成，不写在这里
+
+# Tailwind 的 shadow-<名> 类只认这几副 depth；生成器先清空 Tailwind 自带的阴影阶
+utilityShadows: [shadow-raised, shadow-float, shadow-modal, shadow-selected]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 字体
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 界面字、展示字与品牌字全链路统一走 Gemini 国际化字体范式（Google Sans Flex Variable 光学尺寸 + Google Sans Code Variable + 五书写系统 Noto Sans Variable）；按 :lang() 在 theme.css 切主回落与行高
+font:
+  sans: '''Google Sans Flex Variable'', ''Google Sans Flex'', ''Google Sans'', ''Noto Sans SC Variable'', ''PingFang SC'', ''Hiragino Sans'', ''Noto Sans TC Variable'', ''Noto Sans JP Variable'', ''Noto Sans KR Variable'', system-ui, -apple-system, sans-serif'
+  display: '''Google Sans Flex Variable'', ''Google Sans Flex'', ''Google Sans'', ''Noto Sans SC Variable'', ''PingFang SC'', ''Hiragino Sans'', ''Noto Sans TC Variable'', ''Noto Sans JP Variable'', ''Noto Sans KR Variable'', system-ui, -apple-system, sans-serif'
+  mono: '''Google Sans Code Variable'', ''Google Sans Code'', ui-monospace, ''SFMono-Regular'', Menlo, Monaco, Consolas, monospace'
+  brand: '''Google Sans Flex Variable'', ''Google Sans Flex'', ''Google Sans'', ''Noto Sans SC Variable'', ''PingFang SC'', ''Hiragino Sans'', ''Noto Sans TC Variable'', ''Noto Sans JP Variable'', ''Noto Sans KR Variable'', system-ui, -apple-system, sans-serif'
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 文字样式里只有官网用的一档：首屏大字。大端其余各档在 big.yaml；lineCjk 是中日韩的行高，只有这一档另给。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+textStyle:
+  poster: { size: 48, line: 56, lineCjk: 60, tracking: -0.02, weights: *largeTitleWeights }
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Tailwind 自带刻度的基数（--spacing 与 --tracking-normal）：原样落到 :root。
+# --spacing 是 1px：数类按 px 命名（p-12 是 12px，--spacing(12) 同读）；数只取 space · size · width 三阶，刻度闸 tokens-spacing 挡阶外的数。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+tailwind:
+  spacing: 1px
+  trackingNormal: 0em
+
+# 扫光（theme.css 的 cell-shimmer：页面骨架与待定行）：峰值浓度 peak，亮带从 edgeIn 起、到 edgeOut 止（占条宽），一趟 seconds。
+shimmer:
+  peak: 0.09
+  edgeIn: 0.12
+  edgeOut: 0.88
+  seconds: 2.6
+
+# 遮罩只取 alpha，色写 black / transparent；ring 是只露边缘一圈的双层遮罩。
+mask:
+  ring: 'linear-gradient(black 0 0) content-box, linear-gradient(black 0 0)'
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 设置页的专属几何（只 web 读）：落到 :root 的 --settings-*，只剩小砖、crumbGap 与 rowActionsGap
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+settings:
+  tileSmall: *size20
+  tileSmallIcon: *iconBigXs
+  rowActionsGap: *space8
+  select: 144
+  # 设置页单列居中内容最宽（对齐 Figma 3034:1354）。
+  pageMax: 720
+
+# home 段里只 web 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+home:
+  number:
+    searchIcon: *iconBigLg
+  seconds:
+    # 分类栏字色交叉；滑块位移走 ease.floor。
+    segColor: *motionLow
+
+# chatBar 段里只 web 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chatBar:
+  number:
+    editToolGap: *space6
+
+# color 段里只 web 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+mobile:
+  number:
+    avatarPortholeShadowY: 0.045
+    avatarPortholeShadowBlur: 0.12
+
+color:
+  avatar-bevel-bottom: { light: 'rgba(0, 0, 0, 0.06)', dark: 'rgba(0, 0, 0, 0.2)' }
+  avatar-porthole-shadow: { light: 'rgba(0, 0, 0, 0.18)', dark: 'rgba(0, 0, 0, 0.45)' }
+  # 输入面聚焦时垫在其后的托。
+  field-well: { light: var(--border), dark: var(--secondary) }
+  # 对话里卡片插画的蓝与纸白（chat/card-art），任务卡「完成」的点也取这枚蓝。
+  pass-deep: { light: '#3f98fb' }
+  pass-paper: { light: '#f4f9ff' }
+  # 删除的洗色（destructive 的 12%）：危险行的悬停底、出错的签与提示底。
+  destructive-wash: { light: 'color-mix(in srgb, var(--destructive) 12%, transparent)' }
+  # 内容色板：只染小圆点、细条与小图标，不给按钮与状态。
+  hue:
+    blue: { light: oklch(0.58 0.2 262) }
+    sky: { light: oklch(0.623 0.188 260) }
+    green: { light: oklch(0.64 0.17 150) }
+    amber: { light: oklch(0.769 0.17 70) }
+    red: { light: var(--destructive) }
+    teal: { light: oklch(0.4863 0.0361 196.0278) }
+    slate: { light: oklch(0.61 0.02 250) }
+    violet: { light: 'color-mix(in oklab, var(--hue-blue) 62%, var(--destructive))' }
+  # 管理塔的图表系列（数据编码，只染图表的线、柱与图例点）：缺省系列序即 1 → 15，暗色提亮明度、色相不变。
+  series:
+    1: { light: oklch(0.57 0.19 258), dark: oklch(0.72 0.18 258) }
+    2: { light: oklch(0.61 0.19 30), dark: oklch(0.72 0.18 30) }
+    3: { light: oklch(0.70 0.17 85), dark: oklch(0.78 0.16 85) }
+    4: { light: oklch(0.60 0.15 155), dark: oklch(0.72 0.15 155) }
+    5: { light: oklch(0.58 0.18 315), dark: oklch(0.72 0.17 315) }
+    6: { light: oklch(0.65 0.14 200), dark: oklch(0.76 0.13 200) }
+    7: { light: oklch(0.54 0.20 15), dark: oklch(0.68 0.19 15) }
+    8: { light: oklch(0.68 0.17 120), dark: oklch(0.78 0.16 120) }
+    9: { light: oklch(0.55 0.18 285), dark: oklch(0.70 0.17 285) }
+    10: { light: oklch(0.66 0.16 55), dark: oklch(0.76 0.15 55) }
+    11: { light: oklch(0.52 0.15 235), dark: oklch(0.70 0.14 235) }
+    12: { light: oklch(0.72 0.16 82), dark: oklch(0.82 0.15 82) }
+    13: { light: oklch(0.59 0.16 155), dark: oklch(0.73 0.15 155) }
+    14: { light: oklch(0.60 0.15 200), dark: oklch(0.75 0.14 200) }
+    15: { light: oklch(0.58 0.19 330), dark: oklch(0.72 0.18 330) }
+  # 侧栏里选中的那一行：贴在栏底上的白卡。
+
+# role 段里只 web 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+role:
+  pane:
+    # 侧栏导航行尾部摘要字的最宽。
+    trailingMax: 120
+  page:
+    heroIcon: *iconBigXl
+    heroTitleGap: *space8
+    heroBelow: *space20
+    sectionTitleGap: *space4
+    rowPadY: *space12
+    rowTile: *size36
+    rowGap: *space12
+    blockGap: *space24
+  shell:
+    # 页面侧栏顶行的整宽搜索钮（PaneSearch）。
+    searchHeight: '{role.control.small}'
+    searchGap: *space6
+    searchRadius: *bigMd
+    searchPadX: *space8
+    searchIcon: *iconBigSm
+    # 顶栏会话内搜索胶囊宽（窄屏 / sm+）。
+    searchWidth: 220
+    searchWidthSm: 260
+  route:
+    loadLine: *stroke1_5
+  empty:
+    minHeight: *width240
+  tooltip:
+    maxWidth: 288
+  tabStrip:
+    padL: *space8
+    stripGap: *space4
+  row:
+    # 小档会话行高（侧栏票与资源名单）：中档 58 − 两档脸差 (42 − 32) = 48。
+    chatSmall:
+      height: *size48
+  # 提问面：输入的最小高。
+  ask:
+    inputMin: 78
+  # 日期与时间选择器的月历浮层宽、日历网格宽、时分滚轮高与竖向分隔线高。
+  datePicker:
+    width: 288
+    calendarWidth: 264
+    timeColumnHeight: 248
+    dividerHeight: 268
+  # 登录与受限页（FlowPage）的一栏宽。
+  flowPage:
+    column: *width400
+  # 国家选择弹窗宽。
+  countryPicker:
+    width: *width440
+  # 消息行骨架双条高（桌面 MessageRowSkeleton 14 / 12）；对话骨架里长的一条单行气泡宽 bubbleWide。
+  skeleton:
+    lineLg: 14
+    lineSm: *size12
+    bubbleWide: 224
+  focus:
+    glow: *stroke3
+  sidebar:
+    inset: *space6
+  # 票里的会话行之间是一道发丝：行与发丝上下各隔 rowGap。骨架行之间同隔这一档。
+  ticket:
+    spacing: *space4
+    rowGap: *space4
+  # 居中模态卡的宽上限，占视口宽；高上限是 big.yaml 的 modal.maxHeight。tokens.css 的 max-w-dialog · max-h-dialog 由这两叶推出。navWidth 是分栏模态左导航列宽。
+  modal:
+    maxWidth: 0.9
+    navWidth: 220
+  material:
+    saturation: 1.8
+  column:
+    date: *size80
+    tag: 112
+    meter: 144
+  # 弹出菜单宽档补充（wide 272 用于带头像或双行说明菜单）与命令列表（Command 与 CommandMenu）的最高，再长即区内滚动。
+  menu:
+    width:
+      wide: 272
+    listMax: 288
+  # 贴纸消息的图边长。
+  sticker:
+    size: 128
+  # 成员行定宽件与建群选人已选成员胶囊最宽。
+  member:
+    field: 128
+    chipMax: 180
+  # Web 单条居中磨砂正方形轻提示 HUD 边长。
+  toast:
+    hud: 148
+  # 资料页与群资料页顶部封面横幅高。
+  profile:
+    bannerHeight: 144
+  # 输入卡顶部附件胶囊宽。
+  composer:
+    attachmentWidth: 136
+  # 气泡外观定制：HSV 2D 取色画布高与迷你双气泡缩略卡宽。
+  bubbleTheme:
+    pickerFieldHeight: 148
+    thumbWidth: 104
+  # 面板与弹窗内嵌可滚清单/日志区的三档最高（compact 报错栈与签到名单 · medium 追踪载荷 · tall JSON 展开与联系人多选）。
+  scrollBox:
+    compact: 140
+    medium: 220
+    tall: 260
+  # 资源页文件夹网格卡的高。
+  folder:
+    tileHeight: 136
+  # 二维码凭证与下载扫码框的尺寸档（compact 下载码 · compactFrame 下载外框 · ticket 电子票码 · checkin 签到码框）。
+  qrBox:
+    compact: 120
+    compactFrame: 136
+    ticket: 144
+    checkin: 180
+  # 下载弹窗多端硬件样机全家福的舞台高与五台设备比例尺寸（MacBook · iPad · iPhone · Android · Surface）。
+  download:
+    stageHeight: 248
+    macWidth: 304
+    macScreenHeight: 168
+    ipadWidth: 192
+    ipadScreenHeight: 138
+    iphoneWidth: 106
+    iphoneWidthSm: 118
+    iphoneScreenHeight: 188
+    iphoneScreenHeightSm: 214
+    androidWidthSm: 108
+    androidScreenHeight: 174
+    surfaceWidth: 288
+  # 官网长文阅读页桌面端底留白。
+  portal:
+    docPadBottom: 128
+  team:
+    key: 112
+  today:
+    aside: 300
+  goal:
+    meter: 128
+  pyramid:
+    meter: 112
+  # 管理塔：筛选栏搜索框的最窄、弹窗与抽屉首屏 Loader 区的高、应用看板沙盒槽清单的最高。
+  filter:
+    searchMin: 224
+  loader:
+    panel: 192
+  slot:
+    listMax: 256
+  # 管理塔数据表的格宽：short 读数与状态格、text 一行标题格、long 摘要格（最窄或最宽）。
+  cell:
+    short: 128
+    text: 192
+    long: 224
+
+# motion 段里只 web 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+motion:
+  transitions:
+    # 画布转场：卡的滑动、进退场与视口飞行。
+    canvas: *motionHigh
+    # 输入栏长高与引用槽的开合（ui/composer-bar）。
+    grow: *motionBase
+  # 强调钮悬停放大与按下收缩，只 web 读。
+  scaleHover: 1.01
+  scalePress: 0.98
+
+# rail 段里只 web 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+rail:
+  iconGap: *space8
+  tipOffset: *space10
+  # web 图标轨顶槽的单色 Cell 标边长（照 CellCode wordmark）。
+  brandMark: *size28
+  # 账户位的脸取大端头像标准档（中档 42，与会话行、对话页头的脸同档）。
+  avatar: *avatarBigMedium
+
+# mediaViewer 段里只 web 读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+mediaViewer:
+  sourceRadius: *bigLg
+  # 装框：左右与上下让给 chrome 的带；视频舞台最小宽 = barMinWidth + 2 × barInset。
+  stageInsetX: 72
+  stageInsetY: 64
+  videoMinWidth: 344
+  controlsDelay: 0.08
+  seekStep: 5
+
+glass:
+  number:
+    # 边缘高光：白线贴轮廓内侧，强度按法线与光向的夹角。
+    rimWidth: 0.8

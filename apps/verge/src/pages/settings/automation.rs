@@ -1,5 +1,4 @@
 use crate::{
-    appearance::metrics,
     domain::{
         ApplicationSettings, NetworkSceneAction, NetworkSceneMatch, NetworkSceneRule,
         NetworkSceneStatus, RunMode,
@@ -9,20 +8,24 @@ use crate::{
     ui::UiAction,
     view::MainView,
 };
+use cell_ui::motion;
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
+use cell_ui::tokens::{space, style as ts};
+use cell_ui::{
+    Align, Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Menu,
+    MenuItem, Placement, SegmentItem, Segmented, Shown, Side, Switch, SwitchSize, TwExt as _,
+    popup,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::{Input, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    scroll::ScrollableElement as _,
-    switch::Switch,
-    v_flex,
+    WindowExt as _, h_flex, input::InputState, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::components::{SettingsSection, field, segmented_group, segmented_option};
+use super::components::{
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSection, cell_button_box, cell_button_tip,
+    cell_notice_banner, cell_switch_box, field,
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SceneMatcherKind {
@@ -208,6 +211,7 @@ pub(super) fn render(
     settings: &ApplicationSettings,
     scene_status: &NetworkSceneStatus,
     lang: Lang,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> Vec<SettingsSection> {
     let opt = &view.state.optimization;
@@ -233,6 +237,90 @@ pub(super) fn render(
     let failover_owner = cx.entity();
     let policy_for_menu = policy.clone();
 
+    let failover_toggle_owner = cx.entity();
+    let failover_toggle_policy = policy.clone();
+    let threshold_policy = policy.clone();
+    let cooldown_policy = policy.clone();
+
+    let menu_open = window.use_keyed_state("failover-target-group-open", cx, |_, _| false);
+    let is_menu_open = *menu_open.read(cx);
+    let toggle_menu = menu_open.clone();
+    let shown = Shown::reveal(
+        "failover-target-group-menu",
+        is_menu_open && !busy,
+        motion::transition::MENU,
+        window,
+        cx,
+    );
+    let group_menu = shown.map(|shown| {
+        let mut menu = Menu::new("failover-target-group-menu").width(240.);
+        let auto_owner = failover_owner.clone();
+        let mut auto_policy = policy_for_menu.clone();
+        auto_policy.target_groups.clear();
+        let auto_active = policy_for_menu.target_groups.is_empty();
+        menu = menu.item(
+            MenuItem::new(
+                "failover-group-auto",
+                tr(lang, "settings.automation.failover.auto_group"),
+            )
+            .active(auto_active)
+            .trailing(auto_active.then_some(Icon::Check))
+            .on_click(move |_, _, cx| {
+                auto_owner.update(cx, |this, cx| {
+                    this.dispatch(
+                        UiAction::Optimization(OptCommand::ConfigureFailover {
+                            policy: auto_policy.clone(),
+                        }),
+                        cx,
+                    );
+                });
+            }),
+        );
+        for (ix, group_name) in menu_groups.iter().enumerate() {
+            let checked = policy_for_menu
+                .target_groups
+                .iter()
+                .any(|group| group == group_name);
+            let at_limit = !checked && policy_for_menu.target_groups.len() >= MAX_TARGET_GROUPS;
+            let mut next = policy_for_menu.clone();
+            next.target_groups =
+                toggle_failover_target_group(&policy_for_menu.target_groups, group_name);
+            let group_owner = failover_owner.clone();
+            menu = menu.item(
+                MenuItem::new(("failover-group-item", ix), group_name.clone())
+                    .active(checked)
+                    .trailing(checked.then_some(Icon::Check))
+                    .disabled(at_limit)
+                    .on_click(move |_, _, cx| {
+                        group_owner.update(cx, |this, cx| {
+                            this.dispatch(
+                                UiAction::Optimization(OptCommand::ConfigureFailover {
+                                    policy: next.clone(),
+                                }),
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+        let close = menu_open.clone();
+        let dismiss = move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+            close.update(cx, |o, cx| {
+                *o = false;
+                cx.notify();
+            });
+        };
+        popup(
+            Placement::new(Side::Below, Align::End).gap(space::_6),
+            None,
+            shown,
+            menu,
+            dismiss,
+            window,
+            cx,
+        )
+    });
+
     let mut failover_section = SettingsSection::new()
         .id("settings-automation-failover")
         .category(tr(lang, "settings.group.automation"))
@@ -243,30 +331,24 @@ pub(super) fn render(
                 .label(tr(lang, "settings.automation.failover.enable"))
                 .description(tr(lang, "settings.automation.failover.enable_desc"))
                 .keywords(&["failover", "probe", "auto switch", "故障转移"])
-                .child({
-                    let mut next = policy.clone();
-                    next.enabled = !policy.enabled;
-                    div()
-                        .debug_selector(|| "smart-failover-toggle".into())
-                        .child(
-                            Switch::new("smart-failover-toggle")
-                                .accessibility_label(tr(
-                                    lang,
-                                    "settings.automation.failover.enable",
-                                ))
-                                .checked(policy.enabled)
-                                .disabled(busy)
-                                .when(!busy, |s| s.cursor_pointer())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch(
-                                        UiAction::Optimization(OptCommand::ConfigureFailover {
-                                            policy: next.clone(),
-                                        }),
-                                        cx,
-                                    );
-                                })),
-                        )
-                }),
+                .child(cell_switch_box(
+                    "smart-failover-toggle",
+                    Switch::new("smart-failover-toggle", policy.enabled)
+                        .size(SwitchSize::Medium)
+                        .disabled(busy)
+                        .on_change(move |checked, _, cx| {
+                            let mut next = failover_toggle_policy.clone();
+                            next.enabled = checked;
+                            failover_toggle_owner.update(cx, |this, cx| {
+                                this.dispatch(
+                                    UiAction::Optimization(OptCommand::ConfigureFailover {
+                                        policy: next.clone(),
+                                    }),
+                                    cx,
+                                );
+                            });
+                        }),
+                )),
         )
         .when_row(policy.enabled && !opt.active_probes, || {
             field()
@@ -279,12 +361,10 @@ pub(super) fn render(
                 .keywords(&["probe", "failover", "主动探测"])
                 .child(
                     Button::new("smart-failover-enable-probes")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
                         .label(tr(lang, "settings.automation.failover.enable_probes"))
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
                         .disabled(busy)
-                        .when(!busy, |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dispatch(
                                 UiAction::Optimization(OptCommand::SetActiveProbes {
@@ -301,25 +381,28 @@ pub(super) fn render(
                 .description(tr(lang, "settings.automation.failover.threshold_desc"))
                 .keywords(&["failover", "threshold", "阈值"])
                 .child(
-                    segmented_group(cx).children([2u8, 3u8, 5u8].map(|threshold| {
-                        let mut next = policy.clone();
-                        next.failure_threshold = threshold;
-                        segmented_option(
-                            format!("failover-threshold-{threshold}"),
-                            format!("{threshold}x"),
-                            policy.failure_threshold == threshold,
-                            cx,
-                        )
-                        .disabled(busy)
-                        .when(!busy, |b| b.cursor_pointer())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    Segmented::new(
+                        "failover-threshold-seg",
+                        vec![
+                            SegmentItem::new("2", "2x"),
+                            SegmentItem::new("3", "3x"),
+                            SegmentItem::new("5", "5x"),
+                        ],
+                        policy.failure_threshold.to_string(),
+                    )
+                    .glass(true)
+                    .disabled(busy)
+                    .on_change(cx.listener(move |this, val: &SharedString, _, cx| {
+                        if let Ok(threshold) = val.as_ref().parse::<u8>() {
+                            let mut next = threshold_policy.clone();
+                            next.failure_threshold = threshold;
                             this.dispatch(
                                 UiAction::Optimization(OptCommand::ConfigureFailover {
-                                    policy: next.clone(),
+                                    policy: next,
                                 }),
                                 cx,
                             );
-                        }))
+                        }
                     })),
                 ),
         )
@@ -328,32 +411,32 @@ pub(super) fn render(
                 .label(tr(lang, "settings.automation.failover.cooldown"))
                 .description(tr(lang, "settings.automation.failover.cooldown_desc"))
                 .keywords(&["failover", "cooldown", "冷却"])
-                .child(segmented_group(cx).children(
-                    [(60u64, "1m"), (300, "5m"), (600, "10m"), (900, "15m")].map(
-                        |(secs, label)| {
-                            let mut next = policy.clone();
+                .child(
+                    Segmented::new(
+                        "failover-cooldown-seg",
+                        vec![
+                            SegmentItem::new("60", "1m"),
+                            SegmentItem::new("300", "5m"),
+                            SegmentItem::new("600", "10m"),
+                            SegmentItem::new("900", "15m"),
+                        ],
+                        policy.cooldown_secs.to_string(),
+                    )
+                    .glass(true)
+                    .disabled(busy)
+                    .on_change(cx.listener(move |this, val: &SharedString, _, cx| {
+                        if let Ok(secs) = val.as_ref().parse::<u64>() {
+                            let mut next = cooldown_policy.clone();
                             next.cooldown_secs = secs;
-                            segmented_option(
-                                format!("failover-cooldown-{secs}"),
-                                label,
-                                policy.cooldown_secs == secs,
+                            this.dispatch(
+                                UiAction::Optimization(OptCommand::ConfigureFailover {
+                                    policy: next,
+                                }),
                                 cx,
-                            )
-                            .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.dispatch(
-                                        UiAction::Optimization(OptCommand::ConfigureFailover {
-                                            policy: next.clone(),
-                                        }),
-                                        cx,
-                                    );
-                                },
-                            ))
-                        },
-                    ),
-                )),
+                            );
+                        }
+                    })),
+                ),
         )
         .row(
             field()
@@ -361,88 +444,38 @@ pub(super) fn render(
                 .description(tr(lang, "settings.automation.failover.groups_desc"))
                 .keywords(&["failover", "group", "selector", "代理组"])
                 .child(
-                    h_flex().justify_end().child(
-                        Button::new("failover-target-group")
-                            .debug_selector(|| "failover-target-group".into())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .max_w(px(240.))
-                            .outline()
-                            .dropdown_caret(true)
-                            .tooltip(target_group_tooltip)
-                            .label(target_group_label)
-                            .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
-                            .dropdown_menu(move |menu, _, _| {
-                                let auto_owner = failover_owner.clone();
-                                let mut auto_policy = policy_for_menu.clone();
-                                auto_policy.target_groups.clear();
-                                let mut menu = menu.scrollable(true).max_h(px(300.)).item(
-                                    PopupMenuItem::new(tr(
-                                        lang,
-                                        "settings.automation.failover.auto_group",
-                                    ))
-                                    .checked(policy_for_menu.target_groups.is_empty())
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            auto_owner.update(cx, |this, cx| {
-                                                this.dispatch(
-                                                    UiAction::Optimization(
-                                                        OptCommand::ConfigureFailover {
-                                                            policy: auto_policy.clone(),
-                                                        },
-                                                    ),
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                );
-                                for group_name in &menu_groups {
-                                    let checked = policy_for_menu
-                                        .target_groups
-                                        .iter()
-                                        .any(|group| group == group_name);
-                                    let at_limit = !checked
-                                        && policy_for_menu.target_groups.len() >= MAX_TARGET_GROUPS;
-                                    let mut next = policy_for_menu.clone();
-                                    next.target_groups = toggle_failover_target_group(
-                                        &policy_for_menu.target_groups,
-                                        group_name,
-                                    );
-                                    let group_owner = failover_owner.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(group_name.clone())
-                                            .checked(checked)
-                                            .disabled(at_limit)
-                                            .on_click(move |_, _, cx| {
-                                                group_owner.update(cx, |this, cx| {
-                                                    this.dispatch(
-                                                        UiAction::Optimization(
-                                                            OptCommand::ConfigureFailover {
-                                                                policy: next.clone(),
-                                                            },
-                                                        ),
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
-                    ),
+                    div()
+                        .relative()
+                        .fixed_box()
+                        .child(cell_button_tip(
+                            "failover-target-group-tip",
+                            Some("failover-target-group"),
+                            target_group_tooltip,
+                            Button::new("failover-target-group")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .leading(Icon::Layers)
+                                .label(target_group_label)
+                                .pressed(is_menu_open)
+                                .disabled(busy)
+                                .on_click(move |_, _, cx| {
+                                    toggle_menu.update(cx, |open, cx| {
+                                        *open = !*open;
+                                        cx.notify();
+                                    });
+                                }),
+                        ))
+                        .children(group_menu),
                 ),
         );
     if let Some(err_code) = opt.failover_error.as_ref() {
-        failover_section = failover_section.persistent_notice(
-            div()
-                .debug_selector(|| "settings-failover-error".into())
-                .text_xs()
-                .text_color(cx.theme().danger)
-                .whitespace_normal()
-                .child(crate::pages::home::optimization::message(lang, err_code)),
-        );
+        failover_section = failover_section.persistent_notice(cell_notice_banner(
+            "settings-failover-error",
+            c::DESTRUCTIVE,
+            Some(Icon::TriangleAlert),
+            crate::pages::home::optimization::message(lang, err_code),
+            cx,
+        ));
     }
     if !opt.failover_history.is_empty() {
         let (active_events, reverted_count) = partition_failover_history(&opt.failover_history);
@@ -457,22 +490,20 @@ pub(super) fn render(
                         reverted_count,
                     ))
                     .keywords(&["failover", "history", "clear", "清空", "记录"])
-                    .child(
+                    .child(cell_button_box(
+                        "failover-clear-history",
                         Button::new("failover-clear-history")
-                            .debug_selector(|| "failover-clear-history".into())
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .label(tr(lang, "settings.automation.failover.clear_history"))
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
                             .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(
                                     UiAction::Optimization(OptCommand::ClearFailoverHistory),
                                     cx,
                                 );
                             })),
-                    ),
+                    )),
             )
             .rows(active_events.into_iter().take(5).map(|event| {
                 let event_id = event.id.clone();
@@ -483,12 +514,11 @@ pub(super) fn render(
                     .keywords(&["failover", "history", "revert"])
                     .child(
                         Button::new(SharedString::from(format!("failover-revert-{}", event.id)))
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
+                            .leading(Icon::Undo)
                             .label(tr(lang, "settings.automation.failover.revert"))
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
                             .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dispatch(
                                     UiAction::Optimization(OptCommand::RevertFailover {
@@ -530,46 +560,43 @@ pub(super) fn render(
                 .keywords(&["scene", "wifi", "ssid", "network", "场景"])
                 .child(
                     h_flex()
-                        .gap_2()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap_n(space::_8)
                         .items_center()
                         .child(
-                            div()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().foreground)
-                                .child(context_label),
+                            Badge::new(context_label)
+                                .variant(BadgeVariant::Info)
+                                .icon(Icon::Wifi),
                         )
-                        .child(
+                        .child(cell_button_box(
+                            "settings-add-scene",
                             Button::new("settings-add-scene")
-                                .debug_selector(|| "settings-add-scene".into())
-                                .icon(IconName::Plus)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .leading(Icon::Plus)
                                 .label(tr(lang, "settings.automation.scenes.add"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
                                 .disabled(scenes_busy)
-                                .when(!scenes_busy, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_scene_dialog(window, cx);
                                 })),
-                        ),
+                        )),
                 ),
         );
     if let Some(err_text) = scene_status.last_error.as_ref() {
-        scenes_section = scenes_section.persistent_notice(
-            div()
-                .debug_selector(|| "settings-scenes-error".into())
-                .text_xs()
-                .text_color(cx.theme().danger)
-                .whitespace_normal()
-                .child(err_text.clone()),
-        );
+        scenes_section = scenes_section.persistent_notice(cell_notice_banner(
+            "settings-scenes-error",
+            c::DESTRUCTIVE,
+            Some(Icon::TriangleAlert),
+            err_text.clone(),
+            cx,
+        ));
     }
     if settings.network_scenes.is_empty() {
         scenes_section = scenes_section.notice(
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(ts::NOTE)
+                .muted_fg(cx)
                 .child(tr(lang, "settings.automation.scenes.empty")),
         );
     }
@@ -584,51 +611,53 @@ pub(super) fn render(
                 matcher_summary(lang, &rule.matcher),
                 action_summary(lang, &rule.action)
             );
+            let toggle_owner = cx.entity();
+            let delete_id: SharedString = format!("scene-delete-{}", rule.id).into();
             field()
                 .label(rule.name.clone())
                 .description(desc)
                 .keywords(&["scene", "wifi", "ssid", "场景"])
                 .child(
                     h_flex()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .items_center()
                         .child(
-                            Switch::new(SharedString::from(format!("scene-toggle-{}", rule.id)))
-                                .accessibility_label(rule.name.clone())
-                                .checked(rule.enabled)
-                                .disabled(scenes_busy)
-                                .when(!scenes_busy, |s| s.cursor_pointer())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch(
-                                        UiAction::UpdateNetworkScenes(toggled.clone()),
-                                        cx,
-                                    );
-                                })),
+                            Switch::new(
+                                SharedString::from(format!("scene-toggle-{}", rule.id)),
+                                rule.enabled,
+                            )
+                            .size(SwitchSize::Medium)
+                            .disabled(scenes_busy)
+                            .on_change(move |_, _, cx| {
+                                let next = toggled.clone();
+                                toggle_owner.update(cx, |this, cx| {
+                                    this.dispatch(UiAction::UpdateNetworkScenes(next), cx);
+                                });
+                            }),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("scene-delete-{}", rule.id)))
-                                .icon(IconName::Close)
-                                .accessibility_label(tr(lang, "common.delete"))
-                                .tooltip(tr(lang, "common.delete"))
-                                .small()
-                                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .ghost()
+                        .child(cell_button_tip(
+                            SharedString::from(format!("{delete_id}-tip")),
+                            None,
+                            tr(lang, "common.delete"),
+                            Button::new(delete_id)
+                                .variant(ButtonVariant::Icon)
+                                .icon(Icon::Close)
                                 .disabled(scenes_busy)
-                                .when(!scenes_busy, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(
                                         UiAction::UpdateNetworkScenes(removed.clone()),
                                         cx,
                                     );
                                 })),
-                        ),
+                        )),
                 )
         },
     ));
 
     let active_probes = opt.active_probes;
     let observe = opt.observe;
+    let probe_owner = cx.entity();
+    let observe_owner = cx.entity();
     let doctor_section = SettingsSection::new()
         .id("settings-automation-doctor")
         .category(tr(lang, "settings.group.automation"))
@@ -647,25 +676,22 @@ pub(super) fn render(
                     "主动探测",
                     "网络诊断",
                 ])
-                .child(
-                    div()
-                        .debug_selector(|| "health-probe-setting".into())
-                        .child(
-                            Switch::new("health-probe-setting")
-                                .accessibility_label(tr(lang, "health.active_probes"))
-                                .checked(active_probes)
-                                .disabled(busy)
-                                .when(!busy, |s| s.cursor_pointer())
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.dispatch(
-                                        UiAction::Optimization(OptCommand::SetActiveProbes {
-                                            enabled: *checked,
-                                        }),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
+                .child(cell_switch_box(
+                    "health-probe-setting",
+                    Switch::new("health-probe-setting", active_probes)
+                        .size(SwitchSize::Medium)
+                        .disabled(busy)
+                        .on_change(move |checked, _, cx| {
+                            probe_owner.update(cx, |this, cx| {
+                                this.dispatch(
+                                    UiAction::Optimization(OptCommand::SetActiveProbes {
+                                        enabled: checked,
+                                    }),
+                                    cx,
+                                );
+                            });
+                        }),
+                )),
         )
         .row(
             field()
@@ -680,28 +706,27 @@ pub(super) fn render(
                     "巡检",
                     "网络诊断",
                 ])
-                .child(
-                    div().debug_selector(|| "health-observe".into()).child(
-                        Switch::new("health-observe")
-                            .accessibility_label(tr(lang, "health.observation"))
-                            .checked(observe)
-                            .disabled(busy)
-                            .when(!busy, |s| s.cursor_pointer())
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                .child(cell_switch_box(
+                    "health-observe",
+                    Switch::new("health-observe", observe)
+                        .size(SwitchSize::Medium)
+                        .disabled(busy)
+                        .on_change(move |checked, _, cx| {
+                            observe_owner.update(cx, |this, cx| {
                                 this.dispatch(
                                     UiAction::Optimization(OptCommand::Configure {
-                                        observe: *checked,
+                                        observe: checked,
                                     }),
                                     cx,
                                 );
-                            })),
-                    ),
-                ),
+                            });
+                        }),
+                )),
         )
         .notice(
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(ts::NOTE)
+                .muted_fg(cx)
                 .child(tr(lang, "health.retention")),
         );
     vec![failover_section, scenes_section, doctor_section]
@@ -758,7 +783,20 @@ impl MainView {
             groups,
         });
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let groups_scroll = window
+                .use_keyed_state("scene-dialog-groups-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let nodes_scroll = window
+                .use_keyed_state("scene-dialog-nodes-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
             let state = draft.read(cx);
             let name_input = state.name_input.clone();
             let match_input = state.match_input.clone();
@@ -787,31 +825,31 @@ impl MainView {
                 .title(tr(lang, "settings.automation.scenes.dialog_title"))
                 .child(
                     v_flex()
-                        .px(px(4.))
-                        .py(px(2.))
-                        .gap_3()
+                        .px_n(space::_4)
+                        .py_n(space::_2)
+                        .gap_n(space::_12)
                         .child(
                             v_flex()
-                                .gap_1()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
+                                        .type_style(ts::LABEL)
+                                        .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.name")),
                                 )
-                                .child(Input::new(&name_input).small()),
+                                .child(CellInput::new(&name_input).size(ControlSize::Small)),
                         )
                         .child(
                             v_flex()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
+                                        .type_style(ts::LABEL)
+                                        .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.matcher")),
                                 )
                                 .child(
-                                    h_flex().gap_1p5().flex_wrap().children(
+                                    h_flex().gap_n(space::_6).flex_wrap().children(
                                         [
                                             (
                                                 SceneMatcherKind::SsidExact,
@@ -826,210 +864,250 @@ impl MainView {
                                                 "settings.automation.match_service",
                                             ),
                                         ]
-                                        .map(
-                                            |(item_kind, key)| {
-                                                let draft_ref = draft_kind.clone();
-                                                Button::new(format!("scene-kind-{key}"))
-                                                    .label(tr(lang, key))
-                                                    .xsmall()
-                                                    .outline()
-                                                    .cursor_pointer()
-                                                    .selected(kind == item_kind)
-                                                    .on_click(move |_, _, cx| {
-                                                        draft_ref.update(cx, |s, cx| {
-                                                            s.matcher_kind = item_kind;
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                            },
-                                        ),
+                                        .map(|(item_kind, key)| {
+                                            let draft_ref = draft_kind.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "scene-kind-{key}"
+                                            )))
+                                            .variant(if kind == item_kind {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .size(ControlSize::Small)
+                                            .label(tr(lang, key))
+                                            .on_click(move |_, _, cx| {
+                                                draft_ref.update(cx, |s, cx| {
+                                                    s.matcher_kind = item_kind;
+                                                    cx.notify();
+                                                });
+                                            })
+                                        }),
                                     ),
                                 )
-                                .child(Input::new(&match_input).small()),
+                                .child(CellInput::new(&match_input).size(ControlSize::Small)),
                         )
                         .child(
                             v_flex()
-                                .gap_1()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
+                                        .type_style(ts::LABEL)
+                                        .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.mode_action")),
                                 )
                                 .child(
-                                    h_flex().gap_1p5().flex_wrap().children(
+                                    h_flex().gap_n(space::_6).flex_wrap().children(
                                         [
                                             (None, "settings.automation.unchanged"),
                                             (Some(RunMode::Rule), "home.mode.rule"),
                                             (Some(RunMode::Global), "home.mode.global"),
                                             (Some(RunMode::Direct), "home.mode.direct"),
                                         ]
-                                        .map(
-                                            |(item_mode, key)| {
-                                                let draft_ref = draft_mode.clone();
-                                                Button::new(format!("scene-mode-{key}"))
-                                                    .label(tr(lang, key))
-                                                    .xsmall()
-                                                    .outline()
-                                                    .cursor_pointer()
-                                                    .selected(mode == item_mode)
-                                                    .on_click(move |_, _, cx| {
-                                                        draft_ref.update(cx, |s, cx| {
-                                                            s.mode = item_mode;
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                            },
-                                        ),
+                                        .map(|(item_mode, key)| {
+                                            let draft_ref = draft_mode.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "scene-mode-{key}"
+                                            )))
+                                            .variant(if mode == item_mode {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .size(ControlSize::Small)
+                                            .label(tr(lang, key))
+                                            .on_click(move |_, _, cx| {
+                                                draft_ref.update(cx, |s, cx| {
+                                                    s.mode = item_mode;
+                                                    cx.notify();
+                                                });
+                                            })
+                                        }),
                                     ),
                                 ),
                         )
                         .child(
                             v_flex()
-                                .gap_1()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
+                                        .type_style(ts::LABEL)
+                                        .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.proxy_action")),
                                 )
                                 .child(
-                                    h_flex().gap_1p5().flex_wrap().children(
+                                    h_flex().gap_n(space::_6).flex_wrap().children(
                                         [
                                             (None, "settings.automation.unchanged"),
                                             (Some(true), "settings.automation.proxy_on"),
                                             (Some(false), "settings.automation.proxy_off"),
                                         ]
-                                        .map(
-                                            |(item_proxy, key)| {
-                                                let draft_ref = draft_proxy.clone();
-                                                Button::new(format!("scene-proxy-{key}"))
-                                                    .label(tr(lang, key))
-                                                    .xsmall()
-                                                    .outline()
-                                                    .cursor_pointer()
-                                                    .selected(sys_proxy == item_proxy)
-                                                    .on_click(move |_, _, cx| {
-                                                        draft_ref.update(cx, |s, cx| {
-                                                            s.system_proxy = item_proxy;
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                            },
-                                        ),
+                                        .map(|(item_proxy, key)| {
+                                            let draft_ref = draft_proxy.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "scene-proxy-{key}"
+                                            )))
+                                            .variant(if sys_proxy == item_proxy {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .size(ControlSize::Small)
+                                            .label(tr(lang, key))
+                                            .on_click(move |_, _, cx| {
+                                                draft_ref.update(cx, |s, cx| {
+                                                    s.system_proxy = item_proxy;
+                                                    cx.notify();
+                                                });
+                                            })
+                                        }),
                                     ),
                                 ),
                         )
                         .when(!groups.is_empty(), |col| {
                             col.child(
                                 v_flex()
-                                    .gap_1()
+                                    .gap_n(space::_6)
                                     .child(
-                                        div().text_xs().font_medium().child(tr(
+                                        div().type_style(ts::LABEL).fg(cx).child(tr(
                                             lang,
                                             "settings.automation.scenes.node_action",
                                         )),
                                     )
-                                    .child(
+                                    .child(ScrollEdgeOverlay::new(
                                         div()
-                                            .id("scene-dialog-groups-scroll")
+                                            .relative()
+                                            .w_full()
                                             .max_h(px(110.))
-                                            .overflow_y_scrollbar()
+                                            .min_h_0()
+                                            .overflow_hidden()
                                             .child(
-                                                h_flex()
-                                                    .pl(px(2.))
-                                                    .pr(px(16.))
-                                                    .py(px(2.))
-                                                    .gap_1p5()
-                                                    .flex_wrap()
-                                                    .child({
-                                                        let draft_ref = draft_group.clone();
-                                                        Button::new("scene-group-none")
-                                                            .label(tr(
-                                                                lang,
-                                                                "settings.automation.unchanged",
-                                                            ))
-                                                            .xsmall()
-                                                            .outline()
-                                                            .cursor_pointer()
-                                                            .selected(sel_group.is_none())
-                                                            .on_click(move |_, _, cx| {
-                                                                draft_ref.update(cx, |s, cx| {
-                                                                    s.select_group = None;
-                                                                    s.select_node = None;
-                                                                    cx.notify();
-                                                                });
-                                                            })
-                                                    })
-                                                    .children(groups.iter().map(|(g, members)| {
-                                                        let draft_ref = draft_group.clone();
-                                                        let g_name = g.clone();
-                                                        let first_member = members.first().cloned();
-                                                        Button::new(SharedString::from(format!(
-                                                            "scene-group-{g}"
-                                                        )))
-                                                        .label(g.clone())
-                                                        .xsmall()
-                                                        .outline()
-                                                        .cursor_pointer()
-                                                        .selected(
-                                                            sel_group.as_deref()
-                                                                == Some(g.as_str()),
-                                                        )
-                                                        .on_click(move |_, _, cx| {
-                                                            draft_ref.update(cx, |s, cx| {
-                                                                s.select_group =
-                                                                    Some(g_name.clone());
-                                                                s.select_node =
-                                                                    first_member.clone();
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                    })),
-                                            ),
-                                    )
-                                    .when(!active_members.is_empty(), |box_el| {
-                                        box_el.child(
-                                            div()
-                                                .id("scene-dialog-nodes-scroll")
-                                                .max_h(px(140.))
-                                                .overflow_y_scrollbar()
-                                                .child(
-                                                    h_flex()
-                                                        .pl(px(2.))
-                                                        .pr(px(16.))
-                                                        .py(px(2.))
-                                                        .gap_1p5()
-                                                        .flex_wrap()
-                                                        .children(active_members.into_iter().map(
-                                                            |node| {
-                                                                let draft_ref = draft_node.clone();
-                                                                let n = node.clone();
-                                                                Button::new(SharedString::from(
-                                                                    format!("scene-node-{node}"),
-                                                                ))
-                                                                .label(node)
-                                                                .xsmall()
-                                                                .outline()
-                                                                .cursor_pointer()
-                                                                .selected(
-                                                                    sel_node.as_deref()
-                                                                        == Some(n.as_str()),
-                                                                )
-                                                                .on_click(move |_, _, cx| {
-                                                                    draft_ref.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.select_node =
-                                                                                Some(n.clone());
+                                                div()
+                                                    .id("scene-dialog-groups-scroll")
+                                                    .w_full()
+                                                    .max_h(px(110.))
+                                                    .overflow_y_scroll()
+                                                    .track_scroll(&groups_scroll)
+                                                    .child(
+                                                        h_flex()
+                                                            .pl_n(space::_2)
+                                                            .pr_n(space::_16)
+                                                            .py_n(space::_2)
+                                                            .gap_n(space::_6)
+                                                            .flex_wrap()
+                                                            .child({
+                                                                let draft_ref = draft_group.clone();
+                                                                Button::new("scene-group-none")
+                                                                    .variant(if sel_group.is_none() {
+                                                                        ButtonVariant::Primary
+                                                                    } else {
+                                                                        ButtonVariant::Secondary
+                                                                    })
+                                                                    .size(ControlSize::Small)
+                                                                    .label(tr(
+                                                                        lang,
+                                                                        "settings.automation.unchanged",
+                                                                    ))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        draft_ref.update(cx, |s, cx| {
+                                                                            s.select_group = None;
+                                                                            s.select_node = None;
                                                                             cx.notify();
-                                                                        },
-                                                                    );
+                                                                        });
+                                                                    })
+                                                            })
+                                                            .children(groups.iter().map(|(g, members)| {
+                                                                let draft_ref = draft_group.clone();
+                                                                let g_name = g.clone();
+                                                                let first_member = members.first().cloned();
+                                                                Button::new(SharedString::from(format!(
+                                                                    "scene-group-{g}"
+                                                                )))
+                                                                .variant(
+                                                                    if sel_group.as_deref()
+                                                                        == Some(g.as_str())
+                                                                    {
+                                                                        ButtonVariant::Primary
+                                                                    } else {
+                                                                        ButtonVariant::Secondary
+                                                                    },
+                                                                )
+                                                                .size(ControlSize::Small)
+                                                                .label(g.clone())
+                                                                .on_click(move |_, _, cx| {
+                                                                    draft_ref.update(cx, |s, cx| {
+                                                                        s.select_group =
+                                                                            Some(g_name.clone());
+                                                                        s.select_node =
+                                                                            first_member.clone();
+                                                                        cx.notify();
+                                                                    });
                                                                 })
-                                                            },
-                                                        )),
-                                                ),
-                                        )
+                                                            })),
+                                                    ),
+                                            )
+                                            .vertical_scrollbar(&groups_scroll),
+                                        groups_scroll,
+                                        ScrollEdgeMode::ListRims(popover_bg),
+                                    ))
+                                    .when(!active_members.is_empty(), |box_el| {
+                                        box_el.child(ScrollEdgeOverlay::new(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .max_h(px(140.))
+                                                .min_h_0()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .id("scene-dialog-nodes-scroll")
+                                                        .w_full()
+                                                        .max_h(px(140.))
+                                                        .overflow_y_scroll()
+                                                        .track_scroll(&nodes_scroll)
+                                                        .child(
+                                                            h_flex()
+                                                                .pl_n(space::_2)
+                                                                .pr_n(space::_16)
+                                                                .py_n(space::_2)
+                                                                .gap_n(space::_6)
+                                                                .flex_wrap()
+                                                                .children(active_members.into_iter().map(
+                                                                    |node| {
+                                                                        let draft_ref = draft_node.clone();
+                                                                        let n = node.clone();
+                                                                        Button::new(SharedString::from(
+                                                                            format!("scene-node-{node}"),
+                                                                        ))
+                                                                        .variant(
+                                                                            if sel_node.as_deref()
+                                                                                == Some(n.as_str())
+                                                                            {
+                                                                                ButtonVariant::Primary
+                                                                            } else {
+                                                                                ButtonVariant::Secondary
+                                                                            },
+                                                                        )
+                                                                        .size(ControlSize::Small)
+                                                                        .label(node)
+                                                                        .on_click(move |_, _, cx| {
+                                                                            draft_ref.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    s.select_node =
+                                                                                        Some(n.clone());
+                                                                                    cx.notify();
+                                                                                },
+                                                                            );
+                                                                        })
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .vertical_scrollbar(&nodes_scroll),
+                                            nodes_scroll,
+                                            ScrollEdgeMode::ListRims(popover_bg),
+                                        ))
                                     }),
                             )
                         }),
@@ -1038,23 +1116,21 @@ impl MainView {
                     h_flex()
                         .w_full()
                         .justify_end()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             Button::new("scene-dialog-cancel")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.cancel"))
-                                .small()
-                                .outline()
-                                .cursor_pointer()
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(
+                        .child(cell_button_box(
+                            "scene-dialog-save",
                             Button::new("scene-dialog-save")
-                                .debug_selector(|| "scene-dialog-save".into())
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.save"))
-                                .small()
-                                .primary()
                                 .disabled(built.is_none())
-                                .when(built.is_some(), |b| b.cursor_pointer())
                                 .on_click(move |_, window, cx| {
                                     if let Some(rule) = built.clone() {
                                         view.update(cx, |view, cx| {
@@ -1070,7 +1146,7 @@ impl MainView {
                                         window.close_dialog(cx);
                                     }
                                 }),
-                        )
+                        ))
                 })
         });
     }

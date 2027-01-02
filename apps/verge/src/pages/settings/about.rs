@@ -1,24 +1,19 @@
 use super::updates::{check_button, controls};
 use crate::domain::UpdateTarget;
 
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
-    notification::Notification,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-};
+use cell_ui::tokens::{space, style as ts};
+use cell_ui::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, TwExt as _, muted_label};
+use gpui_kit::component::{WindowExt as _, h_flex, notification::Notification};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
-    appearance::metrics,
     i18n::{self, Lang, tr},
-    pages::{mitm::semantic_pill, muted},
     tap::{TapDiagnosticsCapability, sidecar::TAP_GITHUB_URL},
-    ui::UiAction,
+    ui::{Page, UiAction},
     view::MainView,
 };
 
-use super::components::{SettingRow, SettingsSection, field};
+use super::components::{SettingRow, SettingsSection, cell_button_box, field};
 
 const MIHOMO_GITHUB_URL: &str = "https://github.com/MetaCubeX/mihomo";
 
@@ -73,18 +68,20 @@ fn tap_capability_hint_key(capability: TapDiagnosticsCapability) -> &'static str
     }
 }
 
-fn tap_capability_pill(
-    lang: Lang,
-    capability: TapDiagnosticsCapability,
-    cx: &App,
-) -> Div {
-    let color = match capability {
-        TapDiagnosticsCapability::Unknown => cx.theme().muted_foreground,
-        TapDiagnosticsCapability::Supported => cx.theme().success,
-        TapDiagnosticsCapability::Legacy => cx.theme().warning,
+fn tap_capability_pill(lang: Lang, capability: TapDiagnosticsCapability) -> Div {
+    let (variant, icon) = match capability {
+        TapDiagnosticsCapability::Unknown => (BadgeVariant::Secondary, Icon::Info),
+        TapDiagnosticsCapability::Supported => (BadgeVariant::Success, Icon::CheckOk),
+        TapDiagnosticsCapability::Legacy => (BadgeVariant::Danger, Icon::Alert),
     };
-    semantic_pill(tr(lang, tap_capability_badge_key(capability)), color, cx)
+    div()
+        .fixed_box()
         .debug_selector(|| "settings-mitm-capability-badge".into())
+        .child(
+            Badge::new(tr(lang, tap_capability_badge_key(capability)))
+                .variant(variant)
+                .icon(icon),
+        )
 }
 
 fn github_row(
@@ -96,27 +93,22 @@ fn github_row(
 ) -> SettingRow {
     field()
         .debug_id(row_debug_id)
+        .icon(Icon::Github)
         .label(tr(lang, "settings.about.github"))
         .description(url.trim_start_matches("https://"))
+        .description_mono(true)
         .keywords(keywords)
-        .child(
+        .child(cell_button_box(
+            button_id,
             Button::new(button_id)
-                .debug_selector(move || button_id.into())
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .text()
-                .cursor_pointer()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(tr(lang, "settings.about.open_repo"))
-                        .child(Icon::new(IconName::ExternalLink).xsmall()),
-                )
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Small)
+                .leading(Icon::ArrowUpRight)
+                .label(tr(lang, "settings.about.open_repo"))
                 .on_click(move |_, _, _| {
                     crate::gui::open_external_url(url);
                 }),
-        )
+        ))
 }
 
 pub(super) fn render(
@@ -151,7 +143,7 @@ fn build_app_update_section(
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(env!("CARGO_PKG_VERSION")),
     );
-    let version_label = muted(version_text, cx);
+    let version_label = muted_label(version_text, ts::LABEL.tabular(), cx).mono();
 
     let app_write_loading = view.is_pending(&["app_update_write"]);
 
@@ -171,7 +163,7 @@ fn build_app_update_section(
                     h_flex()
                         .items_center()
                         .justify_end()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(version_label)
                         .child(check_button(
                             "check-app-update",
@@ -185,47 +177,96 @@ fn build_app_update_section(
     let section = if !crate::identity::AppChannel::current().is_dev()
         && crate::application::portable_update::can_install_for_user()
     {
-        section.row(field().label(tr(lang, "updates.user_install"))
-            .description(tr(lang,"updates.user_install.desc"))
-            .child(Button::new("install-for-user")
-                .small().outline().cursor_pointer()
-                .label(tr(lang,"updates.install_here"))
-                .on_click(move |_, window, cx| {
-                    let task = cx.background_executor().spawn(async {
-                        crate::application::portable_update::install_for_user()
-                    });
-                    window.spawn(cx, async move |cx| {
-                        let result = task.await;
-                        let _ = cx.update(|window, cx| {
-                            let notice = match result {
-                                Ok(()) => gpui_kit::component::notification::Notification::success(tr(lang,"updates.user_installed")),
-                                Err(error) => gpui_kit::component::notification::Notification::error(error.message),
-                            };
-                            window.push_notification(notice, cx);
-                        });
-                    }).detach();
-                })))
-    } else {section};
+        section.row(
+            field()
+                .label(tr(lang, "updates.user_install"))
+                .description(tr(lang, "updates.user_install.desc"))
+                .child(
+                    Button::new("install-for-user")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .label(tr(lang, "updates.install_here"))
+                        .on_click(move |_, window, cx| {
+                            let task = cx.background_executor().spawn(async {
+                                crate::application::portable_update::install_for_user()
+                            });
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let result = task.await;
+                                    let _ = cx.update(|window, cx| {
+                                        let notice = match result {
+                                            Ok(()) => Notification::success(tr(
+                                                lang,
+                                                "updates.user_installed",
+                                            )),
+                                            Err(error) => Notification::error(error.message),
+                                        };
+                                        window.push_notification(notice, cx);
+                                    });
+                                })
+                                .detach();
+                        }),
+                ),
+        )
+    } else {
+        section
+    };
+
+    let ds_row = field()
+        .debug_id("settings-about-design-system-card")
+        .icon(Icon::Palette)
+        .label(tr(lang, "settings.design_system.showcase_title"))
+        .description(tr(lang, "settings.design_system.showcase_desc"))
+        .keywords(&[
+            "design",
+            "system",
+            "cell",
+            "ui",
+            "tokens",
+            "palette",
+            "components",
+            "showcase",
+            "设计系统",
+            "组件",
+            "规范",
+        ])
+        .child(cell_button_box(
+            "open-about-design-system",
+            Button::new("open-about-design-system")
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Small)
+                .leading(Icon::ArrowUpRight)
+                .label(tr(lang, "settings.design_system.open"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Page::DesignSystem, cx);
+                })),
+        ));
+
     controls(section, UpdateTarget::App, view, lang, cx)
         .when_some_row(view.state.app_update_installed.clone(), |version| {
-            let pending_label = muted(i18n::fmt_pending_restart(lang, &version), cx);
+            let pending_label =
+                muted_label(i18n::fmt_pending_restart(lang, &version), ts::LABEL, cx);
             field()
                 .label(tr(lang, "settings.app.pending_restart"))
                 .keywords(&["restart", "update", "重启"])
                 .child(
-                    h_flex().items_center().gap_2().child(pending_label).child(
-                        Button::new("restart-application")
-                            .debug_selector(|| "restart-application".into())
-                            .label(tr(lang, "settings.app.restart"))
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .primary()
-                            .loading(app_write_loading)
-                            .when(!app_write_loading, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_restart_application(window, cx);
-                            })),
-                    ),
+                    h_flex()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap_n(space::_8)
+                        .child(pending_label)
+                        .child(cell_button_box(
+                            "restart-application",
+                            Button::new("restart-application")
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
+                                .disabled(app_write_loading)
+                                .label(tr(lang, "settings.app.restart"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_restart_application(window, cx);
+                                })),
+                        )),
                 )
         })
         .row(github_row(
@@ -237,6 +278,7 @@ fn build_app_update_section(
             ],
             lang,
         ))
+        .row(ds_row)
 }
 
 fn build_mihomo_core_section(
@@ -244,7 +286,8 @@ fn build_mihomo_core_section(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
-    let mihomo_version_label = mihomo_version_label(view).map(|version| muted(version, cx));
+    let mihomo_version_label = mihomo_version_label(view)
+        .map(|version| muted_label(version, ts::LABEL.tabular(), cx).mono());
     let downloading = view.is_pending(&["geo_download"]);
     let importing = view.is_pending(&["geo_import"]);
     let mihomo_loading = downloading
@@ -273,7 +316,7 @@ fn build_mihomo_core_section(
                     h_flex()
                         .items_center()
                         .justify_end()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .when_some(mihomo_version_label, |row, version| row.child(version))
                         .child(check_button(
                             "update-mihomo",
@@ -298,7 +341,7 @@ fn build_mihomo_core_section(
                 ))
                 .keywords(&["geo", "geoip", "geosite", "mmdb", "country", "规则库"])
                 .child(
-                    h_flex().gap_2().children(
+                    h_flex().flex_wrap().justify_end().gap_n(space::_8).children(
                         [
                             ("GeoIP", crate::domain::GeoDataKind::GeoIp),
                             ("GeoSite", crate::domain::GeoDataKind::GeoSite),
@@ -307,13 +350,11 @@ fn build_mihomo_core_section(
                         .map(|(label, kind)| {
                             let geo_disabled =
                                 view.state.connection_notice.is_some() || mihomo_loading;
-                            Button::new(format!("update-{label}"))
+                            Button::new(SharedString::from(format!("update-{label}")))
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(label)
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
                                 .disabled(geo_disabled)
-                                .when(!geo_disabled, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.dispatch(UiAction::UpdateGeoData(kind), cx)
                                 }))
@@ -326,14 +367,12 @@ fn build_mihomo_core_section(
                 .label(tr(lang, "settings.geo.import"))
                 .description(tr(lang, "settings.geo.import_hint"))
                 .keywords(&["geosite", "geoip", "offline", "离线"])
-                .child(
+                .child(cell_button_box(
+                    "import-geo",
                     Button::new("import-geo")
-                        .debug_selector(|| "import-geo".into())
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
                         .label(tr(lang, "settings.system.settings_import.choose"))
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
-                        .loading(importing)
                         .disabled(view.state.connection_notice.is_some() || mihomo_loading)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -366,7 +405,7 @@ fn build_mihomo_core_section(
                             })
                             .detach();
                         })),
-                ),
+                )),
         )
         .row(github_row(
             "settings-about-mihomo-github",
@@ -438,10 +477,10 @@ pub(super) fn tap_version_row(
         h_flex()
             .items_center()
             .justify_end()
-            .gap_2()
-            .child(muted(tap_version_label(lang, view), cx))
+            .gap_n(space::_8)
+            .child(muted_label(tap_version_label(lang, view), ts::LABEL.tabular(), cx).mono())
             .when(show_capability, |row| {
-                row.child(tap_capability_pill(lang, capability, cx))
+                row.child(tap_capability_pill(lang, capability))
             })
             .when(on_core_page || capability.is_legacy(), |row| {
                 row.child(check_button(update, UpdateTarget::Tap, view, cx))

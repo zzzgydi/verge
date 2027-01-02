@@ -6,13 +6,19 @@ use crate::{
     i18n::{Lang, tr},
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
+use cell_ui::tokens::{space, style as ts};
+use cell_ui::{
+    ControlSize, Icon as CellIcon, Input as CellInput, SegmentItem, Segmented as CellSegmented,
+    TwExt as _,
+};
 use gpui_kit::base::{ColorSwatch, Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     color_picker::ColorPickerState,
     h_flex,
-    input::Input,
     popover::Popover,
     separator::Separator,
     slider::SliderState,
@@ -67,12 +73,12 @@ fn chip(color: Hsla, cx: &App) -> Div {
         .rounded(px(5.))
         .bg(color)
         .border_1()
-        .border_color(cx.theme().foreground.opacity(0.18))
+        .border_color(ink(c::HAIRLINE_STRONG, cx))
 }
 
 fn swatch(id: SharedString, color: Hsla, selected: bool, cx: &App) -> ColorSwatch {
-    let ink = contrasting_swatch_ink(color);
-    let outline = cx.theme().foreground;
+    let check_ink = contrasting_swatch_ink(color);
+    let outline = ink(c::FOREGROUND, cx);
     ColorSwatch::new(id.clone(), color)
         .debug_selector(move || id.to_string())
         .selected(selected)
@@ -88,9 +94,7 @@ fn swatch(id: SharedString, color: Hsla, selected: bool, cx: &App) -> ColorSwatc
         .hover(move |s| s.border_color(outline))
         .focus_visible(move |s| s.border_2().border_color(outline))
         .cursor_pointer()
-        .when(selected, |s| {
-            s.child(Icon::new(IconName::Check).size(px(12.)).text_color(ink))
-        })
+        .when(selected, |s| s.child(CellIcon::Check.el(12., check_ink)))
 }
 
 fn panel(
@@ -129,25 +133,45 @@ fn panel(
         .unwrap_or_else(|| appearance::default_accent_hsla(mode));
     let input = picker.hex_input().clone();
     let sliders = picker.sliders().clone();
-    let mut tabs = super::components::segmented_group(cx).w_full();
-    for (index, (id, label)) in [
-        ("accent-palette", tr(lang, "settings.accent.palette")),
-        ("accent-hsl", "HSL"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let target = state.clone();
-        tabs = tabs.child(
-            super::components::segmented_option(id, label, tab == index, cx)
-                .debug_selector(move || id.into())
-                .flex_1()
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    target.update(cx, |picker, cx| picker.set_active_tab(index, cx))
-                }),
+    let tabs_state = state.clone();
+    let tabs = div()
+        .relative()
+        .w_full()
+        .child(
+            CellSegmented::new(
+                "accent-tabs",
+                vec![
+                    SegmentItem::new("palette", tr(lang, "settings.accent.palette")),
+                    SegmentItem::new("hsl", "HSL"),
+                ],
+                if tab == 0 { "palette" } else { "hsl" },
+            )
+            .glass(true)
+            .full_width()
+            .tone(ink(c::POPOVER, cx))
+            .on_change(move |value, _, cx| {
+                let index = if value.as_ref() == "hsl" { 1 } else { 0 };
+                tabs_state.update(cx, |picker, cx| picker.set_active_tab(index, cx));
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "accent-palette".into()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "accent-hsl".into()),
+                ),
         );
-    }
     let mut panel = v_flex()
         .debug_selector(|| "accent-panel".into())
         .gap_3()
@@ -242,7 +266,12 @@ fn panel(
             .items_center()
             .gap_2()
             .child(chip(color.opacity(1.), cx).size(px(20.)).flex_shrink_0())
-            .child(Input::new(&input).small()),
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(CellInput::new(&input).size(ControlSize::Small)),
+            ),
     )
 }
 
@@ -282,7 +311,7 @@ fn slider_row(
     let thumb = SliderThumb::new(state)
         .absolute()
         .left(relative(value))
-        .ml(px(-8.))
+        .ml_n(-space::_8)
         .top(px(-2.))
         .size(px(16.))
         .rounded_full()
@@ -296,12 +325,10 @@ fn slider_row(
     h_flex()
         .items_center()
         .gap_3()
-        .text_xs()
+        .type_style(ts::LABEL)
         .child(div().w(px(64.)).child(label))
         .child(
             Slider::new(state)
-                .track_focus(&focus)
-                .accessibility_label(label)
                 .flex_1()
                 .child(
                     SliderTrack::new(state)

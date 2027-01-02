@@ -1,18 +1,22 @@
 use crate::{
-    appearance,
     domain::{AppError, ErrorCode, Profile, ProfileId, ProfileSource, UpdatePolicy},
     i18n::{self, Lang, tr},
     ui::{UiAction, UiResponseEnvelope},
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{Look, TwExt as _, TwSurfaceExt as _, ink};
+use cell_ui::tokens::{radius, role::line, space, style};
+use cell_ui::{
+    Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
+};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    Disableable as _, WindowExt as _,
     alert::Alert,
-    button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
-    input::{Editor, Input, InputState},
+    input::{Editor, InputState},
     notification::Notification,
     tab::{Tab, TabBar},
     v_flex,
@@ -71,20 +75,14 @@ pub(crate) fn read_local_profile_yaml_file(
             )
         })?;
     if bytes.len() as u64 > MAX_LOCAL_PROFILE_FILE_BYTES {
-        let reason = match lang {
-            Lang::ZhCn => "文件超过 8 MB 体积上限",
-            _ => "File exceeds the 8 MB size limit",
-        };
+        let reason = tr(lang, "profiles.import.file_too_large");
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", reason),
         ));
     }
     let yaml = String::from_utf8(bytes).map_err(|_| {
-        let reason = match lang {
-            Lang::ZhCn => "文件不是有效的 UTF-8 文本",
-            _ => "File is not valid UTF-8 text",
-        };
+        let reason = tr(lang, "profiles.import.invalid_utf8");
         AppError::new(
             ErrorCode::InvalidInput,
             i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", reason),
@@ -419,7 +417,7 @@ impl MainView {
                 .child(
                     v_form()
                         .columns(2)
-                        .gap_x(px(12.))
+                        .gap_x(px(space::_12))
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.id"))
@@ -427,7 +425,7 @@ impl MainView {
                                 .child(
                                     div()
                                         .debug_selector(|| "import-profile-id".into())
-                                        .child(Input::new(&id_input).readonly(busy)),
+                                        .child(CellInput::new(&id_input).disabled(busy)),
                                 ),
                         )
                         .child(
@@ -437,7 +435,7 @@ impl MainView {
                                 .child(
                                     div()
                                         .debug_selector(|| "import-profile-name".into())
-                                        .child(Input::new(&name_input).readonly(busy)),
+                                        .child(CellInput::new(&name_input).disabled(busy)),
                                 ),
                         )
                         .when(!local, |form| {
@@ -449,14 +447,14 @@ impl MainView {
                                     .child(
                                         div()
                                             .debug_selector(|| "import-profile-url".into())
-                                            .child(Input::new(&url_input).readonly(busy)),
+                                            .child(CellInput::new(&url_input).disabled(busy)),
                                     ),
                             )
                             .child(
                                 field().label(tr(lang, "dialog.import.interval")).child(
                                     div()
                                         .debug_selector(|| "import-profile-interval".into())
-                                        .child(Input::new(&interval_input).readonly(busy)),
+                                        .child(CellInput::new(&interval_input).disabled(busy)),
                                 ),
                             )
                             .child(
@@ -466,7 +464,7 @@ impl MainView {
                                     .child(
                                         div()
                                             .debug_selector(|| "import-profile-ua".into())
-                                            .child(Input::new(&ua_input).readonly(busy)),
+                                            .child(CellInput::new(&ua_input).disabled(busy)),
                                     ),
                             )
                         })
@@ -476,38 +474,69 @@ impl MainView {
                                     v_flex()
                                         .debug_selector(|| "import-profile-yaml".into())
                                         .w_full()
-                                        .gap_1p5()
+                                        .gap_n(space::_8)
                                         .child(
                                             h_flex()
                                                 .w_full()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap_2()
+                                                .flex_wrap()
+                                                .gap_n(space::_8)
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .font_medium()
+                                                        .type_style(style::BASE)
                                                         .child(tr(lang, "dialog.import.yaml")),
                                                 )
                                                 .child(
-                                                    Button::new("import-choose-local-file")
+                                                    div()
+                                                        .flex_none()
                                                         .debug_selector(|| {
                                                             "import-choose-local-file".into()
                                                         })
-                                                        .label(tr(lang, "profiles.choose_file"))
-                                                        .small()
-                                                        .h(px(appearance::metrics::COMPACT_CONTROL))
-                                                        .outline()
-                                                        .disabled(busy)
-                                                        .when(!busy, |b| b.cursor_pointer())
-                                                        .on_click(move |_, _, cx| {
-                                                            view_file.update(cx, |this, cx| {
-                                                                this.choose_local_profile_file(cx);
-                                                            });
-                                                        }),
+                                                        .child(
+                                                            CellButton::new(
+                                                                "import-choose-local-file",
+                                                            )
+                                                            .variant(CellButtonVariant::Secondary)
+                                                            .leading(CellIcon::Folder)
+                                                            .label(tr(
+                                                                lang,
+                                                                "profiles.choose_file",
+                                                            ))
+                                                            .disabled(busy)
+                                                            .on_click(move |_, _, cx| {
+                                                                view_file.update(cx, |this, cx| {
+                                                                    this.choose_local_profile_file(
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                        ),
                                                 ),
                                         )
-                                        .child(Editor::new(&yaml_input).readonly(busy).h(px(180.))),
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .mono()
+                                                .type_style(style::LABEL)
+                                                .child(
+                                                    Editor::new(&yaml_input)
+                                                        .bordered(false)
+                                                        .readonly(busy)
+                                                        .h(px(180.)),
+                                                )
+                                                .squircle_look(
+                                                    radius::CARD,
+                                                    Look::new()
+                                                        .fill(ink(c::CARD, cx))
+                                                        .border(
+                                                            line::HAIRLINE,
+                                                            ink(c::HAIRLINE_SUBTLE, cx),
+                                                        )
+                                                        .clip(),
+                                                ),
+                                        ),
                                 ),
                             )
                         }),
@@ -534,17 +563,17 @@ impl MainView {
                             footer.child(
                                 div()
                                     .debug_selector(|| "profile-import-feedback".into())
-                                    .text_sm()
+                                    .type_style(style::BODY)
                                     .child(tr(lang, "dialog.import.pending")),
                             )
                         })
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap_n(space::_8)
                                 .justify_end()
                                 .child(
-                                    Button::new("cancel")
-                                        .cursor_pointer()
+                                    CellButton::new("cancel")
+                                        .variant(CellButtonVariant::Secondary)
                                         .label(tr(
                                             lang,
                                             if busy {
@@ -562,17 +591,20 @@ impl MainView {
                                         }),
                                 )
                                 .child(
-                                    Button::new("import-submit")
+                                    div()
+                                        .flex_none()
                                         .debug_selector(|| "import-submit".into())
-                                        .label(tr(lang, "dialog.import.submit"))
-                                        .primary()
-                                        .disabled(busy)
-                                        .when(!busy, |b| b.cursor_pointer())
-                                        .on_click(move |_, _, cx| {
-                                            submit.update(cx, |this, cx| {
-                                                this.import_profile(!local, cx)
-                                            });
-                                        }),
+                                        .child(
+                                            CellButton::new("import-submit")
+                                                .variant(CellButtonVariant::Primary)
+                                                .label(tr(lang, "dialog.import.submit"))
+                                                .disabled(busy)
+                                                .on_click(move |_, _, cx| {
+                                                    submit.update(cx, |this, cx| {
+                                                        this.import_profile(!local, cx)
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -612,7 +644,7 @@ impl MainView {
                         field()
                             .label(tr(lang, "dialog.import.interval"))
                             .description(tr(lang, "dialog.interval.desc"))
-                            .child(Input::new(&interval_input)),
+                            .child(CellInput::new(&interval_input)),
                     ),
                 )
                 .button_props(

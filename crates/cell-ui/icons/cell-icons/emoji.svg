@@ -1,0 +1,2 @@
+<!-- 由 cell-ui/scripts/gen-icons.ts 生成，不手改（源：icons/hugeicons.json -> laugh） -->
+<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><g fill="none" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6.996 9.5a1.5 1.5 0 0 1 3 0m4 0a1.5 1.5 0 0 1 3 0"/><path d="M11.995 18a4 4 0 0 0 3.511-2.082c.342-.625.513-.938.223-1.428s-.772-.49-1.734-.49h-4c-.962 0-1.443 0-1.734.49s-.12.803.223 1.428A4 4 0 0 0 11.995 18Z"/><circle cx="11.996" cy="12" r="10"/></g></svg>

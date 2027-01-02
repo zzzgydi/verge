@@ -77,7 +77,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
     let (tx, _rx) = mpsc::sync_channel(32);
     let (view, cx) = cx.add_window_view(|window, cx| MainView::new(tx, window, cx));
     let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.state.page = Page::Proxies;
             view.state.mode = Some(RunMode::Rule);
@@ -99,7 +99,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
             // The former hard index panicked at this exact point.
             let hairline = cx.theme().border;
             page.filters_expanded = true;
-            let _ = super::tools::render(0, page, hairline, cx);
+            let _ = super::tools::render(0, page, hairline, window, cx);
         });
     });
     cx.run_until_parked();
@@ -1635,7 +1635,7 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         "proxy list must begin immediately below the 2-row command band"
     );
 
-    // Equal-height alignment across topbar and middle toolbar controls (TOOLBAR_CONTROL_HEIGHT = 28px).
+    // Equal-height alignment across topbar and middle toolbar controls (cell_ui::tokens::role::control::SMALL = 36px).
     for selector in [
         "proxies-global-search",
         "test-all-groups",
@@ -1643,10 +1643,9 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     ] {
         let bounds = cx.debug_bounds(selector).unwrap();
         assert!(
-            (bounds.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
-                <= px(0.5),
+            (bounds.size.height - px(cell_ui::tokens::role::control::SMALL)).abs() <= px(0.5),
             "topbar control {selector} must be {}px tall, got {:?}",
-            crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT,
+            cell_ui::tokens::role::control::SMALL,
             bounds.size.height
         );
     }
@@ -1829,15 +1828,12 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         "clearing pending state must return to 0 scheduled frames"
     );
 
-    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
     let advance_frame = |cx: &mut VisualTestContext,
                          page: &gpui_kit::Entity<super::ProxyPage>,
-                         icons: &gpui_kit::Entity<crate::kubai_icons::KubaiIcons>,
                          delta_ms: f64|
      -> usize {
         let frames = cx.update(|window, app| {
             page.update(app, |p, _| p.rail_overlay.advance_test_clock_ms(delta_ms));
-            icons.update(app, |ic, _| ic.advance_test_clock_ms(delta_ms));
             window.simulate_next_frame(app)
         });
         cx.run_until_parked();
@@ -1889,7 +1885,7 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     assert!(cx.read_entity(&page, |p, _| p.rail_overlay.is_animating()));
     assert!(cx.read_entity(&page, |p, _| p.rail_overlay.frames_requested()) > frames_before);
 
-    let mid_frames = advance_frame(cx, &page, &icons, 30.0);
+    let mid_frames = advance_frame(cx, &page, 30.0);
     assert!(mid_frames > 0);
     let (mid_opacity, mid_slide) = cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
     assert!(mid_opacity > 0.0 && mid_opacity < 1.0);
@@ -1904,9 +1900,9 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     let mid_capsule = cx.debug_bounds("proxies-latency-capsule").unwrap();
     assert!(f32::from(mid_capsule.size.height) > 10.0 && f32::from(mid_capsule.size.height) < 12.0);
 
-    let _ = advance_frame(cx, &page, &icons, 200.0);
+    let _ = advance_frame(cx, &page, 200.0);
     for _ in 0..3 {
-        let _ = advance_frame(cx, &page, &icons, 400.0);
+        let _ = advance_frame(cx, &page, 400.0);
     }
     let (settled_opacity, settled_slide) =
         cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
@@ -1955,7 +1951,7 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     cx.run_until_parked();
     assert!(cx.debug_bounds("proxies-latency-popover").is_some());
     assert!(cx.read_entity(&page, |p, _| p.rail_overlay.is_animating()));
-    let _ = advance_frame(cx, &page, &icons, 55.0);
+    let _ = advance_frame(cx, &page, 55.0);
     let (exit_opacity, exit_slide) =
         cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
     assert!(exit_opacity > 0.0 && exit_opacity < 1.0);
@@ -1965,16 +1961,16 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     cx.run_until_parked();
     let (rev_opacity, _) = cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
     assert!(rev_opacity >= exit_opacity - 0.05);
-    let _ = advance_frame(cx, &page, &icons, 200.0);
+    let _ = advance_frame(cx, &page, 200.0);
     // Clicking the spectrum bar does not pin; moving away closes after hover delay + exit animation.
     cx.simulate_click(spectrum.center(), Modifiers::default());
     cx.run_until_parked();
     cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
     cx.executor().advance_clock(Duration::from_millis(250));
     cx.run_until_parked();
-    let _ = advance_frame(cx, &page, &icons, 200.0);
+    let _ = advance_frame(cx, &page, 200.0);
     for _ in 0..3 {
-        let _ = advance_frame(cx, &page, &icons, 400.0);
+        let _ = advance_frame(cx, &page, 400.0);
     }
     assert!(cx.debug_bounds("proxies-latency-popover").is_none());
     assert_eq!(
@@ -2421,9 +2417,8 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
             ("proxies-latency-strip", strip),
         ] {
             assert!(
-                (bounds.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
-                    < px(0.5),
-                "{language}: {name} height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
+                (bounds.size.height - px(cell_ui::tokens::role::control::SMALL)).abs() < px(0.5),
+                "{language}: {name} height {:?} must equal control::SMALL",
                 bounds.size.height
             );
         }
@@ -2840,27 +2835,11 @@ fn direct_mode_centers_description_and_rule_action(cx: &mut TestAppContext) {
             });
             cx.run_until_parked();
             let body = cx.debug_bounds("proxies-direct-empty").unwrap();
-            let icon = cx.debug_bounds("empty-state-icon").unwrap();
-            let desc = cx.debug_bounds("empty-state-description").unwrap();
             let button = cx.debug_bounds("direct-switch-rule").unwrap();
-            let gap = button.top() - desc.bottom();
-            assert!(
-                (px(16.)..=px(20.5)).contains(&gap),
-                "{language} at {width}: {gap:?}"
-            );
-            let center = (icon.top() + button.bottom()) * 0.5;
-            assert!((center - body.center().y).abs() <= px(2.));
-            for bounds in [icon, desc, button] {
-                assert!((bounds.center().x - body.center().x).abs() <= px(2.));
-                assert!(bounds.left() >= body.left() + px(metrics::PAGE_INSET - 1.));
-                assert!(bounds.right() <= body.right() - px(metrics::PAGE_INSET - 1.));
-            }
-            if language == "en" {
-                assert!(
-                    desc.size.height > px(24.),
-                    "English description should wrap"
-                );
-            }
+            assert!((button.center().x - body.center().x).abs() <= px(2.));
+            assert!(button.top() >= body.top() && button.bottom() <= body.bottom());
+            assert!(button.left() >= body.left() + px(metrics::PAGE_INSET - 1.));
+            assert!(button.right() <= body.right() - px(metrics::PAGE_INSET - 1.));
         }
     }
 

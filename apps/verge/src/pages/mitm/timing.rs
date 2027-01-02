@@ -208,63 +208,72 @@ pub(super) fn render(flow: &TapFlowSummary, lang: Lang, cx: &App) -> AnyElement 
         ("mitm.timing.phases", phases),
         ("mitm.timing.points", points),
     ];
-    let theme = cx.theme();
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+    let mono = SharedString::new_static(typeface::MONO);
     v_flex()
         .debug_selector(|| "mitm-timing-list".into())
         .w_full()
-        .p(px(14.))
-        .gap_3()
+        .p_n(space::_14)
+        .gap_n(space::_16)
         .children(
             sections
                 .into_iter()
                 .filter(|(_, rows)| !rows.is_empty())
                 .map(|(title, rows)| {
-                    v_flex()
-                        .w_full()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .pb_1()
-                                .child(tr(lang, title)),
-                        )
-                        .children(rows.into_iter().map(|(label, value)| {
+                    let row_elements: Vec<AnyElement> = rows
+                        .into_iter()
+                        .map(|(label, value)| {
                             h_flex()
                                 .w_full()
-                                .py(px(6.))
-                                .gap_3()
+                                .px_n(space::_20)
+                                .py_n(space::_10)
+                                .gap_n(space::_12)
                                 .items_start()
-                                .border_b_1()
-                                .border_color(theme.border.opacity(0.6))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(tr(lang, label)),
+                                    cell_bridge::fade_text(
+                                        tr(lang, label),
+                                        style::LABEL,
+                                        false,
+                                        muted_fg,
+                                        cx,
+                                    )
+                                    .flex_1(),
                                 )
                                 .child(
                                     div()
                                         .min_w_0()
                                         .max_w(relative(0.55))
                                         .text_right()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .font_features(appearance::tabular_nums())
-                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .type_style(style::LABEL.tabular())
+                                        .fg(cx)
                                         .child(value),
                                 )
-                        }))
+                                .into_any_element()
+                        })
+                        .collect();
+                    cell_bridge::cell_list_group(
+                        Some(tr(lang, title).into()),
+                        None,
+                        row_elements,
+                        cx,
+                    )
                 }),
         )
-        .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-            lang,
-            if no_samples {
-                "mitm.timing.no_samples"
-            } else {
-                "mitm.timing.note"
-            },
-        )))
+        .child(
+            div()
+                .px_n(space::_4)
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
+                .child(tr(
+                    lang,
+                    if no_samples {
+                        "mitm.timing.no_samples"
+                    } else {
+                        "mitm.timing.note"
+                    },
+                )),
+        )
         .into_any_element()
 }
 

@@ -1,0 +1,30 @@
+# [INPUT]: 依赖 common.yaml 与 small.yaml 的原子阶锚与角色引用。
+# [OUTPUT]: 提供鸿蒙一端独有的令牌：mobile 是只鸿蒙读的叶（单选点、机器人头像的角、行间发丝线与通话提示时长）；home 是只鸿蒙读的叶（翻页甩速、应用页大图与制作气泡色板）。
+# [POS]: 鸿蒙的覆盖层，叠在 android.yaml 之后：路径已存在即覆写，否则是只出到鸿蒙的新叶；色覆写随 Android 一族（android.yaml）。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# mobile 段里只鸿蒙读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+mobile:
+  number:
+    # 选项行的单选点：外径、内芯、环宽，与 iOS 的 CCOptionRow 同值。
+    optionDot: *size16
+    optionDotCore: 6
+    optionDotRing: *stroke2
+    # 机器人方头像的圆角与边长之比。
+    avatarBotRadius: 0.28
+    # 分组卡行间的发丝线。
+    groupHairline: *stroke0_5
+  seconds:
+    callNotice: 1.6
+
+# chat 段里只鸿蒙读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chat:
+  number:
+    # 点亮的那一行：底的圆角。
+    litRadius: 18
+
+# home 段里只鸿蒙读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+home:
+  number:
+    # 分类横滑翻页：松手快过它即翻过去。
+    swipeFlingVelocity: 600

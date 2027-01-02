@@ -1851,8 +1851,8 @@ fn topbar_search_width_and_summary_strip_fit_without_clipping(cx: &mut TestAppCo
         let close_all = cx.debug_bounds("close-all-connections").unwrap();
         let pause = cx.debug_bounds("connections-pause-toggle").unwrap();
         assert!(
-            (search.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() <= px(1.),
-            "connections search input must keep 28px toolbar height at {width}x{height}"
+            (search.size.height - px(cell_ui::tokens::role::control::SMALL)).abs() <= px(1.),
+            "connections search input must keep 36px Cell SearchField height at {width}x{height}"
         );
         assert!(
             search.size.width >= px(min_search_width),
@@ -2115,13 +2115,14 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
         "connections filter bar must not render a standalone Clear button"
     );
 
-    // 3) Secondary filter toolbar controls must all share TOOLBAR_CONTROL_HEIGHT and align vertically.
+    // 3) Secondary filter toolbar controls must all share Cell control::SMALL (36px) and align vertically.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.set_connections_sort(ConnectionSortKey::Download, cx);
         });
     });
     cx.run_until_parked();
+    let control_h = px(cell_ui::tokens::role::control::SMALL);
     let network = cx
         .debug_bounds("connections-network")
         .expect("protocol dropdown must render");
@@ -2138,10 +2139,10 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} must render on secondary toolbar"));
         assert!(
-            (bounds.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() <= px(1.),
-            "{selector} height {:?} must equal TOOLBAR_CONTROL_HEIGHT ({}px)",
+            (bounds.size.height - control_h).abs() <= px(1.),
+            "{selector} height {:?} must equal control::SMALL ({:?})",
             bounds.size.height,
-            metrics::TOOLBAR_CONTROL_HEIGHT
+            control_h
         );
         assert!(
             (bounds.top() - network.top()).abs() <= px(1.)
@@ -2164,8 +2165,8 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
         .debug_bounds("connections-group-switcher")
         .expect("stream group switcher must render");
     assert!(
-        (stream_group.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() <= px(1.),
-        "stream group switcher height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
+        (stream_group.size.height - control_h).abs() <= px(1.),
+        "stream group switcher height {:?} must equal control::SMALL",
         stream_group.size.height
     );
     assert!(

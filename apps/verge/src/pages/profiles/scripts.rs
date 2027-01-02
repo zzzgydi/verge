@@ -1,19 +1,23 @@
 use crate::{
     domain::{AppCommand, AppCommandOutput, ProfileId},
     i18n::tr,
-    pages::{EmptyState, components::status_pill},
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{TwExt as _, ink};
+use cell_ui::tokens::{role::line, space, style};
+use cell_ui::{
+    Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
+    Icon as CellIcon, Menu as CellMenu, MenuItem as CellMenuItem, Placement as CellPlacement,
+    Side as CellSide, Switch as CellSwitch, SwitchSize as CellSwitchSize,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Side, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, WindowExt as _,
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
-    switch::Switch,
     tooltip::Tooltip,
     v_flex,
 };
@@ -227,7 +231,7 @@ impl MainView {
             Some(profile) => format!("{} · {}", tr(lang, "profiles.script"), profile.name),
             None => tr(lang, "profiles.global_script").to_owned(),
         };
-        window.open_sheet(cx, move |sheet, _, cx| {
+        window.open_sheet(cx, move |sheet, window, cx| {
             let editor = editor.clone();
             let state = editor.read(cx);
             let source = state.source.clone();
@@ -236,12 +240,67 @@ impl MainView {
             let enabled = state.enabled;
             let has_published = state.has_published;
             let has_profile = state.profile.is_some();
-            let name = state
-                .profile
+            let selected_profile = state.profile.clone();
+            let name = selected_profile
                 .as_ref()
                 .and_then(|id| profiles.iter().find(|p| &p.id == id))
                 .map(|p| p.name.as_str())
                 .unwrap_or("—");
+            let preview_disabled = busy || scope.is_some();
+            let preview_label: SharedString =
+                format!("{}{name}", tr(lang, "script.preview_target")).into();
+            let preview_selector = if preview_disabled {
+                CellButton::new("script-preview-profile")
+                    .variant(CellButtonVariant::Secondary)
+                    .label(preview_label)
+                    .disabled(true)
+                    .into_any_element()
+            } else {
+                let profiles = profiles.clone();
+                let editor = editor.clone();
+                crate::cell_bridge::cell_dropdown(
+                    "script-preview-profile",
+                    CellPlacement::new(CellSide::Below, CellAlign::Start).gap(space::_6),
+                    window,
+                    cx,
+                    move |is_open, toggle| {
+                        super::CellPillTrigger::new(
+                            "script-preview-profile-trigger",
+                            preview_label,
+                            has_profile,
+                            is_open,
+                            toggle,
+                        )
+                        .into_any_element()
+                    },
+                    move |dismiss| {
+                        let mut menu = CellMenu::new("script-preview-profile-menu").width(220.);
+                        for (ix, profile) in profiles.iter().enumerate() {
+                            let id = profile.id.clone();
+                            let is_selected = selected_profile.as_ref() == Some(&id);
+                            let editor = editor.clone();
+                            let dismiss = dismiss.clone();
+                            menu = menu.item(
+                                CellMenuItem::new(
+                                    ("script-preview-profile-item", ix),
+                                    profile.name.clone(),
+                                )
+                                .icon(CellIcon::FileText)
+                                .active(is_selected)
+                                .trailing(is_selected.then_some(CellIcon::Check))
+                                .on_click(move |_, window, cx| {
+                                    dismiss(window, cx);
+                                    editor.update(cx, |state, cx| {
+                                        state.profile = Some(id.clone());
+                                        cx.notify();
+                                    });
+                                }),
+                            );
+                        }
+                        menu
+                    },
+                )
+            };
             sheet
                 .title(title.clone())
                 .size(rems(38.))
@@ -258,11 +317,11 @@ impl MainView {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "script.desc")),
                         )
-                        .child(div().text_xs().child(tr(
+                        .child(div().type_style(style::LABEL).child(tr(
                             lang,
                             if enabled {
                                 "script.enabled"
@@ -270,78 +329,52 @@ impl MainView {
                                 "script.disabled"
                             },
                         )))
-                        .child(
-                            Button::new("script-preview-profile")
-                                .small()
-                                .outline()
-                                .disabled(busy || scope.is_some())
-                                .when(!(busy || scope.is_some()), |b| b.cursor_pointer())
-                                .label(format!("{}{name}", tr(lang, "script.preview_target")))
-                                .dropdown_menu({
-                                    let profiles = profiles.clone();
-                                    let editor = editor.clone();
-                                    move |mut menu, _, _| {
-                                        for profile in &profiles {
-                                            let id = profile.id.clone();
-                                            let editor = editor.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(profile.name.clone()).on_click(
-                                                    move |_, _, cx| {
-                                                        editor.update(cx, |state, cx| {
-                                                            state.profile = Some(id.clone());
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                ),
-                                            );
-                                        }
-                                        menu
-                                    }
-                                }),
-                        )
+                        .child(preview_selector)
                         .when(!has_profile, |col| {
-                            col.child(div().text_xs().child(tr(lang, "script.no_profile")))
+                            col.child(
+                                div()
+                                    .type_style(style::NOTE)
+                                    .child(tr(lang, "script.no_profile")),
+                            )
                         })
                         .child(
                             div()
                                 .flex_1()
                                 .min_h_0()
-                                .font_family(cx.theme().mono_font_family.clone())
+                                .mono()
                                 .child(Editor::new(&source).readonly(!loaded || busy).h_full()),
                         ),
                 )
                 .footer(
                     h_flex()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .flex_wrap()
                         .items_center()
                         .justify_end()
                         .child(
                             h_flex()
                                 .debug_selector(|| "script-enable-switch".into())
+                                .gap_n(space::_8)
                                 .items_center()
                                 .child(
-                                    Switch::new("script-sheet-enable-switch")
-                                        .small()
-                                        .label_side(Side::Left)
-                                        .label(tr(lang, "script.enable_toggle"))
-                                        .checked(enabled)
+                                    div()
+                                        .type_style(style::LABEL)
+                                        .fg(cx)
+                                        .child(tr(lang, "script.enable_toggle")),
+                                )
+                                .child(
+                                    CellSwitch::new("script-sheet-enable-switch", enabled)
+                                        .size(CellSwitchSize::Small)
                                         .disabled(
                                             !loaded
                                                 || busy
                                                 || (!enabled && (!has_profile || !has_published)),
                                         )
-                                        .when(
-                                            loaded
-                                                && !busy
-                                                && (enabled || (has_profile && has_published)),
-                                            |s| s.cursor_pointer(),
-                                        )
-                                        .on_click({
+                                        .on_change({
                                             let view = view.clone();
-                                            move |checked: &bool, window, cx| {
+                                            move |checked, window, cx| {
                                                 let op =
-                                                    if *checked { "enable" } else { "disable" };
+                                                    if checked { "enable" } else { "disable" };
                                                 view.update(cx, |view, cx| {
                                                     view.submit_script(op, window, cx)
                                                 });
@@ -350,36 +383,42 @@ impl MainView {
                                 ),
                         )
                         .child(
-                            Button::new("preview-script")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "preview-script".into())
-                                .label(tr(lang, "script.preview"))
-                                .outline()
-                                .disabled(!loaded || busy || !has_profile)
-                                .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |view, cx| {
-                                            view.submit_script("preview", window, cx)
-                                        });
-                                    }
-                                }),
+                                .child(
+                                    CellButton::new("preview-script")
+                                        .variant(CellButtonVariant::Secondary)
+                                        .label(tr(lang, "script.preview"))
+                                        .disabled(!loaded || busy || !has_profile)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                view.update(cx, |view, cx| {
+                                                    view.submit_script("preview", window, cx)
+                                                });
+                                            }
+                                        }),
+                                ),
                         )
                         .child(
-                            Button::new("save-script-draft")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "save-script-draft".into())
-                                .label(tr(lang, "script.save"))
-                                .primary()
-                                .disabled(!loaded || busy)
-                                .when(loaded && !busy, |b| b.cursor_pointer())
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |view, cx| {
-                                            view.submit_script("save", window, cx)
-                                        });
-                                    }
-                                }),
+                                .child(
+                                    CellButton::new("save-script-draft")
+                                        .variant(CellButtonVariant::Primary)
+                                        .label(tr(lang, "script.save"))
+                                        .disabled(!loaded || busy)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                view.update(cx, |view, cx| {
+                                                    view.submit_script("save", window, cx)
+                                                });
+                                            }
+                                        }),
+                                ),
                         ),
                 )
         });
@@ -619,6 +658,7 @@ pub(super) fn render_inline_script(
     scope: Option<&ProfileId>,
     detail_width: f32,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -639,10 +679,10 @@ pub(super) fn render_inline_script(
             .justify_center()
             .gap_3()
             .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(16.))
+            .py_n(space::_16)
             .child(
                 div()
-                    .text_sm()
+                    .type_style(style::BASE)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(
                         lang,
@@ -654,11 +694,10 @@ pub(super) fn render_inline_script(
                     )),
             )
             .child(
-                Button::new("reload-inline-script")
+                CellButton::new("reload-inline-script")
+                    .variant(CellButtonVariant::Secondary)
+                    .leading(CellIcon::RotateCw)
                     .label(tr(lang, "common.refresh"))
-                    .small()
-                    .outline()
-                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_inline_script(scope_owned.clone(), window, cx);
                     })),
@@ -702,8 +741,8 @@ pub(super) fn render_inline_script(
     let control_h = px(crate::appearance::metrics::COMPACT_CONTROL);
     let show_notice = dirty || !has_profile;
     let is_zh = matches!(lang, crate::i18n::Lang::ZhCn);
-    let status_pill_extra = if is_zh { 58. } else { 76. };
-    let draft_pill_extra = if show_unpublished_draft {
+    let status_badge_extra = if is_zh { 58. } else { 76. };
+    let draft_badge_extra = if show_unpublished_draft {
         if is_zh { 78. } else { 124. }
     } else {
         0.
@@ -719,16 +758,16 @@ pub(super) fn render_inline_script(
         420.
     } else {
         650.
-    } + status_pill_extra
-        + draft_pill_extra
+    } + status_badge_extra
+        + draft_badge_extra
         + dirty_extra;
     let two_row_head_min_width =
-        (if is_zh { 340. } else { 420. }) + status_pill_extra + draft_pill_extra + dirty_extra;
+        (if is_zh { 340. } else { 420. }) + status_badge_extra + draft_badge_extra + dirty_extra;
 
-    let status_color = if enabled {
-        cx.theme().success
+    let status_variant = if enabled {
+        CellBadgeVariant::Success
     } else {
-        cx.theme().muted_foreground
+        CellBadgeVariant::Secondary
     };
     let status_label = tr(
         lang,
@@ -739,9 +778,9 @@ pub(super) fn render_inline_script(
         },
     );
 
-    let narrow_global_separate_pills =
+    let narrow_global_separate_badges =
         is_global && detail_width < single_row_min_width && detail_width < two_row_head_min_width;
-    let status_pills = loaded.then(|| {
+    let status_badges = loaded.then(|| {
         h_flex()
             .flex_shrink_0()
             .items_center()
@@ -749,24 +788,24 @@ pub(super) fn render_inline_script(
             .child(
                 div()
                     .debug_selector(|| "script-status-pill".into())
-                    .child(status_pill(status_color, status_label, cx)),
+                    .child(CellBadge::new(status_label).variant(status_variant).dot(true)),
             )
             .when(show_unpublished_draft, |row| {
                 row.child(
                     div()
                         .debug_selector(|| "script-draft-unpublished-pill".into())
-                        .child(status_pill(
-                            cx.theme().warning,
-                            tr(lang, "script.draft_unpublished"),
-                            cx,
-                        )),
+                        .child(
+                            CellBadge::new(tr(lang, "script.draft_unpublished"))
+                                .variant(CellBadgeVariant::Warning)
+                                .dot(true),
+                        ),
                 )
             })
     });
-    let (mut inline_status_pills, separated_status_pills) = if narrow_global_separate_pills {
-        (None, status_pills)
+    let (mut inline_status_badges, separated_status_badges) = if narrow_global_separate_badges {
+        (None, status_badges)
     } else {
-        (status_pills, None)
+        (status_badges, None)
     };
 
     let identity_group = h_flex()
@@ -777,15 +816,14 @@ pub(super) fn render_inline_script(
             row.child(super::sheets::inline_back_button(lang, cx))
                 .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
         })
-        .child(
-            div()
-                .min_w_0()
-                .text_sm()
-                .font_semibold()
-                .truncate()
-                .child(title),
-        )
-        .when_some(inline_status_pills.take(), |row, pills| row.child(pills))
+        .child(crate::cell_bridge::fade_text(
+            title,
+            style::BASE,
+            false,
+            ink(c::FOREGROUND, cx),
+            cx,
+        ))
+        .when_some(inline_status_badges.take(), |row, badges| row.child(badges))
         .child(
             div()
                 .id("script-help-tip")
@@ -796,15 +834,14 @@ pub(super) fn render_inline_script(
                 .justify_center()
                 .size(px(18.))
                 .rounded_full()
-                .border_1()
-                .border_color(cx.theme().border)
-                .text_size(px(11.))
-                .font_medium()
+                .border(px(line::HAIRLINE))
+                .border_color(ink(c::HAIRLINE_STRONG, cx))
+                .type_style(style::CAPTION)
                 .text_color(cx.theme().muted_foreground)
                 .hover(|style| {
                     style
                         .text_color(cx.theme().foreground)
-                        .border_color(cx.theme().muted_foreground)
+                        .border_color(ink(c::PRIMARY, cx))
                 })
                 .tooltip(move |window, cx| {
                     Tooltip::element(move |_, _| {
@@ -813,8 +850,7 @@ pub(super) fn render_inline_script(
                             .w(px(300.))
                             .max_w(px(300.))
                             .whitespace_normal()
-                            .text_xs()
-                            .line_height(px(18.))
+                            .type_style(style::NOTE)
                             .py_0p5()
                             .child(tr(lang, "script.desc"))
                     })
@@ -824,59 +860,93 @@ pub(super) fn render_inline_script(
         );
 
     let preview_target = is_global.then(|| {
-        Button::new("script-preview-profile")
-            .debug_selector(|| "script-preview-profile".into())
-            .flex_shrink_0()
-            .small()
-            .max_w(px(196.))
-            .h(control_h)
-            .outline()
-            .dropdown_caret(true)
-            .disabled(busy || profiles.is_empty())
-            .when(!(busy || profiles.is_empty()), |b| b.cursor_pointer())
-            .label(format!(
-                "{}{}",
-                tr(lang, "script.preview_target"),
-                target_name
-            ))
-            .dropdown_menu({
-                let profiles = profiles.clone();
-                let selected_profile = selected_profile.clone();
-                let editor = editor.clone();
-                let view_entity = view_entity.clone();
-                move |mut menu, _, _| {
-                    for profile in &profiles {
-                        let id = profile.id.clone();
-                        let is_selected = selected_profile.as_ref() == Some(&id);
-                        let editor = editor.clone();
-                        let view_entity = view_entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(profile.name.clone())
-                                .checked(is_selected)
-                                .on_click(move |_, _, cx| {
+        let disabled = busy || profiles.is_empty();
+        let label_text: SharedString = format!(
+            "{}{}",
+            tr(lang, "script.preview_target"),
+            target_name
+        )
+        .into();
+        if disabled {
+            div()
+                .flex_none()
+                .debug_selector(|| "script-preview-profile".into())
+                .child(
+                    CellButton::new("script-preview-profile")
+                        .variant(CellButtonVariant::Secondary)
+                        .label(label_text)
+                        .disabled(true),
+                )
+                .into_any_element()
+        } else {
+            let profiles = profiles.clone();
+            let selected_profile = selected_profile.clone();
+            let editor = editor.clone();
+            let view_entity = view_entity.clone();
+            div()
+                .flex_none()
+                .debug_selector(|| "script-preview-profile".into())
+                .child(crate::cell_bridge::cell_dropdown(
+                    "script-preview-profile",
+                    CellPlacement::new(CellSide::Below, CellAlign::End).gap(space::_6),
+                    window,
+                    cx,
+                    move |is_open, toggle| {
+                        super::CellPillTrigger::new(
+                            "script-preview-profile-trigger",
+                            label_text,
+                            has_profile,
+                            is_open,
+                            toggle,
+                        )
+                        .max_w(px(196.))
+                        .into_any_element()
+                    },
+                    move |dismiss| {
+                        let mut menu = CellMenu::new("script-preview-profile-menu").width(220.);
+                        for (ix, profile) in profiles.iter().enumerate() {
+                            let id = profile.id.clone();
+                            let is_selected = selected_profile.as_ref() == Some(&id);
+                            let editor = editor.clone();
+                            let view_entity = view_entity.clone();
+                            let dismiss = dismiss.clone();
+                            menu = menu.item(
+                                CellMenuItem::new(
+                                    ("script-preview-profile-item", ix),
+                                    profile.name.clone(),
+                                )
+                                .icon(CellIcon::FileText)
+                                .active(is_selected)
+                                .trailing(is_selected.then_some(CellIcon::Check))
+                                .on_click(move |_, window, cx| {
+                                    dismiss(window, cx);
                                     editor.update(cx, |state, cx| {
                                         state.profile = Some(id.clone());
                                         cx.notify();
                                     });
                                     view_entity.update(cx, |_, cx| cx.notify());
                                 }),
-                        );
-                    }
-                    menu
-                }
-            })
+                            );
+                        }
+                        menu
+                    },
+                ))
+                .into_any_element()
+        }
     });
 
+    let switch_entity = cx.entity().downgrade();
     let action_group = h_flex()
         .flex_shrink_0()
         .items_center()
-        .gap_1p5()
+        .gap_n(space::_6)
         .child(
             h_flex()
                 .id("script-enable-switch-wrap")
                 .debug_selector(|| "script-enable-switch".into())
                 .flex_shrink_0()
                 .h(control_h)
+                .gap_n(space::_8)
                 .items_center()
                 .when(loaded && !enabled && !has_published, |row| {
                     row.tooltip(move |window, cx| {
@@ -884,103 +954,113 @@ pub(super) fn render_inline_script(
                     })
                 })
                 .child(
-                    Switch::new("script-enabled-switch")
-                        .small()
-                        .label_side(Side::Left)
-                        .label(tr(lang, "script.enable_toggle"))
-                        .checked(enabled)
+                    CellSwitch::new("script-enabled-switch", enabled)
+                        .size(CellSwitchSize::Small)
                         .disabled(!loaded || busy || (!enabled && (!has_profile || !has_published)))
-                        .when(
-                            loaded && !busy && (enabled || (has_profile && has_published)),
-                            |s| s.cursor_pointer(),
-                        )
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.submit_script(
-                                if *checked { "enable" } else { "disable" },
-                                window,
-                                cx,
-                            );
-                        })),
+                        .on_change(move |checked, window, cx| {
+                            let _ = switch_entity.update(cx, |this, cx| {
+                                this.submit_script(
+                                    if checked { "enable" } else { "disable" },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .type_style(style::LABEL)
+                        .text_color(if loaded {
+                            ink(c::FOREGROUND, cx)
+                        } else {
+                            ink(c::MUTED_FOREGROUND, cx)
+                        })
+                        .child(tr(lang, "script.enable_toggle")),
                 ),
         )
         .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
         .when(dirty, |group| {
             group.child(
-                Button::new("profiles-discard-draft")
+                div()
+                    .flex_none()
                     .debug_selector(|| "profiles-discard-draft".into())
-                    .label(tr(lang, "profiles.discard_draft"))
-                    .small()
-                    .h(control_h)
-                    .ghost()
-                    .disabled(busy)
-                    .when(!busy, |b| b.cursor_pointer())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.discard_inline_draft(
-                            super::ProfileDraftKey::Script(discard_scope.clone()),
-                            window,
-                            cx,
-                        );
-                    })),
+                    .child(
+                        CellButton::new("profiles-discard-draft")
+                            .variant(CellButtonVariant::Ghost)
+                            .label(tr(lang, "profiles.discard_draft"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.discard_inline_draft(
+                                    super::ProfileDraftKey::Script(discard_scope.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
         })
         .child(
-            Button::new("preview-script")
+            div()
+                .flex_none()
                 .debug_selector(|| "preview-script".into())
-                .label(tr(lang, "script.preview"))
-                .small()
-                .h(control_h)
-                .outline()
-                .disabled(!loaded || busy || !has_profile)
-                .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.submit_script("preview", window, cx);
-                })),
+                .child(
+                    CellButton::new("preview-script")
+                        .variant(CellButtonVariant::Secondary)
+                        .label(tr(lang, "script.preview"))
+                        .disabled(!loaded || busy || !has_profile)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_script("preview", window, cx);
+                        })),
+                ),
         )
         .when(enabled && dirty, |group| {
             group.child(
-                Button::new("save-script-draft-only")
+                div()
+                    .flex_none()
                     .debug_selector(|| "save-script-draft-only".into())
-                    .label(tr(lang, "script.save_draft"))
-                    .small()
-                    .h(control_h)
-                    .outline()
-                    .disabled(!loaded || busy)
-                    .when(loaded && !busy, |b| b.cursor_pointer())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.submit_script("save_draft", window, cx);
-                    })),
+                    .child(
+                        CellButton::new("save-script-draft-only")
+                            .variant(CellButtonVariant::Secondary)
+                            .label(tr(lang, "script.save_draft"))
+                            .disabled(!loaded || busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_script("save_draft", window, cx);
+                            })),
+                    ),
             )
         })
         .when(
             !enabled && has_profile && (dirty || has_draft || !has_published),
             |group| {
                 group.child(
-                    Button::new("publish-script-draft")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "publish-script-draft".into())
-                        .label(tr(lang, "script.publish"))
-                        .small()
-                        .h(control_h)
-                        .outline()
-                        .disabled(!loaded || busy)
-                        .when(loaded && !busy, |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.submit_script("publish", window, cx);
-                        })),
+                        .child(
+                            CellButton::new("publish-script-draft")
+                                .variant(CellButtonVariant::Secondary)
+                                .label(tr(lang, "script.publish"))
+                                .disabled(!loaded || busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_script("publish", window, cx);
+                                })),
+                        ),
                 )
             },
         )
         .child(
-            Button::new("save-script-draft")
+            div()
+                .flex_none()
                 .debug_selector(|| "save-script-draft".into())
-                .label(tr(lang, "script.save"))
-                .small()
-                .h(control_h)
-                .primary()
-                .disabled(!loaded || busy)
-                .when(loaded && !busy, |b| b.cursor_pointer())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.submit_script("save", window, cx);
-                })),
+                .child(
+                    CellButton::new("save-script-draft")
+                        .variant(CellButtonVariant::Primary)
+                        .label(tr(lang, "script.save"))
+                        .disabled(!loaded || busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_script("save", window, cx);
+                        })),
+                ),
         );
 
     let toolbar = if detail_width >= single_row_min_width {
@@ -988,14 +1068,15 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(10.))
-            .gap_2()
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_12)
             .items_center()
             .justify_between()
-            .bg(cx.theme().group_box)
+            .flex_wrap()
+            .bg_card(cx)
             .border_b_1()
-            .border_color(hairline)
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx))
             .child(identity_group)
             .child(
                 h_flex()
@@ -1011,19 +1092,20 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(10.))
-            .gap(px(8.))
-            .bg(cx.theme().group_box)
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_8)
+            .bg_card(cx)
             .border_b_1()
-            .border_color(hairline)
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx))
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_n(space::_8)
                     .child(identity_group)
                     .child(action_group),
             )
@@ -1043,23 +1125,24 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(10.))
-            .gap(px(8.))
-            .bg(cx.theme().group_box)
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_8)
+            .bg_card(cx)
             .border_b_1()
-            .border_color(hairline)
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx))
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_n(space::_8)
                     .child(identity_group)
                     .when_some(preview_target, |row, target| row.child(target)),
             )
-            .when_some(separated_status_pills, |col, pills| col.child(pills))
+            .when_some(separated_status_badges, |col, badges| col.child(badges))
             .child(
                 h_flex()
                     .w_full()
@@ -1084,16 +1167,16 @@ pub(super) fn render_inline_script(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(crate::appearance::metrics::PAGE_INSET))
-                    .py(px(6.))
-                    .gap_1()
+                    .px_n(space::_20)
+                    .py_n(space::_8)
+                    .gap_n(space::_4)
                     .border_b_1()
-                    .border_color(hairline)
+                    .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                     .when(dirty, |col| {
                         col.child(
                             div()
                                 .debug_selector(|| "script-dirty-hint".into())
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().warning)
                                 .child(tr(lang, "script.dirty_hint")),
                         )
@@ -1101,7 +1184,7 @@ pub(super) fn render_inline_script(
                     .when(!has_profile, |col| {
                         col.child(
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().warning)
                                 .child(tr(lang, "script.no_profile")),
                         )
@@ -1115,20 +1198,27 @@ pub(super) fn render_inline_script(
                 .min_h_0()
                 .w_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .px_6()
+                .gap_n(space::_12)
+                .px_n(space::_24)
                 .child(
-                    EmptyState::new(IconName::TriangleAlert, tr(lang, "alert.op_failed"), err)
-                        .action(
-                            Button::new("retry-inline-script")
-                                .debug_selector(|| "retry-inline-script".into())
-                                .outline()
-                                .small()
-                                .disabled(busy)
-                                .when(!busy, |b| b.cursor_pointer())
-                                .icon(IconName::RefreshCw)
+                    CellEmpty::new(tr(lang, "alert.op_failed"))
+                        .size(CellEmptySize::Small)
+                        .icon(CellIcon::TriangleAlert)
+                        .description(err),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "retry-inline-script".into())
+                        .child(
+                            CellButton::new("retry-inline-script")
+                                .variant(CellButtonVariant::Secondary)
+                                .leading(CellIcon::RotateCw)
                                 .label(tr(lang, "common.refresh"))
+                                .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.reload_inline_script(retry_scope.clone(), window, cx);
                                 })),
@@ -1141,8 +1231,8 @@ pub(super) fn render_inline_script(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
+                .mono()
+                .type_style(style::LABEL)
                 .child(
                     Editor::new(&source)
                         .bordered(false)

@@ -1,6 +1,7 @@
 mod appearance;
 pub mod application;
 mod assets;
+pub(crate) mod cell_bridge;
 pub mod cli;
 pub mod config;
 pub mod daemon;
@@ -10,7 +11,6 @@ mod gui;
 mod i18n;
 pub mod identity;
 pub mod ipc;
-mod kubai_icons;
 pub mod mcp;
 pub mod mihomo;
 pub mod network_test;
