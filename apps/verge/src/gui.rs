@@ -642,6 +642,12 @@ pub fn run() {
                 )),
             }),
             #[cfg(target_os = "linux")]
+            app_id: Some(if crate::identity::AppChannel::current().is_dev() {
+                "com.zzzgydi.verge.dev".to_owned()
+            } else {
+                "com.zzzgydi.verge".to_owned()
+            }),
+            #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
             #[cfg(target_os = "linux")]
             window_background: WindowBackgroundAppearance::Transparent,
