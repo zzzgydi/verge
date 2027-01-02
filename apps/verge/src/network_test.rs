@@ -1086,19 +1086,21 @@ fn probe_delay_with_client(
         // Both HEADs use the same per-node client, proxy and timeout budget.
         match send(client.head(trimmed_url))? {
             200..=399 => {
-                let second = Instant::now();
+                let first_delay = elapsed_ms(started);
+                measured_from = Instant::now();
                 match send(client.head(trimmed_url)) {
-                    Ok(status) => {
-                        measured_from = second;
-                        status
-                    }
-                    // The first exchange succeeded. If the connection cannot be
-                    // reused, keep the original clock as Mihomo does.
-                    Err(_) => return Ok(elapsed_ms(started)),
+                    Ok(status) => status,
+                    Err(error) if error.code == ErrorCode::RequestTimeout => return Err(error),
+                    // If the connection cannot be reused, report the successful
+                    // first exchange without the time spent on the failed retry.
+                    Err(_) => return Ok(first_delay),
                 }
             }
             // Some custom test URLs only support the original GET probe.
-            405 | 501 => send(client.get(trimmed_url))?,
+            405 | 501 => {
+                measured_from = Instant::now();
+                send(client.get(trimmed_url))?
+            }
             status => status,
         }
     } else {
@@ -4341,6 +4343,8 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
                 &[("HEAD", 405), ("GET", 204)],
                 &[("HEAD", 502)],
                 &[("HEAD", 204), ("HEAD", 504)],
+                &[("HEAD", 204), ("HEAD", 0)],
+                &[("HEAD", 204), ("HEAD", 1)],
             ] {
                 let (stream, _) = listener.accept().unwrap();
                 stream
@@ -4366,8 +4370,18 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
                             .starts_with("proxy-authorization:");
                     }
                     assert!(auth);
-                    if index == 0 && *status == 204 {
+                    if index == 0 && matches!(*status, 204 | 405) {
                         std::thread::sleep(Duration::from_millis(80));
+                    }
+                    // Close without a response, or hold the socket until timeout.
+                    if *status == 0 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
+                    if *status == 1 {
+                        let mut byte = [0];
+                        let _ = conn.read(&mut byte);
+                        break;
                     }
                     write!(
                         conn.get_mut(),
@@ -4382,9 +4396,16 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         let started = Instant::now();
         let measured = probe().unwrap();
         assert!(started.elapsed().as_millis() >= u128::from(measured) + 60);
-        assert!(probe().is_ok());
+        let started = Instant::now();
+        let get = probe().unwrap();
+        assert!(started.elapsed().as_millis() >= u128::from(get) + 60);
         assert_eq!(probe().unwrap_err().code, ErrorCode::ProxyDelayFailed);
         assert_eq!(probe().unwrap_err().code, ErrorCode::RequestTimeout);
+        let started = Instant::now();
+        let first = probe().unwrap();
+        assert!(started.elapsed().as_millis() >= u128::from(first) + 80);
+        let timeout = probe_node_delay_via_proxy(&proxy, "http://probe.invalid/ping", 1000, true);
+        assert_eq!(timeout.unwrap_err().code, ErrorCode::RequestTimeout);
         server.join().unwrap();
     }
 
