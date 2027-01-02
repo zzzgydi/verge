@@ -502,8 +502,8 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             ));
         }
         saved.merge_linux_changes(previous);
-        saved.owner_id = self.owner_id.clone();
-        saved.applied_linux = previous.linux_snapshot.clone();
+        saved.owner_id.clone_from(&self.owner_id);
+        saved.applied_linux.clone_from(&previous.linux_snapshot);
         saved.pending_target = Some(target.clone());
         #[cfg(any(target_os = "linux", test))]
         if let (Some(raw), Some(before)) =

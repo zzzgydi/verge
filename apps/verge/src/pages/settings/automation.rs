@@ -980,8 +980,8 @@ impl MainView {
                                                             draft_ref.update(cx, |s, cx| {
                                                                 s.select_group =
                                                                     Some(g_name.clone());
-                                                                s.select_node =
-                                                                    first_member.clone();
+                                                                s.select_node
+                                                                    .clone_from(&first_member);
                                                                 cx.notify();
                                                             });
                                                         })

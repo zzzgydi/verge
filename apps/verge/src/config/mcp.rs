@@ -265,8 +265,8 @@ impl FileMcpStore {
             .iter_mut()
             .find(|grant| grant.client_id == token.client_id)
         {
-            grant.client_name = token.client_name.clone();
-            grant.scopes = token.scopes.clone();
+            grant.client_name.clone_from(&token.client_name);
+            grant.scopes.clone_from(&token.scopes);
             grant.last_used_at = Some(now);
             grant.revoked = false;
         } else {

@@ -1233,7 +1233,7 @@ fn level_filter_band(
                                 ),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.filters.logs.level = next_level.clone();
+                            this.filters.logs.level.clone_from(&next_level);
                             this.log_scroll.set_offset(point(px(0.), px(0.)));
                             cx.notify();
                         }))

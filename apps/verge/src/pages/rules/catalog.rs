@@ -256,7 +256,7 @@ pub(super) fn build_rule_set(
         }
         RuleSetSource::Inline => {
             if format.eq_ignore_ascii_case("mrs") {
-                format = "yaml".to_owned();
+                "yaml".clone_into(&mut format);
             }
             let lines: Vec<String> = input
                 .payload

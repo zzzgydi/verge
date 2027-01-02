@@ -302,7 +302,7 @@ impl MainView {
                                         .on_click(
                                             move |_, _, cx| {
                                                 state_handle.update(cx, |state, cx| {
-                                                    state.selected_target = target_click.clone();
+                                                    state.selected_target.clone_from(&target_click);
                                                     cx.notify();
                                                 });
                                             },

@@ -1029,10 +1029,10 @@ pub(super) fn persisted_history(snapshot: &Snapshot) -> Vec<Report> {
             let mut labels = std::collections::BTreeMap::new();
             for m in &mut r.measurements {
                 let n = labels.len() + 1;
-                m.node = labels
+                let label = labels
                     .entry(m.node.clone())
-                    .or_insert_with(|| format!("node-{n}"))
-                    .clone();
+                    .or_insert_with(|| format!("node-{n}"));
+                m.node.clone_from(label);
             }
             r
         })

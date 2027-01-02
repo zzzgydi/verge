@@ -1183,7 +1183,7 @@ impl ApplicationSettings {
                 self.update_channel = Default::default();
                 self.launch_at_login = defaults.launch_at_login;
                 self.launch_in_tray = false;
-                self.global_hotkey = defaults.global_hotkey.clone();
+                self.global_hotkey.clone_from(&defaults.global_hotkey);
                 self.network_scenes = defaults.network_scenes;
             }
         }

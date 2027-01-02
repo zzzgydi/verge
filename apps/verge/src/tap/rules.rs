@@ -129,7 +129,7 @@ pub fn normalize_and_validate_offline_ruleset(
         })?;
         let stage = bp.stage.trim();
         if stage.is_empty() {
-            bp.stage = "request".to_owned();
+            "request".clone_into(&mut bp.stage);
         } else if matches!(stage, "request" | "response") {
             bp.stage = stage.to_owned();
         } else {

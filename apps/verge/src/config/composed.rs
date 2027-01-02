@@ -1026,7 +1026,7 @@ pub fn compose_profile_yaml(
 
     let mut routing = recipe.routing.clone();
     if routing.fallback.trim().is_empty() {
-        routing.fallback = DEFAULT_SELECT_GROUP.to_owned();
+        DEFAULT_SELECT_GROUP.clone_into(&mut routing.fallback);
     }
     let paths = store.paths();
     crate::config::rulesets::apply_routing(&mut root, &routing, &paths)?;

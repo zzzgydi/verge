@@ -93,7 +93,7 @@ impl MainView {
         });
         editor.update(cx, |state, cx| {
             state.request = request;
-            state.load_error = dispatch_error.clone();
+            state.load_error.clone_from(&dispatch_error);
             cx.notify();
         });
         if let Some(message) = dispatch_error {
@@ -517,7 +517,7 @@ impl MainView {
                             script.published.clone().or_else(|| script.active.clone());
                         state.has_published = state.published.is_some();
                         state.has_draft = script.has_draft;
-                        state.revision = script.revision.clone();
+                        state.revision.clone_from(&script.revision);
                         updated_enabled = Some(state.enabled);
                         let server_text = if script.draft.is_empty() {
                             crate::script::TEMPLATE.to_owned()
@@ -525,7 +525,7 @@ impl MainView {
                             script.draft.clone()
                         };
                         if matches!(request, AppCommand::GetProfileScript { .. }) && !state.loaded {
-                            state.baseline = server_text.clone();
+                            state.baseline.clone_from(&server_text);
                             state
                                 .source
                                 .update(cx, |input, cx| input.set_value(server_text, window, cx));

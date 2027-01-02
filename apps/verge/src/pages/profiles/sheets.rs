@@ -980,7 +980,7 @@ impl MainView {
                         self.profiles_page.drafts.remove(&key);
                     } else if let Some(draft) = self.profiles_page.drafts.get_mut(&key) {
                         // A newer stashed draft exists: keep its content intact and advance its baseline.
-                        draft.baseline = yaml.clone();
+                        draft.baseline.clone_from(yaml);
                     }
                     if self
                         .profiles_page

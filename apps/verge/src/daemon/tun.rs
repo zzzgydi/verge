@@ -1131,7 +1131,7 @@ impl Backend {
                     .take()
                     .expect("checked active recovery above");
                 let mut context = active.context;
-                context.device = lease.device.clone();
+                context.device.clone_from(&lease.device);
                 context.settings = actual_settings.clone();
                 if let Some(baseline) = updated_baseline {
                     context.baseline = Some(baseline);

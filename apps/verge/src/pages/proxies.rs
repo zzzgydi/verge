@@ -580,7 +580,7 @@ impl ProxyPage {
             self.test_reserved.retain(is_testable);
         }
         self.mode = state.mode;
-        self.profile = state.selected_profile.clone();
+        self.profile.clone_from(&state.selected_profile);
         self.revision = state.proxy_revision;
         self.lang = lang;
         if delay_changed {

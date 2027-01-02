@@ -867,7 +867,9 @@ impl TrayService {
                 let state = Arc::make_mut(state);
                 state.system_proxy_enabled = desired.system_proxy_enabled;
                 state.can_enable_system_proxy = desired.can_enable_system_proxy;
-                state.proxy_env_command = desired.proxy_env_command.clone();
+                state
+                    .proxy_env_command
+                    .clone_from(&desired.proxy_env_command);
             }
             return Ok(());
         }

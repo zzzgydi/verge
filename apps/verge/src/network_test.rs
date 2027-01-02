@@ -3213,7 +3213,7 @@ pub fn collect_local_network_info() -> LocalNetworkSnapshot {
         let mut primary = interfaces.remove(best_pos);
         primary.is_primary = true;
         if primary.wifi_ssid.is_none() {
-            primary.wifi_ssid = wifi_ssid.clone();
+            primary.wifi_ssid.clone_from(&wifi_ssid);
         }
         if primary.dns_servers.is_empty() {
             #[cfg(target_os = "macos")]
