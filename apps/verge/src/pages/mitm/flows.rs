@@ -58,6 +58,9 @@ const BODY_PAGE_NEWLINE_LOOKBACK: usize = 512;
 const FLOW_ROW_HEIGHT: f32 = 48.0;
 const FLOW_LIST_PAD_LEFT: f32 = 14.0;
 const FLOW_LIST_PAD_RIGHT: f32 = 28.0;
+const FLOW_HEADER_EXTRA_RIGHT_PAD: f32 = 34.0;
+const SPLIT_DIVIDER_OVERLAP: f32 = 3.0;
+const TRUNC_BANNER_PAD_Y: f32 = 7.0;
 const ARRIVAL_MOTION_MS: f64 = 280.0;
 const ARRIVAL_TINT_MS: f64 = 680.0;
 const ARRIVAL_MAX_ENTRIES: usize = 64;
@@ -1752,8 +1755,8 @@ pub(super) fn render(
         .when_some(stream_error, |col, error| {
             col.child(
                 div()
-                    .px(px(16.))
-                    .py(px(6.))
+                    .px_n(space::_16)
+                    .py_n(space::_6)
                     .border_b_1()
                     .border_color(hairline)
                     .child(Alert::warning("mitm-stream-error", error)),
@@ -1781,8 +1784,8 @@ fn render_split_divider(hairline: Hsla, cx: &mut Context<MainView>) -> AnyElemen
         .relative()
         .flex_shrink_0()
         .w(px(7.))
-        .ml(px(-3.))
-        .mr(px(-3.))
+        .ml_n(-SPLIT_DIVIDER_OVERLAP)
+        .mr_n(-SPLIT_DIVIDER_OVERLAP)
         .h_full()
         .flex()
         .items_center()
@@ -2166,8 +2169,8 @@ fn render_filter_strip(
         .w_full()
         .min_h(px(48.))
         .flex_shrink_0()
-        .px(px(16.))
-        .py(px(6.))
+        .px_n(space::_16)
+        .py_n(space::_6)
         .gap_2()
         .items_center()
         .flex_nowrap()
@@ -2398,8 +2401,8 @@ fn render_breakpoints_panel(
         )
         .child(if pending.is_empty() {
             div()
-                .px(px(16.))
-                .py(px(14.))
+                .px_n(space::_16)
+                .py_n(space::_14)
                 .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "mitm.bp.empty"))
@@ -2430,8 +2433,8 @@ fn render_breakpoints_panel(
                         bp_items = bp_items.child(
                             div()
                                 .id(SharedString::from(format!("mitm-bp-item-{}", bp.id)))
-                                .px(px(12.))
-                                .py(px(8.))
+                                .px_n(space::_12)
+                                .py_n(space::_8)
                                 .cursor_pointer()
                                 .when(is_active, |el| el.bg(cx.theme().list_active))
                                 .hover(|el| el.bg(cx.theme().list_hover))
@@ -2511,7 +2514,7 @@ fn render_breakpoints_panel(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .p(px(12.))
+                            .p_n(space::_12)
                             .gap_2()
                             .child(
                                 h_flex()
@@ -2730,7 +2733,7 @@ fn render_sort_header(
         .flex()
         .items_center()
         .when(align_right, |el| el.justify_end())
-        .gap(px(2.))
+        .gap_n(space::_2)
         .whitespace_nowrap()
         .cursor_pointer()
         .when(active, |el| el.text_color(active_color))
@@ -2796,8 +2799,8 @@ fn render_flow_list(
                     h_flex()
                         .w_full()
                         .pl(px(FLOW_LIST_PAD_LEFT))
-                        .pr(px(FLOW_LIST_PAD_RIGHT + 34.))
-                        .py(px(6.))
+                        .pr_n(FLOW_LIST_PAD_RIGHT + FLOW_HEADER_EXTRA_RIGHT_PAD)
+                        .py_n(space::_6)
                         .gap_2()
                         .items_center()
                         .type_style(style::CAPTION)
@@ -3197,7 +3200,7 @@ fn render_flow_list(
                                             v_flex()
                                                 .flex_1()
                                                 .min_w(px(100.))
-                                                .gap(px(2.))
+                                                .gap_n(space::_2)
                                                 .child(
                                                     h_flex()
                                                         .min_w_0()
@@ -3372,7 +3375,7 @@ fn render_inspector(
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .p(px(14.))
+                    .p_n(space::_14)
                     .child(Alert::error("mitm-located-flow-error", err))
                     .into_any_element();
             }
@@ -3430,12 +3433,12 @@ fn render_inspector(
     let needs_detail = active_tab != InspectorTab::Timing;
     let tab_body = if needs_detail && let Some(error) = detail_error {
         div()
-            .p(px(16.))
+            .p_n(space::_16)
             .child(Alert::error("mitm-detail-error", error))
             .into_any_element()
     } else if needs_detail && detail_loading && detail.is_none() {
         div()
-            .p(px(16.))
+            .p_n(space::_16)
             .child(crate::pages::skeleton_rows(6))
             .into_any_element()
     } else {
@@ -3504,8 +3507,8 @@ fn render_inspector(
             v_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(14.))
-                .py(px(10.))
+                .px_n(space::_14)
+                .py_n(space::_10)
                 .gap_2()
                 .border_b_1()
                 .border_color(hairline)
@@ -3933,7 +3936,7 @@ fn render_overview_tab(
 
     v_flex()
         .w_full()
-        .p(px(14.))
+        .p_n(space::_14)
         .gap_n(space::_16)
         .when_some(detail.and_then(|d| d.error.clone()), |col, err| {
             col.child(Alert::error("mitm-flow-error", err))
@@ -3989,7 +3992,7 @@ fn render_headers_tab(
         Some(detail) => (&detail.response_headers, &detail.response_trailers),
         None => {
             return div()
-                .p(px(14.))
+                .p_n(space::_14)
                 .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "mitm.inspector.loading"))
@@ -4007,7 +4010,7 @@ fn render_headers_tab(
 
     v_flex()
         .w_full()
-        .p(px(14.))
+        .p_n(space::_14)
         .gap_n(space::_16)
         .child(render_headers_table(
             headers,
@@ -4054,7 +4057,7 @@ fn render_body_tab(
         ),
         None => {
             return div()
-                .p(px(14.))
+                .p_n(space::_14)
                 .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "mitm.inspector.loading"))
@@ -4096,7 +4099,7 @@ fn render_body_tab(
 
     v_flex()
         .w_full()
-        .p(px(14.))
+        .p_n(space::_14)
         .gap_2()
         .child(
             v_flex()
@@ -4176,8 +4179,8 @@ fn render_body_tab(
                         h_flex()
                             .id(SharedString::from(format!("mitm-trunc-banner-{side}")))
                             .w_full()
-                            .px(px(10.))
-                            .py(px(7.))
+                            .px_n(space::_10)
+                            .py_n(TRUNC_BANNER_PAD_Y)
                             .rounded(px(7.))
                             .bg(cx.theme().warning.opacity(if dark { 0.14 } else { 0.10 }))
                             .border_1()
@@ -4277,8 +4280,8 @@ fn render_body_tab(
                         h_flex()
                             .id(SharedString::from(format!("mitm-body-pager-{side}")))
                             .w_full()
-                            .px(px(10.))
-                            .py(px(6.))
+                            .px_n(space::_10)
+                            .py_n(space::_6)
                             .squircle_look(
                                 radius::MD,
                                 cell_ui::Look::new()
@@ -4520,7 +4523,7 @@ fn render_sse_tab(
     let muted_fg = ink(c::MUTED_FOREGROUND, cx);
     let Some(detail) = detail else {
         return div()
-            .p(px(14.))
+            .p_n(space::_14)
             .type_style(style::LABEL)
             .text_color(muted_fg)
             .child(tr(lang, "mitm.inspector.loading"))
@@ -4529,7 +4532,7 @@ fn render_sse_tab(
 
     if detail.sse_events.is_empty() {
         return div()
-            .p(px(14.))
+            .p_n(space::_14)
             .type_style(style::LABEL)
             .text_color(muted_fg)
             .child(tr(lang, "mitm.sse.empty"))
@@ -4606,7 +4609,7 @@ fn render_sse_tab(
 
     v_flex()
         .w_full()
-        .p(px(14.))
+        .p_n(space::_14)
         .gap_n(space::_12)
         .when(detail.summary.diagnostics.sse_truncated, |col| {
             col.child(Alert::info(
@@ -4630,7 +4633,7 @@ fn render_ws_tab(
 
     if frames.is_empty() && !loading {
         return div()
-            .p(px(14.))
+            .p_n(space::_14)
             .type_style(style::LABEL)
             .text_color(muted_fg)
             .child(tr(lang, "mitm.ws.empty"))
@@ -4704,7 +4707,7 @@ fn render_ws_tab(
 
     v_flex()
         .w_full()
-        .p(px(14.))
+        .p_n(space::_14)
         .gap_n(space::_12)
         .when(truncated, |col| {
             col.child(Alert::info(

@@ -1,4 +1,4 @@
-use crate::i18n::Lang;
+use crate::i18n::{self, Lang, tr};
 use crate::optimization::{Finding, Measurement, Phase, Report, Severity, Snapshot};
 use crate::ui::Page;
 
@@ -150,47 +150,24 @@ pub(super) fn probe_stats(report: &Report) -> ProbeStats {
 }
 
 pub(super) fn format_config_audit_detail(lang: Lang, detail: &str) -> String {
-    let zh = lang == Lang::ZhCn;
     let parts: Vec<String> = detail
         .split(';')
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .map(|token| match token {
-            "fake-ip-without-dns" => {
-                if zh {
-                    "已启用 Fake-IP 但未开启 DNS".into()
-                } else {
-                    "Fake-IP is enabled without DNS".into()
-                }
-            }
-            "mixed-port=0" => {
-                if zh {
-                    "混合代理端口为 0，部分应用可能无法接入".into()
-                } else {
-                    "Mixed proxy port is disabled (0)".into()
-                }
-            }
-            "tcp-concurrent=off" => {
-                if zh {
-                    "未开启 TCP 并发连接".into()
-                } else {
-                    "TCP concurrent dialing is off".into()
-                }
-            }
+            "fake-ip-without-dns" => tr(lang, "health.audit.fake_ip_without_dns").into(),
+            "mixed-port=0" => tr(lang, "health.audit.mixed_port_zero").into(),
+            "tcp-concurrent=off" => tr(lang, "health.audit.tcp_concurrent_off").into(),
             _ => {
                 if let Some(count) = token.strip_prefix("process-rules=") {
-                    if zh {
-                        format!("含 {count} 条进程规则")
-                    } else {
-                        format!("{count} process rules active")
-                    }
+                    i18n::fmt(lang, "health.audit.process_rules", &[("count", count)])
                 } else {
                     token.to_owned()
                 }
             }
         })
         .collect();
-    parts.join(if zh { "；" } else { "; " })
+    parts.join(tr(lang, "health.audit.separator"))
 }
 
 pub(super) fn partition_local_checks(

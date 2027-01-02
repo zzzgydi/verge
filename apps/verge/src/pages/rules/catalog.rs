@@ -1602,7 +1602,7 @@ pub(super) fn open_rule_set_editor_dialog(
 
         let mut form = v_form()
             .columns(2)
-            .gap_x(px(12.))
+            .gap_x(px(space::_12))
             .child(id_field)
             .child(
                 field()

@@ -860,7 +860,7 @@ fn render_log_row(
                         .w(px(LOG_LINE_NUM_WIDTH))
                         .h(px(LOG_ROW_HEIGHT))
                         .flex_shrink_0()
-                        .pr(px(6.))
+                        .pr_n(space::_6)
                         .flex()
                         .items_center()
                         .justify_start()
@@ -879,7 +879,7 @@ fn render_log_row(
                         .w(px(LOG_LEVEL_BADGE_WIDTH))
                         .h(px(LOG_ROW_HEIGHT))
                         .flex_shrink_0()
-                        .pr(px(8.))
+                        .pr_n(space::_8)
                         .flex()
                         .items_center()
                         .child(render_level_badge(&row.level)),
@@ -1308,8 +1308,8 @@ fn level_filter_band(
         .debug_selector(|| "logs-filters".into())
         .w_full()
         .flex_shrink_0()
-        .px(px(20.))
-        .py(px(8.))
+        .px_n(metrics::PAGE_INSET)
+        .py_n(space::_8)
         .border_b_1()
         .border_color(hairline)
         .child(

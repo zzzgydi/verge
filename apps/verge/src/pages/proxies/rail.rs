@@ -660,8 +660,8 @@ fn render_spectrum(
         .debug_selector(|| "proxies-latency-capsule".into())
         .w_full()
         .h_n(geom.capsule_height)
-        .p(px(1.))
-        .gap(px(1.5))
+        .p_n(line::HAIRLINE)
+        .gap_n(space::_2)
         .when(total > 0 && seg_count > 0, |bar| {
             bar.children(active_segments.into_iter().enumerate().map(
                 |(index, (count, color))| {

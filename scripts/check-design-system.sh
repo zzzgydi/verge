@@ -176,4 +176,147 @@ else
   printf '%s\n' "$NF_BLUR_HITS" >&2
 fi
 
+# Gate 13: Zero hardcoded numeric spacing literals in pages/view/gui.
+RAW_SPACE_HITS="$(grep -rnE "\.(p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|gap|gap_x|gap_y)\(px\(-?[0-9]" apps/verge/src/pages/ apps/verge/src/view/ apps/verge/src/view.rs apps/verge/src/gui.rs --exclude='tests.rs' --exclude='dialog_mechanism_tests.rs' 2>/dev/null || true)"
+if [[ -z "$RAW_SPACE_HITS" ]]; then
+  pass "Zero hardcoded numeric spacing literals in pages/view/gui"
+else
+  fail "Found hardcoded numeric spacing literals (use cell_ui::tokens::space::* or metrics::*):"
+  printf '%s\n' "$RAW_SPACE_HITS" | head -n 40 >&2
+fi
+
+# Gate 14: Zero hardcoded line_height(px( / font_weight( / font_medium( in pages/view/gui.
+RAW_TYPE_HELPER_HITS="$(grep -rnE "\.(line_height\(px\(|font_weight\(|font_medium\()" apps/verge/src/pages/ apps/verge/src/view/ apps/verge/src/view.rs apps/verge/src/gui.rs --exclude='tests.rs' --exclude='dialog_mechanism_tests.rs' 2>/dev/null || true)"
+if [[ -z "$RAW_TYPE_HELPER_HITS" ]]; then
+  pass "Zero hardcoded line_height/font_weight/font_medium helpers in pages/view/gui"
+else
+  fail "Found hardcoded typography helpers (use cell_ui::tokens::style::* via type_style):"
+  printf '%s\n' "$RAW_TYPE_HELPER_HITS" | head -n 40 >&2
+fi
+
+# Gate 15: Zero hardcoded CJK UI strings outside locales/, keywords/aliases arrays, and tests.
+if python3 - <<'PY'
+import glob, pathlib, re, sys
+files = sorted(set(
+    glob.glob("apps/verge/src/pages/**/*.rs", recursive=True)
+    + glob.glob("apps/verge/src/view/**/*.rs", recursive=True)
+    + ["apps/verge/src/view.rs", "apps/verge/src/gui.rs"]
+))
+files = [f for f in files if not f.endswith(("tests.rs", "dialog_mechanism_tests.rs"))]
+pat = re.compile(r'"[^"\n]*[\u4e00-\u9fff]+[^"\n]*"')
+bad = []
+for f in files:
+    in_test = False
+    depth = 0
+    in_kw = False
+    kw_depth = 0
+    for i, line in enumerate(pathlib.Path(f).read_text(encoding="utf-8").splitlines(), 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if s.startswith("#[cfg(test)]"):
+            in_test = True; depth = 0; continue
+        if in_test:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0 and ("}" in line or s.endswith(";")):
+                in_test = False
+            continue
+        if "keywords" in line or "aliases" in line or "github_row(" in line:
+            in_kw = True
+            kw_depth = line.count("[") - line.count("]") + line.count("(") - line.count(")")
+            if kw_depth <= 0:
+                in_kw = False
+            continue
+        if in_kw:
+            kw_depth += line.count("[") - line.count("]") + line.count("(") - line.count(")")
+            if kw_depth <= 0:
+                in_kw = False
+            continue
+        if any(k in line for k in ("assert", "panic!", "eprintln!", "println!", "tracing::", "log::", "debug_selector")):
+            continue
+        for m in pat.finditer(line):
+            bad.append(f"{f}:{i}: {m.group(0)[:80]}")
+if bad:
+    print("\n".join(bad[:40]), file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  pass "Zero hardcoded CJK UI strings outside locales/ and search keywords"
+else
+  fail "Found hardcoded CJK UI strings in pages/view/gui (move to locales/en.json & zh-CN.json)"
+fi
+
+# Gate 16: Zero hardcoded English UI prose strings in label/placeholder/title/description/Empty/Badge/tip calls.
+if python3 - <<'PY'
+import glob, pathlib, re, sys
+files = sorted(set(
+    glob.glob("apps/verge/src/pages/**/*.rs", recursive=True)
+    + glob.glob("apps/verge/src/view/**/*.rs", recursive=True)
+    + ["apps/verge/src/view.rs", "apps/verge/src/gui.rs"]
+))
+files = [f for f in files if not f.endswith(("tests.rs", "dialog_mechanism_tests.rs"))]
+pat = re.compile(r'(?:\.(?:label|placeholder|title|description)\(|(?:Empty|Badge)::new\(|\btip\()\s*"([A-Za-z][^"\n]*)"')
+allow = {
+    "Cell GPUI · Hugeicons",
+    "GET / POST",
+    "User-Agent",
+    "nd_...",
+    "socks5://user:pass@host:1080#Alias",
+    "JP-Relay-01",
+    "Proxy, AI-Residential",
+    "hk-provider",
+    "Entry-CN",
+    "name contains 'IEPL'",
+    "AI-Residential",
+    "US-Home, DIRECT",
+    "Auto",
+    "US-Home",
+    "DOMAIN-SUFFIX,openai.com,Proxy",
+    "DOMAIN-SUFFIX,corp.internal,DIRECT",
+    "DOMAIN,ads.example.com,REJECT",
+    "legacy-tracker.example",
+    "scripts/custom-transform.js",
+    r"any:53\ntcp://any:53",
+    "verge",
+}
+tech_pat = re.compile(r'^[A-Z0-9_./:-]+$|^https?://\S+$|^127\.\S+$|^[\w-]+\.(?:yaml|yml|json|toml|js|pem|crt)$|^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|DIRECT|PROXY|REJECT|TCP|UDP|HTTP|HTTPS|SSE|WS|DNS|TUN|MitM|MCP|IPv4|IPv6|ASN|ISP|TLS|URL|ID|YAML|JSON|OK|Beta|Dev|Verge|Mihomo|Tap|Tailscale|macOS|Linux|Windows|GitHub|Cell)$')
+bad = []
+for f in files:
+    in_test = False
+    depth = 0
+    for i, line in enumerate(pathlib.Path(f).read_text(encoding="utf-8").splitlines(), 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if s.startswith("#[cfg(test)]"):
+            in_test = True; depth = 0; continue
+        if in_test:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0 and ("}" in line or s.endswith(";")):
+                in_test = False
+            continue
+        for m in pat.finditer(line):
+            val = m.group(1)
+            if val in allow or tech_pat.fullmatch(val):
+                continue
+            bad.append(f"{f}:{i}: {val[:80]}")
+if bad:
+    print("\n".join(bad[:40]), file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  pass "Zero hardcoded English UI prose strings outside locales/ and technical allowlist"
+else
+  fail "Found hardcoded English UI prose strings in pages/view/gui (move to locales/en.json & zh-CN.json)"
+fi
+
+# Gate 17: Ensure 3D Switch subtracts 1px Surface border from TRACK_INSET via INNER_PAD (prevents skewed thumb regression).
+if grep -q "const INNER_PAD: f32 = TRACK_INSET - BORDER_WIDTH;" crates/cell-ui/src/components/switch.rs \
+  && grep -q "\.top(px(INNER_PAD))" crates/cell-ui/src/components/switch.rs \
+  && grep -q "\.left(px(INNER_PAD" crates/cell-ui/src/components/switch.rs; then
+  pass "Switch thumb uses INNER_PAD (strict horizontal/vertical centering inside bordered track)"
+else
+  fail "Switch thumb centering invariant broken in crates/cell-ui/src/components/switch.rs"
+fi
+
 exit "$FAILED"

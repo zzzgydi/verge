@@ -645,21 +645,9 @@ fn build_general_section(
         || view.state.global_hotkey_status.state
             == crate::domain::GlobalHotkeyState::PendingAuthorization;
 
-    let ds_title = if lang == Lang::ZhCn {
-        "设计系统"
-    } else {
-        "Design System"
-    };
-    let ds_desc = if lang == Lang::ZhCn {
-        "浏览 Verge 的 Cell GPUI 设计令牌、组件原语与实时交互展台"
-    } else {
-        "Inspect Verge's live Cell GPUI design tokens, components, and interactive showcase"
-    };
-    let ds_cta = if lang == Lang::ZhCn {
-        "打开展台"
-    } else {
-        "Open Showcase"
-    };
+    let ds_title = tr(lang, "settings.design_system.title");
+    let ds_desc = tr(lang, "settings.design_system.desc");
+    let ds_cta = tr(lang, "settings.design_system.cta");
 
     let mut section = SettingsSection::new()
         .id("settings-general")

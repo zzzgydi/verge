@@ -1052,9 +1052,9 @@ impl Render for TrafficChartView {
             .min_h_0()
             .flex_1()
             .h_full()
-            .px(px(20.))
-            .py(px(12.))
-            .gap(px(6.))
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_6)
             .child(
                 h_flex()
                     .items_center()

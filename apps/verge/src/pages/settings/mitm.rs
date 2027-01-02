@@ -762,8 +762,8 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                             v_flex()
                                 .w_full()
                                 .gap_n(space::_16)
-                                .px(px(2.))
-                                .py(px(2.))
+                                .px_n(space::_2)
+                                .py_n(space::_2)
                                 .child(rule_field(
                                     "settings-mitm-domains",
                                     "mitm.scope.domains_label",

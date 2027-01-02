@@ -126,12 +126,16 @@ pub fn name_initial(name: &str) -> String {
         .map_or_else(String::new, |r| (r.name_initial)(name))
 }
 
-/// 角标上的字：0 是空串
+/// 角标上的字：0 是空串；宿主未装规则时默认显示数字（>99 为 "99+"），避免空心圆球
 pub fn badge_text(n: u64) -> String {
-    let n = i64::try_from(n).unwrap_or(i64::MAX);
-    RULES
-        .get()
-        .map_or_else(String::new, |r| (r.badge_text)(n))
+    if n == 0 {
+        return String::new();
+    }
+    let i = i64::try_from(n).unwrap_or(i64::MAX);
+    RULES.get().map_or_else(
+        || if n > 99 { "99+".to_owned() } else { n.to_string() },
+        |r| (r.badge_text)(i),
+    )
 }
 
 /// 搜索词在这段字里的字节区间，每个词各一段

@@ -75,20 +75,14 @@ pub(crate) fn read_local_profile_yaml_file(
             )
         })?;
     if bytes.len() as u64 > MAX_LOCAL_PROFILE_FILE_BYTES {
-        let reason = match lang {
-            Lang::ZhCn => "文件超过 8 MB 体积上限",
-            _ => "File exceeds the 8 MB size limit",
-        };
+        let reason = tr(lang, "profiles.import.file_too_large");
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", reason),
         ));
     }
     let yaml = String::from_utf8(bytes).map_err(|_| {
-        let reason = match lang {
-            Lang::ZhCn => "文件不是有效的 UTF-8 文本",
-            _ => "File is not valid UTF-8 text",
-        };
+        let reason = tr(lang, "profiles.import.invalid_utf8");
         AppError::new(
             ErrorCode::InvalidInput,
             i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", reason),
@@ -423,7 +417,7 @@ impl MainView {
                 .child(
                     v_form()
                         .columns(2)
-                        .gap_x(px(12.))
+                        .gap_x(px(space::_12))
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.id"))

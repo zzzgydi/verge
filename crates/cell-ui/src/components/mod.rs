@@ -22,6 +22,7 @@ pub(crate) mod flag;
 pub(crate) mod glass_tile;
 pub(crate) mod group_card;
 pub(crate) mod input;
+pub(crate) mod lamp;
 pub(crate) mod listing_row;
 pub(crate) mod membership_pass_card;
 pub(crate) mod menu;

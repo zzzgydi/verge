@@ -52,6 +52,7 @@ pub(super) const BODY_CHUNK_LIMIT: usize = 65_536;
 pub(super) const WS_FRAMES_PAGE_LIMIT: usize = 100;
 const MAX_LIVE_SSE_EVENTS: usize = 2_000;
 const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(8);
+const IDLE_CONTENT_BOTTOM_PAD: f32 = 56.0;
 pub(crate) const MIN_STORAGE_MB: u32 = 16;
 pub(crate) const MAX_STORAGE_MB: u32 = 10_240;
 
@@ -2312,8 +2313,8 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                         .items_center()
                         .justify_center()
                         .px(px(metrics::PAGE_INSET))
-                        .pt(px(24.))
-                        .pb(px(56.))
+                        .pt_n(space::_24)
+                        .pb_n(IDLE_CONTENT_BOTTOM_PAD)
                         .child(
                             v_flex()
                                 .debug_selector(|| "mitm-idle-content".into())

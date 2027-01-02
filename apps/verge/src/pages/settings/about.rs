@@ -215,16 +215,8 @@ fn build_app_update_section(
     let ds_row = field()
         .debug_id("settings-about-design-system-card")
         .icon(Icon::Palette)
-        .label(if lang == Lang::ZhCn {
-            "设计系统展台"
-        } else {
-            "Design System Showcase"
-        })
-        .description(if lang == Lang::ZhCn {
-            "查看 Verge 接入的 Cell GPUI 语义色板、排版刻度、3D 硬件开关与交互组件"
-        } else {
-            "Explore Verge's Cell GPUI semantic tokens, typography scale, 3D switches, and live components"
-        })
+        .label(tr(lang, "settings.design_system.showcase_title"))
+        .description(tr(lang, "settings.design_system.showcase_desc"))
         .keywords(&[
             "design",
             "system",
@@ -244,11 +236,7 @@ fn build_app_update_section(
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Small)
                 .leading(Icon::ArrowUpRight)
-                .label(if lang == Lang::ZhCn {
-                    "打开"
-                } else {
-                    "Open"
-                })
+                .label(tr(lang, "settings.design_system.open"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.navigate(Page::DesignSystem, cx);
                 })),

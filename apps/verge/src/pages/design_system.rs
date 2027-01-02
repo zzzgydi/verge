@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 cell_ui（showcase、palette、tokens、theme、typeface、frosted、skin、push_toast、SearchField、Input、Select、Menu、Button、Switch、Segmented、Badge、ScrollBody、Icon、TwExt、TwSurfaceExt），gpui_kit，crate::cell_bridge（cell_dropdown、cell_list_group、delay_tone、fade_end、fade_start、fade_text、fade_text_tail、icon_rims_x、list_rims、top_frost）与 crate::view::MainView。
+// [INPUT]: 依赖 cell_ui（showcase、palette、tokens、theme、typeface、frosted、skin、push_toast、SearchField、Input、Select、Menu、Button、Switch、Segmented、Badge、ScrollBody、Icon、TwExt、TwSurfaceExt），gpui_kit，crate::cell_bridge（cell_dropdown、cell_list_group、delay_tone、fade_end、fade_start、fade_text、fade_text_tail、icon_rims_x、list_rims、top_frost），crate::i18n（Lang、tr、fmt）与 crate::view::MainView。
 // [OUTPUT]: 导出 DesignSystemState 状态结构体与 render(view, window, cx) 渲染入口，承载 12 分区 Cell UI ShowcaseView 与 Verge × Cell 暮紫品牌体系（#796295 / #C9ABE6）、渐进模糊与文字渐隐范式展台、统一分组卡片与 64 枚 Hugeicons Stroke Rounded 图库。
 // [POS]: apps/verge/src/pages 的实时交互式设计系统展台页，与 MainView 仅通过 DesignSystemState 和 render 接缝耦合。
 // [PROTOCOL]: 变更时更新此头部，然后检查 GEMINI.md
@@ -29,6 +29,7 @@ use crate::cell_bridge::{
     cell_dropdown, cell_list_group, delay_tone, fade_end, fade_start, fade_text, fade_text_tail,
     icon_rims_x, list_rims, top_frost,
 };
+use crate::i18n::{self, Lang, tr};
 use crate::view::MainView;
 
 /// Stored on `MainView` as the single cross-module seam for the Design System page.
@@ -92,12 +93,38 @@ impl Default for VergeDemoState {
             polarity: PreviewPolarity::Auto,
             routing_mode: "rule".into(),
             protocol: "mixed".into(),
-            menu_action: "Ping All".into(),
+            menu_action: "ping_all".into(),
             fade_width: "medium".into(),
             sys_proxy: true,
             tun_mode: false,
             ipv6_enabled: true,
         }
+    }
+}
+
+fn routing_mode_label(lang: Lang, id: &str) -> &'static str {
+    match id {
+        "global" => tr(lang, "ds.controls.mode_global"),
+        "direct" => tr(lang, "ds.controls.mode_direct"),
+        _ => tr(lang, "ds.controls.mode_rule"),
+    }
+}
+
+fn protocol_label(lang: Lang, id: &str) -> &'static str {
+    match id {
+        "http" => tr(lang, "ds.controls.proto_http"),
+        "socks5" => tr(lang, "ds.controls.proto_socks5"),
+        "tun" => tr(lang, "ds.controls.proto_tun"),
+        _ => tr(lang, "ds.controls.proto_mixed"),
+    }
+}
+
+fn menu_action_label(lang: Lang, id: &str) -> &'static str {
+    match id {
+        "reload_core" => tr(lang, "ds.menu.reload_core"),
+        "export_diagnostics" => tr(lang, "ds.menu.export_diagnostics"),
+        "clear_connections" => tr(lang, "ds.menu.clear_connections"),
+        _ => tr(lang, "ds.menu.ping_all"),
     }
 }
 
@@ -222,12 +249,17 @@ fn hex_label(tone: Tone, dark: bool) -> String {
     }
 }
 
-fn copy_and_toast(symbol: &'static str, cx: &mut App) {
+fn copy_and_toast(lang: Lang, symbol: &'static str, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(symbol.to_string()));
-    push_toast(ToastKind::Success, format!("已复制 {symbol}"), cx);
+    push_toast(
+        ToastKind::Success,
+        i18n::fmt(lang, "ds.toast.copied", &[("symbol", symbol)]),
+        cx,
+    );
 }
 
 fn section_head(
+    lang: Lang,
     title: &'static str,
     subtitle: &'static str,
     chip: &'static str,
@@ -256,159 +288,174 @@ fn section_head(
                 .size(ControlSize::Small)
                 .icon(Icon::Copy)
                 .label(chip)
-                .on_click(move |_, _, cx| copy_and_toast(chip, cx)),
+                .on_click(move |_, _, cx| copy_and_toast(lang, chip, cx)),
         )
+}
+
+#[derive(Clone, Copy)]
+enum TextSource {
+    Key(&'static str),
+    Literal(&'static str),
+}
+
+impl TextSource {
+    fn resolve(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Key(key) => tr(lang, key),
+            Self::Literal(text) => text,
+        }
+    }
 }
 
 const PALETTE_SWATCHES: [(&str, &str, &str, Tone, Tone); 12] = [
     (
         "Canvas",
         "palette::BACKGROUND",
-        "页面主底",
+        "ds.palette.background.hint",
         c::BACKGROUND,
         c::FOREGROUND,
     ),
     (
         "Window",
         "palette::WINDOW",
-        "外壳框架",
+        "ds.palette.window.hint",
         c::WINDOW,
         c::FOREGROUND,
     ),
     (
         "Card",
         "palette::CARD",
-        "标准表面",
+        "ds.palette.card.hint",
         c::CARD,
         c::FOREGROUND,
     ),
     (
         "Muted",
         "palette::MUTED",
-        "内凹井底",
+        "ds.palette.muted.hint",
         c::MUTED,
         c::FOREGROUND,
     ),
     (
         "Hairline",
         "palette::HAIRLINE",
-        "1px 细边",
+        "ds.palette.hairline.hint",
         c::HAIRLINE,
         c::FOREGROUND,
     ),
     (
         "Primary",
         "palette::PRIMARY",
-        "Verge 暮紫主色 · #796295 / #C9ABE6",
+        "ds.palette.primary.hint",
         c::PRIMARY,
         c::PRIMARY_FOREGROUND,
     ),
     (
         "Primary Hover",
         "palette::PRIMARY_HOVER",
-        "暮紫悬停态",
+        "ds.palette.primary_hover.hint",
         c::PRIMARY_HOVER,
         c::PRIMARY_FOREGROUND,
     ),
     (
         "Excite Wash",
         "palette::EXCITE_WASH",
-        "柔紫轻洗底",
+        "ds.palette.excite_wash.hint",
         c::EXCITE_WASH,
         c::FOREGROUND,
     ),
     (
         "Success",
         "palette::SUCCESS",
-        "正常/低延迟",
+        "ds.palette.success.hint",
         c::SUCCESS,
         c::INVERSE,
     ),
     (
         "Warning",
         "palette::WARNING",
-        "告警/中延迟",
+        "ds.palette.warning.hint",
         c::WARNING,
         c::SCRIM,
     ),
     (
         "Destructive",
         "palette::DESTRUCTIVE",
-        "危险/失败",
+        "ds.palette.destructive.hint",
         c::DESTRUCTIVE,
         c::DESTRUCTIVE_FOREGROUND,
     ),
     (
         "Info",
         "palette::INFO",
-        "克制板蓝 · #4C74B8 / #7BA7EB",
+        "ds.palette.info.hint",
         c::INFO,
         c::INVERSE,
     ),
 ];
 
-const DELAY_TIERS: [(&str, &str, u32, &str); 4] = [
-    ("< 200 ms", "优 · Fast", 68, "palette::SUCCESS"),
-    ("200–799 ms", "良 · Normal", 342, "palette::WARNING"),
-    ("≥ 800 ms", "慢 · Slow", 980, "palette::PRIMARY"),
-    ("Failed", "超时 · Timeout", 0, "palette::DESTRUCTIVE"),
+const DELAY_TIERS: [(TextSource, &str, u32, &str); 4] = [
+    (TextSource::Literal("< 200 ms"), "ds.delay.fast", 68, "palette::SUCCESS"),
+    (TextSource::Literal("200–799 ms"), "ds.delay.normal", 342, "palette::WARNING"),
+    (TextSource::Literal("≥ 800 ms"), "ds.delay.slow", 980, "palette::PRIMARY"),
+    (TextSource::Key("ds.delay.failed_label"), "ds.delay.timeout", 0, "palette::DESTRUCTIVE"),
 ];
 
-const TYPE_TIERS: [(&str, &str, TypeStyle, &str); 11] = [
-    ("style::HERO", "36 / 44 · Regular", style::HERO, "Verge 代理内核"),
-    ("style::PAGE", "28 / 36 · Regular", style::PAGE, "网络工作台"),
-    ("style::HEAD", "22 / 28 · Regular", style::HEAD, "节点延迟矩阵"),
-    ("style::TITLE", "16 / 22 · Medium", style::TITLE, "分流规则与策略组"),
+const TYPE_TIERS: [(&str, &str, TypeStyle, TextSource); 11] = [
+    ("style::HERO", "36 / 44 · Regular", style::HERO, TextSource::Key("ds.type.sample.hero")),
+    ("style::PAGE", "28 / 36 · Regular", style::PAGE, TextSource::Key("ds.type.sample.page")),
+    ("style::HEAD", "22 / 28 · Regular", style::HEAD, TextSource::Key("ds.type.sample.head")),
+    ("style::TITLE", "16 / 22 · Medium", style::TITLE, TextSource::Key("ds.type.sample.title")),
     (
         "style::PROSE",
         "16 / 26 · Regular",
         style::PROSE,
-        "以克制的黑白灰纸面层级与超椭圆角承载高频网络遥测数据。",
+        TextSource::Key("ds.type.sample.prose"),
     ),
     (
         "style::BODY",
         "14 / 22 · Regular",
         style::BODY,
-        "所有实时速率、延迟与连接计数均启用 OpenType 等宽数字，零跳动。",
+        TextSource::Key("ds.type.sample.body"),
     ),
     (
         "style::BASE",
         "14 / 20 · Regular",
         style::BASE,
-        "系统代理 · TUN 模式 · 本地监听端口 7890",
+        TextSource::Key("ds.type.sample.base"),
     ),
     (
         "style::CHAT",
         "13 / 20 · Regular",
         style::CHAT,
-        "RULE-SET,apple,DIRECT · MATCH,Proxy",
+        TextSource::Literal("RULE-SET,apple,DIRECT · MATCH,Proxy"),
     ),
     (
         "style::NOTE",
         "12 / 18 · Regular",
         style::NOTE,
-        "上次测速 12 秒前 · 共 48 个可用节点",
+        TextSource::Key("ds.type.sample.note"),
     ),
     (
         "style::LABEL",
         "12 / 16 · Regular",
         style::LABEL,
-        "筛选 · 排序 · 测速 · 复制配置",
+        TextSource::Key("ds.type.sample.label"),
     ),
     (
         "style::CAPTION",
         "11 / 16 · Regular",
         style::CAPTION,
-        "MIHOMO · HTTP/SOCKS5 · IPv4/IPv6",
+        TextSource::Literal("MIHOMO · HTTP/SOCKS5 · IPv4/IPv6"),
     ),
 ];
 
 const RADII_SPECS: [(&str, f32, &str); 5] = [
-    ("radius::SM", radius::SM, "4px · 静音小签"),
-    ("radius::MD", radius::MD, "6px · 菜单/代码井"),
-    ("radius::LG", radius::LG, "10px · 控件/PEER"),
-    ("radius::CARD", radius::CARD, "14px · 标准卡片"),
-    ("radius::SURFACE", radius::SURFACE, "24px · 主面板容器"),
+    ("radius::SM", radius::SM, "ds.radius.sm"),
+    ("radius::MD", radius::MD, "ds.radius.md"),
+    ("radius::LG", radius::LG, "ds.radius.lg"),
+    ("radius::CARD", radius::CARD, "ds.radius.card"),
+    ("radius::SURFACE", radius::SURFACE, "ds.radius.surface"),
 ];
 
 struct IconEntry {
@@ -419,7 +466,7 @@ struct IconEntry {
 
 const ICON_GROUPS: [(&str, &[IconEntry]); 4] = [
     (
-        "导航与壳层 · Navigation & Shell (16)",
+        "ds.icons.group.navigation",
         &[
             IconEntry { variant: Icon::Home, symbol: "Icon::Home", slug: "home" },
             IconEntry { variant: Icon::Apps, symbol: "Icon::Apps", slug: "apps" },
@@ -440,7 +487,7 @@ const ICON_GROUPS: [(&str, &[IconEntry]); 4] = [
         ],
     ),
     (
-        "动作与控件 · Actions & Controls (16)",
+        "ds.icons.group.actions",
         &[
             IconEntry { variant: Icon::Plus, symbol: "Icon::Plus", slug: "plus" },
             IconEntry { variant: Icon::Minus, symbol: "Icon::Minus", slug: "minus" },
@@ -461,7 +508,7 @@ const ICON_GROUPS: [(&str, &[IconEntry]); 4] = [
         ],
     ),
     (
-        "网络与遥测 · Verge Network & Telemetry (16)",
+        "ds.icons.group.network",
         &[
             IconEntry { variant: Icon::Activity, symbol: "Icon::Activity", slug: "activity" },
             IconEntry { variant: Icon::Bolt, symbol: "Icon::Bolt", slug: "bolt" },
@@ -482,7 +529,7 @@ const ICON_GROUPS: [(&str, &[IconEntry]); 4] = [
         ],
     ),
     (
-        "状态、安全与外观 · Status, Security & Appearance (16)",
+        "ds.icons.group.status",
         &[
             IconEntry { variant: Icon::CheckOk, symbol: "Icon::CheckOk", slug: "check-circle" },
             IconEntry { variant: Icon::CrossCircle, symbol: "Icon::CrossCircle", slug: "close-circle" },
@@ -511,14 +558,15 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
+    let lang = view.lang();
     let verge_tab = view.design_system.verge_tab;
     let entity = cx.entity().downgrade();
     let use_glass = !frosted::reduced(cx);
     let system_dark = is_dark(cx);
 
     let mode_items = vec![
-        SegmentItem::new("showcase", "Cell UI 展台 (12 分区)").icon(Icon::Apps),
-        SegmentItem::new("verge", "Verge × Cell 体系").icon(Icon::Layers),
+        SegmentItem::new("showcase", tr(lang, "ds.mode.showcase")).icon(Icon::Apps),
+        SegmentItem::new("verge", tr(lang, "ds.mode.verge")).icon(Icon::Layers),
     ];
     let active_mode = if verge_tab { "verge" } else { "showcase" };
     let mode_entity = entity.clone();
@@ -547,7 +595,7 @@ pub fn render(
                 .child(Icon::Palette.el(I::LG, ink(c::FOREGROUND, cx)))
                 .child(
                     fade_text(
-                        "Verge Design System",
+                        tr(lang, "ds.title"),
                         style::BASE,
                         false,
                         ink(c::FOREGROUND, cx),
@@ -556,9 +604,16 @@ pub fn render(
                     .flex_shrink_1(),
                 )
                 .child(
-                    Badge::new(if system_dark { "Dark" } else { "Light" })
-                        .variant(BadgeVariant::Outline)
-                        .icon(if system_dark { Icon::Moon } else { Icon::Sun }),
+                    Badge::new(tr(
+                        lang,
+                        if system_dark {
+                            "ds.polarity.dark_badge"
+                        } else {
+                            "ds.polarity.light_badge"
+                        },
+                    ))
+                    .variant(BadgeVariant::Outline)
+                    .icon(if system_dark { Icon::Moon } else { Icon::Sun }),
                 )
                 .child(
                     Badge::new("Cell GPUI · Hugeicons")
@@ -569,7 +624,7 @@ pub fn render(
 
     let card_tone = ink(c::CARD, cx);
     let body: AnyElement = if verge_tab {
-        render_verge_system(entity, use_glass, system_dark, window, cx)
+        render_verge_system(lang, entity, use_glass, system_dark, window, cx)
     } else {
         // Wrap ShowcaseView with subtle top_frost + list_rims boundary seams seated inside its padding.
         div()
@@ -578,7 +633,7 @@ pub fn render(
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .child(render_cell_showcase(view, entity))
+            .child(render_cell_showcase(view, lang, entity))
             .child(top_frost(card_tone, space::_10, cx))
             .child(list_rims(card_tone, 0., space::_10, cx))
             .into_any_element()
@@ -596,7 +651,7 @@ pub fn render(
         .into_any_element()
 }
 
-fn render_cell_showcase(view: &MainView, entity: WeakEntity<MainView>) -> AnyElement {
+fn render_cell_showcase(view: &MainView, lang: Lang, entity: WeakEntity<MainView>) -> AnyElement {
     let on_select_section: Rc<dyn Fn(ShowcaseSection, &mut Window, &mut App)> = {
         let entity = entity.clone();
         Rc::new(move |sec, _window, cx| {
@@ -634,13 +689,14 @@ fn render_cell_showcase(view: &MainView, entity: WeakEntity<MainView>) -> AnyEle
     };
 
     ShowcaseView::new(view.design_system.showcase.clone(), callbacks)
-        .title("Cell UI 设计系统")
+        .title(tr(lang, "ds.showcase.title"))
         .scroll_epoch(view.design_system.scroll_epoch)
         .nav_epoch(view.design_system.nav_epoch)
         .into_any_element()
 }
 
 fn render_verge_system(
+    lang: Lang,
     entity: WeakEntity<MainView>,
     use_glass: bool,
     system_dark: bool,
@@ -661,9 +717,9 @@ fn render_verge_system(
     let strong_line = tone_color(c::HAIRLINE_STRONG, preview_dark);
 
     let polarity_items = vec![
-        SegmentItem::new("auto", "跟随系统").icon(Icon::Monitor),
-        SegmentItem::new("light", "Light 亮色").icon(Icon::Sun),
-        SegmentItem::new("dark", "Dark 暗色").icon(Icon::Moon),
+        SegmentItem::new("auto", tr(lang, "ds.polarity.auto")).icon(Icon::Monitor),
+        SegmentItem::new("light", tr(lang, "ds.polarity.light")).icon(Icon::Sun),
+        SegmentItem::new("dark", tr(lang, "ds.polarity.dark")).icon(Icon::Moon),
     ];
     let pol_handle = demo_handle.clone();
     let pol_entity = entity.clone();
@@ -693,24 +749,37 @@ fn render_verge_system(
                     div()
                         .type_style(style::PAGE)
                         .text_color(fg)
-                        .child("Verge × Cell 桌面设计体系"),
+                        .child(tr(lang, "ds.hero.title")),
                 )
                 .child(
                     div()
                         .type_style(style::BODY)
                         .text_color(muted_fg)
-                        .child(format!(
-                            "Verge 暮紫品牌色 (#796295 / #C9ABE6) × Cell 纸面/黑曜单色阶 · {} + {} · 预览极性: {}",
-                            typeface::BRAND,
-                            typeface::MONO,
-                            if preview_dark { "Dark" } else { "Light" }
+                        .child(i18n::fmt(
+                            lang,
+                            "ds.hero.subtitle",
+                            &[
+                                ("brand", typeface::BRAND),
+                                ("mono", typeface::MONO),
+                                (
+                                    "polarity",
+                                    tr(
+                                        lang,
+                                        if preview_dark {
+                                            "ds.polarity.dark_badge"
+                                        } else {
+                                            "ds.polarity.light_badge"
+                                        },
+                                    ),
+                                ),
+                            ],
                         )),
                 ),
         )
         .child(polarity_switch);
 
     let search_input = window.use_keyed_state("verge-ds-search-input", cx, |window, cx| {
-        InputState::new(window, cx).placeholder("Search nodes, rules, settings…")
+        InputState::new(window, cx).placeholder(tr(lang, "ds.controls.search_placeholder"))
     });
     let form_input = window.use_keyed_state("verge-ds-form-input", cx, |window, cx| {
         InputState::new(window, cx).placeholder("127.0.0.1:7897")
@@ -724,10 +793,20 @@ fn render_verge_system(
         .read(cx)
         .clone();
 
-    let palette_section =
-        render_palette_and_telemetry(preview_dark, bg_muted, bg_card, line_color, fg, muted_fg, cx);
-    let type_section = render_typography_section(preview_dark, bg_card, line_color, fg, muted_fg, cx);
+    let palette_section = render_palette_and_telemetry(
+        lang,
+        preview_dark,
+        bg_muted,
+        bg_card,
+        line_color,
+        fg,
+        muted_fg,
+        cx,
+    );
+    let type_section =
+        render_typography_section(lang, preview_dark, bg_card, line_color, fg, muted_fg, cx);
     let fade_section = render_fade_and_frost_section(
+        lang,
         &demo,
         &demo_handle,
         &rims_x_handle,
@@ -742,6 +821,7 @@ fn render_verge_system(
         cx,
     );
     let controls_section = render_controls_and_radii(
+        lang,
         &demo,
         &demo_handle,
         &search_input,
@@ -758,8 +838,16 @@ fn render_verge_system(
         window,
         cx,
     );
-    let icons_section =
-        render_hugeicons_gallery(preview_dark, bg_card, bg_muted, line_color, fg, muted_fg, cx);
+    let icons_section = render_hugeicons_gallery(
+        lang,
+        preview_dark,
+        bg_card,
+        bg_muted,
+        line_color,
+        fg,
+        muted_fg,
+        cx,
+    );
 
     let scroll_body = ScrollBody::new("verge-ds-scroll")
         .track_scroll(&scroll_handle)
@@ -792,7 +880,9 @@ fn render_verge_system(
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_palette_and_telemetry(
+    lang: Lang,
     dark: bool,
     bg_muted: Hsla,
     bg_card: Hsla,
@@ -804,12 +894,12 @@ fn render_palette_and_telemetry(
     let swatch_cards = PALETTE_SWATCHES
         .iter()
         .enumerate()
-        .map(|(i, &(name, symbol, hint, fill, sample_ink))| {
+        .map(|(i, &(name, symbol, hint_key, fill, sample_ink))| {
             click_col(("verge-ds-swatch", i), space::_8)
                 .flex_1()
                 .min_w_n(width::_160)
                 .p_n(space::_10)
-                .on_click(move |_, _, cx| copy_and_toast(symbol, cx))
+                .on_click(move |_, _, cx| copy_and_toast(lang, symbol, cx))
                 .child(
                     vstack(space::_6)
                         .w_full()
@@ -844,7 +934,7 @@ fn render_palette_and_telemetry(
                             div()
                                 .type_style(style::CAPTION)
                                 .text_color(muted_fg)
-                                .child(hint),
+                                .child(tr(lang, hint_key)),
                         ),
                 )
                 .squircle_look(
@@ -859,10 +949,10 @@ fn render_palette_and_telemetry(
     let delay_cards = DELAY_TIERS
         .iter()
         .enumerate()
-        .map(|(i, &(range_label, desc, sample_ms, token_name))| {
+        .map(|(i, &(range_source, desc_key, sample_ms, token_name))| {
             let tone = delay_tone(sample_ms);
             let sample_text = if sample_ms == 0 {
-                "Timeout".to_string()
+                tr(lang, "ds.delay.timeout").to_string()
             } else {
                 format!("{sample_ms} ms")
             };
@@ -870,7 +960,7 @@ fn render_palette_and_telemetry(
                 .flex_1()
                 .min_w_n(width::_160)
                 .p_n(space::_14)
-                .on_click(move |_, _, cx| copy_and_toast(token_name, cx))
+                .on_click(move |_, _, cx| copy_and_toast(lang, token_name, cx))
                 .child(
                     row_between_gap(space::_8)
                         .child(
@@ -885,7 +975,7 @@ fn render_palette_and_telemetry(
                                     div()
                                         .type_style(style::LABEL)
                                         .text_color(fg)
-                                        .child(range_label),
+                                        .child(range_source.resolve(lang)),
                                 ),
                         )
                         .child(
@@ -900,7 +990,7 @@ fn render_palette_and_telemetry(
                     div()
                         .type_style(style::CAPTION)
                         .text_color(muted_fg)
-                        .child(format!("{desc} · {token_name}")),
+                        .child(format!("{} · {token_name}", tr(lang, desc_key))),
                 )
                 .squircle_look(
                     radius::CARD,
@@ -913,8 +1003,9 @@ fn render_palette_and_telemetry(
 
     vstack_full(space::_16)
         .child(section_head(
-            "Cell 语义色板与 Verge 延迟分档",
-            "点击色卡或延迟分档复制对应令牌常量 · 支持 Light/Dark 实时切换预览",
+            lang,
+            tr(lang, "ds.palette.section_title"),
+            tr(lang, "ds.palette.section_subtitle"),
             "cell_ui::palette",
             "verge-ds-copy-palette",
             dark,
@@ -936,6 +1027,7 @@ fn render_palette_and_telemetry(
 }
 
 fn render_typography_section(
+    lang: Lang,
     dark: bool,
     _bg_card: Hsla,
     line_color: Hsla,
@@ -966,7 +1058,12 @@ fn render_typography_section(
                                 .child(spec),
                         ),
                 )
-                .child(div().type_style(ts).text_color(fg).child(sample))
+                .child(
+                    div()
+                        .type_style(ts)
+                        .text_color(fg)
+                        .child(sample.resolve(lang)),
+                )
                 .into_any_element()
         })
         .collect();
@@ -982,10 +1079,10 @@ fn render_typography_section(
         )
         .children(
             [
-                ("下行速率 Download", "42.8 MB/s", c::INFO),
-                ("上行速率 Upload", "6.4 MB/s", c::PRIMARY),
-                ("主节点延迟 Latency", "38 ms", c::SUCCESS),
-                ("活跃连接 Active", "124", c::FOREGROUND),
+                (tr(lang, "ds.type.metric.download"), "42.8 MB/s", c::INFO),
+                (tr(lang, "ds.type.metric.upload"), "6.4 MB/s", c::PRIMARY),
+                (tr(lang, "ds.type.metric.latency"), "38 ms", c::SUCCESS),
+                (tr(lang, "ds.type.metric.active"), "124", c::FOREGROUND),
             ]
             .into_iter()
             .map(|(title, value, tone)| {
@@ -1010,15 +1107,16 @@ fn render_typography_section(
 
     vstack_full(space::_16)
         .child(section_head(
-            "Cell Sans 11 档字阶与 Google Sans Code 等宽遥测",
-            "全部字号为整数像素 · 400 Regular 为主梯度，500 Medium 仅作极克制锚点 · 遥测强制启用 tnum",
+            lang,
+            tr(lang, "ds.type.section_title"),
+            tr(lang, "ds.type.section_subtitle"),
             "cell_ui::tokens::style",
             "verge-ds-copy-type",
             dark,
         ))
         .child(metrics_strip)
         .child(cell_list_group(
-            Some("字阶标本 · Type Scale".into()),
+            Some(tr(lang, "ds.type.group_title").into()),
             None,
             rows,
             cx,
@@ -1027,6 +1125,7 @@ fn render_typography_section(
 
 #[allow(clippy::too_many_arguments)]
 fn render_fade_and_frost_section(
+    lang: Lang,
     demo: &VergeDemoState,
     demo_handle: &Entity<VergeDemoState>,
     rims_x_handle: &ScrollHandle,
@@ -1050,9 +1149,9 @@ fn render_fade_and_frost_section(
     let width_switch = Segmented::new(
         "verge-ds-fade-width",
         vec![
-            SegmentItem::new("narrow", "Narrow 180"),
-            SegmentItem::new("medium", "Medium 280"),
-            SegmentItem::new("wide", "Wide 440"),
+            SegmentItem::new("narrow", tr(lang, "ds.fade.width.narrow")),
+            SegmentItem::new("medium", tr(lang, "ds.fade.width.medium")),
+            SegmentItem::new("wide", tr(lang, "ds.fade.width.wide")),
         ],
         demo.fade_width.clone(),
     )
@@ -1081,7 +1180,7 @@ fn render_fade_and_frost_section(
                     div()
                         .type_style(style::NOTE)
                         .text_color(muted_fg)
-                        .child("背景无关逐字 smoothstep 渐隐，零省略号断崖与色块补丁"),
+                        .child(tr(lang, "ds.fade.leading_desc")),
                 ),
         )
         .child(
@@ -1121,7 +1220,7 @@ fn render_fade_and_frost_section(
                     div()
                         .type_style(style::NOTE)
                         .text_color(muted_fg)
-                        .child("保留右侧路径与文件名尾部语义，左侧前缀平滑淡出"),
+                        .child(tr(lang, "ds.fade.tail_desc")),
                 ),
         )
         .child(
@@ -1161,7 +1260,7 @@ fn render_fade_and_frost_section(
                     div()
                         .type_style(style::NOTE)
                         .text_color(muted_fg)
-                        .child("实底 5 停点 Oklab 渐隐带，零模糊 Pass 开销保护两侧图标"),
+                        .child(tr(lang, "ds.fade.band_desc")),
                 ),
         )
         .child(
@@ -1181,7 +1280,7 @@ fn render_fade_and_frost_section(
                                 .whitespace_nowrap()
                                 .type_style(style::CAPTION)
                                 .text_color(fg)
-                                .child("Oklab 5-stop solid gradient · zero blur pass · flanking icon safe edge"),
+                                .child(tr(lang, "ds.fade.band_sample")),
                         )
                         .child(fade_start(bg_muted))
                         .child(fade_end(bg_muted)),
@@ -1191,7 +1290,7 @@ fn render_fade_and_frost_section(
                         .variant(ButtonVariant::Icon)
                         .size(ControlSize::Small)
                         .icon(Icon::Copy)
-                        .on_click(|_, _, cx| copy_and_toast("cell_bridge::fade_end", cx)),
+                        .on_click(move |_, _, cx| copy_and_toast(lang, "cell_bridge::fade_end", cx)),
                 ),
         )
         .into_any_element();
@@ -1202,16 +1301,16 @@ fn render_fade_and_frost_section(
     let right_nudge_e = entity.clone();
 
     let strip_chips: Vec<AnyElement> = [
-        ("Overview", Icon::Dashboard),
-        ("Proxies", Icon::Globe),
-        ("Profiles", Icon::FileText),
-        ("Rules", Icon::BookOpen),
-        ("Connections", Icon::Network),
-        ("Test", Icon::Bolt),
+        (tr(lang, "ds.chip.overview"), Icon::Dashboard),
+        (tr(lang, "ds.chip.proxies"), Icon::Globe),
+        (tr(lang, "ds.chip.profiles"), Icon::FileText),
+        (tr(lang, "ds.chip.rules"), Icon::BookOpen),
+        (tr(lang, "ds.chip.connections"), Icon::Network),
+        (tr(lang, "ds.chip.test"), Icon::Bolt),
         ("MitM", Icon::Inspect),
-        ("Logs", Icon::SquareTerminal),
-        ("Settings", Icon::Settings),
-        ("Design", Icon::Palette),
+        (tr(lang, "ds.chip.logs"), Icon::SquareTerminal),
+        (tr(lang, "ds.chip.settings"), Icon::Settings),
+        (tr(lang, "ds.chip.design"), Icon::Palette),
         ("TUN", Icon::Shield),
         ("TLS", Icon::Lock),
         ("DNS", Icon::Compass),
@@ -1225,7 +1324,11 @@ fn render_fade_and_frost_section(
             .h_n(space::_32)
             .px_n(space::_12)
             .on_click(move |_, _, cx| {
-                push_toast(ToastKind::Info, format!("已点选 {label_text}"), cx);
+                push_toast(
+                    ToastKind::Info,
+                    i18n::fmt(lang, "ds.toast.selected", &[("item", label_text)]),
+                    cx,
+                );
             })
             .child(icon.el(I::SM, muted_fg))
             .child(
@@ -1282,7 +1385,7 @@ fn render_fade_and_frost_section(
                             div()
                                 .type_style(style::NOTE)
                                 .text_color(muted_fg)
-                                .child("横向滚动图标/胶囊条，左右渐进模糊边缘随滚动量实时生长与消退"),
+                                .child(tr(lang, "ds.fade.rims_x_desc")),
                         ),
                 )
                 .child(
@@ -1319,14 +1422,15 @@ fn render_fade_and_frost_section(
 
     vstack_full(space::_16)
         .child(section_head(
-            "Progressive Blur & Fade Text Paradigm",
-            "渐进模糊视口边缘（top_frost / list_rims / icon_rims_x）与平滑逐字文字渐隐原语（fade_text / fade_text_tail / fade_end）",
+            lang,
+            tr(lang, "ds.fade.section_title"),
+            tr(lang, "ds.fade.section_subtitle"),
             "cell_bridge::fade_text",
             "verge-ds-copy-fade",
             dark,
         ))
         .child(cell_list_group(
-            Some("实时交互展台 · Live Optics & Text Fade".into()),
+            Some(tr(lang, "ds.fade.group_title").into()),
             Some(width_switch.into_any_element()),
             vec![leading_row, tail_row, band_row, rims_x_row],
             cx,
@@ -1335,6 +1439,7 @@ fn render_fade_and_frost_section(
 
 #[allow(clippy::too_many_arguments)]
 fn render_controls_and_radii(
+    lang: Lang,
     demo: &VergeDemoState,
     demo_handle: &Entity<VergeDemoState>,
     search_input: &Entity<InputState>,
@@ -1359,12 +1464,17 @@ fn render_controls_and_radii(
     let sw_ipv6_e = entity.clone();
 
     let switches_card = cell_list_group(
-        Some("3D 硬件拟物开关 · Switch".into()),
+        Some(tr(lang, "ds.controls.switches_title").into()),
         None,
         vec![
             row_between_gap(space::_12)
                 .pxy(space::_20, space::_14)
-                .child(div().type_style(style::BASE).text_color(fg).child("System Proxy (Small 36×20)"))
+                .child(
+                    div()
+                        .type_style(style::BASE)
+                        .text_color(fg)
+                        .child(tr(lang, "ds.controls.sw_sys_proxy")),
+                )
                 .child(
                     Switch::new("verge-ds-sw-sys", demo.sys_proxy)
                         .size(SwitchSize::Small)
@@ -1373,7 +1483,24 @@ fn render_controls_and_radii(
                             let _ = sw_sys_e.update(cx, |_, cx| cx.notify());
                             push_toast(
                                 ToastKind::Info,
-                                if next { "System Proxy 已开启" } else { "System Proxy 已关闭" },
+                                i18n::fmt(
+                                    lang,
+                                    "ds.toast.toggled",
+                                    &[
+                                        ("name", tr(lang, "ds.controls.name_sys_proxy")),
+                                        (
+                                            "state",
+                                            tr(
+                                                lang,
+                                                if next {
+                                                    "ds.controls.state_on"
+                                                } else {
+                                                    "ds.controls.state_off"
+                                                },
+                                            ),
+                                        ),
+                                    ],
+                                ),
                                 cx,
                             );
                         }),
@@ -1381,7 +1508,12 @@ fn render_controls_and_radii(
                 .into_any_element(),
             row_between_gap(space::_12)
                 .pxy(space::_20, space::_14)
-                .child(div().type_style(style::BASE).text_color(fg).child("TUN Mode (Medium 44×24)"))
+                .child(
+                    div()
+                        .type_style(style::BASE)
+                        .text_color(fg)
+                        .child(tr(lang, "ds.controls.sw_tun_mode")),
+                )
                 .child(
                     Switch::new("verge-ds-sw-tun", demo.tun_mode)
                         .size(SwitchSize::Medium)
@@ -1390,7 +1522,24 @@ fn render_controls_and_radii(
                             let _ = sw_tun_e.update(cx, |_, cx| cx.notify());
                             push_toast(
                                 ToastKind::Info,
-                                if next { "TUN Mode 已开启" } else { "TUN Mode 已关闭" },
+                                i18n::fmt(
+                                    lang,
+                                    "ds.toast.toggled",
+                                    &[
+                                        ("name", tr(lang, "ds.controls.name_tun_mode")),
+                                        (
+                                            "state",
+                                            tr(
+                                                lang,
+                                                if next {
+                                                    "ds.controls.state_on"
+                                                } else {
+                                                    "ds.controls.state_off"
+                                                },
+                                            ),
+                                        ),
+                                    ],
+                                ),
                                 cx,
                             );
                         }),
@@ -1398,7 +1547,12 @@ fn render_controls_and_radii(
                 .into_any_element(),
             row_between_gap(space::_12)
                 .pxy(space::_20, space::_14)
-                .child(div().type_style(style::BASE).text_color(fg).child("IPv6 Routing (Large 52×28)"))
+                .child(
+                    div()
+                        .type_style(style::BASE)
+                        .text_color(fg)
+                        .child(tr(lang, "ds.controls.sw_ipv6")),
+                )
                 .child(
                     Switch::new("verge-ds-sw-ipv6", demo.ipv6_enabled)
                         .size(SwitchSize::Large)
@@ -1407,7 +1561,24 @@ fn render_controls_and_radii(
                             let _ = sw_ipv6_e.update(cx, |_, cx| cx.notify());
                             push_toast(
                                 ToastKind::Info,
-                                if next { "IPv6 已开启" } else { "IPv6 已关闭" },
+                                i18n::fmt(
+                                    lang,
+                                    "ds.toast.toggled",
+                                    &[
+                                        ("name", tr(lang, "ds.controls.name_ipv6")),
+                                        (
+                                            "state",
+                                            tr(
+                                                lang,
+                                                if next {
+                                                    "ds.controls.state_on"
+                                                } else {
+                                                    "ds.controls.state_off"
+                                                },
+                                            ),
+                                        ),
+                                    ],
+                                ),
                                 cx,
                             );
                         }),
@@ -1424,9 +1595,9 @@ fn render_controls_and_radii(
     let routing_seg = Segmented::new(
         "verge-ds-routing-mode",
         vec![
-            SegmentItem::new("rule", "Rule 规则").icon(Icon::GitBranch),
-            SegmentItem::new("global", "Global 全局").icon(Icon::Globe),
-            SegmentItem::new("direct", "Direct 直连").icon(Icon::Bolt),
+            SegmentItem::new("rule", tr(lang, "ds.controls.mode_rule")).icon(Icon::GitBranch),
+            SegmentItem::new("global", tr(lang, "ds.controls.mode_global")).icon(Icon::Globe),
+            SegmentItem::new("direct", tr(lang, "ds.controls.mode_direct")).icon(Icon::Bolt),
         ],
         demo.routing_mode.clone(),
     )
@@ -1434,13 +1605,18 @@ fn render_controls_and_radii(
     .tone(ink(c::CARD, cx))
     .on_change(move |val, _, cx| {
         let next = val.clone();
-        seg_h.update(cx, |s, _| s.routing_mode = next.clone());
+        let mode_label = routing_mode_label(lang, next.as_ref());
+        seg_h.update(cx, |s, _| s.routing_mode = next);
         let _ = seg_e.update(cx, |_, cx| cx.notify());
-        push_toast(ToastKind::Success, format!("路由模式切换为 {next}"), cx);
+        push_toast(
+            ToastKind::Success,
+            i18n::fmt(lang, "ds.toast.routing_mode", &[("mode", mode_label)]),
+            cx,
+        );
     });
 
     let buttons_card = cell_list_group(
-        Some("奶油胶囊按钮 · 液态玻璃分段 · 状态徽章".into()),
+        Some(tr(lang, "ds.controls.buttons_title").into()),
         None,
         vec![
             wrap_row(space::_8)
@@ -1450,58 +1626,92 @@ fn render_controls_and_radii(
                         .variant(ButtonVariant::Primary)
                         .size(ControlSize::Small)
                         .leading(Icon::Activity)
-                        .label("Diagnostics")
-                        .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Primary", cx)),
+                        .label(tr(lang, "ds.controls.btn_diagnostics"))
+                        .on_click(move |_, _, cx| copy_and_toast(lang, "ButtonVariant::Primary", cx)),
                 )
                 .child(
                     Button::new("verge-ds-btn-secondary")
                         .variant(ButtonVariant::Secondary)
                         .size(ControlSize::Small)
                         .leading(Icon::RotateCw)
-                        .label("Refresh")
-                        .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Secondary", cx)),
+                        .label(tr(lang, "ds.controls.btn_refresh"))
+                        .on_click(move |_, _, cx| {
+                            copy_and_toast(lang, "ButtonVariant::Secondary", cx)
+                        }),
                 )
                 .child(
                     Button::new("verge-ds-btn-glass")
                         .variant(ButtonVariant::Glass)
                         .size(ControlSize::Small)
-                        .label("Glass")
-                        .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Glass", cx)),
+                        .label(tr(lang, "ds.controls.btn_glass"))
+                        .on_click(move |_, _, cx| copy_and_toast(lang, "ButtonVariant::Glass", cx)),
                 )
                 .child(
                     Button::new("verge-ds-btn-photon")
                         .variant(ButtonVariant::Photon)
                         .size(ControlSize::Small)
                         .leading(Icon::Bolt)
-                        .label("Photon")
-                        .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Photon", cx)),
+                        .label(tr(lang, "ds.controls.btn_photon"))
+                        .on_click(move |_, _, cx| copy_and_toast(lang, "ButtonVariant::Photon", cx)),
                 )
                 .child(
                     Button::new("verge-ds-btn-danger")
                         .variant(ButtonVariant::Danger)
                         .size(ControlSize::Small)
                         .leading(Icon::Trash)
-                        .label("Close All")
-                        .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Danger", cx)),
+                        .label(tr(lang, "ds.controls.btn_close_all"))
+                        .on_click(move |_, _, cx| copy_and_toast(lang, "ButtonVariant::Danger", cx)),
                 )
                 .child(
                     Button::new("verge-ds-btn-icon")
                         .variant(ButtonVariant::Icon)
                         .icon(Icon::Settings)
-                        .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Icon", cx)),
+                        .on_click(move |_, _, cx| copy_and_toast(lang, "ButtonVariant::Icon", cx)),
                 )
                 .into_any_element(),
             div().pxy(space::_20, space::_14).child(routing_seg).into_any_element(),
             wrap_row(space::_8)
                 .pxy(space::_20, space::_14)
-                .child(Badge::new("Running").variant(BadgeVariant::Success).dot(true))
-                .child(Badge::new("Upgrade").variant(BadgeVariant::Warning).dot(true))
-                .child(Badge::new("Error").variant(BadgeVariant::Danger).dot(true))
-                .child(Badge::new("Info").variant(BadgeVariant::Info).icon(Icon::Info))
-                .child(Badge::new("Primary").variant(BadgeVariant::Primary).icon(Icon::CheckOk))
-                .child(Badge::new("Tinted").variant(BadgeVariant::Tinted).icon(Icon::Shield))
-                .child(Badge::new("Secondary").variant(BadgeVariant::Secondary).icon(Icon::Cpu))
-                .child(Badge::new("Outline").variant(BadgeVariant::Outline).icon(Icon::Wifi))
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_running"))
+                        .variant(BadgeVariant::Success)
+                        .dot(true),
+                )
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_upgrade"))
+                        .variant(BadgeVariant::Warning)
+                        .dot(true),
+                )
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_error"))
+                        .variant(BadgeVariant::Danger)
+                        .dot(true),
+                )
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_info"))
+                        .variant(BadgeVariant::Info)
+                        .icon(Icon::Info),
+                )
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_primary"))
+                        .variant(BadgeVariant::Primary)
+                        .icon(Icon::CheckOk),
+                )
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_tinted"))
+                        .variant(BadgeVariant::Tinted)
+                        .icon(Icon::Shield),
+                )
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_secondary"))
+                        .variant(BadgeVariant::Secondary)
+                        .icon(Icon::Cpu),
+                )
+                .child(
+                    Badge::new(tr(lang, "ds.controls.badge_outline"))
+                        .variant(BadgeVariant::Outline)
+                        .icon(Icon::Wifi),
+                )
                 .into_any_element(),
         ],
         cx,
@@ -1514,10 +1724,10 @@ fn render_controls_and_radii(
     let protocol_select = Select::new(
         "verge-ds-select-pill",
         vec![
-            SelectItem::new("mixed", "Mixed (HTTP+SOCKS)"),
-            SelectItem::new("http", "HTTP Proxy"),
-            SelectItem::new("socks5", "SOCKS5"),
-            SelectItem::new("tun", "TUN Virtual NIC"),
+            SelectItem::new("mixed", tr(lang, "ds.controls.proto_mixed")),
+            SelectItem::new("http", tr(lang, "ds.controls.proto_http")),
+            SelectItem::new("socks5", tr(lang, "ds.controls.proto_socks5")),
+            SelectItem::new("tun", tr(lang, "ds.controls.proto_tun")),
         ],
         demo.protocol.clone(),
     )
@@ -1526,15 +1736,20 @@ fn render_controls_and_radii(
     .width(196.)
     .on_change(move |val, _, cx| {
         let next = val.clone();
-        sel_h.update(cx, |s, _| s.protocol = next.clone());
+        let proto_label = protocol_label(lang, next.as_ref());
+        sel_h.update(cx, |s, _| s.protocol = next);
         let _ = sel_e.update(cx, |_, cx| cx.notify());
-        push_toast(ToastKind::Info, format!("协议切换为 {next}"), cx);
+        push_toast(
+            ToastKind::Info,
+            i18n::fmt(lang, "ds.toast.protocol", &[("protocol", proto_label)]),
+            cx,
+        );
     });
 
-    let menu_label = demo.menu_action.clone();
+    let menu_label = menu_action_label(lang, demo.menu_action.as_ref());
     let menu_h = demo_handle.clone();
     let menu_e = entity.clone();
-    let menu_active_label = demo.menu_action.clone();
+    let menu_active_id = demo.menu_action.clone();
     let dropdown_demo = cell_dropdown(
         "verge-ds-menu-demo",
         Placement::new(Side::Below, Align::Start),
@@ -1553,16 +1768,26 @@ fn render_controls_and_radii(
         },
         move |dismiss| {
             let mut menu = Menu::new("verge-ds-actions-menu").width(196.);
-            for (ix, (label_text, icon, destructive)) in [
-                ("Ping All", Icon::Activity, false),
-                ("Reload Core", Icon::RotateCw, false),
-                ("Export Diagnostics", Icon::Download, false),
-                ("Clear Connections", Icon::Trash, true),
+            for (ix, (action_id, label_text, icon, destructive)) in [
+                ("ping_all", tr(lang, "ds.menu.ping_all"), Icon::Activity, false),
+                ("reload_core", tr(lang, "ds.menu.reload_core"), Icon::RotateCw, false),
+                (
+                    "export_diagnostics",
+                    tr(lang, "ds.menu.export_diagnostics"),
+                    Icon::Download,
+                    false,
+                ),
+                (
+                    "clear_connections",
+                    tr(lang, "ds.menu.clear_connections"),
+                    Icon::Trash,
+                    true,
+                ),
             ]
             .into_iter()
             .enumerate()
             {
-                let active = menu_active_label.as_ref() == label_text;
+                let active = menu_active_id.as_ref() == action_id;
                 let h = menu_h.clone();
                 let e = menu_e.clone();
                 let d = dismiss.clone();
@@ -1574,9 +1799,13 @@ fn render_controls_and_radii(
                         .trailing(active.then_some(Icon::Check))
                         .on_click(move |_, window, cx| {
                             d(window, cx);
-                            h.update(cx, |s, _| s.menu_action = label_text.into());
+                            h.update(cx, |s, _| s.menu_action = action_id.into());
                             let _ = e.update(cx, |_, cx| cx.notify());
-                            push_toast(ToastKind::Success, format!("已选择 {label_text}"), cx);
+                            push_toast(
+                                ToastKind::Success,
+                                i18n::fmt(lang, "ds.toast.selected", &[("item", label_text)]),
+                                cx,
+                            );
                         }),
                 );
             }
@@ -1585,7 +1814,7 @@ fn render_controls_and_radii(
     );
 
     let inputs_card = cell_list_group(
-        Some("输入原语与浮层菜单 · SearchField / Input / Select (Pill) / Menu".into()),
+        Some(tr(lang, "ds.controls.inputs_title").into()),
         None,
         vec![
             wrap_row(space::_12)
@@ -1603,7 +1832,7 @@ fn render_controls_and_radii(
                     div()
                         .type_style(style::NOTE)
                         .text_color(muted_fg)
-                        .child("统一分组卡外置标题 + 内缩 20px 分隔线（cell_list_divider）"),
+                        .child(tr(lang, "ds.controls.divider_note")),
                 )
                 .child(
                     div()
@@ -1618,12 +1847,12 @@ fn render_controls_and_radii(
     );
     let _ = bg_card;
 
-    let radii_cards = RADII_SPECS.iter().enumerate().map(|(i, &(name, r, desc))| {
+    let radii_cards = RADII_SPECS.iter().enumerate().map(|(i, &(name, r, desc_key))| {
         click_col(("verge-ds-radius", i), space::_8)
             .flex_1()
             .min_w_n(width::_160)
             .p_n(space::_14)
-            .on_click(move |_, _, cx| copy_and_toast(name, cx))
+            .on_click(move |_, _, cx| copy_and_toast(lang, name, cx))
             .child(
                 div()
                     .w_full()
@@ -1646,7 +1875,7 @@ fn render_controls_and_radii(
                 div()
                     .type_style(style::CAPTION)
                     .text_color(muted_fg)
-                    .child(desc),
+                    .child(tr(lang, desc_key)),
             )
             .squircle_look(
                 radius::CARD,
@@ -1658,8 +1887,9 @@ fn render_controls_and_radii(
 
     vstack_full(space::_16)
         .child(section_head(
-            "交互原语与 GPU 超椭圆圆角阶",
-            "全部控件直出 crates/cell-ui · 物理弹簧、液态玻璃折射与平滑超椭圆曲率",
+            lang,
+            tr(lang, "ds.controls.section_title"),
+            tr(lang, "ds.controls.section_subtitle"),
             "cell_ui::prelude::*",
             "verge-ds-copy-controls",
             dark,
@@ -1680,7 +1910,9 @@ fn render_controls_and_radii(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_hugeicons_gallery(
+    lang: Lang,
     dark: bool,
     bg_card: Hsla,
     bg_muted: Hsla,
@@ -1689,7 +1921,7 @@ fn render_hugeicons_gallery(
     muted_fg: Hsla,
     cx: &App,
 ) -> Div {
-    let groups = ICON_GROUPS.iter().enumerate().map(|(gi, &(title, entries))| {
+    let groups = ICON_GROUPS.iter().enumerate().map(|(gi, &(title_key, entries))| {
         let tiles = entries.iter().enumerate().map(|(ii, entry)| {
             let icon = entry.variant;
             let symbol = entry.symbol;
@@ -1698,7 +1930,7 @@ fn render_hugeicons_gallery(
                 .flex_1()
                 .min_w_n(width::_160)
                 .pxy(space::_10, space::_8)
-                .on_click(move |_, _, cx| copy_and_toast(symbol, cx))
+                .on_click(move |_, _, cx| copy_and_toast(lang, symbol, cx))
                 .child(
                     center_sq(space::_32)
                         .child(icon.el(I::XL, fg))
@@ -1734,15 +1966,16 @@ fn render_hugeicons_gallery(
                 div()
                     .type_style(style::LABEL)
                     .text_color(muted_fg)
-                    .child(title),
+                    .child(tr(lang, title_key)),
             )
             .child(wrap_row(space::_8).w_full().items_stretch().children(tiles))
     });
 
     vstack_full(space::_20)
         .child(section_head(
-            "Hugeicons Stroke Rounded 全景图库 (64 枚)",
-            "100% 对齐 Cell iOS 图标范式 · 点击任意图砖复制 canonical Icon::* 枚举名",
+            lang,
+            tr(lang, "ds.icons.section_title"),
+            tr(lang, "ds.icons.section_subtitle"),
             "cell_ui::Icon",
             "verge-ds-copy-icons",
             dark,
@@ -1752,6 +1985,6 @@ fn render_hugeicons_gallery(
             div()
                 .type_style(style::CAPTION)
                 .text_color(muted_fg)
-                .child("更多内置字形位于 crates/cell-ui/src/foundation/icons.rs。"),
+                .child(tr(lang, "ds.icons.footer")),
         )
 }

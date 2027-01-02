@@ -10,11 +10,20 @@ pub const FULL_BLEED_HEADER_PX: f32 = PAGE_INSET;
 pub const FULL_BLEED_HEADER_PY: f32 = cell_ui::tokens::space::_12;
 pub const FULL_BLEED_HEADER_HEIGHT: f32 = CONTROL + FULL_BLEED_HEADER_PY * 2.;
 pub const WINDOW_INSET: f32 = cell_ui::tokens::space::_8;
-pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.;
+/// Unified CrommaCode-style window header height across macOS, Windows, and Linux CSD.
+pub const WINDOW_HEADER_HEIGHT: f32 = cell_ui::tokens::space::_48;
+/// Collapsed sidebar width with centered rounded-rect (squircle) icon buttons.
+pub const SIDEBAR_COLLAPSED_WIDTH: f32 = cell_ui::tokens::space::_64;
+pub const SIDEBAR_COLLAPSED_ITEM_W: f32 = cell_ui::tokens::space::_40;
+pub const SIDEBAR_COLLAPSED_ITEM_H: f32 = 36.;
 pub const SIDEBAR_EXPANDED_WIDTH: f32 = 204.;
-pub const MACOS_TRAFFIC_LIGHT_OFFSET: f32 = cell_ui::tokens::space::_12;
-pub const MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT: f32 = 38.;
-pub const DESKTOP_TITLEBAR_HEIGHT: f32 = cell_ui::tokens::space::_32;
+/// Vertically centers macOS 14pt native traffic lights inside the 48pt header: (48 - 14) / 2 = 17.
+pub const MACOS_TRAFFIC_LIGHT_X: f32 = 17.;
+pub const MACOS_TRAFFIC_LIGHT_Y: f32 = 17.;
+pub const MACOS_TRAFFIC_LIGHT_RESERVE_W: f32 = MACOS_TRAFFIC_LIGHT_X + 60. + 10.;
+pub const MACOS_TRAFFIC_LIGHT_OFFSET: f32 = MACOS_TRAFFIC_LIGHT_X;
+pub const MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT: f32 = WINDOW_HEADER_HEIGHT;
+pub const DESKTOP_TITLEBAR_HEIGHT: f32 = WINDOW_HEADER_HEIGHT;
 pub const OVERVIEW_MIN_HEIGHT: f32 = 220.;
 pub const OVERVIEW_KPI_MIN_HEIGHT: f32 = 120.;
 pub const OVERVIEW_COMPACT_BREAKPOINT: f32 = 820.;

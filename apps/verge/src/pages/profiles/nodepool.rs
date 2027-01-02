@@ -393,7 +393,7 @@ pub(crate) fn open_import_node_dialog(
                     .child(
                         v_form()
                             .columns(2)
-                            .gap_x(px(12.))
+                            .gap_x_n(space::_12)
                             .child(
                                 field()
                                     .col_span(2)
@@ -1239,7 +1239,7 @@ fn render_detail_observation(
 
     v_flex()
         .w_full()
-        .gap(px(2.))
+        .gap_n(space::_2)
         .child(
             h_flex()
                 .w_full()
@@ -2597,7 +2597,7 @@ fn render_route_comparison(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(2.))
+                                .gap_n(space::_2)
                                 .children(ip_lines.into_iter().map(|line| {
                                     div()
                                         .w_full()
@@ -2913,7 +2913,7 @@ fn render_table_header(
                     .flex_shrink_0()
                     .overflow_hidden()
                     .justify_end()
-                    .pr(px(4.))
+                    .pr_n(space::_4)
                     .child(
                         div()
                             .debug_selector(|| "nodepool-delay-heading".into())
@@ -2958,7 +2958,7 @@ fn render_table_body(
             .min_h_0()
             .w_full()
             .px(px(metrics::PAGE_INSET))
-            .py(px(16.))
+            .py_n(space::_16)
             .child(crate::pages::skeleton_rows(5))
             .into_any_element();
     }
@@ -3027,7 +3027,7 @@ fn render_table_body(
             .items_center()
             .justify_center()
             .px(px(metrics::PAGE_INSET))
-            .py(px(16.))
+            .py_n(space::_16)
             .child(empty)
             .into_any_element();
     }
@@ -3207,8 +3207,8 @@ fn render_id_column(
             .id(SharedString::from(format!("nodepool-id-{idx}")))
             .debug_selector(move || format!("nodepool-id-{idx}"))
             .max_w_full()
-            .px(px(5.))
-            .py(px(1.))
+            .px_n(space::_6)
+            .py_n(space::_2)
             .rounded(px(4.))
             .bg(cx.theme().muted.opacity(if dark { 0.72 } else { 0.75 }))
             .tooltip(move |window, cx| Tooltip::new(full_ref_tip.clone()).build(window, cx))
@@ -3254,7 +3254,7 @@ fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App)
         .flex_1()
         .min_w_0()
         .overflow_hidden()
-        .gap(px(3.))
+        .gap_n(space::_2)
         .child(
             h_flex()
                 .w_full()
@@ -3296,8 +3296,8 @@ fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App)
                             .id(SharedString::from(format!("nodepool-tag-{idx}-{tag_idx}")))
                             .debug_selector(move || format!("nodepool-tag-{idx}-{tag_idx}"))
                             .min_w_0()
-                            .px(px(6.))
-                            .py(px(1.))
+                            .px_n(space::_6)
+                            .py_n(space::_2)
                             .rounded(px(5.))
                             .bg(ink_alpha(c::MUTED, if dark { 0.85 } else { 0.72 }, cx))
                             .tooltip(move |window, cx| {
@@ -3336,7 +3336,7 @@ fn render_source_column(
             .min_w_0()
             .overflow_hidden()
             .items_center()
-            .px(px(7.))
+            .px_n(space::_6)
             .h(px(22.))
             .rounded(px(5.))
             .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.8 }))
@@ -3356,7 +3356,7 @@ fn render_source_column(
             .min_w_0()
             .overflow_hidden()
             .items_center()
-            .px(px(7.))
+            .px_n(space::_6)
             .h(px(22.))
             .rounded(px(5.))
             .bg(transparent_black())
@@ -3381,8 +3381,8 @@ fn render_source_column(
                 .min_w_0()
                 .overflow_hidden()
                 .items_center()
-                .gap(px(5.))
-                .px(px(7.))
+                .gap_n(space::_4)
+                .px_n(space::_6)
                 .h(px(22.))
                 .rounded(px(5.))
                 .bg(colors.bg)
@@ -3495,7 +3495,7 @@ fn render_exit_column(
             .w(px(col_width))
             .flex_shrink_0()
             .overflow_hidden()
-            .gap(px(3.))
+            .gap_n(space::_2)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(
                 h_flex()
@@ -3541,7 +3541,7 @@ fn render_exit_column(
                         row.child(
                             render_ip_type_pill(kind, lang, cx)
                                 .py_0()
-                                .line_height(px(14.)),
+                                .type_style(style::CAPTION.in_line(14.)),
                         )
                     })
                     .child(
@@ -3743,7 +3743,7 @@ fn render_delay_column(
         .xsmall()
         .w(px(DELAY_COL_WIDTH))
         .h(px(24.))
-        .px(px(4.))
+        .px_n(space::_4)
         .justify_end()
         .flex_shrink_0()
         .when_some(error_tip, |b, tip| b.tooltip(tip))
@@ -3752,7 +3752,7 @@ fn render_delay_column(
                 .w_full()
                 .items_center()
                 .justify_end()
-                .gap(px(3.))
+                .gap_n(space::_4)
                 .when(pending, |row| {
                     row.child(
                         div()

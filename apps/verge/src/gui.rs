@@ -574,8 +574,8 @@ fn run_design_system_window() {
                 title: Some(crate::identity::AppChannel::current().name().into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(
-                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
-                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_X),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_Y),
                 )),
             }),
             #[cfg(target_os = "linux")]
@@ -773,8 +773,8 @@ pub fn run() {
                 title: Some(crate::identity::AppChannel::current().name().into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(
-                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
-                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_X),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_Y),
                 )),
             }),
             #[cfg(target_os = "linux")]

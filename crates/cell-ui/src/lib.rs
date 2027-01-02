@@ -105,6 +105,7 @@ pub use components::flag::flag;
 pub use components::glass_tile::{GlassTile, GlassTileRow, glass_tile_row};
 pub use components::group_card::{GroupCard, GroupInfoRow, GroupPersonRow, GroupRow};
 pub use components::input::{Input, InputVariant, TextArea, unseen_area};
+pub use components::lamp::{Lamp, LampState};
 pub use components::listing_row::{ListingCard, ListingHeader, ListingRow};
 pub use components::membership_pass_card::{
     MembershipPassBackdrop, MembershipPassCard, MembershipPassCta, MembershipPassDeck,

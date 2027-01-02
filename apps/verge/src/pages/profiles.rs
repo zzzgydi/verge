@@ -3056,8 +3056,8 @@ fn render_inline_system_inject(
                 .debug_selector(|| "system-inject-header".into())
                 .w_full()
                 .flex_shrink_0()
-                .px(px(20.))
-                .py(px(10.))
+                .px_n(space::_20)
+                .py_n(space::_10)
                 .gap_3()
                 .items_center()
                 .justify_between()
@@ -3236,8 +3236,8 @@ fn render_system_inject_section(
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(6.))
-                            .py(px(2.))
+                            .px_n(space::_6)
+                            .py_n(space::_2)
                             .rounded(px(4.))
                             .bg(directive_color.opacity(if cx.theme().is_dark() {
                                 0.16

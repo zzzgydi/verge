@@ -642,7 +642,7 @@ impl MainView {
                 .title(title)
                 .width(rems(30.).to_pixels(window.rem_size()))
                 .child(
-                    div().px(px(4.)).py(px(2.)).child(
+                    div().px_n(space::_4).py_n(space::_2).child(
                         dialog_v_form()
                             .child(
                                 form_field()

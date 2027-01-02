@@ -956,10 +956,10 @@ mod tun_dialog {
                 );
 
                 let mut content = v_form()
-                    .pl(px(4.))
-                    .pr(px(18.))
-                    .pt(px(2.))
-                    .pb(px(28.))
+                    .pl_n(space::_4)
+                    .pr_n(space::_20)
+                    .pt_n(space::_2)
+                    .pb_n(space::_28)
                     .child(helper_card)
                     .child(
                         field()

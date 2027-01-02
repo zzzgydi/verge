@@ -362,12 +362,12 @@ pub(super) fn render_pillar(
             .debug_selector(|| "home-latency-capsule".into())
             .w(px(geom.capsule_width))
             .h_full()
-            .p(px(1.))
+            .p_n(space::_2)
             .rounded(px(geom.capsule_radius))
             .bg_muted(cx)
             .border_1()
             .border_color(lerp_hsla(idle_border, active_border, highlight_t))
-            .gap(px(1.5))
+            .gap_n(space::_2)
             .when(total > 0 && seg_count > 0, |bar| {
                 bar.children(active_segments.into_iter().enumerate().map(
                     |(index, (count, color))| {
@@ -392,7 +392,7 @@ pub(super) fn render_pillar(
     let halo_base = div()
         .w(px(geom.halo_width))
         .h_full()
-        .p(px(2.))
+        .p_n(space::_2)
         .flex()
         .items_center()
         .justify_center()
@@ -418,7 +418,7 @@ pub(super) fn render_pillar(
         .flex_1()
         .min_h(px(72.))
         .w_full()
-        .py(px(2.))
+        .py_n(space::_2)
         .items_center()
         .justify_center()
         .cursor_pointer()
@@ -484,7 +484,7 @@ fn render_popover(
         .h(px(GRADIENT_BAR_HEIGHT))
         .rounded(px(bar_radius))
         .bg_muted(cx)
-        .gap(px(1.5))
+        .gap_n(space::_2)
         .when(total > 0 && active_tier_count > 0, |bar| {
             bar.children(
                 active_tiers

@@ -8,7 +8,7 @@ use crate::{
 };
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
-use cell_ui::tokens::style as ts;
+use cell_ui::tokens::{space, style as ts};
 use cell_ui::{
     ControlSize, Icon as CellIcon, Input as CellInput, SegmentItem, Segmented as CellSegmented,
     TwExt as _,
@@ -311,7 +311,7 @@ fn slider_row(
     let thumb = SliderThumb::new(state)
         .absolute()
         .left(relative(value))
-        .ml(px(-8.))
+        .ml_n(-space::_8)
         .top(px(-2.))
         .size(px(16.))
         .rounded_full()

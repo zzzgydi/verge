@@ -1517,8 +1517,8 @@ impl MainView {
 
             let mut body = v_flex()
                 .w_full()
-                .px(px(4.))
-                .py(px(2.))
+                .px_n(space::_4)
+                .py_n(space::_2)
                 .gap_3()
                 .child(dialog_input_field(
                     tr(lang, "test.ip_provider.modal.name"),
@@ -1615,8 +1615,8 @@ impl MainView {
                     div()
                         .debug_selector(|| "test-ip-provider-error".into())
                         .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
+                        .px_n(space::_10)
+                        .py_n(space::_8)
                         .rounded(px(6.))
                         .bg(cx.theme().danger.opacity(0.1))
                         .border_1()
@@ -1873,7 +1873,7 @@ impl MainView {
                 .title(tr(lang, "test.modal.title"))
                 .width(rems(28.).to_pixels(window.rem_size()))
                 .child(
-                    div().px(px(4.)).py(px(2.)).child(
+                    div().px_n(space::_4).py_n(space::_2).child(
                         dialog_v_form()
                             .child(
                                 form_field()
@@ -2217,7 +2217,7 @@ fn render_topbar(
                     .max_w(px(230.))
                     .min_w_0()
                     .items_center()
-                    .gap(px(5.))
+                    .gap_n(space::_4)
                     .cursor_pointer()
                     .child(CellIcon::Globe.el(I::SM, provider_glyph))
                     .child(
@@ -2778,7 +2778,7 @@ fn render_local_network_card(
         (Some(ssid), Some(iface)) if !ssid.eq_ignore_ascii_case(iface) => v_flex()
             .w_full()
             .min_w_0()
-            .gap(px(2.))
+            .gap_n(space::_2)
             .child(
                 div()
                     .w_full()
@@ -2828,7 +2828,7 @@ fn render_local_network_card(
     let col_interface = v_flex()
         .debug_selector(|| "test-local-net-interface".into())
         .min_w_0()
-        .gap(px(5.))
+        .gap_n(space::_4)
         .child(
             h_flex()
                 .w_full()
@@ -2886,7 +2886,7 @@ fn render_local_network_card(
     let col_ipv4 = v_flex()
         .debug_selector(|| "test-local-net-v4".into())
         .min_w_0()
-        .gap(px(5.))
+        .gap_n(space::_4)
         .child(
             h_flex()
                 .w_full()
@@ -2951,7 +2951,7 @@ fn render_local_network_card(
     let col_ipv6 = v_flex()
         .debug_selector(|| "test-local-net-v6".into())
         .min_w_0()
-        .gap(px(5.))
+        .gap_n(space::_4)
         .child(
             h_flex()
                 .w_full()
@@ -2973,7 +2973,7 @@ fn render_local_network_card(
         .debug_selector(|| "test-local-net-dns-value".into())
         .w_full()
         .min_w_0()
-        .gap(px(2.))
+        .gap_n(space::_2)
         .when(!dns_servers.is_empty(), |list| {
             list.children(dns_servers.iter().map(|server| {
                 div()
@@ -2998,7 +2998,7 @@ fn render_local_network_card(
     let col_dns = v_flex()
         .debug_selector(|| "test-local-net-dns".into())
         .min_w_0()
-        .gap(px(5.))
+        .gap_n(space::_4)
         .child(
             h_flex()
                 .w_full()
@@ -3019,17 +3019,17 @@ fn render_local_network_card(
                         col_interface
                             .relative()
                             .flex_1()
-                            .pl(px(metrics::PAGE_INSET))
-                            .pr(px(space::_16))
-                            .py(px(14.))
+                            .pl_n(metrics::PAGE_INSET)
+                            .pr_n(space::_16)
+                            .py_n(space::_14)
                             .child(inset_vertical_divider(cx)),
                     )
                     .child(
                         col_ipv4
                             .flex_1()
-                            .pl(px(space::_16))
-                            .pr(px(metrics::PAGE_INSET))
-                            .py(px(14.)),
+                            .pl_n(space::_16)
+                            .pr_n(metrics::PAGE_INSET)
+                            .py_n(space::_14),
                     ),
             )
             .child(cell_list_divider(cx))
@@ -3041,17 +3041,17 @@ fn render_local_network_card(
                         col_ipv6
                             .relative()
                             .flex_1()
-                            .pl(px(metrics::PAGE_INSET))
-                            .pr(px(space::_16))
-                            .py(px(14.))
+                            .pl_n(metrics::PAGE_INSET)
+                            .pr_n(space::_16)
+                            .py_n(space::_14)
                             .child(inset_vertical_divider(cx)),
                     )
                     .child(
                         col_dns
                             .flex_1()
-                            .pl(px(space::_16))
-                            .pr(px(metrics::PAGE_INSET))
-                            .py(px(14.)),
+                            .pl_n(space::_16)
+                            .pr_n(metrics::PAGE_INSET)
+                            .py_n(space::_14),
                     ),
             )
             .into_any_element()
@@ -3065,9 +3065,9 @@ fn render_local_network_card(
                     .flex_basis(px(0.))
                     .flex_grow(1.0)
                     .min_w(px(130.))
-                    .pl(px(metrics::PAGE_INSET))
-                    .pr(px(space::_16))
-                    .py(px(14.))
+                    .pl_n(metrics::PAGE_INSET)
+                    .pr_n(space::_16)
+                    .py_n(space::_14)
                     .child(inset_vertical_divider(cx)),
             )
             .child(
@@ -3076,8 +3076,8 @@ fn render_local_network_card(
                     .flex_basis(px(0.))
                     .flex_grow(1.15)
                     .min_w(px(155.))
-                    .px(px(space::_16))
-                    .py(px(14.))
+                    .px_n(space::_16)
+                    .py_n(space::_14)
                     .child(inset_vertical_divider(cx)),
             )
             .child(
@@ -3086,8 +3086,8 @@ fn render_local_network_card(
                     .flex_basis(px(0.))
                     .flex_grow(1.85)
                     .min_w(px(230.))
-                    .px(px(space::_16))
-                    .py(px(14.))
+                    .px_n(space::_16)
+                    .py_n(space::_14)
                     .child(inset_vertical_divider(cx)),
             )
             .child(
@@ -3095,9 +3095,9 @@ fn render_local_network_card(
                     .flex_basis(px(0.))
                     .flex_grow(1.25)
                     .min_w(px(165.))
-                    .pl(px(space::_16))
-                    .pr(px(metrics::PAGE_INSET))
-                    .py(px(14.)),
+                    .pl_n(space::_16)
+                    .pr_n(metrics::PAGE_INSET)
+                    .py_n(space::_14),
             )
             .into_any_element()
     };
@@ -3290,9 +3290,9 @@ fn render_ipv4_row(
         .debug_selector(move || format!("test-{prefix}-ipv4-row"))
         .w_full()
         .h(px(IPV4_ROW_HEIGHT))
-        .px(px(metrics::PAGE_INSET))
-        .py(px(12.))
-        .gap(px(6.))
+        .px_n(metrics::PAGE_INSET)
+        .py_n(space::_12)
+        .gap_n(space::_6)
         .justify_center()
         .overflow_hidden();
 
@@ -3407,7 +3407,7 @@ fn render_ipv4_row(
                     .min_w_0()
                     .overflow_hidden()
                     .items_center()
-                    .gap(px(12.))
+                    .gap_n(space::_12)
                     .type_style(style::CAPTION)
                     .text_color(ink(c::MUTED_FOREGROUND, cx))
                     .child(
@@ -3499,9 +3499,9 @@ fn render_ipv6_row(
         .debug_selector(move || format!("test-{prefix}-ipv6-row"))
         .w_full()
         .h(px(IPV6_ROW_HEIGHT))
-        .px(px(metrics::PAGE_INSET))
-        .py(px(12.))
-        .gap(px(4.))
+        .px_n(metrics::PAGE_INSET)
+        .py_n(space::_12)
+        .gap_n(space::_4)
         .justify_center()
         .overflow_hidden();
 
@@ -3816,7 +3816,7 @@ fn render_multi_source_strip(
                 .pl(pad_left)
                 .pr(pad_right)
                 .justify_center()
-                .gap(px(3.))
+                .gap_n(space::_2)
                 .overflow_hidden()
                 .when(!narrow && !is_last, |el| {
                     el.child(inset_vertical_divider(cx))
@@ -4280,7 +4280,7 @@ fn render_site_cell(
     let bars = appearance::delay_bar_colors(cx);
     let history_len = result.map_or(0, |res| res.history_ms.len());
     let leading_untested = SITE_PROBE_HISTORY_LIMIT.saturating_sub(history_len);
-    let mut dots = h_flex().items_center().gap(px(3.));
+    let mut dots = h_flex().items_center().gap_n(space::_2);
     for dot_ix in 0..SITE_PROBE_HISTORY_LIMIT {
         let (dot_color, dot_tip) = if dot_ix < leading_untested {
             (
@@ -4309,7 +4309,7 @@ fn render_site_cell(
         );
     }
 
-    let mut actions = h_flex().flex_shrink_0().items_center().gap(px(3.));
+    let mut actions = h_flex().flex_shrink_0().items_center().gap_n(space::_2);
     if show_actions {
         let retest_selector = format!("test-site-retest-{}", site.id);
         let retest_id = SharedString::from(retest_selector.clone());
@@ -4424,9 +4424,9 @@ fn render_site_cell(
         .debug_selector(move || cell_selector)
         .size_full()
         .min_w_0()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(14.))
-        .gap(px(10.))
+        .px_n(metrics::PAGE_INSET)
+        .py_n(space::_14)
+        .gap_n(space::_10)
         .cursor_pointer()
         .hover(|style| style.bg(ink(c::ACCENT, cx)))
         .tooltip(move |window, cx| Tooltip::new(click_probe_tip.clone()).build(window, cx))

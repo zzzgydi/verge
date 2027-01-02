@@ -43,8 +43,8 @@ impl MainView {
             let toggle = draft.clone();
             let content = if dns {
                 v_form()
-                    .px(px(4.))
-                    .py(px(4.))
+                    .px_n(space::_4)
+                    .py_n(space::_4)
                     .child(
                         field().label(tr(lang, "network.dns")).child(
                             div()
@@ -65,8 +65,8 @@ impl MainView {
                     .child(Textarea::new(&state.dns).h(px(240.)))
             } else {
                 v_form()
-                    .px(px(4.))
-                    .py(px(4.))
+                    .px_n(space::_4)
+                    .py_n(space::_4)
                     .child(
                         field().label(tr(lang, "network.controller.enable")).child(
                             Switch::new(

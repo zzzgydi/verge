@@ -768,7 +768,7 @@ impl Panel {
                     .items_start()
                     .child(
                         div()
-                            .mt(px(5.))
+                            .mt_n(space::_4)
                             .size(px(6.))
                             .flex_shrink_0()
                             .rounded_full()
@@ -967,7 +967,7 @@ impl Panel {
             .min_w_0()
             .px_n(space::_16)
             .pt_n(space::_16)
-            .pb(px(3.))
+            .pb_n(space::_4)
             .gap_n(space::_12);
         body = body.child(
             note(tr(lang, "health.retention"), cx)
@@ -1030,7 +1030,7 @@ impl Panel {
                                         .gap_n(space::_8)
                                         .child(
                                             div()
-                                                .mt(px(5.))
+                                                .mt_n(space::_4)
                                                 .size(px(6.))
                                                 .flex_shrink_0()
                                                 .rounded_full()

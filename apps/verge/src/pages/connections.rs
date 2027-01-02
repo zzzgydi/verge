@@ -15,7 +15,8 @@ use crate::domain::{Connection, ConnectionPinCandidates, ConnectionSnapshot, Pro
 use crate::ui::UiAction;
 use cell_ui::{
     Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, Icon as CellIcon,
-    Look, Menu, MenuItem, Placement, ScrollBody, SearchField, SegmentItem, Segmented, Shown, Side,
+    LampState, Look, Menu, MenuItem, Placement, ScrollBody, SearchField, SegmentItem, Segmented,
+    Shown, Side,
     TwExt as _, TwSurfaceExt as _, motion as cell_motion, palette as c, popup, skin,
     theme::{ink, ink_alpha, is_dark},
     tip,
@@ -2357,8 +2358,8 @@ fn outbound_filter_pills(
             h_flex()
                 .absolute()
                 .inset_0()
-                .px(px(3.))
-                .gap(px(2.))
+                .px_n(space::_4)
+                .gap_n(space::_2)
                 .children(
                     [
                         "connections-outbound-all",
@@ -2384,13 +2385,17 @@ fn tab_switcher(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let mut active_item = SegmentItem::new("active", tr(lang, "connections.tab.active"));
-    active_item.count = active_count as u64;
-    active_item.count_muted = current != ConnectionTab::Active;
+    let active_item = SegmentItem::new("active", tr(lang, "connections.tab.active"))
+        .lamp(if active_count > 0 {
+            LampState::Running
+        } else {
+            LampState::Done
+        })
+        .plain_count(active_count as u64);
 
-    let mut closed_item = SegmentItem::new("closed", tr(lang, "connections.tab.closed"));
-    closed_item.count = closed_count as u64;
-    closed_item.count_muted = current != ConnectionTab::Closed;
+    let closed_item = SegmentItem::new("closed", tr(lang, "connections.tab.closed"))
+        .lamp(LampState::Done)
+        .plain_count(closed_count as u64);
 
     let selected = match current {
         ConnectionTab::Active => "active",
@@ -2398,6 +2403,7 @@ fn tab_switcher(
     };
     let view_handle = cx.entity().downgrade();
     Segmented::new("connections-tab-group", vec![active_item, closed_item], selected)
+        .glass(true)
         .tone(ink(c::CARD, cx))
         .on_change(move |value, _, cx| {
             let tab = if value.as_ref() == "closed" {
@@ -2571,8 +2577,8 @@ fn radar_group_switcher(
             h_flex()
                 .absolute()
                 .inset_0()
-                .px(px(3.))
-                .gap(px(2.))
+                .px_n(space::_4)
+                .gap_n(space::_2)
                 .children(
                     [
                         "connections-radar-host",
@@ -2632,8 +2638,8 @@ fn stream_group_switcher(
             h_flex()
                 .absolute()
                 .inset_0()
-                .px(px(3.))
-                .gap(px(2.))
+                .px_n(space::_4)
+                .gap_n(space::_2)
                 .children(
                     [
                         "connections-group-none",

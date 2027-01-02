@@ -825,8 +825,8 @@ impl MainView {
                 .title(tr(lang, "settings.automation.scenes.dialog_title"))
                 .child(
                     v_flex()
-                        .px(px(4.))
-                        .py(px(2.))
+                        .px_n(space::_4)
+                        .py_n(space::_2)
                         .gap_n(space::_12)
                         .child(
                             v_flex()
@@ -990,9 +990,9 @@ impl MainView {
                                                     .track_scroll(&groups_scroll)
                                                     .child(
                                                         h_flex()
-                                                            .pl(px(2.))
-                                                            .pr(px(16.))
-                                                            .py(px(2.))
+                                                            .pl_n(space::_2)
+                                                            .pr_n(space::_16)
+                                                            .py_n(space::_2)
                                                             .gap_n(space::_6)
                                                             .flex_wrap()
                                                             .child({
@@ -1067,9 +1067,9 @@ impl MainView {
                                                         .track_scroll(&nodes_scroll)
                                                         .child(
                                                             h_flex()
-                                                                .pl(px(2.))
-                                                                .pr(px(16.))
-                                                                .py(px(2.))
+                                                                .pl_n(space::_2)
+                                                                .pr_n(space::_16)
+                                                                .py_n(space::_2)
                                                                 .gap_n(space::_6)
                                                                 .flex_wrap()
                                                                 .children(active_members.into_iter().map(

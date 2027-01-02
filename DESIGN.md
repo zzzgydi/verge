@@ -106,7 +106,16 @@ render time by `cell_ui::theme::ink(tone, cx)`. Never hard-code RGB literals in 
   - **Select & Menus**: `cell_ui::Select` (`Field` / `Pill`) and `cell_ui::Menu` via
     `cell_bridge::cell_dropdown` / `cell_context_menu` / `cell_menu_pill_trigger`.
   - **3D Switches**: CNC-milled track + ceramic thumb + Verge Muted Violet (`cx.theme().primary`)
-    active dimple (`Small` 36×20 in dialogs, `Medium` 44×24 on primary rows, `Large` 52×28).
+    active dimple (`Small` 36×20 in dialogs, `Medium` 44×24 on primary rows, `Large` 52×28),
+    strictly centered via `INNER_PAD = TRACK_INSET - BORDER_WIDTH` and even integer dimples
+    (enforced by Shackles Gate 17).
+  - **5×5 LED Matrix `Lamp`**: Pure-GPUI CrommaCode `surface::lamp` port
+    (`LampState::{Running, Waiting, Error, Done}`) for traffic-light status tabs and
+    live sidebar indicators, with zero-CPU static `Done`/`Error` frames.
+  - **Unified Window Header & Sidebar**: 48px CrommaCode top header centering macOS
+    traffic lights at `(17, 17)` with a clean `SidebarOpen` toggle immediately to their
+    right; collapsed 64px sidebar renders active selections as 40×36 rounded-rectangle
+    squircles (`radius::CONTROL`), never circles.
   - **Segmented**: Liquid Glass capsule track (`Segmented::new(...).glass(true)`) or
     transparent pill bar with spring-driven 4-axis thumb.
   - **Badges**: Unified capsule `Badge` (`Primary`, `Tinted`, `Secondary`, `Outline`,
@@ -140,7 +149,7 @@ Verge ships an interactive, in-app Design System page at
 
 ## 7. Verification & Mechanical Gates
 
-Run `scripts/check-design-system.sh` to enforce all **8 Shackles Constitution Gates**:
+Run `scripts/check-design-system.sh` to enforce all **17 Shackles Constitution Gates**:
 1. Zero external `/BARNBURNS/cell` path references in Cargo manifests or source files.
 2. Zero `kubai_icons` imports anywhere in `apps/verge/src/`.
 3. Embedded Cell Sans, Cell Sans Latin, Google Sans Code fonts and Hugeicons SVGs exist.
@@ -149,3 +158,12 @@ Run `scripts/check-design-system.sh` to enforce all **8 Shackles Constitution Ga
 6. Zero `PopupMenuItem` / `dropdown_menu` / `context_menu` in `apps/verge/src/pages/`.
 7. Zero `gpui_kit::component::switch` in `apps/verge/src/`.
 8. Zero `c::NEON` / `c::AZURE` / `tag_pill(` in `apps/verge/src/pages/` and `apps/verge/src/view/`.
+9. All direct i18n `tr` / `fmt` keys exist in both `en.json` and `zh-CN.json`.
+10. Zero AI-slop sparkles icons (`Icon::Sparkles` / `sparkles.svg`).
+11. Zero hardcoded text sizes or bold/semibold weights in `apps/verge/src/`.
+12. Zero screen-space backdrop blur hard cuts in `number_flow.rs`.
+13. Zero hardcoded numeric spacing literals in `pages/` / `view/` / `gui.rs`.
+14. Zero hardcoded `line_height(px(` / `font_weight(` / `font_medium(` helpers in `pages/` / `view/` / `gui.rs`.
+15. Zero hardcoded CJK UI strings outside `locales/` and search keywords.
+16. Zero hardcoded English UI prose strings outside `locales/` and technical allowlist.
+17. `Switch` thumb subtracts 1px border via `INNER_PAD` for strict geometric centering.

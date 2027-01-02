@@ -2002,8 +2002,8 @@ fn render_stepper(
 
     h_flex()
         .w_full()
-        .p(px(3.))
-        .gap(px(4.))
+        .p_n(space::_4)
+        .gap_n(space::_4)
         .squircle_look(radius::CONTROL, Look::new().fill(ink(c::MUTED, cx)))
         .children(WizardStep::ALL.map(|step| {
             let idx = step.index();
@@ -2222,7 +2222,7 @@ fn render_step_nodes(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .gap(px(2.))
+                                        .gap_n(space::_2)
                                         .child(
                                             h_flex()
                                                 .w_full()
@@ -2926,7 +2926,7 @@ fn render_step_groups(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .gap(px(2.))
+                                        .gap_n(space::_2)
                                         .child(crate::cell_bridge::fade_text(
                                             if g_name.is_empty() {
                                                 "—".to_owned()
@@ -2967,7 +2967,7 @@ fn render_step_groups(
                                             )))
                                             .flex_shrink_0()
                                             .items_center()
-                                            .gap(px(2.))
+                                            .gap_n(space::_2)
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
@@ -3130,7 +3130,7 @@ fn render_step_groups(
                                                 .debug_selector(move || dbg)
                                                 .xsmall()
                                                 .h(px(metrics::COMPACT_CONTROL))
-                                                .px(px(9.))
+                                                .px_n(space::_10)
                                                 .outline()
                                                 .cursor_pointer()
                                                 .label(gt)
@@ -3232,7 +3232,7 @@ fn render_step_groups(
                                                             })
                                                             .xsmall()
                                                             .h(px(24.))
-                                                            .px(px(7.))
+                                                            .px_n(space::_8)
                                                             .ghost()
                                                             .disabled(!has_addable_nodes)
                                                             .when(has_addable_nodes, |b| {
@@ -3561,7 +3561,7 @@ fn render_step_groups(
                                                             h_flex()
                                                                 .flex_shrink_0()
                                                                 .items_center()
-                                                                .gap(px(2.))
+                                                                .gap_n(space::_2)
                                                                 .child(
                                                                     div()
                                                                         .flex_none()
@@ -4170,7 +4170,7 @@ fn render_step_routing(
                                 .debug_selector(move || dbg)
                                 .xsmall()
                                 .h(px(metrics::COMPACT_CONTROL))
-                                .px(px(9.))
+                                .px_n(space::_10)
                                 .outline()
                                 .cursor_pointer()
                                 .label(template_label(lang, key))
@@ -4575,7 +4575,7 @@ fn render_step_routing(
                                             h_flex()
                                                 .flex_shrink_0()
                                                 .items_center()
-                                                .gap(px(2.))
+                                                .gap_n(space::_2)
                                                 .child(
                                                     div()
                                                         .flex_none()

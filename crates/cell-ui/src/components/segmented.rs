@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::components::count_badge::CountBadge;
+use crate::components::lamp::{Lamp, LampState};
 use crate::effects::frosted::{self, GlassSpec};
 use crate::foundation::{
     icons::Icon,
@@ -25,15 +26,19 @@ use crate::primitives::{
     surface::{Look, Rounding},
 };
 
-/// 分段的一项：值、字样、可选的字前图标与计数。
+/// 分段的一项：值、字样、可选的字前图标、红绿灯状态灯与计数。
 #[derive(Clone, Debug)]
 pub struct SegmentItem {
     pub value: SharedString,
     pub label: SharedString,
     /// 字前的图标（web items 的 icon）；Spinner 一律在转
     pub icon: Option<Icon>,
+    /// 可选的 CrommaCode 5×5 LED 红绿灯状态灯（排在字前）
+    pub lamp: Option<LampState>,
     pub count: u64,
     pub count_muted: bool,
+    /// 若为 true，计数以安静的等宽数字直接跟随标签，不画红/灰实心角标球
+    pub count_plain: bool,
 }
 
 impl SegmentItem {
@@ -43,13 +48,26 @@ impl SegmentItem {
             value: value.into(),
             label: label.into(),
             icon: None,
+            lamp: None,
             count: 0,
             count_muted: false,
+            count_plain: false,
         }
     }
     /// 字前的图标。
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+    /// 字前的 CrommaCode 红绿灯矩阵指示器。
+    pub fn lamp(mut self, state: LampState) -> Self {
+        self.lamp = Some(state);
+        self
+    }
+    /// 计数改用轻量等宽数字（与 Lamp 搭配，不画冗余实心球）。
+    pub fn plain_count(mut self, count: u64) -> Self {
+        self.count = count;
+        self.count_plain = true;
         self
     }
 }
@@ -398,9 +416,23 @@ impl RenderOnce for Segmented {
                 .text_color(ink_text)
                 .when(live && (!on || on_reselect.is_some()), |d| d.cursor_pointer())
                 .when(self.disabled, |d| d.cursor_not_allowed())
+                .when_some(item.lamp, |d, state| d.child(Lamp::new(state).size(12.)))
                 .children(icon)
                 .when(!bare, |d| d.child(item.label.clone()))
-                .when(!bare && item.count > 0, |d| {
+                .when(!bare && item.count > 0 && item.count_plain, |d| {
+                    d.child(
+                        div()
+                            .type_style(style::CAPTION.tabular())
+                            .mono()
+                            .text_color(if on {
+                                ink(c::MUTED_FOREGROUND, cx)
+                            } else {
+                                ink_alpha(c::MUTED_FOREGROUND, 0.78, cx)
+                            })
+                            .child(item.count.to_string()),
+                    )
+                })
+                .when(!bare && item.count > 0 && !item.count_plain, |d| {
                     d.child(CountBadge::new(Some(item.count)).muted(item.count_muted))
                 })
                 .when_some(on_change.filter(|_| !on), {

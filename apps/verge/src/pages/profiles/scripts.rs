@@ -679,7 +679,7 @@ pub(super) fn render_inline_script(
             .justify_center()
             .gap_3()
             .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(16.))
+            .py_n(space::_16)
             .child(
                 div()
                     .type_style(style::BASE)

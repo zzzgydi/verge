@@ -12,6 +12,6 @@ members:
   fonts/: 内嵌字体目录（ttf/ 含 Cell Sans、Cell Sans Latin、Google Sans Code）
   fx/: 零依赖逐像素特效数学核叶 crate（cell-ui-fx）
   icons/: 内嵌 SVG 图标集（cell-icons/ Hugeicons Stroke Rounded、brand/、media/、social/）
-  src/: 单向六层组件源码（foundation → geometry → primitives → effects → components → chat/maker/viewer/showcase）
+  src/: 单向六层组件源码（foundation → geometry → primitives → effects → components[含 lamp 5×5 LED 红绿灯矩阵] → chat/maker/viewer/showcase）
   vendor/: 本地 vendored GPUI 补丁源码树（gpui-pre*）
 [PROTOCOL]: 变更时更新此头部，然后检查 GEMINI.md

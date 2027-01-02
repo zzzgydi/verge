@@ -3,10 +3,10 @@ use super::*;
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
 use cell_ui::tokens::{
-    icon as cell_icon, radius as cell_radius, rail as cell_rail, role::line, space,
+    icon as cell_icon, radius as cell_radius, role::line, space,
 };
 use cell_ui::{
-    Icon as CellIcon, Look, Rounding, SidebarButton, SurfaceExt as _, TwExt as _,
+    Icon as CellIcon, Lamp, LampState, Look, Rounding, SidebarButton, SurfaceExt as _, TwExt as _,
     TwSurfaceExt as _, click_center_sq, hrule_subtle, row, style,
 };
 use gpui_kit::component::tooltip::Tooltip;
@@ -480,7 +480,7 @@ pub(crate) const ENTRIES: [(Page, &str, CellIcon); 9] = [
     (Page::Proxies, "proxies.title", CellIcon::Globe),
     (Page::Profiles, "profiles.title", CellIcon::FileText),
     (Page::Rules, "rules.title", CellIcon::BookOpen),
-    (Page::Connections, "connections.title", CellIcon::Network),
+    (Page::Connections, "connections.title", CellIcon::Activity),
     (Page::Test, "test.title", CellIcon::Bolt),
     (Page::Mitm, "mitm.title", CellIcon::Inspect),
     (Page::Logs, "logs.title", CellIcon::SquareTerminal),
@@ -497,7 +497,7 @@ pub(crate) const fn icon_for_page(page: Page) -> CellIcon {
         Page::Proxies => CellIcon::Globe,
         Page::Profiles => CellIcon::FileText,
         Page::Rules => CellIcon::BookOpen,
-        Page::Connections => CellIcon::Network,
+        Page::Connections => CellIcon::Activity,
         Page::Test => CellIcon::Bolt,
         Page::Mitm => CellIcon::Inspect,
         Page::Logs => CellIcon::SquareTerminal,
@@ -574,12 +574,6 @@ fn sidebar_nav_label(lang: Lang, text: &str) -> String {
         }
         _ => text.to_string(),
     }
-}
-
-fn reveal(element: Div, id: impl Into<ElementId>, expanded: f32) -> impl IntoElement {
-    element.with_spring(id, sidebar_motion(expanded), |element, value| {
-        element.opacity(value.clamp(0., 1.))
-    })
 }
 
 /// Overlays `cell_bridge::list_rims` measured strictly post-prepaint so progressive
@@ -678,26 +672,18 @@ impl MainView {
         let active = self.state.page == page;
         let label_raw = tr(lang, label_key);
         let tooltip_label: SharedString = label_raw.into();
-        let mitm_live_dot = (page == Page::Mitm && self.state.tap_status.running).then(|| {
-            let dot_color = if self
+        let mitm_lamp_state = (page == Page::Mitm && self.state.tap_status.running).then(|| {
+            if self
                 .state
                 .tap_status
                 .diagnosis
                 .as_ref()
                 .is_some_and(|d| !d.taken_over)
             {
-                ink(c::WARNING, cx)
+                LampState::Waiting
             } else {
-                ink(c::SUCCESS, cx)
-            };
-            div()
-                .debug_selector(|| "nav-mitm-live-dot".into())
-                .absolute()
-                .right(px(if collapsed { 9. } else { 11. }))
-                .top(px(if collapsed { 8. } else { 13. }))
-                .size(px(6.))
-                .rounded_full()
-                .bg(dot_color)
+                LampState::Running
+            }
         });
 
         if collapsed {
@@ -716,38 +702,71 @@ impl MainView {
                     .hover(ink(c::HOVER, cx))
                     .press(ink(c::ACCENT_PRESSED, cx))
             };
+            let dot_ring = if active {
+                ink(c::SIDEBAR_SELECTED, cx)
+            } else {
+                ink(c::WINDOW, cx)
+            };
+            let collapsed_dot = mitm_lamp_state.map(|state| {
+                let dot_color = match state {
+                    LampState::Waiting => ink(c::WARNING, cx),
+                    _ => ink(c::SUCCESS, cx),
+                };
+                div()
+                    .debug_selector(|| "nav-mitm-live-dot".into())
+                    .absolute()
+                    .top(px(space::_4))
+                    .right(px(space::_6))
+                    .size(px(space::_8))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(dot_ring)
+                    .bg(dot_color)
+            });
+            let button = div()
+                .id(SharedString::from(format!("nav-{page:?}")))
+                .debug_selector(move || format!("nav-{page:?}"))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .w(px(crate::appearance::metrics::SIDEBAR_COLLAPSED_ITEM_W))
+                .h(px(crate::appearance::metrics::SIDEBAR_COLLAPSED_ITEM_H))
+                .cursor_pointer()
+                .tooltip(move |window, cx| {
+                    Tooltip::new(tooltip_label.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
+                .child(icon.el(cell_icon::MD, icon_color))
+                .when_some(collapsed_dot, |el, dot| el.child(dot))
+                .surface(Rounding::squircle(cell_radius::CONTROL), look);
             return row()
                 .id(SharedString::from(format!("nav-row-{page:?}")))
-                .relative()
                 .w_full()
                 .justify_center()
-                .child(
-                    click_center_sq(
-                        SharedString::from(format!("nav-{page:?}")),
-                        cell_rail::ITEM,
-                    )
-                    .debug_selector(move || format!("nav-{page:?}"))
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(tooltip_label.clone()).build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
-                    .child(icon.el(cell_icon::MD, icon_color))
-                    .capsule_look(look),
-                )
-                .when_some(mitm_live_dot, |el, dot| el.child(dot))
+                .child(button)
                 .into_any_element();
         }
 
         let display_label = sidebar_nav_label(lang, label_raw);
-        let nav_button = SidebarButton::new(SharedString::from(format!("nav-btn-{page:?}")))
+        let mut nav_button = SidebarButton::new(SharedString::from(format!("nav-btn-{page:?}")))
             .label(display_label)
             .active(active)
             .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)));
-        let nav_button = if active {
+        nav_button = if active {
             nav_button.leading(icon.el(cell_icon::MD, cx.theme().primary))
         } else {
             nav_button.icon(icon)
         };
+        if let Some(state) = mitm_lamp_state {
+            nav_button = nav_button.trailing(
+                div()
+                    .debug_selector(|| "nav-mitm-live-dot".into())
+                    .flex_shrink_0()
+                    .child(Lamp::new(state).size(space::_12)),
+            );
+        }
         div()
             .id(SharedString::from(format!("nav-row-{page:?}")))
             .debug_selector(move || format!("nav-{page:?}"))
@@ -755,8 +774,110 @@ impl MainView {
             .w_full()
             .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
             .child(nav_button)
-            .when_some(mitm_live_dot, |el, dot| el.child(dot))
             .into_any_element()
+    }
+
+    /// CrommaCode 1:1 unified 48px window header: traffic lights → clean sidebar toggle
+    /// → quiet drag area → platform window controls (on Windows/Linux CSD).
+    pub(super) fn window_header(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        use crate::appearance::metrics;
+        let lang = self.lang();
+        let has_native_lights = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let toggle_tip: SharedString = tr(lang, "sidebar.toggle").into();
+        let toggle_btn = click_center_sq("sidebar-toggle", cell_ui::tokens::role::control::SMALL)
+            .debug_selector(|| "sidebar-toggle".into())
+            .flex_shrink_0()
+            .tooltip(move |window, cx| Tooltip::new(toggle_tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .child(CellIcon::SidebarOpen.el(cell_icon::MD, ink(c::GLYPH, cx)))
+            .capsule_look(
+                Look::new()
+                    .hover(ink(c::HOVER, cx))
+                    .press(ink(c::ACCENT_PRESSED, cx)),
+            );
+
+        let brand = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(space::_6))
+            .pl(px(space::_4))
+            .child(
+                svg()
+                    .path("branding/logo.svg")
+                    .size(px(cell_icon::MD))
+                    .text_color(ink(c::GLYPH, cx)),
+            )
+            .child(
+                div()
+                    .type_style(style::LABEL)
+                    .text_color(ink(c::MUTED_FOREGROUND, cx))
+                    .child("Verge"),
+            );
+
+        let drag_middle =
+            crate::pages::components::window_drag_region("window-header-drag", window, cx)
+                .debug_selector(|| "window-header-drag".into())
+                .flex_1()
+                .min_w_0()
+                .h_full();
+
+        let desktop_titlebar = crate::view::uses_desktop_titlebar(window);
+        let content = h_flex()
+            .id("window-header")
+            .debug_selector(|| "window-header".into())
+            .w_full()
+            .h(px(metrics::WINDOW_HEADER_HEIGHT))
+            .flex_shrink_0()
+            .items_center()
+            .bg(ink(c::WINDOW, cx))
+            .when(has_native_lights, |el| {
+                el.child(
+                    crate::pages::components::window_drag_region(
+                        "window-header-lights-spacer",
+                        window,
+                        cx,
+                    )
+                    .debug_selector(|| "window-header-lights-spacer".into())
+                    .w(px(metrics::MACOS_TRAFFIC_LIGHT_RESERVE_W))
+                    .h_full()
+                    .flex_shrink_0(),
+                )
+            })
+            .when(!has_native_lights, |el| {
+                el.pl(px(metrics::WINDOW_INSET))
+            })
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(space::_4))
+                    .child(toggle_btn)
+                    .child(brand),
+            )
+            .child(drag_middle);
+
+        if desktop_titlebar {
+            div()
+                .debug_selector(|| "desktop-window-titlebar".into())
+                .w_full()
+                .flex_shrink_0()
+                .child(
+                    TitleBar::new()
+                        .h(px(metrics::WINDOW_HEADER_HEIGHT))
+                        .bg(ink(c::WINDOW, cx))
+                        .border_b_0()
+                        .child(content.flex_1().min_w_0()),
+                )
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        }
     }
 
     pub(super) fn sidebar(
@@ -768,24 +889,16 @@ impl MainView {
         let collapsed = self.sidebar_collapsed;
         let expanded = if collapsed { 0. } else { 1. };
         let lang = self.lang();
-        let top_safe_height = if cfg!(target_os = "macos") && !window.is_fullscreen() {
-            metrics::MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT
-        } else if crate::view::uses_desktop_titlebar(window) {
-            0.
-        } else {
-            metrics::WINDOW_INSET
-        };
-        let drag_strip =
-            crate::pages::components::window_drag_region("sidebar-window-drag", window, cx)
-                .debug_selector(|| "sidebar-window-drag".into())
-                .w_full()
-                .h(px(top_safe_height))
-                .flex_shrink_0();
 
         let mut navigation = v_flex().gap(px(space::_2));
         for (page, label_key, icon) in ENTRIES {
             if page == Page::Settings {
-                navigation = navigation.child(div().px(px(space::_8)).py(px(space::_4)).child(hrule_subtle(cx)));
+                navigation = navigation.child(
+                    div()
+                        .px(px(space::_8))
+                        .py(px(space::_4))
+                        .child(hrule_subtle(cx)),
+                );
             }
             navigation = navigation.child(self.render_sidebar_nav_item(
                 page,
@@ -808,50 +921,11 @@ impl MainView {
             cx,
         ));
 
-        let toggle_icon = if collapsed {
-            CellIcon::SidebarOpen
-        } else {
-            CellIcon::SidebarClose
-        };
-        let toggle_tip: SharedString = tr(lang, "sidebar.toggle").into();
-        let toggle_btn = click_center_sq("sidebar-toggle", space::_32)
-            .debug_selector(|| "sidebar-toggle".into())
-            .tooltip(move |window, cx| Tooltip::new(toggle_tip.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_sidebar(cx);
-            }))
-            .child(toggle_icon.el(cell_icon::MD, ink(c::GLYPH, cx)))
-            .capsule_look(
-                Look::new()
-                    .hover(ink(c::HOVER, cx))
-                    .press(ink(c::ACCENT_PRESSED, cx)),
-            );
-
         let show_traffic = self.state.page != Page::Home;
         let offline = self.state.core_status == crate::ui::CoreStatus::Offline;
         self.sidebar_traffic.update(cx, |strip, cx| {
             strip.sync(show_traffic, collapsed, offline, lang, cx);
         });
-
-        let brand_emblem = div()
-            .size(px(space::_28))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                svg()
-                    .path("branding/logo.svg")
-                    .size(px(16.))
-                    .text_color(ink(c::FOREGROUND, cx)),
-            )
-            .surface(
-                Rounding::squircle(cell_radius::MD),
-                Look::new()
-                    .fill(ink(c::CARD, cx))
-                    .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
-                    .clip(),
-            );
 
         let nav_scroll_handle = window
             .use_keyed_state("sidebar-nav-scroll", cx, |_, _| ScrollHandle::new())
@@ -874,9 +948,7 @@ impl MainView {
             .debug_selector(|| "verge-sidebar".into())
             .h_full()
             .flex_shrink_0()
-            // The parent already paints the sidebar through the rounded frame.
             .overflow_hidden()
-            .child(drag_strip)
             .child(
                 v_flex()
                     .flex_1()
@@ -884,42 +956,7 @@ impl MainView {
                     .w_full()
                     .px(px(space::_6))
                     .pb(px(metrics::WINDOW_INSET))
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .h(px(44.))
-                            .w_full()
-                            .flex_shrink_0()
-                            .gap(px(space::_6))
-                            .child(reveal(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .items_center()
-                                    .gap(px(space::_10))
-                                    .whitespace_nowrap()
-                                    .child(brand_emblem)
-                                    .child(
-                                        cell_bridge::fade_text(
-                                            "Verge",
-                                            style::PROSE,
-                                            false,
-                                            ink(c::FOREGROUND, cx),
-                                            cx,
-                                        )
-                                        .flex_1(),
-                                    ),
-                                "sidebar-brand",
-                                expanded,
-                            ))
-                            .child(toggle_btn)
-                            .with_spring(
-                                "sidebar-brand-px",
-                                sidebar_motion(6. + 10. * (1. - expanded)),
-                                |row, pad| row.px(px(pad.max(0.))),
-                            ),
-                    )
+                    .gap(px(space::_8))
                     .child(div().flex_1().min_h_0().w_full().child(nav_viewport))
                     .when(show_traffic, |col| {
                         col.child(

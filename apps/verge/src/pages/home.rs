@@ -1184,7 +1184,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
         .flex_1()
         .min_w_0()
         .px(px(metrics::PAGE_INSET))
-        .py(px(18.))
+        .py_n(space::_16)
         .justify_between()
         .gap_n(space::_8)
         .child(
@@ -1540,7 +1540,7 @@ fn profile_column(view: &MainView, group_count: usize, cx: &mut Context<MainView
         .flex_1()
         .min_w_0()
         .px(px(metrics::PAGE_INSET))
-        .py(px(18.))
+        .py_n(space::_16)
         .justify_between()
         .gap_n(space::_10)
         .child(
@@ -1670,9 +1670,9 @@ fn profile_resource_stats(
         .min_w_0()
         .flex_wrap()
         .items_center()
-        .gap_x(px(2.))
-        .gap_y(px(2.))
-        .mx(px(-4.))
+        .gap_x_n(space::_2)
+        .gap_y_n(space::_2)
+        .mx_n(-space::_4)
         .child(item(
             "home-view-groups",
             "home.groups",
@@ -1898,7 +1898,7 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
         .flex_1()
         .min_w_0()
         .px(px(metrics::PAGE_INSET))
-        .py(px(18.))
+        .py_n(space::_16)
         .gap_n(space::_8)
         .child(
             h_flex()

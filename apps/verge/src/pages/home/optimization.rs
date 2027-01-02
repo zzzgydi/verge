@@ -1108,13 +1108,13 @@ impl Panel {
             .min_w_0()
             .px_4()
             .pt_4()
-            .pb(px(3.))
+            .pb_n(space::_4)
             .gap_3()
             .child(self.hero_band(window, cx));
         let Some(report) = &self.snapshot.report else {
             return body.child(
                 card_shell(cx)
-                    .px(px(14.))
+                    .px_n(space::_14)
                     .py_3()
                     .child(note(tr(self.lang, "health.awaiting"), cx)),
             );

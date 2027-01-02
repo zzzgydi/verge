@@ -59,6 +59,10 @@ const N4_LEFT_FRAC: f32 = N3_RIGHT_FRAC + G3_W;
 const N4_CX_FRAC: f32 = N4_LEFT_FRAC + N4_W * 0.5;
 
 const STAGE_PAD_X: f32 = 16.0;
+const NODE_CARD_GAP: f32 = 5.0;
+const PILL_PAD_Y: f32 = 1.0;
+const CONFLICT_PILL_PAD_X: f32 = 7.0;
+const QUICK_ADD_PAD_X: f32 = 18.0;
 const CARD_TOP: f32 = 24.0;
 const CARD_HEIGHT: f32 = 76.0;
 const CARD_BOTTOM: f32 = CARD_TOP + CARD_HEIGHT;
@@ -852,7 +856,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .child(
                     v_flex()
                         .w_full()
-                        .pb(px(28.))
+                        .pb_n(space::_28)
                         .child(
                             section_bar(cx)
                                 .child(div().child(tr(lang, "mitm.routing.pipeline_title")))
@@ -1150,7 +1154,7 @@ fn render_flow_stage_section(
             div()
                 .w_full()
                 .px(px(STAGE_PAD_X))
-                .pb(px(12.))
+                .pb_n(space::_12)
                 .child(render_canvas_footnote(
                     visual_state,
                     captured_count,
@@ -1235,9 +1239,9 @@ fn node_card(
         .size_full()
         .min_w_0()
         .justify_center()
-        .px(px(12.))
-        .py(px(10.))
-        .gap(px(5.))
+        .px_n(space::_12)
+        .py_n(space::_10)
+        .gap_n(NODE_CARD_GAP)
         .squircle_look(
             radius::CARD,
             cell_ui::Look::new()
@@ -1267,8 +1271,8 @@ fn wire_pill(label: &'static str, color: Hsla, cx: &App) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(8.))
-        .py(px(1.))
+        .px_n(space::_8)
+        .py_n(PILL_PAD_Y)
         .rounded(px(999.))
         .bg(cx.theme().background)
         .border_1()
@@ -2273,8 +2277,8 @@ fn render_capture_rules_section(
     v_flex()
         .debug_selector(|| "mitm-routing-quick-add".into())
         .w_full()
-        .px(px(18.))
-        .py(px(14.))
+        .px_n(QUICK_ADD_PAD_X)
+        .py_n(space::_14)
         .gap_n(space::_12)
         .child(cell_bridge::cell_list_group(None, None, quick_rows, cx))
         .child(render_clean_rules_table(
@@ -2425,8 +2429,8 @@ fn render_clean_rules_table(
                         .when_some(all_http_bypass_note, |r, note| {
                             r.child(
                                 div()
-                                    .px(px(7.))
-                                    .py(px(1.))
+                                    .px_n(CONFLICT_PILL_PAD_X)
+                                    .py_n(PILL_PAD_Y)
                                     .rounded(px(999.))
                                     .bg(ink(c::MUTED, cx))
                                     .type_style(style::CAPTION)

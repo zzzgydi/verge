@@ -22,8 +22,10 @@ use crate::primitives::{
     surface::Look,
 };
 
-/// 轨道内距（1px 边 + 3px 槽垫 = 单边 4px，取自 tokens::role::switch::INSET）
+/// 轨道内距（tokens::role::switch::INSET = 4px；Surface 布局已占 1px 描边，内距须扣去 1px 描边）
 const TRACK_INSET: f32 = sw::INSET;
+const BORDER_WIDTH: f32 = 1.0;
+const INNER_PAD: f32 = TRACK_INSET - BORDER_WIDTH;
 
 /// 三档尺寸（与 web ui/switch.tsx 同档）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -106,8 +108,12 @@ impl RenderOnce for Switch {
         )
         .clamp(0., 1.);
 
-        // 微凹陶瓷指肚点（直径 ≈ thumb × 0.44）：开启态泛起品牌主色（Verge Violet）柔光
-        let dimple_size = (thumb * 0.44).round().max(4.);
+        // 微凹陶瓷指肚点：取偶数直径确保偶数拨钮内严格整数居中（6/12、8/16、10/20），零半像素偏移
+        let dimple_size = match self.size {
+            SwitchSize::Small => 6.0,
+            SwitchSize::Medium => 8.0,
+            SwitchSize::Large => 10.0,
+        };
         let dimple_fill = if on {
             mix(ink(c::INVERSE, cx), cx.theme().primary, 0.48)
         } else {
@@ -119,8 +125,8 @@ impl RenderOnce for Switch {
 
         let knob = center()
             .absolute()
-            .top(px(TRACK_INSET))
-            .left(px(TRACK_INSET + travel * x))
+            .top(px(INNER_PAD))
+            .left(px(INNER_PAD + travel * x))
             .size(px(thumb))
             .child(dimple)
             .capsule_look(switch_thumb(cx));
