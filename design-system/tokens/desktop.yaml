@@ -1,0 +1,352 @@
+# [INPUT]: 依赖 common.yaml 与 big.yaml 的锚与路径引用。
+# [OUTPUT]: 提供只有桌面读的令牌：Windows 窗口钮 caption、截图浮层 capture 与各段只桌面读的叶子（含本机终端的四色族 terminal-*、ANSI 十六色族 ansi-* 与几何 role.terminal、侧栏通行证卡 role.passCard、Maker GUI 套件 role.maker、增强对比度玻璃实线描边 glass.number.outline*、音量条浓度 chatBar.number.meterBarAlpha、动效三档直引 quick/grow/panel 与隐私模式过渡 motion.privacy）。
+# [POS]: 令牌源里桌面一端的一份。本文件的段只出到桌面。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 窗口钮（桌面 caption 模块，只在 Windows 画）：窗头最右一枚分段胶囊，照 CellCode workspace/header.rs 的 win_controls_pill。
+# 胶囊高 height、墨 fill 淡底、裁进 radius.md；段间竖线高 divider；
+# 悬停铺墨 hover、按下 press；关闭段悬停铺 destructive × closeHover、按下 closePress，字形转 destructive。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+caption:
+  height: *size24
+  divider: *size12
+  fill: *opacity0_04
+  hover: 0.075
+  press: 0.11
+  closeHover: *opacity0_16
+  closePress: *opacity0_24
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 截图（桌面 capture 模块，照微信桌面与 Snipaste）：全屏浮层、选区外压暗、兴奋色描边；拉柄与工具条贴选区外侧
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+capture:
+  dim: *opacity0_5
+  border: *stroke2
+  handle: *size8
+  grab: *space8
+  labelGap: *space6
+  labelHeight: *size20
+  labelPad: *space6
+  barGap: *space8
+  barPad: *space4
+  barButtonGap: *space4
+  dragSlop: *space4
+  minSide: *size8
+
+# color 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+color:
+  # 分段控件选中项小卡与 Tag 受色态的垫底：亮色取卡纸 paper.0，暗色取 accent。
+  segment-thumb: { light: '{ramp.paper.0}', dark: var(--accent) }
+  # 侧栏未展开票面与侧栏字。
+  sidebar-card: { light: '{ramp.paper.2}', dark: '{ramp.night.2}' }
+  sidebar-foreground: { light: '{ramp.paper.13}', dark: '{ramp.night.13}' }
+  # 侧栏四张票的品牌色卡（底 · 字）。
+  ticket-chat: { light: '#2f6bf0', dark: '#2a5fd6' }
+  ticket-chat-ink: { light: '{ramp.paper.0}', dark: '#f2f6ff' }
+  ticket-apps: { light: '#d97757', dark: '#c4664a' }
+  ticket-apps-ink: { light: '{ramp.paper.0}', dark: '#fff4ea' }
+  ticket-discover: { light: '#1f9d6b', dark: '#1b8a5e' }
+  ticket-discover-ink: { light: '{ramp.paper.0}', dark: '#eafff5' }
+  # 导航轨键帽未选中的字形灰。
+  rail-glyph: { light: var(--glyph) }
+  # 侧栏选中行的字与侧栏描边（桌面侧栏的票与行读）。
+  sidebar-accent-foreground: { light: var(--foreground) }
+  sidebar-border: { light: var(--border) }
+  # 毛玻璃的边
+  media-bar-edge: { light: 'rgba(255, 255, 255, 0.14)' }
+  # 终端 16 色，次序同 ANSI 0..15，照 CellCode tokens.toml 的 [ansi.light] · [ansi.dark] 逐值（OKLCH）。
+  # 浅底常色明度 0.50 左右、亮色再提一档，white 两档落在纸阶；暗底常色 0.70 左右，black 两档落在夜纸阶：两种底上都不消失。
+  ansi:
+    black: { light: oklch(0.200 0.014 78), dark: oklch(0.345 0.011 78) }
+    red: { light: oklch(0.540 0.180 27), dark: oklch(0.680 0.170 27) }
+    green: { light: oklch(0.540 0.130 145), dark: oklch(0.720 0.140 145) }
+    yellow: { light: oklch(0.620 0.125 80), dark: oklch(0.800 0.130 80) }
+    blue: { light: oklch(0.520 0.130 255), dark: oklch(0.700 0.120 255) }
+    magenta: { light: oklch(0.520 0.150 330), dark: oklch(0.700 0.140 330) }
+    cyan: { light: oklch(0.560 0.090 200), dark: oklch(0.760 0.090 200) }
+    white: { light: oklch(0.625 0.019 78), dark: oklch(0.890 0.010 78) }
+    bright-black: { light: oklch(0.545 0.018 78), dark: oklch(0.560 0.014 78) }
+    bright-red: { light: oklch(0.620 0.190 27), dark: oklch(0.760 0.160 27) }
+    bright-green: { light: oklch(0.620 0.150 145), dark: oklch(0.800 0.140 145) }
+    bright-yellow: { light: oklch(0.700 0.140 80), dark: oklch(0.870 0.130 80) }
+    bright-blue: { light: oklch(0.600 0.140 255), dark: oklch(0.780 0.110 255) }
+    bright-magenta: { light: oklch(0.600 0.160 330), dark: oklch(0.780 0.130 330) }
+    bright-cyan: { light: oklch(0.650 0.100 200), dark: oklch(0.840 0.080 200) }
+    bright-white: { light: oklch(0.330 0.016 78), dark: oklch(0.972 0.006 78) }
+  # Maker 发射流光粒子三色（maker/launch.rs 读）
+  avatar-lucy-rainbow-1: { light: '{ramp.state.destructive}' }
+  avatar-lucy-rainbow-3: { light: '{ramp.state.success}' }
+  avatar-lucy-rainbow-4: { light: '{ramp.state.info}' }
+
+# mobile / home / chat / chatBar / discover 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+mobile:
+  number:
+    listAvatar: *avatarBigMedium
+
+home:
+  number:
+    rowAvatar: *avatarBigMedium
+    # 未读点的直径与剜出宿主底色的一圈环宽（环在盒外侧）。
+    badgeDot: *size8
+    badgeRing: *stroke2
+    # 角标上半那抹白光的起始不透明度（CellCode badge-sheen 的 white@0.22），自顶淡到半高处透明。
+    badgeSheen: 0.22
+
+# chat 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chat:
+  number:
+    # 气泡里引用块的上下内距。
+    quotePadV: *space4
+    # 一行小字的字形。
+    lineIcon: *iconBigSm
+
+chatBar:
+  number:
+    cardPadL: *space12
+    cardPadR: *space10
+    cardPadTop: *space12
+    cardPadBottom: *space10
+    cardGap: *space10
+    # 听写与录音药丸：音量点那一行的高、点距与停止钮的方块边长（桌面画方块，web 用 StopGlyph）。
+    meterStop: 10
+    # 音量条的墨浓度（web MeterPill 的 bg-foreground/70）。
+    meterBarAlpha: 0.7
+
+discover:
+  number:
+    # 地图的定位钮（玻璃圆钮，贴右页边）与本人落点的签。
+    mapLocateTop: *space12
+    mapChipHeight: *size24
+    mapChipPadH: *space10
+    # 点赞迸发的分段点：进度走到这里，心形到峰值、粒子迸开。
+    likeSplit: 0.4
+  count:
+    # 赞与评论区：预览最近几条、每条至多几行。
+    summaryCommentLines: 3
+
+# role 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+role:
+  control:
+    # large 自这个窗宽起长一格。
+    wideFrom: *width1280
+  page:
+    proseMax: *width420
+  modal:
+    headerHeight: '{role.header.panel}'
+    headerPadL: *space16
+    headerPadR: *space12
+  download:
+    cardGap: *space12
+    cardPad: *space16
+    platformIcon: *size48
+    nameGap: *space12
+  scrim:
+    # 桌面模态遮罩的浓度，亮暗两值。
+    veil: { light: 0.28, dark: 0.55 }
+    # 抽屉开着时 dashboard 上那层遮罩的浓度，乘模态遮罩的 veil。
+    drawer: *opacity0_5
+  ticket:
+    dashGap: 3
+  shell:
+    floatHead: *size48
+    floatHeadPadL: *space12
+    floatHeadPadR: *space6
+    floatPad: *space6
+    floatInset: *space6
+    floatWidth: '{role.peer.width}'
+  menu:
+    subGap: *space6
+    aimEdge: 14
+    aimBridge: *space6
+  party:
+    rowFace: *avatarBigInline
+  profile:
+    # 「我」页头的大头像与资料行首的小脸（web 直接取头像档的 large 与 small）。
+    meAvatar: *avatarBigLarge
+    infoAvatar: *avatarBigSmall
+    meAvatarGap: *space14
+    cardActionIcon: 22
+    infoPadV: *space10
+  field:
+    clearIcon: *iconBigXs
+  browser:
+    progressMin: 0.08
+  # 本机终端（app/src/home/tabs/terminal）：网格四周的内边距 pad、SGR 2 暗字与 Dim 系列色的浓度 dim（CellCode element.rs 的 0.7）；字族恒是 typeface::MONO。
+  terminal:
+    pad: *space8
+    dim: 0.7
+  # 侧栏应用通行证卡（components/pass_card.rs 与 pass_band.rs，照 CellCode gui_kit/pass_card.rs · paper/pass_band.rs 逐值）：
+  # 外角 radius、内色带同心角 bandRadius（10 − 4 − 1）、内距 pad、段缝 gap、色带高 bandHeight、20×20 凸起印章 stamp 与角 stampRadius、
+  # 三枚等宽统计胶囊高 statHeight 与角 statRadius、内撕线 perf（票孔 notch、虚线 dash · dashGap）、底行六格蚀刻蜜蜂 beeRow · beeIcon · beeSlots、
+  # 收起高 collapsed 38 与展开高 expanded 99、空闲色带去饱和度 idleGray、斜条纹节距 stripePitch · 忙态周期 stripeCycle · 慢速周期 stripeSlow · 浓度 stripeAlpha、呼吸周期 breathePeriod 与底限 breatheDim。
+  passCard:
+    radius: *bigLg
+    bandRadius: 5
+    pad: *space4
+    gap: *space2
+    bandHeight: *size28
+    stamp: *size20
+    stampRadius: *bigSm
+    statHeight: *size20
+    statRadius: *bigSm
+    perf: *space8
+    notch: 4.5
+    dash: *space2
+    dashGap: 3
+    beeRow: *size20
+    beeIcon: *iconBigSm
+    beeSlots: 6
+    collapsed: 38
+    expanded: 99
+    idleGray: *opacity0_4
+    stripePitch: 14
+    stripeCycle: 0.24
+    stripeSlow: 0.923
+    stripeAlpha: 0.18
+    breathePeriod: 1.6
+    breatheDim: *opacity0_4
+  # Maker / Agent GUI 套件（maker/*，照 CellCode crates/app/src/gui_kit 与 agent 逐值）：
+  # 对话列宽 column 720、欢迎标 heroMark 112 与标题字号 heroTitle 26、扫光周期 shinePeriod · 带宽 shineBand、
+  # 气泡发射弹道弹簧 launchSecs · launchBounce 与闪电光带 launchJetSecs、气泡最宽比 bubbleMaxRatio 与长文自动折行阈 bubbleFoldLines · bubbleFoldChars、
+  # 思考梦泡内距 dreamPadX · dreamPadY · 着色器外溢 dreamBleed · 最小缩放 dreamScaleMin · 光标 dreamCursor · 词流速 dreamStreamCps · 三点帧率 dreamDotsFps、
+  # 折线树宽 elbowWidth、实时聚焦灯进退 spotlightEnter · spotlightExit、工作卡输出上限 toolDetailMax、差异行号栏 diffGutter · 洗底 diffWash、
+  # 字符山丘全高 moundFullHeight · 进退 moundEnter · moundExit · 弹簧频率 moundOmega · 阻尼比 moundZeta、
+  # 粒子工具迸发 particleToolSecs · 思考逆喷 particleThinkSecs、Seed 浮现上限 revealMaxSecs、
+  # 左缘轮次导轨 railWidth · 刻线 railTick · 三档宽 railTickRest · railTickActive · railTickPeak · 静置淡出 railIdleAlpha · railIdleDelay、
+  # 输入区跑马灯架 composerShelfHeight · 容器角 composerRadius · 四态圆钮 composerAction · 骑行附件 composerAttach · 用量条高 composerMeterHeight、
+  # 手牌票据内距 handPad · 头高 handHeader · 撕线 handPerf · 站立两宽 handWidth · handWide · 邻卡避让 handDodge、回底圆钮 jumpLatest。
+  maker:
+    column: 720
+    heroMark: 112
+    shinePeriod: 1.6
+    shineBand: *opacity0_32
+    launchSecs: 0.62
+    launchBounce: 0.28
+    launchJetSecs: 0.42
+    bubbleMaxRatio: 0.85
+    bubbleFoldLines: 10
+    bubbleFoldChars: 600
+    dreamPadX: *space16
+    dreamPadY: *space10
+    dreamBleed: *space20
+    dreamScaleMin: *opacity0_12
+    dreamCursor: 5.5
+    dreamStreamCps: 180
+    dreamDotsFps: 24
+    elbowWidth: *size16
+    spotlightEnter: 0.22
+    spotlightExit: 0.16
+    toolDetailMax: 220
+    diffGutter: *size32
+    diffWash: 0.1
+    moundFullHeight: 152
+    moundEnter: 0.3
+    moundExit: 0.62
+    moundOmega: 15.5
+    moundZeta: 0.78
+    particleToolSecs: 0.13
+    particleThinkSecs: 0.2
+    revealMaxSecs: 0.7
+    railWidth: *size28
+    railTick: *stroke2
+    railTickRest: *space6
+    railTickActive: 9.5
+    railTickPeak: 22
+    railIdleAlpha: 0.42
+    railIdleDelay: 2
+    composerShelfHeight: *size32
+    composerRadius: *bigXl
+    composerAction: *size24
+    composerAttach: *size56
+    composerMeterHeight: *space4
+    handPad: *space6
+    handHeader: 38
+    handPerf: *space14
+    handWidth: 310
+    handWide: *width440
+    handDodge: 34
+    jumpLatest: *size28
+
+# motion 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+motion:
+  transitions:
+    # 到达的真图淡入。
+    arrive: *motionLow
+    # 载入细线的收尾：长满后淡出。
+    loadLineFade: *motionBase
+    # CellCode 动效三档直引（通行证卡开合与蜂槽淡入）：quick · grow · panel。
+    quick: *motionLow
+    grow: *motionBase
+    panel: *motionHigh
+  exceptions:
+    # 点赞迸发一趟。
+    like: { seconds: '{discover.seconds.likeDuration}', ease: keyboard }
+  # 隐私模式（components/privacy.rs，照 CellCode motion.privacy 逐值）：开合的过渡走 sweep 秒；过渡是一道波，按字在窗里的高度先后起步，spread 是波头到波尾占整段过渡的比例。
+  privacy:
+    sweep: 0.52
+    spread: 0.55
+  pass:
+    scatter: 0.35         # 起飞时刻的随机幅度（秒）
+    skew: 0.4             # 起飞顺对角线错开的秒
+    pitchMin: 1.5         # 粒的最小边长（点）
+    fieldSpeed: 0.16      # 颗粒渐变的流速
+    fieldAngle: 100       # 色带走向（度）
+    fieldFlow: 1.1
+    fieldWaves: 1
+    fieldSilk: 0.35
+    fieldSeed: 1
+    grain: 0.06           # 胶片颗粒的浓度
+    grainRate: 24         # 颗粒换帧的频率
+    # 卡（设计框里的点，乘 k）：窗窄时收到窗宽的 cardShare，角占卡宽 cardRadius。
+    # 卡面左上一行高 markRow，内距 chipInset，芯片 chipWidth × chipHeight。
+    cardWidth: 400
+    cardShare: 0.42
+    cardRatio: 1.586
+    cardRadius: 0.0856
+    markRow: *size28
+    chipInset: *space24
+    chipGap: *space16
+    chipWidth: *size48
+    chipHeight: *size36
+    tremor: 1.5           # 卡颤抖的位移（点）
+    tremorTilt: 0.0035    # 卡颤抖的转角（弧度）
+    tremorRise: 0.2       # 颤抖升满（秒）
+    tremorFall: 0.9       # 最后一粒起飞后颤抖收尽（秒）
+    drain: 0.6            # 起吸后 passSweep × drain 秒，字由白转墨
+    fall: 0.8             # 卡从抬起到落出窗底（秒）
+    fallLift: 14          # 预备抬起的高（点）
+    fallAnticipate: 0.18  # 预备占 fall 的比例
+    fallTilt: 0.16        # 落出窗底时的转角（弧度）
+    count:
+      maxParticles: 120000 # 一窗的粒数上限
+
+# rail 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+rail:
+  item: *size36
+  row: *size28
+  icon: *iconBigSm
+  navHoverFill: 0.6
+
+# shellLayout 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+shellLayout:
+  # 主窗的缺省大小与最小高。
+  windowWidth: *width1280
+  windowHeight: 820
+  windowMinHeight: 600
+  # 发现页：定宽阅读栏 feedColumn 在内容区居中，页头之下是一张贴窗底的卡。
+  feedColumn: *width640
+  # 设置外观页控件列宽 settingsControl。
+  settingsControl: *width240
+
+# panel 段里只桌面读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+panel:
+  headerHeight: '{role.header.panel}'
+  gap: *space6
+  rowInset: *space8
+
+# glass 段里只桌面读的叶：系统「增强对比度」打开时的实线描边（primitives/skin.rs 读）。
+glass:
+  number:
+    outlineWidth: 1
+    outlineOpacity: 0.6

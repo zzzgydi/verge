@@ -357,12 +357,10 @@ pub(crate) fn render_overlay(
                 .occlude()
                 .bg(overlay_scrim_color(cx, progress))
                 .when(cfg!(target_os = "linux"), |scrim| {
-                    let corners = gpui_kit::component::window_corner_radii(window, cx);
-                    scrim
-                        .rounded_bl(corners.bottom_left)
-                        .rounded_br(corners.bottom_right)
+                    let r = px(cell_ui::tokens::radius::SURFACE);
+                    scrim.rounded_bl(r).rounded_br(r)
                 })
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if event.button == MouseButton::Left {
@@ -390,7 +388,7 @@ pub(crate) fn render_overlay(
                 .border_color(floating_card_border(cx))
                 .shadow(floating_card_shadows(cx, progress))
                 .overflow_hidden()
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())

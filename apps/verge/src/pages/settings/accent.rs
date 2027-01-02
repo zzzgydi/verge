@@ -300,8 +300,6 @@ fn slider_row(
         .child(div().w(px(64.)).child(label))
         .child(
             Slider::new(state)
-                .track_focus(&focus)
-                .accessibility_label(label)
                 .flex_1()
                 .child(
                     SliderTrack::new(state)

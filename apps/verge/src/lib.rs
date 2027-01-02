@@ -1,6 +1,7 @@
 mod appearance;
 pub mod application;
 mod assets;
+pub(crate) mod cell_bridge;
 pub mod cli;
 pub mod config;
 pub mod daemon;

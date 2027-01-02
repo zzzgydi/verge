@@ -55,7 +55,8 @@ tokio-util = "0.7"
 tungstenite = "0.30.0"
 url = "2.5"
 global-hotkey = "0.8.0"
-gpui-kit = { version = "1.1.0", features = ["tree-sitter-yaml", "tree-sitter-javascript"] }
+cell-ui = { path = "../../crates/cell-ui" }
+gpui-kit = { version = "=0.7.0", features = ["tree-sitter-yaml", "tree-sitter-javascript"] }
 verge-helper-protocol = { path = "../../crates/verge-helper-protocol" }
 
 [target.'cfg(unix)'.dependencies]
@@ -112,7 +113,7 @@ ksni = { version = "0.3", features = ["blocking"] }
 tar = { version = "0.4.47", default-features = false }
 
 [dev-dependencies]
-gpui-kit = { version = "1.1.0", features = ["test-support"] }
+gpui-kit = { version = "=0.7.0", features = ["test-support"] }
 tokio = { version = "1.53.2", features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]

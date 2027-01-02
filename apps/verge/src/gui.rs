@@ -631,7 +631,7 @@ pub fn run() {
         cx.bind_keys([KeyBinding::new(refresh_key, RefreshPage, Some("Verge"))]);
         let mut notifier = MacNotifier::new(ProcessRunner);
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(720.)), cx)),
+            window_bounds: Some(WindowBounds::centered(size(px(1100.), px(720.)), cx)),
             window_min_size: Some(size(px(960.), px(640.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(crate::identity::AppChannel::current().name().into()),
@@ -686,7 +686,7 @@ pub fn run() {
         });
         cx.spawn(async move |cx| {
             let weak_view = {
-                let (handle, view) = open_window.await.expect("failed to open Verge window");
+                let (handle, view) = open_window.expect("failed to open Verge window");
                 let view_ref = view.downgrade();
                 // Activate after AppKit has finished creating and registering the window.
                 let _ = handle.update(cx, |_, window, cx| {

@@ -1732,7 +1732,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             .loading(busy)
             .disabled(busy)
             .when(!busy, |btn| btn.cursor_pointer())
-            .icon(IconName::Square)
+            .icon(IconName::CircleX)
             .label(tr(lang, "mitm.action.stop_short"))
             .tooltip(tr(lang, "mitm.action.stop"))
             .accessibility_label(tr(lang, "mitm.action.stop"))
@@ -2042,7 +2042,7 @@ fn render_diagnosis_banner(
                             .danger()
                             .disabled(busy)
                             .when(!busy, |btn| btn.cursor_pointer())
-                            .icon(IconName::Square)
+                            .icon(IconName::CircleX)
                             .label(tr(lang, "mitm.action.stop_short"))
                             .tooltip(tr(lang, "mitm.action.stop"))
                             .on_click(cx.listener(move |this, _, _, cx| {

@@ -668,7 +668,6 @@ pub fn apply_with_accent(mode: ThemeMode, accent: Option<AccentColor>, cx: &mut 
     c.list_active = c.accent;
     c.list_active_border = palette.list_active_border;
     c.list_hover = color(0x1b1f2c, 0xf3f5fb);
-    c.list_highlight_foreground = c.primary;
     c.table = c.background;
     c.table_head = c.secondary;
     c.table_head_foreground = c.muted_foreground;

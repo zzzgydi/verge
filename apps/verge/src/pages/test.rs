@@ -2087,7 +2087,6 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                                         .child(provider_subtitle),
                                 )
                         })
-                        .accessibility_label(provider_label)
                         .disabled(true),
                     )
                     .separator();

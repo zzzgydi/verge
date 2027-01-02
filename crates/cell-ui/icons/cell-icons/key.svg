@@ -1,0 +1,2 @@
+<!-- 由 cell-ui/scripts/gen-icons.ts 生成，不手改（源：icons/hugeicons.json -> key-round） -->
+<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><g fill="none" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M15 15.5a6.5 6.5 0 1 0-6.385-5.278c.142.75.214 1.125.14 1.362s-.283.448-.704.869l-4.378 4.375c-.579.578-.868.867-1.02 1.235s-.153.777-.153 1.595V21.5H6v-2h2v-2h2l1.553-1.552c.42-.42.63-.63.867-.702c.237-.073.612-.002 1.36.14q.594.113 1.22.114"/><path d="M18 7.5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0Z"/></g></svg>

@@ -28,7 +28,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Side, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -1203,15 +1203,12 @@ pub(super) struct YamlSnapshot {
 
 impl YamlSnapshot {
     pub(super) fn changed_text(&mut self, editor: &EditorState) -> Option<&str> {
-        let version = editor.display_map().version();
-        if self.version == Some(version) {
+        let current = editor.text();
+        if self.version.is_some() && current == self.raw.as_str() {
             return None;
         }
-        let initialized = self.version.replace(version).is_some();
-        if initialized && editor.text() == self.raw.as_str() {
-            return None;
-        }
-        self.raw = editor.text().to_string();
+        self.version = Some(self.version.map_or(1, |v| v.wrapping_add(1)));
+        self.raw = current.to_string();
         Some(&self.raw)
     }
 }
@@ -1785,7 +1782,6 @@ impl RenderOnce for PipelineEditorElement {
                             .child(
                                 Switch::new(switch_id)
                                     .small()
-                                    .label_side(Side::Left)
                                     .label(tr(lang, "script.enable_toggle"))
                                     .checked(self.merge_enabled)
                                     .disabled(busy)
@@ -3503,7 +3499,6 @@ fn render_step_form(
                 h_flex().items_center().gap_2().child(
                     Switch::new(SharedString::from(format!("allow-rm-match-{step_id}")))
                         .small()
-                        .label_side(Side::Right)
                         .label(tr(lang, "pipeline.field.allow_remove_match"))
                         .checked(*allow_remove_match)
                         .disabled(busy)

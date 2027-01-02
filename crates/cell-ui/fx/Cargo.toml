@@ -1,0 +1,11 @@
+# cell-ui-fx：桌面端纯 CPU 逐像素特效烘焙数学核（aura / lucy_shimmer），零 gpui-kit 依赖，开发档独立 O3
+[package]
+name = "cell-ui-fx"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints]

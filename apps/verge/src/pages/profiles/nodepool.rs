@@ -14,7 +14,7 @@ use crate::pages::filters::contains_ignore_case;
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Side, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
@@ -2243,7 +2243,6 @@ fn render_filter_toolbar(
         .child(
             Switch::new("nodepool-toggle-hidden-switch")
                 .small()
-                .label_side(Side::Right)
                 .label(hidden_label)
                 .checked(include_hidden)
                 .cursor_pointer()
@@ -2434,7 +2433,7 @@ fn render_route_comparison(
         .border_color(hairline)
         .shadow(appearance::panel_shadows(cx))
         .overflow_hidden()
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -3898,7 +3897,6 @@ fn node_actions_menu(
                 },
             ))
             .icon(gpui_kit::assets::IconName::Trash)
-            .danger()
             .disabled(referenced)
             .on_click(move |_, _, cx| {
                 let _ = entity.update(cx, |view, cx| {

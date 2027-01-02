@@ -1,0 +1,41 @@
+# cell-ui 的桌面一端：令牌（../scripts/gen-tokens.ts 生成）+ 几何（与 web 同式的纯函数）+ GPUI 组件（gpui-kit 的件穿 Cell 令牌）
+# 不是 cell-desktop 工作区的成员，经它的路径依赖随之一起编；gpui-kit 与工作区钉同一版（换版两处同改）
+[package]
+name = "cell-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+cell-ui-fx = { path = "fx" }
+gpui-kit = "=0.7.0"
+# SocialBrand 持久化序列化：与 gpui-kit 锁里的 serde 1.0.229 同版，不另起依赖树
+serde = { version = "1.0", features = ["derive"] }
+# 粉尘取色的离屏位图：GPUI 读不出已画的像素，原语把自己的形与 Cell Icons 字形重画一份；与 GPUI 自带的那一份 resvg 同版，不另起依赖树
+resvg = { version = "0.46.0", default-features = false }
+# 气泡光层的位图：GPUI 的 RenderImage 只收 image 的 Frame；与 GPUI 自带的那一份同版，不开任何格式
+image = { version = "0.25.10", default-features = false }
+# 大件冷资源压着放（对齐 CrommaCode app/build.rs）：国旗 SVG 表在构建期 deflate 第 9 档打进一份二进制块，运行时按需 inflate；复用锁里已有的 miniz_oxide 0.8.9
+miniz_oxide = "=0.8.9"
+
+[build-dependencies]
+miniz_oxide = "=0.8.9"
+
+# 系统无障碍（foundation/access.rs）：NSWorkspace 的「减少透明度」「增强对比度」与它通知中心的变化通知；
+# 与 GPUI、gpui-base 锁里的 objc2 0.6.4 / objc2-* 0.3.2 / block2 0.6.2 / futures 0.3.34 同版，不另起一套绑定
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+block2 = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
+futures = "0.3.34"
+
+# 系统无障碍在 Windows 上（foundation/access.rs）：注册表 Themes\Personalize 的 EnableTransparency 即「透明效果」开关；与锁里的 windows-sys 0.61.2 同版，特性同 CellCode
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+# GPUI 补丁由工作区根 Cargo.toml 的 [patch.crates-io] 统一声明
+[lints]

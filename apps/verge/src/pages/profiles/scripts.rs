@@ -6,7 +6,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Side, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -886,7 +886,6 @@ pub(super) fn render_inline_script(
                 .child(
                     Switch::new("script-enabled-switch")
                         .small()
-                        .label_side(Side::Left)
                         .label(tr(lang, "script.enable_toggle"))
                         .checked(enabled)
                         .disabled(!loaded || busy || (!enabled && (!has_profile || !has_published)))

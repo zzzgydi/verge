@@ -1,0 +1,1348 @@
+# [INPUT]: 依赖 common.yaml 的原子阶 scale、平滑角 corner、曲线表 ease、弹簧表 spring 与手机动效三档的锚。
+# [OUTPUT]: 提供聊天资料展开与收起曲线、三个小端同名的语义令牌、Linear 玻璃光场与 iOS 基准值：小端的字阶 fontSize、文字样式 textStyle、圆角阶 radius、图标阶 iconSize、头像阶 avatarSize 与角色 role（行高、控件高、页头高、分组卡），小端色（含对方气泡皮色族 bubble-incoming 与选中底 sidebar-selected 的小端一份），各页面段的小端一半，与发送、菜单、裁剪、二维码、页头、附件、sheet、浏览器、潴留层、存储与引导流。
+# [POS]: 三个小端共用的一份，段只出到小端。阶与角色的大端一半在 big.yaml，同名不同值；本文件的锚供本文件与三份覆盖层引用。
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 小端语义字阶。iOS 基准用 pt，Android 与鸿蒙在 android.yaml 按字面校准。
+# time 时间 · read 阅读 · base 正文 · chat 对话 · name 会话行昵称（同 Telegram、微信）· title 标题 · display 展示 · hero 欢迎页大标题
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+fontSize:
+  time: 11
+  read: 13
+  base: 15
+  chat: 17
+  name: 17
+  title: 21
+  display: 25
+  hero: 33
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 文字样式的小端一份：一个名字同时定下字号、行高、拉丁字距与许用的字重。单位 pt / sp / fp，字距是 em。
+# caption 时刻 · badge 数字角标（CCCountBadge 独用，数字等宽）· note 会换行的说明 · base 列表、按钮与预览 · body 段落 · chat 对话 · name 会话名与栏标题 · title 标题 · head 大标题 · page 欢迎页 · prose 长文
+# 字距只给拉丁文界面，中日韩一律 0。14 及以下的拉丁字取小字字形，由生成器按字号判。
+# 会话行：name 一行加 base 两行，22 + 20 + 20 = 62，与头像同高。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+textStyle:
+  caption: { size: 11, line: 14, tracking: 0, weights: [regular, medium] }
+  badge: { size: 13, line: 18, tracking: 0, weights: [medium] }
+  note: { size: 13, line: 18, tracking: 0, weights: [regular] }
+  base: { size: 15, line: 20, tracking: 0, weights: [regular, medium] }
+  body: { size: 15, line: 22, tracking: 0, weights: [regular] }
+  chat: { size: 17, line: 23, tracking: 0, weights: [regular, medium] }
+  name: { size: 17, line: 22, tracking: 0, weights: [medium] }
+  prose: { size: 17, line: 26, tracking: 0, weights: [regular] }
+  title: { size: 21, line: 27, tracking: 0, weights: *largeTitleWeights }
+  head: { size: 25, line: 32, tracking: -0.01, weights: *largeTitleWeights }
+  page: { size: 33, line: 40, tracking: -0.015, weights: *largeTitleWeights }
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 圆角阶的小端一半：平滑角半径（corner.smoothing），单位 pt / dp。档名与 big.yaml 的大端一半同名。
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+radius:
+  xs: &smallXs 4
+  sm: &smallSm 8
+  md: &smallMd 12
+  lg: &smallLg 16
+  xl: &smallXl 20
+  2xl: &small2xl 24
+  3xl: &small3xl 32
+  full: 9999
+  # 别名与小端语义圆角：缩略图 · 输入面 · 卡片 · 特性卡 · 浮层 sheet · 模态 sheet。分组卡的圆角是 role.group.radius。
+  thumb: *smallSm
+  field: *smallMd
+  card: *smallLg
+  feature: &smallFeature 28
+  sheetFloating: &smallSheetFloating 36
+  sheetModal: &smallSheetModal 40
+
+# 图标阶的小端一半：图标边长，单位 pt / dp（原生标识符 2xl → xxl）。字形的视觉大小归 icons/AGENTS.md。
+iconSize:
+  xs: &iconSmallXs 14
+  sm: &iconSmallSm 16
+  md: &iconSmallMd 18
+  base: &iconSmallBase 20
+  lg: &iconSmallLg 22
+  xl: &iconSmallXl 24
+  2xl: &iconSmall2xl 26
+  # 别名：行内 · 紧凑控件 · 行与菜单 · tab 栏。
+  inline: *iconSmallXs
+  control: *iconSmallMd
+  row: *iconSmallBase
+  nav: *iconSmallXl
+  # 页头与工具条的字形：一级页头、sheet 页头与工具条、浏览器工具条、潴留层卡头同一档。
+  header: *iconSmallBase
+
+# 小端细体图标线宽增量（gen-icons 读，iOS · Android · HarmonyOS 三端同源）：0 = 全量收细至 1.15px（与 Cell Web 统一）
+iconStroke: 0
+
+# 头像阶的小端一半（严控三档偶数阶：small 40 · medium 50 · large 64）：头像边长，单位 pt / dp。按功能的头像叶是角色，留在各段，值引这里的锚。
+avatarSize:
+  small: 40
+  medium: 50
+  large: 64
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 角色的小端一半：档名与 big.yaml 的大端一半同名。小端出 CCRoleTokens，名字是路径拼成的驼峰。
+# row 行高：item 菜单行 · list 通讯录列表行 · group 分组卡与列表范式的行 · chat 首页会话行
+# control 控件高三档：Android 与鸿蒙的 CCMainButton 读；iOS 的系统钮高归系统，同值的胶囊与圆钮引这里
+# header 页头高：bar 推入页的玻璃导航栏（Telegram defaultNavigationBarHeight）· sheet 应用页与潴留层卡头 · row 一级页头行
+# group 分组卡（「我」页与设置的范式）：卡侧距、圆角、组间留白、行内侧距、行首图标与图标后的距
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+role:
+  row:
+    item:
+      height: *size44
+    list:
+      height: *size56
+    group:
+      height: *size52
+    chat:
+      height: 80
+  control:
+    small: *size36
+    medium: *size44
+    large: *size52
+  header:
+    bar: *size60
+    sheet: *size56
+    row: *size52
+  group:
+    inset: *space16
+    radius: *small2xl
+    gap: *space24
+    rowInset: *space16
+    icon: *iconSmallLg
+    iconGap: *space14
+  # 组卡里的一行：设置、资料与表单的行
+  groupCard:
+    rowInset: *space20
+    icon: *iconSmallBase
+    iconGap: *space16
+    titleGap: *space8
+    chevron: *iconSmallSm
+  # 小端扩展角色几何（偶数 pt / dp / vp 标准，iOS · Android · HarmonyOS 三端同源）
+  controlSurface: *size48
+  # 行高的下限，上下内距算在内：rowSingle 一行字 · rowTwoLine 标题加说明，资料行（小标题在上、值在下）同读 · rowToggle 独立开关卡
+  # 标题与说明两行紧挨，行框已含行距
+  rowSingle: *size52
+  rowCard: *size60
+  rowPicker: 68
+  rowTwoLine: *size60
+  rowToggle: *size64
+  badge: *size24
+  badgeLg: *size28
+  chipRemovable: *size48
+  segmented: *size48
+  segmentedThumb: *size40
+  filterPill: *size36
+  composerSingle: *size52
+  composerCompact: *size44
+  # 小端轻量 Toast HUD（minWidth 120 · maxWidth 240 · enterScale 0.94 · backdropAlpha 0.72）
+  toastHud:
+    minWidth: 120
+    maxWidth: *width240
+    enterScale: 0.94
+    backdropAlpha: *opacity0_72
+
+# 小端厚度配方：手机上的面贴着底，靠发丝线分层，影只给真正浮起的件；大端的同名配方在 big.yaml。
+# 浓度低于 0.004 的影在 8 位屏上画不出一级灰，不写。blur 写 CSS 2σ。
+depth:
+  raised:
+    light: [[0, 1, 3, 0, ink, 0.006], [0, -1, 0, 0, ink, 0.04, inset]]
+    dark: [[0, 1, 2, 0, black, 0.25], [0, 1, 0, 0, white, 0.07, inset]]
+  primary:
+    light: [[0, 1, 2, 0, ink, 0.026], [0, 1, 0, 0, white, 0.14, inset], [0, -1, 0, 0, black, 0.25, inset]]
+    dark: [[0, 1, 2, 0, black, 0.25], [0, -1, 0, 0, black, 0.14, inset]]
+  float:
+    light: [[0, 1, 0, 0, white, 0.7, inset], [0, -1, 0, 0, ink, 0.05, inset], [0, 16, 32, -8, ink, 0.01]]
+    dark: [[0, 1, 0, 0, white, 0.07, inset], [0, -1, 0, 0, black, 0.35, inset], [0, 1, 2, 0, black, 0.16], [0, 2, 6, 0, black, 0.06]]
+  modal:
+    light: [[0, 1, 0, 0, white, 0.8, inset], [0, -1, 0, 0, ink, 0.06, inset], [0, 8, 24, -4, ink, 0.01], [0, 24, 64, -12, ink, 0.032]]
+    dark: [[0, 1, 0, 0, white, 0.09, inset], [0, -1, 0, 0, black, 0.4, inset], [0, 1, 2, 0, black, 0.25], [0, 12, 32, -6, black, 0.2], [0, 32, 80, -16, black, 0.12]]
+  popover:
+    light: [[0, 12, 32, -6, ink, 0.02]]
+    dark: [[0, 1, 2, 0, black, 0.16], [0, 2, 6, 0, black, 0.06]]
+  card:
+    light: []
+    dark: [[0, 1, 2, 0, black, 0.12], [0, 0, 1, 0, black, 0.06], [0, 1, 0, 0, white, 0.04, inset]]
+  toast:
+    light: [[0, 0, 0, 2, card, 1], [0, 8, 24, 0, black, 0.006]]
+    dark: [[0, 0, 0, 2, card, 1], [0, 8, 24, 0, black, 0.16]]
+  toastHud:
+    light: [[0, 8, 16, 0, black, 0.02]]
+  buttonRest:
+    light: [[0, 2, 4.5, 0, ink, 0.026], [0, 1, 1, 0, ink, 0.01]]
+    dark: [[0, 2, 4.5, 0, black, 0.13], [0, 1, 1, 0, black, 0.01]]
+  buttonPressed:
+    light: [[0, 1, 1, 0, ink, 0.006]]
+    dark: [[0, 1, 1, 0, black, 0.006]]
+  buttonSecondaryRest:
+    light: [[0, 2.5, 5, 0, ink, 0.006]]
+    dark: [[0, 2.5, 5, 0, black, 0.144], [0, 1, 1, 0, black, 0.078]]
+  buttonSecondaryPressed:
+    light: []
+    dark: []
+  switchTrack:
+    light: [[0, 1, 0, 0, white, 0.42], [0, 1.5, 3, 0, ink, 0.24, inset]]
+    dark: [[0, 1, 0, 0, white, 0.008], [0, 2, 4, 0, black, 0.78, inset]]
+  switchThumb:
+    light: [[0, 1.5, 2, 0, ink, 0.116], [0, 0.5, 0.5, 0, ink, 0.04]]
+    dark: [[0, 1.5, 2, 0, black, 0.116], [0, 0.5, 0.5, 0, black, 0.04]]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 小端读的头像叶、气泡与对话页的数：同一路径在 big.yaml 是大端的值（叶即形态，大小两端各读各的）
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+mobile:
+  number:
+    # 骨架扫光带宽与高光峰值（小端三端同值）：高光为 foreground。
+    skeletonBand: 1
+    skeletonPeakLight: *opacity0_08
+    skeletonPeakDark: *opacity0_06
+    listAvatar: '{avatarSize.small}'
+    profileInfoAvatar: '{avatarSize.small}'
+    # 一页里块与块的间距。
+    railPanelGap: *space16
+    # 订阅页（pplx 版式）：标题离页头、段与段的间距。
+    planTitleTop: *space8
+    planSectionGap: *space24
+    # 选项行（CCOptionRow）：面同输入面，圆点在行首。
+    optionDotRing: *stroke2
+    optionDotCore: 6
+    optionDotGap: *space12
+    optionGap: *space10
+    # 圆形品牌标（CCBrandAvatar）：登录页与受限页的缺省边长。
+    brandAvatar: '{avatarSize.large}'
+    # 多列滚轮（CCWheelPicker，生日页）：格高、可见格数、高亮条与两端渐隐。
+    wheelRow: *size40
+    wheelRadius: *smallMd
+    wheelFade: 0.4
+    # 行的按下高亮：前景色一层底，外沿晕开，被卡形裁住。
+    rowPressOpacity: *opacity0_08
+    rowPressGlow: *blur16
+    # 按钮的按下辉光（CCPressGlow）：剪影染色加四道外晕，亮起与熄灭同一条缓入缓出。
+    pressGlow: *blur16
+    pressGlowAmount: 0.7
+    # 设置页头：大标题下留白，滚过即收成页头小标题。
+    settingsTitleBottom: *space16
+    settingsTitleFade: *size32
+    # 列表的脸：通讯录一切列表取小档头像与小档行高 listRowHeight。
+    # 通讯录子页：分节标题高、索引宽与每字高。
+    contactSectionHeight: *size28
+    contactIndexWidth: *size20
+    contactIndexItem: *size16
+    # 资源页文件夹（App 资源库式）：一格 folderColumns 列，卡里至多两行脸。
+    folderPadding: *space12
+    folderAvatarGap: *space8
+    folderLabelGap: *space6
+    # 个人主页：横幅底部的暗化与段间距。
+    profileScrimHeight: *size96
+    profileScrimOpacity: *opacity0_32
+    profileSectionGap: *space20
+    # 个人主页横幅：宽高 4:3；无封面时用头像中心的大模糊。
+    profileBannerAspect: 0.75
+    profileBannerSample: 8
+    profileBannerSmooth: 6
+    profileBannerOverlap: 0.5
+    # 横幅随滚动：下拉放大，上滑视差。
+    profileBannerParallax: 0.5
+    # 浮在横幅上的玻璃钮取明暗：按 OKLab 明度格判亮图或暗图，过带才翻。
+    profileToneGrid: 32
+    profileToneSplit: 0.56
+    profileToneBand: 0.04
+    profileThumb: *size40
+    profileThumbRadius: *smallSm
+    profileThumbGap: *space4
+    # 通话界面：大头像与名字、状态行的间距。
+    callAvatar: '{avatarSize.large}'
+    callAvatarTop: 96
+    callNameGap: *space20
+    callStatusGap: *space6
+    # 大钮与控件钮的直径、图标与一排的留白。
+    callBigButton: *size72
+    callBigIcon: 30
+    callControl: *size56
+    callControlIcon: *iconSmallXl
+    callLabelGap: *space8
+    callBottom: *space40
+    callRowGap: *space28
+    callSideInset: *space32
+    # 小窗：宽、比例、四边距与圆角；松手吸附。
+    callPipWidth: 104
+    callPipAspect: 1.3333
+    callPipInset: *space12
+    callPipRadius: *smallLg
+    skeletonLineRadius: *smallXs
+    skeletonBlockRadius: *smallSm
+    skeletonRevealRise: *space8
+    skeletonWidthMin: 0.3
+    skeletonWidthMax: 1
+    # 「我」页头的大头像；登录流的下一步钮字形；资料页的瓦片与共享内容的图块。
+    meAvatar: '{avatarSize.large}'
+    # 圆形下一步钮（CCNextButton）：墨色玻璃上的反白箭头，不可点是静音灰玻璃。
+    nextButton: *size56
+    nextButtonIcon: *iconSmallXl
+    cardActionIcon: *iconSmallLg
+    sharedTileRadius: *smallMd
+    # 母页面：第一块离页头圆钮下沿 home.headerGap，底留 pageBottom。
+    pageBottom: *space24
+    # 「我」页头：大头像、名字、handle 三段间距。
+    meAvatarGap: *space14
+    meNameGap: *space4
+    # 编辑资料 sheet：「设置新头像」到第一张卡。
+    editAvatarBottom: *space24
+    # 文本输入的脚注离输入面。
+    fieldFooterGap: *space8
+    # 资料页头的一排液态玻璃瓦片（图标在上、字在下）。
+    cardActionMargin: *space28
+    # 资料页分段到内容的间距。
+    shelfGap: *space8
+    # 共享内容四栏（照 Telegram）：方格、行高与图块。
+    sharedGap: *space2
+    sharedRowHeight: *size64
+    sharedTile: *size44
+  count:
+    # 文本输入：单行自长至 fieldMaxLines，多行起 fieldAreaLines、至多 fieldAreaMaxLines。
+    fieldMaxLines: 6
+    fieldAreaLines: 5
+    fieldAreaMaxLines: 14
+    # 多列滚轮的可见格数。
+    wheelVisible: 5
+    # 设置一级页的上限：组数与每组行数。
+    settingsMaxGroups: 5
+    settingsMaxRows: 4
+    # 资源页文件夹：列数、卡里每行的脸数与槽数。
+    folderColumns: 2
+    folderSlotColumns: 3
+    folderSlots: 6
+    # 资料页的缩略图数与共享内容宫格的列数。
+    profileThumbCount: 4
+    sharedColumns: 3
+  seconds:
+    skeletonFade: *motionLow
+    # 骨架每实例扫一趟的时长区间，数据先到即不出骨架。
+    skeletonDurationMin: 1.3
+    skeletonDurationMax: 1.7
+    # 通话小窗：松手按速度外推 callSnapProject 秒，再以 callSnap 秒吸附落位。
+    callSnapProject: 0.18
+    callSnap: 0.38
+    # 行的按下高亮：轻点至少亮 rowPressHold 秒。
+    rowPressHold: 0.12
+    rowPressFade: *motionBase
+    pressGlowEase: *motionLow
+  ease:
+    shimmerSweep: shimmer
+    skeletonSweep: sweep
+home:
+  number:
+    headerGap: *space14
+    rowPadLeading: *space12
+    rowPadTrailing: *space14
+    # 头像盒高 = 58 + 4(portholeLift) = 62pt，与「17pt 昵称 + 2pt + 15pt 两行描述（行距 2pt）」三行总高严格一致，彻底顶对齐
+    rowAvatar: 58
+    segBorderMobile: 0.67
+    segPadLeading: *space8
+    segPadTrailing: *space10
+    headerRow: '{role.header.row}'
+    # 页头的玻璃文字钮：高取 headerButton，字左右留 pad。
+    headerTextPad: *space16
+    # 一级页头正中的 Cell 标。
+    headerMark: *size32
+    segBarTop: *space12
+    segBarBottom: *space14
+    searchCloseGap: *space8
+    searchLayerScale: 0.85
+    searchRecentAvatar: '{avatarSize.medium}'
+    searchRecentHeight: *size96
+    searchRecentCell: *size72
+    # 预览里的最近消息：缩略图与类型字形，坐在发送者前缀之后。
+    rowThumb: *size20
+    rowThumbRadius: *smallXs
+    rowThumbGap: *space2
+    rowThumbTrail: *space6
+    rowThumbPlay: *size12
+    rowGlyph: 16
+    rowGlyphGap: 3
+    # 滚动结构：页头与分类栏浮着，搜索栏随列表滚走，分类栏吸顶。
+    segStickGap: *space10
+    searchFadeSpan: 24
+    # Newton 点阵（CCFractalDots）：格、遮罩渐隐、明暗不透明度与步速。
+    shellFade: 96
+    shellCell: 5
+    shellOpacity: { light: 0.3, dark: 0.24 }
+    shellDarkLift: 0.3
+    shellFps: 24
+    shellMaxScale: 2
+    shellTimeOffset: 8
+    shellPace: 0.6
+    tabHeight: 57
+    # 双层悬浮底栏几何：上层药丸高 48、两层间距 8、下层 5-Tab 图标栏高 48（选中胶囊 58×44，图标 26）、单格步距 62（5 格共 310）
+    tabActionHeight: '{role.controlSurface}'
+    tabActionGap: *space8
+    tabStripHeight: *size48
+    tabStep: 62
+    tabBottom: *space24
+    tabSink: 10
+    tabInset: 4
+    tabIcon: *iconSmall2xl
+    tabGapRatio: 0.0174
+    tabDot: *size8
+    # 分类栏（极简态）：选中项垫平灰胶囊 foreground × segPickTint；大端 Segmented 同取。
+    segPickTint: *pickTint
+    # 侧栏版式：资料头一行（与会话列表同款头像与文字节奏）、加大行，底部两项悬浮。
+    sidebarInset: *space24
+    sidebarHeadGap: *space20
+    sidebarBarGap: *space12
+    sidebarRow: *size52
+    sidebarRowIcon: *iconSmallXl
+    sidebarRowGap: *space16
+    sidebarSectionTop: *space24
+    sidebarSectionGap: *space6
+    # tab 栏未读数过 tabBadgeMax 画三点，无障碍仍读真实数量。
+    tabBadgeDot: 4
+    tabBadgeDotGap: 3
+    navDamping: *motionDamping
+    navParallax: 0.3
+    navDim: *opacity0_12
+    # 分段栏图标与搜索栏的字形；角标的几何。
+    segIcon: *iconSmallSm
+    searchIcon: *iconSmallMd
+    searchRecentIcon: *iconSmallLg
+    badgeHeight: *size20
+    badgePadH: *space6
+    badgeInset: *space8
+  count:
+    # 消息行预览至多几行。
+    rowPreviewLines: 2
+    # tab 栏未读数的上限，过了画三点。
+    tabBadgeMax: 99
+    # 对话预热：列表停稳后把置顶与可见的前几段排好，受 device.prewarm_mib 限制。
+    prewarmChats: 8
+  seconds:
+    # 二楼转场时长；带速度时按手速缩短。
+    floorOpen: 0.3
+    # 全局推入 / 弹出：临界阻尼弹簧，新页从右滑入、旧页视差退并压暗。
+    navPush: *motionBase
+    prewarmFade: *motionLow
+    # 搜索态进出：位置走键盘弹簧，其余淡变取 low 档。
+    searchRowIn: *motionLow
+    searchRowOut: *motionLow
+    searchLayerIn: *motionLow
+    searchLayerOut: *motionLow
+    searchFilterIn: *motionLow
+    searchTabBar: *motionBase
+  ease:
+    # 二楼转场曲线：ease-in-out（sweep），进度驱动与跟手松开的转场同用。
+    floor: sweep
+discover:
+  number:
+    commentAvatar: '{avatarSize.small}'
+    replyAvatar: '{avatarSize.small}'
+    mediaRadius: *smallLg
+    # 名字行与正文几乎相接。
+    nameGap: *space4
+    # 名字字顶与头像顶齐平。
+    nameLift: 3
+    moreIcon: *iconSmallMd
+    badgeGap: 3
+    # 纯转发顶行：高、图标与间距。
+    repostLineHeight: *size20
+    repostIcon: *iconSmallXs
+    repostBottom: *space4
+    videoMute: *size28
+    # 引用 / 转发的帖子：内嵌小卡（发丝描边，无底色）。
+    quotePadding: *space10
+    quoteRadius: *smallMd
+    quoteAvatar: *size20
+    quoteLineGap: *space4
+    quoteThumb: *size44
+    quoteThumbRadius: *smallSm
+    actionHit: *size32
+    actionIcon: *iconSmallMd
+    actionTop: *space12
+    actionCountGap: 5
+    actionGap: *space24
+    # 点赞：粒子距离与粒径、外环；心形峰值 likePeak 小端与桌面同读，在 common。
+    likeParticleDistance: 18
+    likeParticleSize: 4
+    likeRing: 16
+    # 发现页：页头下是极简分类栏「朋友圈 · 世界 · 地图」。
+    newPillTop: *space8
+    # 朋友圈编辑（所见即所得，同帖子行几何）：字数环与下方一排已选胶囊。
+    composerRing: 22
+    composerRingWidth: 2.5
+    composerChipGap: *space8
+    #   正文下一排图标钮：图标、钮距与离上一段。
+    composerToolIcon: *iconSmallLg
+    #   「添加到动态」一行：整行不透明度。
+    #   底栏：内距、回复选项图标与发布钮。
+    composerBarPadV: *space10
+    #   回复选项 sheet：标题与卡的间距。
+    # ━━━ 地图段（Zenly 式好友位置图，只有界面，不接位置共享后端）━━━
+    # 页头与分类栏浮在地图上，状态胶囊、定位钮、本人落点与底部面板。
+    mapMeAvatar: '{avatarSize.medium}'
+    # 帖子行：头像与摘要图标。
+    avatar: '{avatarSize.small}'
+    summaryIcon: *iconSmallXs
+  count:
+    quoteMaxLines: 3
+    likeParticles: 7
+  seconds:
+    countRoll: *motionBase
+bubble:
+  number:
+    cornerRadius: *smallXl
+    paddingH: 15
+    paddingV: 9
+    minWidth: 60
+    stackSpacing: *space4
+    groupSpacing: *space14
+chat:
+  number:
+    # 胶囊钮：表情面板、多选栏与查看器的小签。
+    chipHeight: 34
+    # 任务卡与输入面板的浮卡圆角：落在小端圆角阶 xl
+    cardRadius: *smallXl
+    pageInsetV: *space12
+    blockSpacing: *space12
+    dividerPaddingV: *space10
+    notePaddingV: *space8
+    groupAvatar: '{avatarSize.small}'
+    groupAvatarGap: *space12
+    quoteRadius: 6
+    quoteWash: *opacity0_12
+    replyRule: 2.5
+    litOutset: *space6
+    chipPaddingH: *space14
+    chipSpacing: *space8
+    prefetchScreens: 1.5
+    prefetchLead: 0.5
+    decodePauseScreens: 3
+    pinnedSlack: 24
+    jumpReveal: 100
+    selectButtonSize: *size40
+    pillHeight: 34
+    overlayGap: *space10
+    greetingTop: 60
+    # 输入栏
+    inputRadius: *small2xl
+    inputPadding: 7
+    inputTextInsetV: 9
+    inputTextInsetLeading: *space8
+    inputGap: *space8
+    sendDiameter: 34
+    sendIcon: *iconSmallMd
+    inputInsetH: *chatEdge
+    inputInsetV: *space8
+    inputListGap: 9
+    inputIcon: *iconSmallXl
+    # 输入交互几何：发送钮按下缩放、预测栏阈值、收起位移与速度。
+    sendPressScale: 0.75
+    predictiveBarMax: 44.1
+    dismissVelocity: 500
+    # 表情格：格边长、字号、行距与内缩。
+    emojiItem: *size40
+    emojiSize: 32
+    emojiSpacing: 9
+    emojiInset: 7
+    # @ 面板：行高、可见行数、脸与留白。
+    mentionRow: '{role.row.list.height}'
+    mentionVisibleRows: 3.5
+    mentionAvatar: '{avatarSize.small}'
+    mentionGap: *space8
+    panelFallbackHeight: 336
+    panelMinKeyboard: 200
+    panelInsetH: *space12
+    panelInsetTop: *space12
+    emojiHeaderHeight: *size28
+    # 页头的外边距（顶部的软边归 subpage 段）
+    headerPaddingH: *space8
+    headerPaddingV: *space6
+    # 对话页顶部模糊的下沿比子页软边高出这一截，正文更早露清。
+    headerEdgeTrim: *size44
+    # 一行小字的字形。
+    lineIcon: *iconSmallXs
+    # 图片与卡的轻阴影：黑色、下移，明暗两档。
+    mediaShadowSigma: 2
+    mediaShadowY: 1
+    mediaShadowLight: 0.1
+    mediaShadowDark: 0.36
+    # 语音里没听过的那一点：时长之后的小圆。
+    voiceUnheard: *space6
+    # 贴纸不垫气泡，字号就是它的个头。
+    stickerSize: *size64
+    # 卡的内格：最宽、嵌在卡里的件离边与圆角（外角减内缩）、图标槽、槽与字的缝、字行离边、副行字号、键高。
+    cardMaxWidth: 280
+    cardInset: *space8
+    cardNestRadius: *smallMd
+    cardSlot: *size44
+    cardSlotGap: *space12
+    cardTextInset: *space16
+    cardKeyHeight: *size36
+    # 图与视频的外角同气泡与卡；相册格与格之间的缝与内侧小角。
+    imageRadius: *smallXl
+    imageMaxWidth: *width240
+    imageMaxHeight: *width280
+    albumGap: *space2
+    albumInnerRadius: *smallXs
+  count:
+    inputMaxLines: 5
+    # 表情每行至少几格、最近使用几个。
+    emojiColumnsMin: 8
+    emojiRecentMax: 20
+  seconds:
+    # 跳到一条消息时那一行的点亮：停这么久，再淡去。
+    litHold: 1.6
+    litFade: 0.6
+    decodeResumeDelay: 0.12
+    # 输入交互的时长；发送钮长按判定在 architecture/truth/timing。
+    inputGrow: 0.1
+    iconMorph: 0.25
+    mentionSlide: 0.3
+    sendPressIn: 0.4
+    sendPressOut: 0.25
+  motion:
+    # 贝塞尔：其余状态转场。
+    snappy: [0.38, 0.7, 0.125, 1]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 小端色（color 段的小端一半）：只出 iOS、Android 与鸿蒙，写法同 common 的 color
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+color:
+  # 页面底与输入面（小端一份）：所有一级页统一取第二档次白 paper.1（#f2f2f2 / #141414），让最浅一档卡片 card（paper.0 #fafafa / #222222，如细胞右侧大卡）清晰凸显。
+  background: { light: '{ramp.paper.1}', dark: '{ramp.night.1}' }
+  chat-canvas: { light: '{ramp.paper.0}', dark: '{ramp.night.1}' }
+  field: { light: '{ramp.paper.0}', dark: '{ramp.night.3}' }
+  # 四面律的窗底与内容区（小端值；大端的明度阶在 big.yaml）。
+  window: { light: '{ramp.paper.3}', dark: '{ramp.night.2}' }
+  panel: { light: '{ramp.paper.1}', dark: '{ramp.night.1}' }
+  # 入站气泡的强调色：小端取墨。
+  bubble-incoming-accent: { light: oklch(0.2 0 0), dark: oklch(0.97 0 0) }
+  # 表单/分组/设置/资料页统一浅灰画布（#F4F4F4 / #131313），承托纯白 card / field；page-edit 与其同值保兼容。
+  canvas: { light: '{ramp.paper.2}', dark: '{ramp.night.1}' }
+  page-edit: { light: '{ramp.paper.2}', dark: var(--background) }
+  # 主题粉大键外沿的深圈。
+  neon-rim: { light: 'var(--neon-deep)', dark: 'color-mix(in oklab, var(--neon-deep) 78%, var(--neon))' }
+  # 置顶会话行的底：亮色 muted 洗色，暗色抬到 card 才与页面分得开
+  row-pinned: { light: var(--muted), dark: var(--card) }
+  # 空态圆徽与中性标签的底：亮色比洗色 muted 深一档，才与同值的浅灰画布（canvas · page-edit）分得开
+  chip: { light: '{ramp.paper.3}', dark: '{ramp.night.4}' }
+  mist-base: { light: '{ramp.paper.6}', dark: '{ramp.night.2}' }
+  mist-deep: { light: '{ramp.paper.7}', dark: '{ramp.night.3}' }
+  mist-core: { light: '{ramp.paper.5}', dark: '{ramp.night.4}' }
+  mist-lift: { light: '{ramp.paper.4}', dark: '{ramp.night.4}' }
+  mist-glow: { light: '{ramp.paper.2}', dark: '{ramp.night.5}' }
+  chart-1: { light: '{ramp.paper.13}', dark: '{ramp.night.14}' }
+  chart-3: { light: '{ramp.paper.10}', dark: '{ramp.night.10}' }
+  chart-4: { light: '{ramp.paper.7}', dark: '{ramp.night.8}' }
+  chart-5: { light: '{ramp.paper.5}', dark: '{ramp.night.7}' }
+  # 对方气泡皮的小端一份（大端同名的一份在 big.yaml）
+  bubble-incoming:
+    top: { light: '{ramp.paper.0}', dark: '#333333' }
+    bottom: { light: '#f4f4f4', dark: '#292929' }
+    lit: { light: '{ramp.paper.0}', dark: '#3d3d3d' }
+    edge: { light: '#d6d6d6', dark: '#131313' }
+    ink: { light: '#1f1f1f', dark: '#e6e6e6' }
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 发送飞行（照 Telegram）：消息从输入胶囊长成气泡落进列表；生成进 CellSendTokens / CCSendTokens
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+send:
+  number:
+    # iMessage 质感：按速度模糊、沿运动方向拉长、落地压扁再回弹
+    blurPeak: 6
+    stretch: 0.08
+    squash: 0.04
+    landOvershoot: 0.03
+    landDamping: 0.62
+  seconds:
+    duration: 0.3
+    waitCollapse: *motionBase
+    landResponse: 0.36
+  ease:
+    vertical: sendVertical
+    horizontal: sendHorizontal
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 菜单（CCMenu）：手机两端唯一的弹出菜单；液态玻璃圆角矩形，从锚点下坠或上弹；竖排与宫格同一面、同一动效
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+menu:
+  number:
+    # 面板：圆角、内边距、离锚点与屏边；面是液态玻璃，其上染极淡页面色 × tint
+    radius: *small2xl
+    padding: *space6
+    gap: *space8
+    edge: *space12
+    tint: *opacity0_12
+    # 竖排：listWidth 最窄，listMaxWidth 为字长上限
+    listWidth: 220
+    listMaxWidth: 280
+    rowInset: *space14
+    rowIcon: *iconSmallLg
+    rowIconGap: *space12
+    rowCheck: 18
+    # 带图的行：行高、缩略图、次行说明；高过 listMaxHeight 就在面板里滚
+    mediaRowHeight: '{role.row.group.height}'
+    mediaThumb: *size32
+    mediaThumbRadius: *smallSm
+    listMaxHeight: 432
+    # 宫格：一排至多 gridPerRow 项，多了均分
+    gridItemWidth: *size56
+    gridItemHeight: *size56
+    gridIcon: *iconSmallLg
+    gridLabelGap: 5
+    pressOpacity: *opacity0_08
+    pressRadius: *smallLg
+    # 动效：面板从锚点缩放 fromScale → 1、位移 shift → 0；收起缩到 toScale 并淡去
+    fromScale: 0.9
+    toScale: 0.94
+    shift: *space6
+    # 锚点长出：玻璃面从钮的框形变到面板框，开收都是临界弹簧
+    growDamping: *motionDamping
+    # 按住拖选：手指离按下处超过 dragSlop 才开始认项（原地松手不误触）
+    dragSlop: 10
+    previewMaxWidth: 420
+    previewHeight: 440
+    previewRadius: *small2xl
+    previewGap: *space10
+    dim: *opacity0_24
+  count:
+    # 宫格一排至多几项，多了均分。
+    gridPerRow: 5
+  seconds:
+    # 开合取 low 档，曲线非弹簧：开 snap，合 standard
+    open: *motionLow
+    close: *motionLow
+    # 锚点长出：张开取 base 档，收回取 low 档
+    grow: *motionBase
+    shrink: *motionLow
+  ease:
+    open: snap
+    close: standard
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 图片裁剪器（CCAvatarCropper，两端同名）：按裁形参数化，头像舷窗取 mobile.avatarPortholeAspect，封面取 4:3
+# 框宽 = 屏宽 − 2 × inset；缩放范围、橡皮筋与输出尺寸归内核的 PhotoCrop 与 CropShape
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+avatarCrop:
+  number:
+    inset: *space20
+    barBottom: *space16
+    barGap: *space12
+    dim: *opacity0_6
+    grid: *opacity0_4
+    gridWidth: *stroke0_5
+    jpegQuality: 0.9
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 二维码（CCQrDots · CCScanFrame）：每模块切 sub × sub 颗点，强度取 home.shell* 的 Newton；墨色 = 主色混黑 inkDarken；等待归 timing 的 qr.*
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+qr:
+  number:
+    sub: 3
+    quiet: 2
+    darkDot: 0.4
+    darkFlow: 0.08
+    coreDot: 0.5
+    lightDot: 0.1
+    lightFlow: 0.1
+    lightAlpha: 0.3
+    finderRadius: 2.2
+    finderCore: 1
+    inkDarken: 0.15
+    pageInset: *space32
+    plateMax: 320
+    plateInset: *space24
+    plateRadius: *small3xl
+    avatar: '{avatarSize.large}'
+    nameGap: *space14
+    saveWidth: 360
+    saveScale: 3
+    saveCell: 6
+    scanSide: 0.66
+    scanMin: 240
+    scanDim: *opacity0_5
+    scanFocusDim: *opacity0_72
+    scanLine: 4
+    scanArm: 24
+    scanCorner: 8
+    scanPad: 0.12
+    scanBand: 64
+    scanAppearScale: 0.4
+    scanButton: *size56
+    scanButtonGap: 112
+    scanButtonTop: 72
+  seconds:
+    reveal: 0.9
+    scanSnap: *motionBase
+    scanStep: 0.1
+    scanSweep: 2.2
+    scanAppear: 0.8
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 对话页头：返回 · 脸压名片（名片从脸中线往右长）；按下只亮辉光（mobile 的 pressGlow*）、不缩放
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+chatHeader:
+  # 页头的脸与首页会话行同边长（mobile.listAvatar，经头像盒出舷窗）
+  avatar: '{avatarSize.medium}'
+  # 名片高也是输入栏圆钮的直径与胶囊高
+  cardHeight: *chatChip
+  overlap: *space12
+  textGap: 9
+  cardTrailing: *space14
+  backHit: *size44
+  # 返回钮与脸之间的空：返回是无底纯字形
+  backGap: *space8
+  backIcon: *iconSmallXl
+  chevron: 14
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 附件面板（照 Telegram）：半屏 / 全屏面板、相册网格、选择角标与底栏形变
+# 弹簧是 Telegram 的 customSpring：mass × stiffness × damping 压进给定秒数
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+attach:
+  number:
+    # 半屏顶边距 = floor(max(w, h) × collapsedRatio)，窄屏用 narrowRatio
+    collapsedRatio: 0.2488
+    narrowRatio: 0.15
+    narrowWidth: 320
+    expandedGap: *space10
+    # 松手：下移过 dismissOffset、速度过 dismissVelocity（贴顶用 flingVelocity）即关；档间按 ±snapVelocity
+    dismissOffset: 60
+    dismissVelocity: 300
+    flingVelocity: 1800
+    snapVelocity: 300
+    handleWidth: *size36
+    handleHeight: 5
+    handleTop: 5
+    handleOpacity: { light: 0.07, dark: 0.2 }
+    dimOpacity: 0.25
+    # customSpring：质量与刚度恒定，阻尼分场合
+    springMass: 5
+    springStiffness: 900
+    growDamping: 110
+    growVelocity: 1.1
+    snapDamping: 124
+    closeDamping: 180
+    switchDamping: 70
+    switchSink: *space10
+    # 网格：缝与缩略图边长（pt，乘至多 thumbMaxScale 倍）
+    gridSpacing: 1
+    thumbPoints: 128
+    thumbMaxScale: 2
+    badgeSize: 29
+    badgeInset: 3
+    badgeStroke: *stroke1_5
+    badgePress: 0.85
+    badgeBounceLow: 0.9
+    badgeBounceHigh: 1.1
+    # 角标贴圆的淡影：不偏移，纯黑，压在照片上托出白圈（Telegram 实测）。
+    badgeShadowRadius: 2.5
+    badgeShadowAlpha: 0.22
+    # 横滑多选与贴边自动滚动的尺度按 pt/s
+    swipeEdge: 44
+    swipeStartX: 8
+    swipeFailY: 5
+    autoscrollBand: 60
+    autoscrollSpeed: 900
+    # 底栏：类型态是 home 的宽松分段控件；说明栏圆角恒为单行高一半
+    barMargin: *space6
+    tabInsetH: *space20
+    captionInsetH: *space16
+    tabFadeScale: 0.85
+    sendFromScale: 0.01
+    # 位置页：nearbyRadius 单位为米
+    mapHeader: 300
+    pinLift: 30
+    pinDamping: 0.6
+    nearbyRadius: 500
+  count:
+    columns: 3
+    # 首帧只给这么多格，片刻后再全量
+    firstBatch: 13
+    selectionLimit: 100
+  seconds:
+    keyboardDelay: 0.15
+    # 面板的长出、收回与吸附（high 档）
+    growPosition: *motionHigh
+    growSize: *motionHigh
+    growCorner: *motionLow
+    contentFade: *motionLow
+    dimIn: *motionLow
+    # dim 进出场取 low 档
+    dimOut: *motionLow
+    closePosition: *motionHigh
+    closeCorner: *motionLow
+    closeScale: 0.3
+    closeContent: 0.12
+    closeGlass: 0.15
+    closeGlassDelay: *motionLow
+    snap: *motionHigh
+    settle: 0.3
+    fullBatchDelay: 0.5
+    switchFade: 0.23
+    switchSinkTime: *motionLow
+    switchBack: 0.3
+    captionIn: 0.25
+    tabOutSelecting: 0.1
+    tabOutClearing: 0.25
+    sendIn: *motionLow
+    badgeBounce: 0.31
+    badgeUnselect: 0.15
+    badgeAppear: 0.5
+    pinDrop: 0.38
+    pinDropQuick: 0.05
+    pinMove: *motionLow
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# sheet 范式：容器 CCSheet、页头 CCSheetHeader、表单与列表两种内容；生成进 CCSheetTokens
+# 长度 pt / dp，速度 pt/s；位置只用一个 y，档位 fit · half · full
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+sheet:
+  number:
+    # 外形：顶圆角（appBackRadius 引它）、抓手、背景 dim
+    radius: *smallSheetModal
+    grabberWidth: *size36
+    grabberHeight: *space4
+    grabberTop: *space6
+    grabberOpacity: { light: *opacity0_12, dark: *opacity0_24 }
+    dimOpacity: *opacity0_24
+    # 档位：full 顶沿在安全区下 topGap；half 高 = 容器高 × halfRatio；三档都从键盘顶或屏底往上量
+    topGap: *space10
+    halfRatio: 0.5
+    # 跟手 1:1；越过最高档或未保存时低于最低档，按 rubberBand 阻尼
+    rubberBand: 0.55
+    # 松手：低于最低档超过 min(dismissOffset, 可见高 × dismissRatio) 即关；档间甩速过 snapVelocity
+    dismissOffset: 120
+    dismissRatio: 0.3
+    dismissVelocity: 600
+    snapVelocity: 400
+    # 有未保存内容时：低于最低档超过 confirmOffset 或本该关掉，松手先回弹再问
+    confirmOffset: 40
+    # topEpsilon 是内层滚动在顶的判定；springVelocityCap 限相对初速度
+    topEpsilon: 1
+    springVelocityCap: 30
+    # 叠放：下层按顶沿中点缩到 stackScale、上提 stackLift、蒙 stackDim
+    stackScale: 0.92
+    stackLift: *space10
+    stackDim: *opacity0_12
+    headerTop: *space16
+    headerBottom: *space8
+    headerInset: *space20
+    headerButton: *size44
+    capsuleHeight: *size40
+    capsulePadH: *space16
+    capsuleIcon: *iconSmallMd
+    capsuleGap: *space8
+    # 页头右槽的附加圆钮（撰写页「草稿 · ⋯」，照 Threads），排在主动作之左
+    headerAccessoryGap: *space8
+    # 内容滚过 headerFade 时页头发丝线与模糊满格
+    headerFade: 12
+    shakeOffset: 6
+    # 表单范式（Linear 新建 issue）：页面侧距与标题间距；属性胶囊与工具栏几何见键名
+    formInset: *space20
+    formTitleGap: *space12
+    chipHeight: '{role.control.small}'
+    chipPadH: *space12
+    chipIcon: *iconSmallMd
+    chipGap: *space6
+    chipSpacing: *space8
+    chipRowInset: *space12
+    toolbarHeight: *size44
+    toolbarInset: *space12
+    toolbarSpacing: *space24
+    toolbarBottom: *space12
+    toolbarTop: *space8
+    # 列表范式：与首页消息行同一套排版与细线规则；行高取 role.row.group
+    listInset: *space20
+    listIconGap: *space12
+    listSectionTop: *space20
+    listSectionBottom: *space6
+    # 确认（照 Chat0IM 沉底 Alert）：浮起的卡离屏沿 confirmEdge，下两角与屏圆角同心
+    confirmEdge: *space8
+    confirmScreenCorner: 44
+    confirmCornerMin: 16
+    confirmTopRadius: *smallLg
+    confirmTopRatio: 0.28
+    confirmClose: *size32
+    confirmCloseIcon: *iconSmallXs
+    confirmActionsInset: *space16
+    confirmButton: '{role.control.large}'
+    confirmActionGap: *space10
+    # 应用容器：整页 sheet 在安全区下 appTopGap，背后页面缩到 (屏宽 − appBackInset) ÷ 屏宽；下拉过 appMinimizeDistance 收进潴留层
+    appTopGap: *space10
+    appBackInset: *space32
+    appBackRadius: *smallSheetModal
+    appDim: *opacity0_24
+    appHeaderHeight: '{role.header.sheet}'
+    appMinimizeDistance: 60
+    appMinimizeVelocity: 300
+    # 全屏：两枚玻璃胶囊取 home.headerButton / headerIcon；右胶囊宽 = appCapsule × appCapsuleWideRatio
+    appCapsule: *headerButton
+    appCapsuleTop: *space8
+    appCapsuleInset: *space16
+    appCapsuleWideRatio: 2.4
+    appCapsuleIcon: *iconSmallLg
+    # 加载：应用图标带扫光，顶部进度线高 appProgress
+    appLoadingIcon: 78
+    appProgress: *stroke2
+  count:
+    # 确认卡一排至多几颗钮，多了竖排。
+    confirmRowMax: 2
+  seconds:
+    # 升起：base 档的临界弹簧
+    rise: *motionBase
+    # 投射：松手点加上速度 × projection 秒再取最近档
+    projection: *motionLow
+    # 关：dim 淡出取 low 档；sheet 走弹簧，下层退回原位
+    dimOut: *motionLow
+    # 主动作：忙态转圈淡入、失败抖动总时长（与验证码出错同档）
+    busyFade: *motionLow
+    shake: *motionHigh
+    # 应用容器动效：照二楼——曲线 home.ease.floor，时长按 CCFloorMotion；淡变取 low 档
+    appOpen: *motionBase
+    appRevealFade: *motionLow
+    appProgressFade: *motionLow
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 应用内浏览器（照 Telegram）：外形与最小化取 sheet 的 app*；这里只有浏览器自己的数，两端同名同值
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+browser:
+  number:
+    # 页头（与应用页同高）：左 ✕ · 地址胶囊（最宽 pillMaxWidth）· 右 ⋯；http 页示 warnIcon，加载线内缩 progressInset
+    pillGap: *space8
+    pillMaxWidth: 390
+    pillPadH: *space16
+    warnIcon: *iconSmallXs
+    progressInset: *space12
+    readingOpacity: *opacity0_08
+    # 滚动收起（BrowserScreen）：页头收到 headerCollapsed，胶囊缩 collapsePill；松手过 collapseSnap 收满
+    headerCollapsed: *size32
+    collapsePill: 0.25
+    collapseSide: 0.35
+    collapseSnap: 0.5
+    toolbarHeight: *size48
+    toolbarPad: *space8
+    toolbarButton: '{role.control.large}'
+    toolbarBottom: *space8
+    # 字号：工具条换成「A− · 百分比 · A+」；档位见 lists.fontSteps，点百分比回 100
+    fontValueWidth: *size72
+    # 建议列表：最近访问先露 recentShown 条，其余「显示更多」；历史至多 historyLimit 条
+    rowIcon: *size40
+    rowIconRadius: *smallMd
+    # 网页过 revealProgress 后淡入；出错页图标 errorIcon
+    revealProgress: 0.1
+    # 即时预览：正文够 readerMinChars 字且至少 readerMinBlocks 段才算
+    readerInset: *space20
+    readerMaxWidth: 680
+    readerGap: *space14
+    readerTitleGap: *space8
+    readerImageRadius: *smallMd
+    readerQuoteBar: *stroke3
+  count:
+    recentShown: 4
+    historyLimit: 500
+    readerMinChars: 500
+    readerMinBlocks: 3
+  seconds:
+    # 收起 / 展开、地址栏与即时预览取 base 档；淡入取 low 档；防抖与关页等待归 timing
+    collapse: *motionBase
+    address: *motionBase
+    reveal: *motionLow
+    reader: *motionBase
+    errorFade: *motionLow
+  lists:
+    # 字号档（百分比，Telegram-iOS 的 BrowserScreen 同表）；缺省 100
+    fontSteps: [50, 75, 85, 100, 115, 125, 150]
+  engines:
+    # 搜索引擎（设置里选，缺省第一个）：名字 → 搜索地址，{q} 换成编码后的输入
+    Google: 'https://www.google.com/search?q={q}'
+    Bing: 'https://www.bing.com/search?q={q}'
+    DuckDuckGo: 'https://duckduckgo.com/?q={q}'
+    Baidu: 'https://www.baidu.com/s?wd={q}'
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 潴留层（照 Telegram）：浏览器 ✕ 与 Mini App ⌄ 收进应用主体之下的黑色一层；两端同名同值
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+minimized:
+  number:
+    # 收起态：收起高 C = barRow + 2 × edgeGap + 安全区 × (1 − barSink)
+    barRow: *size44
+    barSink: 0.5
+    edgeRadius: *small3xl
+    edgeGap: 3
+    barRadius: *small2xl
+    peekInset: *space10
+    peekLift: *space6
+    peekDim: *opacity0_24
+    closeArea: *size56
+    headerHeight: '{role.header.sheet}'
+    cardRadius: *small2xl
+    closeGlyph: 14
+    closeStroke: *stroke2
+    headerIconRadius: 2.5
+    headerIconGap: *space6
+    progressOpacity: *opacity0_06
+    snapshotLift: *space12
+    stackDim: 0.6
+    # 卡片栈：顶边、只有一张时的下移、透视距离与内容裁边；斜角、纵深与手势归内核的 MinimizedStack
+    stackTop: 16
+    stackSingleOffset: 72
+    stackPerspective: 1000
+    stackContentTrim: 70
+    shadowHeight: 480
+    shadowOpacity: 0.55
+    shadowStop: 0.65
+    restorePush: 0.25
+    restoreScale: 0.7
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 端侧存储：列表的有节制刷新与「存储与数据」设置页；两端同名同值。图片缓存与 mmap 预算归 limits 的 device.*
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+storage:
+  number:
+    # 设置页占用横条：高、段间隙、最小段宽；分色取 chart-1..5
+    barHeight: *size12
+    barGap: *space2
+    barMinWidth: 4
+  count:
+    # 列表节流：一次重排里挪动的行（共有 id 数 − 新下标的最长递增子序列长）超过此数，直接换成新序
+    reorderReplaceThreshold: 8
+  lists:
+    # 自动下载的大小上限可选档（MB），0 = 不限
+    downloadLimitsMB: [1, 5, 15, 50, 0]
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 引导流（迎新问卷、建号与提问各屏）：整页滚动、主按钮浮在下端模糊上、波浪入场、扫光与分形地板
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+flow:
+  number:
+    # 波浪入场（ccWaveReveal）：第 i 项晚 i × waveStagger 起，waveResponse 秒、阻尼比 waveDamping
+    waveResponse: 0.3
+    waveDamping: 0.8
+    waveStagger: 0.065
+    waveRise: *space24
+    waveScale: 0.96
+    # 换屏：新屏从行进方向的后沿移入，response settleResponse 秒、阻尼比 settleDamping
+    settleResponse: 0.42
+    settleDamping: 0.86
+    # 浮动主按钮栏（ccFloatingFooter）：钮上 footerTop、下 footerBottom；身后是 edgeBlur 的下端
+    footerTop: *space10
+    footerBottom: *space8
+    footerBacking: 110
+  seconds:
+    # 换屏时分形地板从上一屏的式子渐变到这一屏的：两式强度逐格插值，曲线 easeInOut
+
+# subpage 段里三个小端读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+subpage:
+  seconds:
+    profileOpen: 0.466667
+    profileClose: 0.333333
+  curves:
+    # 聊天名片到资料页。等时采样，两条时间轴都按播放方向读取。
+    # face、width、height 和 top 从名片头像插到资料头像与全屏边界。
+    # corner 相对于短边。foot 是底栏移出的高度比。其余值为实际缩放和透明度。
+    profileFaceXIn: [0, 0.085, 0.47, 0.727, 0.864, 0.934, 0.969, 0.986, 0.995, 1, 1, 1, 1, 1, 1]
+    profileFaceXOut: [1, 0.975, 0.815, 0.592, 0.392, 0.238, 0.129, 0.066, 0.027, 0.006, 0]
+    profileFaceYIn: [0, 0.095, 0.702, 1.071, 1.19, 1.179, 1.143, 1.095, 1.06, 1.036, 1.024, 1.012, 1.006, 1, 1]
+    profileFaceYOut: [1, 1.214, 0.869, 0.548, 0.321, 0.19, 0.095, 0.048, 0.024, 0.012, 0]
+    profileFaceSizeIn: [0, 0.088, 0.765, 1.176, 1.294, 1.265, 1.206, 1.147, 1.09, 1.05, 1.026, 1.014, 1.006, 1, 1]
+    profileFaceSizeOut: [1, 0.824, 0.588, 0.412, 0.265, 0.147, 0.088, 0.059, 0.029, 0, 0]
+    profileWidthIn: [0, 0.089, 0.337, 0.55, 0.7, 0.806, 0.883, 0.93, 0.959, 0.977, 0.988, 0.994, 0.997, 1, 1]
+    profileWidthOut: [1, 0.88, 0.683, 0.507, 0.361, 0.238, 0.147, 0.078, 0.036, 0.013, 0]
+    profileHeightIn: [0, 0.06, 0.209, 0.404, 0.582, 0.718, 0.819, 0.89, 0.935, 0.964, 0.981, 0.991, 0.996, 1, 1]
+    profileHeightOut: [1, 0.892, 0.702, 0.51, 0.35, 0.228, 0.141, 0.078, 0.035, 0.012, 0]
+    profileTopIn: [0, -0.03, -0.085, -0.051, 0.107, 0.295, 0.49, 0.634, 0.788, 0.879, 0.93, 0.97, 0.993, 1, 1]
+    profileTopOut: [1, 0.504, 0.38, 0.31, 0.246, 0.179, 0.112, 0.062, 0.02, 0.008, 0]
+    profileCornerIn: [0.056, 0.087, 0.128, 0.143, 0.147, 0.148, 0.149, 0.15, 0.15, 0.15, 0.149, 0.146, 0.13, 0.092, 0]
+    profileCornerOut: [0, 0.146, 0.139, 0.128, 0.118, 0.103, 0.087, 0.074, 0.064, 0.057, 0.056]
+    profileCardAlphaIn: [0, 0.025, 0.39, 0.761, 0.992, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    profileCardAlphaOut: [1, 1, 0.974, 0.718, 0.43, 0.22, 0.099, 0.047, 0.012, 0, 0]
+    profileBodyScaleIn: [0.558, 0.594, 0.891, 1.072, 1.116, 1.107, 1.084, 1.056, 1.034, 1.02, 1.01, 1.006, 1.003, 1, 1]
+    profileBodyScaleOut: [1, 0.913, 0.826, 0.738, 0.674, 0.623, 0.598, 0.579, 0.567, 0.56, 0.558]
+    profileDimIn: [0, 0.011, 0.055, 0.107, 0.139, 0.166, 0.182, 0.19, 0.198, 0.204, 0.207, 0.209, 0.21, 0.21, 0.21]
+    profileDimOut: [0.21, 0.198, 0.149, 0.103, 0.067, 0.04, 0.024, 0.014, 0.008, 0.003, 0]
+    profileChatScaleIn: [1, 0.995, 0.978, 0.958, 0.943, 0.934, 0.928, 0.925, 0.923, 0.921, 0.92, 0.92, 0.92, 0.92, 0.92]
+    profileChatScaleOut: [0.92, 0.926, 0.942, 0.96, 0.974, 0.985, 0.991, 0.995, 0.998, 0.999, 1]
+    profileSourceAlphaIn: [1, 0.98, 0.62, 0.28, 0.07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    profileSourceAlphaOut: [0, 0.051, 0.266, 0.585, 0.823, 0.947, 0.98, 1, 1, 1, 1]
+    profileTargetAlphaIn: [0, 0, 0, 0.004, 0.065, 0.325, 0.724, 0.927, 0.988, 1, 1, 1, 1, 1, 1]
+    profileTargetAlphaOut: [1, 0.762, 0.312, 0.055, 0, 0, 0, 0, 0, 0, 0]
+    profileFootIn: [0, 0.008, 0.123, 0.418, 0.698, 0.862, 0.942, 0.978, 0.994, 1, 1, 1, 1, 1, 1]
+    profileFootOut: [1, 0.95, 0.773, 0.571, 0.389, 0.219, 0.111, 0.057, 0.024, 0.007, 0]
+  number:
+    # 栏在安全区之下的高。
+    barHeight: '{role.header.bar}'
+    # 玻璃式栏内容整体下移的量。
+    barNudge: 2
+    # 软边底色的浓度。
+    edgeAlpha: 0.75
+    # 标题离两侧钮的距离。
+    titleGap: 10
+    # 第一块离栏底。
+    contentGap: *space24
+
+# chatInteract 段里三个小端读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chatInteract:
+  number:
+    # 看图：松手按速度外推，过距离或速度即关。
+    viewerProjection: 0.12
+    viewerDismissDistance: 110
+    viewerDismissVelocity: 700
+    # 跟手：离中心一定屏高时缩小、底色淡尽。
+    viewerDragShrink: 0.32
+    viewerShrinkDistance: 0.5
+    viewerFadeDistance: 0.42
+    viewerPinchDismiss: 0.8
+    viewerPageSpacing: *space16
+    # chrome：圆钮与屏边距；视频控制卡两行——进度轨与按钮。
+    viewerButton: '{role.control.medium}'
+    viewerChromeInset: *space12
+    viewerScrubberHeight: *size44
+    viewerScrubRow: 30
+    viewerControlRadius: *small2xl
+    viewerControlPad: *space8
+    viewerTrackHeight: *stroke3
+    viewerThumb: 14
+    # 长按按下态的压暗浓度。
+    pressedOpacity: *opacity0_12
+    # 多选：前缘的勾选圈、排版让出的前缘、底栏高
+    selectCheck: 22
+    selectShift: 34
+    selectBarHeight: *size48
+    # 多选底栏每颗钮里图标与字的间距
+    selectIconGap: *space6
+    # 全屏阅读的左右留白
+    readerInsetH: *space28
+  count:
+    # 看图的底色：端上缓存的张数。
+    viewerToneCache: 256
+  seconds:
+    # 看图开合的弹簧时长；chrome 隐去与长按判定在 architecture/truth/timing。
+    viewerOpen: *motionBase
+    viewerClose: *motionBase
+    # 底色晚于首帧算好时的过渡时长。
+    viewerToneFade: *motionLow
+
+# chatBar 段里三个小端读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+chatBar:
+  number:
+    # 输入胶囊的圆角。
+    barRadius: *small2xl
+    editToolIcon: *iconSmallLg
+    # LucyBar 的触控区边长。
+    lucyBarHit: 44
+    # Lucy 书签：长、高、燕尾深、停靠高度占屏高的比例（侧键中心）、拔断所需的距离，与玻璃上粉色的不透明度。
+    lucyTabLength: 32
+    lucyTabHeight: 28
+    lucyTabNotch: 8
+    lucyTabHome: 0.28
+    lucyTabTear: 72
+    lucyTabWash: 0.78
+    # 按住说话的触压反馈与麦克风孔阵。
+    grillePressScale: 0.97
+    grilleHole: 3
+    grillePitch: 7
+    grilleInsetH: *space12
+    grilleInsetV: *space6
+    grilleLabelPad: *space10
+    grilleShadowY: 0.75
+    grilleShadowBlur: 1
+    grilleShadow: { light: 0.32, dark: 0.6 }
+    # ━━ 语音面板：一块拟物的厚液态玻璃板从屏底升起，板上部凹进一块电子屏，屏里点阵颗粒随声纹亮灭；板之上左「取消」右「转文字」两块玻璃垫 ━━
+    # 凹屏：离板边、高、与板同心；上沿内阴影、下沿唇边与斜向反光。
+    holdScreenInset: *space14
+    holdScreenHeight: 108
+    holdScreenSinkY: 2
+    holdScreenSinkBlur: 8
+    holdScreenSinkAlpha: 0.6
+    holdScreenLipAlpha: 0.22
+    holdScreenGlare: 0.06
+    # 点阵颗粒：点距、点径与辉光。
+    holdDotPitch: 6
+    holdDotSize: 2.4
+    holdDotGlow: 2.2
+    holdDotGlowAlpha: 0.28
+    # 屏里的点阵数字：点距、点径与离屏边。
+    holdDigitPitch: 3
+    holdDigitDot: 2
+    holdDigitInset: *space12
+    # 提示一行在屏之下，再往下是麦克风栅格。
+    holdHintGap: *space12
+    # 两块玻璃垫：位置、尺寸、间距、圆角与图标；缩放与进出的判定归内核的 HoldSlab。
+    holdPadLift: *space14
+    holdPadHeight: *size64
+    holdPadGap: *space12
+    holdPadRadius: *small2xl
+    holdPadIcon: *iconSmallXl
+
+# glass 段里三个小端读的叶：路径与别的份里的同名段相同，按读者落在这一份。
+glass:
+  number:
+    # 背景：保亮度提饱和，再模糊。
+    blur: 3
+    # 增强对比度：沿 SDF 描实线，降低透明度换实底。
+    linearContrastWidth: 1.86
+    linearContrastAlpha: 0.584
+    # Linear 玻璃的静止光场由三端共享。IOR 控制边缘反射与折射的相对份额。
+    # 触控与滚动用独立的瞬时光，内容层始终保持清晰。
+    linearBlur: 6.824
+    linearSaturation: 1.538
+    linearTint: { light: 0.762, dark: 0.638 }
+    linearGradientTop: { light: 0.135, dark: 0.11 }
+    # SDF 高光：圆角矩形的有符号距离场，倒角带宽与倾角；光从 linearLightAngle 来，按法线算亮度。
+    linearBevel: 2.2
+    linearIOR: 1.46
+    linearEdgeShade: { light: 0.205, dark: 0.42 }
+    # 有色玻璃的边缘有一道吸收层，高光落在它的内侧。
+    linearAccentGain: 0.63
+    linearAccentOpacity: 0.978
+    linearTilt: 0.476
+    linearNormalScale: 1.403
+    linearLightAngle: 270
+    linearLightHeight: 0.799
+    linearSpecular: { light: 0.92, dark: 0.42 }
+    linearFalloff: 3.4
+    linearBackRim: 0.72
+    linearRim: 0.14
+    # 高光着色器的三个形参：倾角上限、迎光过渡带、触点光斑核心。
+    linearTiltMax: 0.95
+    linearSideBand: 0.25
+    linearTouchGlowCore: 0.0
+    # 淡影：半径、下移与浓度（暗色另给）。
+    linearShadowRadius: 18
+    linearShadowY: 5
+    linearShadowOpacity: { light: 0.08, dark: 0.38 }
+    # 滚动光源：每滚 1pt 偏角，停滚即回静止角。
+    linearScrollLightGain: 0.15
+    linearScrollLightMax: 25
+    # 交互光源：按住时光源移到手指上，广域柔和弥散光斑。
+    linearTouchGlowRadius: 3.4
+    linearTouchGlow: 0.22
+    linearPressFlash: 0.10
+    linearLightDamping: 0.793
+    linearLightStiffness: 525.592
+    # 按下抬起与脉冲：极克制微膨（~2%）与轻弹性拉伸，绝不夸张。
+    linearLift: 1.2
+    linearStretchMax: 2.5
+    linearStretchK: 0.05
+    linearSquash: 0.18
+    # 增强对比度：沿 SDF 描实线，降低透明度换实底。
+    linearContrastSpecular: 0.576
+    # 上下内亮边增辉层（luminousRim）：外沿发丝 + 两道纯白内倒角亮带，三端共享静态配方。
+    linearLuminousOuterInset: 0.35
+    linearLuminousOuterWidth: 0.7
+    linearLuminousOuterAlpha: { light: 0.085, dark: 0.28 }
+    linearLuminousInner1Inset: 1.0
+    linearLuminousInner1Width: 1.35
+    linearLuminousInner1Top: { light: 1.0, dark: 0.68 }
+    linearLuminousInner1Side: { light: 0.20, dark: 0.08 }
+    linearLuminousInner1Bottom: { light: 0.96, dark: 0.54 }
+    linearLuminousInner1MidFactor: 0.62
+    linearLuminousInner1StopNear: 0.14
+    linearLuminousInner1StopMid: 0.38
+    linearLuminousInner2Inset: 2.35
+    linearLuminousInner2Width: 2.2
+    linearLuminousInner2Top: { light: 0.68, dark: 0.26 }
+    linearLuminousInner2Bottom: { light: 0.58, dark: 0.20 }
+    linearLuminousInner2Stop: 0.24

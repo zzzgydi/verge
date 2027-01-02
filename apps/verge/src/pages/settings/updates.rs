@@ -289,10 +289,7 @@ impl MainView {
                         2 => px(16.),
                         _ => px(14.),
                     }),
-            )
-            // Don't load images or launch non-web URLs from upstream release notes.
-            .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
-            .link(|link, _| link.url.starts_with("https://").then(|| link.clone()));
+            );
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
             let owner = view.clone();

@@ -374,7 +374,6 @@ pub(super) fn render(
                 .outline()
                 .cursor_pointer()
                 .icon(IconName::Settings2)
-                .aria_expanded(page.filters_expanded)
                 .accessibility_label(toggle_label)
                 .tooltip(toggle_label)
                 .selected(page.filters_expanded)
