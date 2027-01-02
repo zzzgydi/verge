@@ -200,7 +200,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
                     backend.optimization_connections.remove(&conn_id);
                     backend.agent_connections.remove(&conn_id);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }

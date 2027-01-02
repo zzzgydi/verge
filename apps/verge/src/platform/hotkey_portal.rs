@@ -610,16 +610,17 @@ mod linux_portal {
                 continue;
             };
 
-            let mut active_trigger = None;
-            if is_startup
+            let mut active_trigger = if is_startup
                 && let Ok(request) = portal
                     .list_shortcuts(&session, ListShortcutsOptions::default())
                     .await
                 && let Ok(listed) = request.response()
             {
                 let bound = convert_shortcuts(listed.shortcuts());
-                active_trigger = extract_bound_trigger(&bound);
-            }
+                extract_bound_trigger(&bound)
+            } else {
+                None
+            };
 
             if active_trigger.is_none() {
                 let shortcut = NewShortcut::new(PORTAL_SHORTCUT_ID, shortcut_description())

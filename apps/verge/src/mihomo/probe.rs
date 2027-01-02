@@ -1725,7 +1725,7 @@ impl OutputPipeReader {
                             }
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }

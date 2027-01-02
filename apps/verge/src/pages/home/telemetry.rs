@@ -252,15 +252,9 @@ impl Telemetry {
         total_down: u64,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
-        if peak_up > self.session_peak_up {
-            self.session_peak_up = peak_up;
-            changed = true;
-        }
-        if peak_down > self.session_peak_down {
-            self.session_peak_down = peak_down;
-            changed = true;
-        }
+        let mut changed = peak_up > self.session_peak_up || peak_down > self.session_peak_down;
+        self.session_peak_up = self.session_peak_up.max(peak_up);
+        self.session_peak_down = self.session_peak_down.max(peak_down);
         if (total_up > 0 || total_down > 0) && self.totals.is_none() {
             self.totals = Some((total_down, total_up));
             changed = true;
@@ -535,14 +529,13 @@ impl TrafficChartView {
             let last_was_seed = snapshot.last_traffic_was_seed();
             let peak = snapshot.visible_peak();
             let now_ms = this.now_ms();
-            let mut changed = false;
-            if seed_revision != this.last_seed_revision {
+            let mut changed = seed_revision != this.last_seed_revision;
+            if changed {
                 this.last_seed_revision = seed_revision;
                 this.displayed_maximum = Some(chart::Axis::new(peak).maximum);
                 this.last_sample_at_ms = None;
                 this.last_frame_at_ms = Some(now_ms);
                 this.scroll_timer = None;
-                changed = true;
             }
             if live_revision != this.last_live_traffic_revision {
                 this.last_live_traffic_revision = live_revision;

@@ -3254,19 +3254,20 @@ impl Backend {
                 {
                     self.last_pinned_rule = None;
                 }
-                let mut summary = "Profile merge config saved".to_owned();
-                if self.profiles.selected() == Some(id)
+                let summary = if self.profiles.selected() == Some(id)
                     && let Err(error) = self.synchronize_owned_proxy()
                 {
                     self.log_app(
                         "error",
                         format!("保存配置覆写后同步系统代理失败: {}", error.message),
                     );
-                    summary = format!(
+                    format!(
                         "Profile merge config saved (system proxy sync failed: {})",
                         error.message
-                    );
-                }
+                    )
+                } else {
+                    "Profile merge config saved".to_owned()
+                };
                 self.refresh_sensitive_values();
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::None,
@@ -3413,17 +3414,19 @@ impl Backend {
                     now,
                 )?;
                 self.last_pinned_rule = None;
-                let mut summary = "Undid last pinned rule".to_owned();
-                if changes_runtime && let Err(error) = self.synchronize_owned_proxy() {
+                let summary = if changes_runtime && let Err(error) = self.synchronize_owned_proxy()
+                {
                     self.log_app(
                         "error",
                         format!("撤销固定分流规则后同步系统代理失败: {}", error.message),
                     );
-                    summary = format!(
+                    format!(
                         "Undid last pinned rule (system proxy sync failed: {})",
                         error.message
-                    );
-                }
+                    )
+                } else {
+                    "Undid last pinned rule".to_owned()
+                };
                 self.refresh_sensitive_values();
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::None,

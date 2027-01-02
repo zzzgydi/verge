@@ -770,18 +770,16 @@ impl Backend {
 
         // TUN is supposed to be active: detect helper disconnect, managed core exit,
         // or runtime TUN state verification failure and begin quiet auto-recovery.
-        let mut detected: Option<(TunFailureReason, String)> = None;
-
-        if self
+        let mut detected = self
             .tun_lease
             .as_ref()
             .is_some_and(|lease| !lease.connected())
-        {
-            detected = Some((
-                TunFailureReason::HelperDisconnected,
-                "Privileged helper lease disconnected".into(),
-            ));
-        }
+            .then(|| {
+                (
+                    TunFailureReason::HelperDisconnected,
+                    "Privileged helper lease disconnected".to_owned(),
+                )
+            });
 
         if detected.is_none()
             && let Some(engine) = &mut self.engine
@@ -856,8 +854,7 @@ impl Backend {
 
     fn describe_managed_core_exit(&mut self, helper: &HelperStatus) -> String {
         let mut exit_code: Option<i32> = None;
-        let mut last_stderr: Option<String> = None;
-        if let Some(engine) = &mut self.engine {
+        let last_stderr = if let Some(engine) = &mut self.engine {
             for event in engine.supervisor.drain_events() {
                 match event {
                     crate::mihomo::SupervisorEvent::Exited { code } => exit_code = code,
@@ -873,7 +870,7 @@ impl Backend {
             {
                 exit_code = *last_code;
             }
-            last_stderr = engine
+            engine
                 .supervisor
                 .logs()
                 .into_iter()
@@ -881,8 +878,10 @@ impl Backend {
                 .find(|line| {
                     !line.message.trim().is_empty() && !line.message.contains("level=info")
                 })
-                .map(|line| line.message);
-        }
+                .map(|line| line.message)
+        } else {
+            None
+        };
         let helper_note = match helper {
             HelperStatus::Ready { .. } => None,
             HelperStatus::NotInstalled => Some("Privileged helper service is unavailable".into()),

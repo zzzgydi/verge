@@ -383,7 +383,7 @@ fn create_unique_backup_dir(backups_dir: &Path, timestamp: &str) -> io::Result<P
                 }
                 return Ok(candidate);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }

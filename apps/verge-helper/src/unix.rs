@@ -250,7 +250,7 @@ fn read_request_frame(
                     return Ok(Err(FrameReadError::Boundary(FrameBoundaryError::TooLarge)));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error)
                 if matches!(
                     error.kind(),
@@ -1465,7 +1465,7 @@ fn drain_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
                     truncated = true;
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => {
                 truncated = true;
                 break;

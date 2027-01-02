@@ -319,7 +319,7 @@ fn write_staged_exclusive_file(dir: &Path, prefix: &str, bytes: &[u8]) -> io::Re
                 }
                 return Ok(candidate);
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
     }

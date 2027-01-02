@@ -151,10 +151,7 @@ fn read_response(
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                continue;
-            }
+                ) => {}
             Err(error) => return Err(controller_io_error(error)),
         }
     }

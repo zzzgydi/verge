@@ -431,7 +431,7 @@ fn validation_output(mut stream: impl Read) -> Vec<u8> {
                 tail.drain(..(tail.len() + n).saturating_sub(LIMIT));
                 tail.extend(&buf[..n]);
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break, // Keep any diagnostics already read.
         }
     }

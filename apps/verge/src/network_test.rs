@@ -192,7 +192,7 @@ pub(crate) fn read_bounded_text_from_reader<R: Read>(
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                 return Err(ERROR_TIMEOUT.into());
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error.to_string()),
         }
     }
