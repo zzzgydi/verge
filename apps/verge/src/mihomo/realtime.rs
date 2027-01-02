@@ -640,6 +640,21 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    fn wait_for_reconnect(subscription: &RealtimeSubscription) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !subscription
+            .drain()
+            .iter()
+            .any(|event| matches!(event, RealtimeEvent::Reconnecting { .. }))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "subscription did not enter backoff"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn shutdown_interrupts_long_reconnect_backoff() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -656,18 +671,7 @@ mod tests {
             },
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !subscription
-            .drain()
-            .iter()
-            .any(|event| matches!(event, RealtimeEvent::Reconnecting { .. }))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "subscription did not enter backoff"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_reconnect(&subscription);
         let started = Instant::now();
         subscription.stop();
         assert!(
@@ -886,13 +890,8 @@ mod tests {
             },
         )
         .unwrap();
-        thread::sleep(Duration::from_millis(35));
+        wait_for_reconnect(&subscription);
         subscription.stop();
-        assert!(
-            subscription
-                .drain()
-                .iter()
-                .any(|event| matches!(event, RealtimeEvent::Reconnecting { .. }))
-        );
+        assert!(subscription.worker.is_none());
     }
 }
