@@ -280,15 +280,10 @@ mod native {
             "click must change the icon immediately"
         );
         assert_eq!(tray.indicator.get(), TrayIndicator::SystemProxy);
-        assert!(
-            !status
-                .button(marker)
-                .unwrap()
-                .toolTip()
-                .unwrap()
-                .to_string()
-                .contains("Switching"),
-            "tooltip must keep the normal traffic information"
+        assert_eq!(
+            status.button(marker).unwrap().toolTip().unwrap().to_string(),
+            crate::identity::AppChannel::current().name(),
+            "the tooltip should stay static while switching proxies"
         );
         assert!(
             tray.menu_command(tray.proxy_item.borrow().as_ref().unwrap().id().as_ref())
@@ -296,7 +291,7 @@ mod native {
         );
         assert!(rx.try_recv().is_err());
 
-        // Stale traffic must neither clear pending nor undo the optimistic icon/checkmark.
+        // A stale snapshot must neither clear pending nor undo the optimistic icon/checkmark.
         tray.update(&snapshot).unwrap();
         assert!(!proxy.isEnabled());
         assert!(
