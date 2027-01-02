@@ -9537,6 +9537,83 @@ fn clicking_update_notification_opens_dialog_without_reentrant_panic(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn network_quic_policy_preserves_other_settings_and_ignores_pending_clicks(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{AppCommand, ApplicationSettingsSnapshot, CoreNetworkSettings, QuicPolicy};
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::{Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::Network;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: Default::default(),
+                data_directory: "/tmp/verge-quic".into(),
+                app_version: None,
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings {
+                mixed_port: 9012,
+                ..Default::default()
+            });
+            v.settings_search
+                .update(cx, |input, cx| input.set_value("HTTP/3", window, cx));
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+    for (id, policy) in [
+        ("quic-smart", QuicPolicy::Smart),
+        ("quic-always", QuicPolicy::Always),
+        ("quic-off", QuicPolicy::Off),
+    ] {
+        let row = cx.debug_bounds("settings-network-quic").unwrap();
+        let button = cx.debug_bounds(id).unwrap();
+        assert!(button.left() >= row.left() && button.right() <= row.right());
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        let mut expected =
+            cx.read_entity(&view, |v, _| v.state.core_network_settings.clone().unwrap());
+        expected.quic_policy = policy;
+        let updates: Vec<_> = rx
+            .try_iter()
+            .filter_map(|envelope| match envelope.request {
+                UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings { settings }) => {
+                    Some(settings)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates, [expected.clone()]);
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            rx.try_recv().is_err(),
+            "ignore clicks during a pending save"
+        );
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.pending.remove("core_network_write");
+                v.state.core_network_settings = Some(expected);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
 fn settings_network_log_limit_and_tun_helper_regressions(cx: &mut TestAppContext) {
     use crate::domain::{
         AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,

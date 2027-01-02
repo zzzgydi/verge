@@ -1,7 +1,9 @@
 mod dialogs;
-use super::components::{SettingRow, SettingsSection, field, v_form};
+use super::components::{
+    SettingRow, SettingsSection, field, segmented_group, segmented_option, v_form,
+};
 use crate::{
-    domain::{CoreNetworkSettings, HelperStatus, RuntimeSettings},
+    domain::{CoreNetworkSettings, HelperStatus, QuicPolicy, RuntimeSettings},
     format,
     i18n::{self, Lang, tr},
     ui::UiAction,
@@ -141,6 +143,50 @@ fn format_lan_proxy_address(ip: Option<Ipv4Addr>, port: u16) -> String {
         .filter(|ip| is_usable_lan_ipv4(*ip))
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
     format!("{host}:{port}")
+}
+
+fn render_quic_policy_row(
+    policy: QuicPolicy,
+    busy: bool,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> SettingRow {
+    let options = [QuicPolicy::Off, QuicPolicy::Smart, QuicPolicy::Always];
+    let buttons = options.map(|value| {
+        let (id, label, hint) = match value {
+            QuicPolicy::Off => ("quic-off", "network.quic.off", "network.quic.off.desc"),
+            QuicPolicy::Smart => (
+                "quic-smart",
+                "network.quic.smart",
+                "network.quic.smart.desc",
+            ),
+            QuicPolicy::Always => (
+                "quic-always",
+                "network.quic.always",
+                "network.quic.always.desc",
+            ),
+        };
+        segmented_option(id, tr(lang, label), value == policy, cx)
+            .debug_selector(move || id.into())
+            .tooltip(tr(lang, hint))
+            .disabled(busy)
+            .when(!busy, |b| b.cursor_pointer())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(mut next) = this.state.core_network_settings.clone()
+                    && next.quic_policy != value
+                    && !this.is_pending(&["core_network_write"])
+                {
+                    next.quic_policy = value;
+                    this.dispatch(UiAction::UpdateCoreNetworkSettings(next), cx);
+                }
+            }))
+    });
+    field()
+        .debug_id("settings-network-quic")
+        .label(tr(lang, "network.quic"))
+        .description(tr(lang, "network.quic.desc"))
+        .keywords(&["quic", "http/3", "http3", "udp", "443", "拦截"])
+        .child(segmented_group(cx).flex_shrink_0().children(buttons))
 }
 
 fn render_log_limit_row(view: &MainView, lang: Lang) -> SettingRow {
@@ -561,6 +607,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 ),
         );
     }
+    section = section.row(render_quic_policy_row(settings.quic_policy, busy, lang, cx));
     section = section.row(
         field()
             .debug_id("settings-network-dns")

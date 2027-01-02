@@ -6,7 +6,7 @@
 //! topology, and DoH URL credentials/query parameters.
 use super::*;
 use crate::domain::{
-    CoreNetworkSettings, IpProviderSettings, NetworkSceneRule, NetworkTestSite,
+    CoreNetworkSettings, IpProviderSettings, NetworkSceneRule, NetworkTestSite, QuicPolicy,
     SettingsImportPreview, TunConfigSettings, normalize_ip_provider_settings,
     validate_custom_sites, validate_network_scenes,
 };
@@ -24,6 +24,8 @@ pub struct PortableNetwork {
     pub allow_lan: bool,
     pub ipv6: bool,
     pub unified_delay: bool,
+    #[serde(default)]
+    pub quic_policy: QuicPolicy,
     pub log_level: String,
     pub mixed_port: u16,
     pub dns_override: bool,
@@ -38,6 +40,7 @@ impl PortableNetwork {
             allow_lan: settings.allow_lan,
             ipv6: settings.ipv6,
             unified_delay: settings.unified_delay,
+            quic_policy: settings.quic_policy,
             log_level: settings.log_level.clone(),
             mixed_port: settings.mixed_port,
             dns_override: settings.dns_override,
@@ -51,6 +54,7 @@ impl PortableNetwork {
             allow_lan: self.allow_lan,
             ipv6: self.ipv6,
             unified_delay: self.unified_delay,
+            quic_policy: self.quic_policy,
             log_level: self.log_level.clone(),
             mixed_port: self.mixed_port,
             dns_override: self.dns_override,
@@ -582,6 +586,7 @@ mod tests {
         let settings = ApplicationSettings::default();
         let mut network = CoreNetworkSettings {
             mixed_port: 18789,
+            quic_policy: QuicPolicy::Smart,
             dns_override: true,
             dns_yaml: "enable: true\nnameserver:\n  - https://alice:s3cr3t@doh.example.com/dns-query?token=leaked#PROXY\n  - https://1.1.1.1/dns-query\n  - https://dns.example.org/dns-query#secret=xyz\n".into(),
             ..Default::default()
@@ -660,6 +665,14 @@ mod tests {
             network.tailscale
         );
         assert_eq!(applied.mixed_port, 18789);
+        assert_eq!(applied.quic_policy, QuicPolicy::Smart);
+        let mut legacy = decoded_json;
+        legacy["network"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quic_policy");
+        let old = parse_portable_settings(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(old.network.quic_policy, QuicPolicy::Off);
         assert!(applied.dns_override);
         assert_eq!(
             applied.external_controller,
