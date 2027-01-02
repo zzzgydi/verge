@@ -1574,7 +1574,7 @@ rules:
             timeout
         );
         assert_eq!(
-            validation_failure(timeout.clone(), b"", b"MMDB invalid, remove and download").message,
+            validation_failure(timeout, b"", b"MMDB invalid, remove and download").message,
             crate::i18n::MMDB_TIMEOUT
         );
     }
