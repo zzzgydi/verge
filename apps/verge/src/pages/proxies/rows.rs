@@ -1,19 +1,25 @@
 use super::{
-    MIDDLE_PANE_LEFT_INSET, NODE_CELL_RIGHT_INSET, ProxyPage,
+    ProxyPage,
     model::{NODE_ROW_HEIGHT, NodeRow},
 };
 use crate::{
-    appearance::{self, metrics},
+    cell_bridge,
     domain::{AppError, TAILSCALE_PROXY, TailscaleOutboundMode, TailscaleStatus},
     i18n::{Lang, fmt, tr},
     ui::UiAction,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{
+    Badge, BadgeVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _, ink, ink_alpha,
+};
+use cell_ui::theme::is_dark;
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::{motion, skin, tip};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, PopupMenuItem},
-    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -40,35 +46,35 @@ pub(super) fn tailnet_status_presentation(
                         "proxies.tailscale_authorized_ip_tooltip",
                         &[("ip", &ip.to_string())],
                     ),
-                    dot_color: cx.theme().success,
+                    dot_color: ink(c::SUCCESS, cx),
                 };
             }
             TailscaleStatus::Authorized { ipv4: None } => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_tailnet_only").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_authorized_tooltip").to_owned(),
-                    dot_color: cx.theme().success,
+                    dot_color: ink(c::SUCCESS, cx),
                 };
             }
             TailscaleStatus::SignIn(_) => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_sign_in").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_sign_in_tooltip").to_owned(),
-                    dot_color: cx.theme().warning,
+                    dot_color: ink(c::WARNING, cx),
                 };
             }
             TailscaleStatus::AwaitingApproval => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_approval").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_approval_tooltip").to_owned(),
-                    dot_color: cx.theme().warning,
+                    dot_color: ink(c::WARNING, cx),
                 };
             }
             TailscaleStatus::Unconfirmed => {
                 return TailnetStatusPresentation {
                     label: tr(lang, "proxies.tailscale_unconfirmed").to_owned(),
                     tooltip: tr(lang, "proxies.tailscale_unconfirmed_tooltip").to_owned(),
-                    dot_color: cx.theme().warning,
+                    dot_color: ink(c::WARNING, cx),
                 };
             }
             TailscaleStatus::Unchecked => {}
@@ -77,7 +83,7 @@ pub(super) fn tailnet_status_presentation(
     TailnetStatusPresentation {
         label: tr(lang, "proxies.tailscale_tailnet_only").to_owned(),
         tooltip: tr(lang, "proxies.tailscale_tailnet_tooltip").to_owned(),
-        dot_color: cx.theme().muted_foreground.opacity(0.65),
+        dot_color: ink_alpha(c::MUTED_FOREGROUND, 0.65, cx),
     }
 }
 
@@ -124,31 +130,25 @@ pub(super) fn render_tailnet_status_badge(
     h_flex()
         .id(id.into())
         .debug_selector(move || debug_id)
-        .h(px(metrics::COMPACT_CONTROL))
-        .px_2()
-        .gap_1p5()
+        .h_n(DELAY_BUTTON_HEIGHT)
+        .px_n(space::_8)
+        .gap_n(space::_6)
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .rounded(px(6.))
-        .bg(appearance::well_background(cx))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.8))
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .tooltip(tip(tooltip))
+        .child(div().sq(6.).round_full().bg(status.dot_color))
         .child(
             div()
-                .size(px(6.))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(status.dot_color),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_medium()
+                .type_style(style::CAPTION_MEDIUM)
                 .whitespace_nowrap()
-                .text_color(cx.theme().muted_foreground)
+                .muted_fg(cx)
                 .child(status.label),
+        )
+        .capsule_look(
+            Look::new()
+                .fill(ink(c::MUTED, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
         )
         .into_any_element()
 }
@@ -158,7 +158,7 @@ pub(super) fn render_group_nav_row(
     active: bool,
     compact: bool,
     page: &ProxyPage,
-    hairline: Hsla,
+    _hairline: Hsla,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let group = &page.snapshot.groups[ix];
@@ -179,38 +179,29 @@ pub(super) fn render_group_nav_row(
         Some(route) if route.chained => format!("{selected_label} → {}", route.leaf),
         _ => selected_label.clone(),
     };
-    let dark = cx.theme().is_dark();
     let label_id = format!("proxy-group-{ix}");
-    let delay_pill_width = px(if compact { 48. } else { 52. });
+    let delay_pill_width = px(if compact { 48. } else { 56. });
 
     let right_pill = if active_tailnet_only {
         let leaf = route.as_ref().map_or("", |r| r.leaf.as_str());
         let status = tailnet_status_presentation(leaf, &page.tailscale_status, page.lang, cx);
-        let tip = status.tooltip.clone();
+        let tip_text = status.tooltip.clone();
         h_flex()
             .id(SharedString::from(format!("group-delay-{ix}")))
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
             .min_w(delay_pill_width)
-            .h(px(20.))
-            .gap_1()
+            .h_n(20.)
+            .gap_n(space::_4)
             .items_center()
             .justify_end()
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tooltip(tip(tip_text))
+            .child(div().sq(5.).round_full().bg(status.dot_color))
             .child(
                 div()
-                    .size(px(5.))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(status.dot_color),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(10.5))
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
+                    .truncate_line()
+                    .type_style(style::CAPTION_MEDIUM)
+                    .muted_fg(cx)
                     .child(status.label),
             )
             .into_any_element()
@@ -233,12 +224,11 @@ pub(super) fn render_group_nav_row(
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
             .min_w(delay_pill_width)
-            .h(px(20.))
+            .h_n(20.)
             .items_center()
             .justify_end()
-            .text_size(px(DELAY_TEXT_SIZE))
-            .font_semibold()
-            .font_features(appearance::tabular_nums())
+            .mono()
+            .type_style(style::CAPTION_MEDIUM.tabular())
             .text_color(color)
             .whitespace_nowrap()
             .child(pill_text)
@@ -248,8 +238,19 @@ pub(super) fn render_group_nav_row(
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
             .w(delay_pill_width)
-            .h(px(20.))
+            .h_n(20.)
             .into_any_element()
+    };
+
+    let row_look = if active {
+        Look::new()
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+            .shadows(skin::selected(cx))
+    } else {
+        Look::new()
+            .hover(ink(c::ACCENT, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
     };
 
     div()
@@ -260,78 +261,48 @@ pub(super) fn render_group_nav_row(
         .aria_selected(active)
         .relative()
         .w_full()
-        .pl(px(metrics::PAGE_INSET))
-        .pr(px(if compact { 12. } else { 14. }))
-        .py(px(10.))
-        .border_b_1()
-        .border_color(hairline)
+        .pxy(if compact { space::_10 } else { space::_12 }, space::_8)
         .cursor_pointer()
-        .when(active, |row| row.bg(cx.theme().list_active))
-        .when(!active, |row| row.hover(|s| s.bg(cx.theme().list_hover)))
         .on_click(cx.listener(move |this, _, _, cx| this.select_group(ix, cx)))
-        .when(active, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(3.))
-                    .bg(cx.theme().primary),
-            )
-        })
         .child(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(px(5.))
+                .gap_n(space::_4)
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_n(space::_6)
                         .child(
                             div()
                                 .id(SharedString::from(format!("group-nav-name-{ix}")))
                                 .debug_selector(move || format!("group-nav-name-{ix}"))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
-                                .when(active, |t| t.font_semibold())
-                                .when(!active, |t| t.font_medium())
-                                .text_color(if active {
-                                    cx.theme().accent_foreground
+                                .grow()
+                                .truncate_line()
+                                .type_style(if active {
+                                    style::LABEL_MEDIUM
                                 } else {
-                                    cx.theme().foreground
+                                    style::LABEL
                                 })
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(group_name_tip.clone()).build(window, cx)
-                                })
+                                .fg(cx)
+                                .tooltip(tip(group_name_tip))
                                 .child(group_name),
                         )
                         .child(
                             div()
                                 .debug_selector(move || format!("group-type-{ix}"))
                                 .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(if active {
-                                    cx.theme().primary.opacity(if dark { 0.2 } else { 0.12 })
-                                } else {
-                                    cx.theme().muted.opacity(0.8)
-                                })
-                                .text_size(px(10.5))
-                                .line_height(px(14.))
-                                .text_color(if active {
-                                    cx.theme().accent_foreground
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(group_type_label(&group.kind, page.lang)),
+                                .child(
+                                    Badge::new(group_type_label(&group.kind, page.lang)).variant(
+                                        if active {
+                                            BadgeVariant::Outline
+                                        } else {
+                                            BadgeVariant::Secondary
+                                        },
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -340,24 +311,21 @@ pub(super) fn render_group_nav_row(
                         .min_w_0()
                         .items_center()
                         .justify_between()
-                        .gap_1p5()
+                        .gap_n(space::_6)
                         .child(
                             div()
                                 .id(SharedString::from(format!("group-nav-sel-{ix}")))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .text_color(cx.theme().muted_foreground)
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(selected_tip.clone()).build(window, cx)
-                                })
+                                .grow()
+                                .truncate_line()
+                                .type_style(style::CAPTION)
+                                .muted_fg(cx)
+                                .tooltip(tip(selected_tip))
                                 .child(selected_label),
                         )
                         .child(right_pill),
                 ),
         )
+        .squircle_look(radius::CONTROL, row_look)
         .into_any_element()
 }
 
@@ -377,51 +345,51 @@ pub(super) fn render_group_strip_pill(
             tailnet_status_presentation(&route.leaf, &page.tailscale_status, page.lang, cx)
                 .dot_color
         }
-        Some(route) if route.error.is_some() || route.delay == Some(0) => cx.theme().danger,
+        Some(route) if route.error.is_some() || route.delay == Some(0) => {
+            ink(c::DESTRUCTIVE, cx)
+        }
         Some(route) => match route.delay {
-            Some(ms) => appearance::delay_color(ms, cx),
-            None => cx.theme().muted_foreground.opacity(0.45),
+            Some(ms) => ink(cell_bridge::delay_tone(ms), cx),
+            None => ink_alpha(c::MUTED_FOREGROUND, 0.45, cx),
         },
-        None => cx.theme().muted_foreground.opacity(0.45),
+        None => ink_alpha(c::MUTED_FOREGROUND, 0.45, cx),
     };
     let label_id = format!("proxy-group-{ix}");
+    let pill_look = if active {
+        Look::new()
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+            .shadows(skin::selected(cx))
+    } else {
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+            .hover(ink(c::ACCENT, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
+    };
     h_flex()
         .id(SharedString::from(label_id.clone()))
         .debug_selector(move || label_id)
         .flex_shrink_0()
-        .h(px(28.))
-        .px_2p5()
-        .gap_1p5()
+        .h_n(28.)
+        .px_n(space::_10)
+        .gap_n(space::_6)
         .items_center()
-        .rounded(px(6.))
-        .border_1()
         .cursor_pointer()
-        .when(active, |pill| {
-            pill.bg(cx.theme().list_active)
-                .border_color(cx.theme().list_active_border)
-                .text_color(cx.theme().accent_foreground)
-        })
-        .when(!active, |pill| {
-            pill.bg(cx.theme().group_box)
-                .border_color(cx.theme().border)
-                .text_color(cx.theme().foreground)
-                .hover(|s| s.bg(cx.theme().list_hover))
-        })
         .on_click(cx.listener(move |this, _, _, cx| this.select_group(ix, cx)))
+        .child(div().sq(6.).round_full().bg(dot_color))
         .child(
             div()
-                .size(px(6.))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(dot_color),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_medium()
+                .type_style(if active {
+                    style::LABEL_MEDIUM
+                } else {
+                    style::LABEL
+                })
+                .fg(cx)
                 .whitespace_nowrap()
                 .child(group.name.clone()),
         )
+        .squircle_look(radius::CONTROL, pill_look)
         .into_any_element()
 }
 
@@ -429,31 +397,23 @@ pub(super) fn render_node_row(
     row: &NodeRow,
     page: &ProxyPage,
     cursor: Option<(usize, usize)>,
-    hairline: Hsla,
+    _hairline: Hsla,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let cols = page.columns.max(1);
-    let mut line = h_flex()
-        .w_full()
-        .h(px(NODE_ROW_HEIGHT))
-        .border_b_1()
-        .border_color(hairline)
-        .items_stretch();
+    let mut line = h_flex().w_full().h_n(NODE_ROW_HEIGHT).items_stretch();
     for col in 0..cols {
-        let has_right_hairline = col + 1 < cols;
         if let Some(&member) = row.members.get(col) {
             line = line.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .when(has_right_hairline, |slot| {
-                        slot.border_r_1().border_color(hairline)
-                    })
+                    .p_n(space::_4)
                     .child(card(row.group, member, page, cursor, cx)),
             );
         } else {
-            line = line.child(div().flex_1().min_w_0().h_full());
+            line = line.child(div().flex_1().min_w_0().h_full().p_n(space::_4));
         }
     }
     line.into_any_element()
@@ -559,20 +519,17 @@ fn card(
         }
     }
     let meta_text = meta_parts.join(" · ");
-    let meta_color = cx.theme().muted_foreground.opacity(0.75);
     let metadata = h_flex()
         .debug_selector(move || format!("proxy-meta-{group}-{member}"))
-        .gap_1()
+        .gap_n(space::_4)
         .items_center()
         .min_w_0()
         .overflow_hidden()
         .child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .line_height(px(15.))
-                .text_color(meta_color)
+                .truncate_line()
+                .type_style(style::CAPTION)
+                .faint_fg(cx)
                 .child(meta_text),
         )
         .when_some(tailnet_ip, |row, ip| {
@@ -580,10 +537,9 @@ fn card(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_xs()
-                    .line_height(px(15.))
-                    .font_features(appearance::tabular_nums())
-                    .text_color(meta_color)
+                    .mono()
+                    .type_style(style::CAPTION.tabular())
+                    .faint_fg(cx)
                     .child(format!("· {ip}")),
             )
         });
@@ -598,7 +554,32 @@ fn card(
     let select_label = tr(page.lang, "proxies.select_node");
     let test_label = tr(page.lang, "proxies.test_delay");
     let jump_label = tr(page.lang, "proxies.jump_to_group");
-    gpui_kit::base::Button::new(SharedString::from(id))
+    let card_look = if selected {
+        Look::new()
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+            .shadows(skin::selected(cx))
+            .clip()
+    } else if located {
+        Look::new()
+            .fill(ink(c::ACCENT, cx))
+            .border(1.5, ink(c::RING, cx))
+            .clip()
+    } else if selectable {
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+            .hover(ink(c::ACCENT, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
+            .clip()
+    } else {
+        Look::new()
+            .fill(ink(c::MUTED, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+            .clip()
+    };
+    let surface_id = format!("{id}-surface");
+    let card_button = gpui_kit::base::Button::new(SharedString::from(id))
         .role(Role::RadioButton)
         .accessibility_label(format!("{}: {}", entry.name, proxy))
         .aria_selected(selected)
@@ -612,8 +593,12 @@ fn card(
         .when(cursor == Some((group, member)), |button| {
             button.track_focus(&page.node_focus)
         })
-        .focus_visible(|s| s.border_2().border_color(cx.theme().ring))
-        .tooltip(move |window, cx| Tooltip::new(full_name.clone()).build(window, cx))
+        .focus_visible(|s| {
+            s.border_2()
+                .border_color(ink(c::RING, cx))
+                .rounded(px(radius::CARD))
+        })
+        .tooltip(tip(full_name))
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             if event.keystroke.modifiers.platform && event.keystroke.key == "c" {
                 cx.write_to_clipboard(ClipboardItem::new_string(keyboard_name.clone()));
@@ -631,33 +616,9 @@ fn card(
         .overflow_hidden()
         .size_full()
         .min_w_0()
-        .pl(px(MIDDLE_PANE_LEFT_INSET))
-        .pr(px(NODE_CELL_RIGHT_INSET))
-        .gap(px(metrics::ITEM_GAP))
-        .when(selected, |this| this.bg(cx.theme().list_active))
-        .when(!selected && located, |this| {
-            this.bg(cx.theme().accent.opacity(0.65))
-        })
-        .when(located, |this| {
-            this.border_1()
-                .border_color(cx.theme().primary.opacity(0.75))
-        })
-        .when(selected, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(3.))
-                    .bg(selection_color(cx)),
-            )
-        })
-        .when(selectable, |this| {
-            this.cursor_pointer().when(!selected, |this| {
-                this.hover(|this| this.bg(cx.theme().list_hover))
-            })
-        })
+        .px_n(space::_12)
+        .gap_n(space::_8)
+        .when(selectable, |this| this.cursor_pointer())
         .on_click(cx.listener(move |this, _, window, cx| {
             if selectable {
                 this.cursor = Some((group, member));
@@ -674,24 +635,23 @@ fn card(
         }))
         .child(
             v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
+                .grow()
+                .gap_n(space::_2)
                 .child(
                     div()
                         .debug_selector(move || format!("proxy-name-{group}-{member}"))
                         .w_full()
-                        .min_w_0()
-                        .text_size(px(13.5))
-                        .line_height(px(18.))
-                        .when(selected, |title| title.font_semibold())
-                        .when(!selected, |title| title.font_medium())
-                        .text_color(if failed && !selected {
-                            cx.theme().muted_foreground
+                        .truncate_line()
+                        .type_style(if selected {
+                            style::BASE_MEDIUM
                         } else {
-                            cx.theme().foreground
+                            style::BASE
                         })
-                        .truncate()
+                        .text_color(if failed && !selected {
+                            ink(c::MUTED_FOREGROUND, cx)
+                        } else {
+                            ink(c::FOREGROUND, cx)
+                        })
                         .child(proxy.clone()),
                 )
                 .child(metadata),
@@ -714,21 +674,29 @@ fn card(
                 .debug_selector(move || format!("delay-{group}-{member}"))
                 .accessibility_label(format!("{}: {}", proxy, delay_view.label))
                 .xsmall()
-                .h(px(DELAY_BUTTON_HEIGHT))
-                .px(px(DELAY_BUTTON_PADDING_X))
+                .h_n(DELAY_BUTTON_HEIGHT)
+                .px_n(DELAY_BUTTON_PADDING_X)
                 .justify_center()
                 .flex_shrink_0()
-                .rounded(px(5.))
+                .rounded(px(radius::FULL))
                 .custom(delay_view.button_style(cx))
-                // Keep the foreground on the content as well: pointer/disabled styles
-                // must never replace the color of a newly received measurement.
-                .child(delay_view.content(group, member))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_n(space::_4)
+                        .when(effective_pending, |row| {
+                            row.child(motion::spin(
+                                CellIcon::Spinner.el(I::XS, delay_view.color),
+                                SharedString::from(format!("delay-spin-{group}-{member}")),
+                            ))
+                        })
+                        .child(delay_view.content(group, member)),
+                )
                 .when(detail.is_some() && !effective_pending, |button| {
                     button.cursor_pointer()
                 })
                 .disabled(detail.is_none())
-                .loading(effective_pending)
-                .when_some(failure_tooltip, |this, tip| this.tooltip(tip))
+                .when_some(failure_tooltip, |this, tip_text| this.tooltip(tip_text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.dispatch(this.delay_action(&test_proxy), cx);
@@ -776,36 +744,34 @@ fn card(
             menu.item(PopupMenuItem::new(copy_label).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
             }))
-        })
+        });
+
+    div()
+        .id(SharedString::from(surface_id))
+        .size_full()
+        .min_w_0()
+        .child(card_button)
+        .squircle_look(radius::CARD, card_look)
         .into_any_element()
 }
 
-fn selection_color(cx: &App) -> Hsla {
-    cx.theme().primary
-}
-
-pub(super) const DELAY_BUTTON_HEIGHT: f32 = 20.0;
-const DELAY_BUTTON_PADDING_X: f32 = 3.0;
+pub(super) const DELAY_BUTTON_HEIGHT: f32 = 22.0;
+const DELAY_BUTTON_PADDING_X: f32 = space::_8;
 const DELAY_TEXT_SIZE: f32 = 11.0;
 
 pub(super) fn delay_button_hover_bg(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    cx.theme()
-        .foreground
-        .opacity(if dark { 0.14 } else { 0.09 })
+    ink(c::ACCENT, cx)
 }
 
 pub(super) fn delay_button_active_bg(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    cx.theme()
-        .foreground
-        .opacity(if dark { 0.22 } else { 0.15 })
+    ink(c::ACCENT_PRESSED, cx)
 }
 
 /// Text and color are derived together, including while the pointer stays on the button.
 pub(super) struct DelayPresentation {
     pub(super) label: String,
     pub(super) color: Hsla,
+    pill_bg: Hsla,
     text_size: f32,
 }
 
@@ -817,33 +783,47 @@ impl DelayPresentation {
         lang: crate::i18n::Lang,
         cx: &App,
     ) -> Self {
-        let neutral = crate::appearance::delay_neutral(cx);
-        let (key, color) = if pending {
-            ("proxies.testing", neutral)
+        let dark = is_dark(cx);
+        let neutral = ink(c::MUTED_FOREGROUND, cx);
+        let danger_tone = c::DESTRUCTIVE;
+        let tint_alpha = if dark { 0.16 } else { 0.10 };
+        let (key, color, pill_bg) = if pending {
+            ("proxies.testing", neutral, transparent_black())
         } else if let Some(error) = error {
             let key = if error.code == crate::domain::ErrorCode::RequestTimeout {
                 "proxies.timeout"
             } else {
                 "proxies.delay_failed"
             };
-            (key, cx.theme().danger)
+            (
+                key,
+                ink(danger_tone, cx),
+                ink_alpha(danger_tone, tint_alpha, cx),
+            )
         } else {
             match delay {
-                Some(0) => ("proxies.timeout", cx.theme().danger),
+                Some(0) => (
+                    "proxies.timeout",
+                    ink(danger_tone, cx),
+                    ink_alpha(danger_tone, tint_alpha, cx),
+                ),
                 Some(ms) => {
+                    let tone = cell_bridge::delay_tone(ms);
                     return Self {
                         label: format!("{ms} ms"),
-                        color: appearance::delay_color(ms, cx),
+                        color: ink(tone, cx),
+                        pill_bg: ink_alpha(tone, tint_alpha, cx),
                         text_size: DELAY_TEXT_SIZE,
                     };
                 }
-                None => ("proxies.test_delay", neutral),
+                None => ("proxies.test_delay", neutral, transparent_black()),
             }
         };
         let label = tr(lang, key);
         Self {
             label: label.into(),
             color,
+            pill_bg,
             text_size: if label.is_ascii() && label.len() > 6 {
                 10.
             } else {
@@ -857,10 +837,9 @@ impl DelayPresentation {
             .debug_selector(move || format!("delay-label-{group}-{member}"))
             .flex_shrink_0()
             .whitespace_nowrap()
+            .mono()
+            .type_style(style::CAPTION_MEDIUM.tabular().in_line(14.))
             .text_size(px(self.text_size))
-            .line_height(px(14.))
-            .font_semibold()
-            .font_features(appearance::tabular_nums())
             .text_color(self.color)
             .child(self.label.clone())
     }
@@ -868,7 +847,7 @@ impl DelayPresentation {
     pub(super) fn button_style(&self, cx: &App) -> ButtonCustomVariant {
         ButtonCustomVariant::new(cx)
             .foreground(self.color)
-            .color(transparent_black())
+            .color(self.pill_bg)
             .hover(delay_button_hover_bg(cx))
             .active(delay_button_active_bg(cx))
     }
@@ -893,7 +872,7 @@ mod tests {
             Button::new("delay-probe")
                 .debug_selector(|| "delay-probe".into())
                 .w(px(120.))
-                .h(px(metrics::COMPACT_CONTROL))
+                .h_n(DELAY_BUTTON_HEIGHT)
                 .custom(presentation.button_style(cx))
                 .loading(self.pending)
                 .label(presentation.label)
@@ -932,7 +911,7 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        let expected = cx.update(|_, cx| cx.theme().success);
+        let expected = cx.update(|_, cx| ink(cell_bridge::delay_tone(42), cx));
         assert_eq!(*color.borrow(), Some(expected));
         cx.simulate_mouse_down(bounds.center(), MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -958,7 +937,7 @@ mod tests {
                 assert_eq!(normal.text_size, DELAY_TEXT_SIZE);
                 let timeout = DelayPresentation::new(false, Some(0), None, Lang::ZhCn, cx);
                 assert_eq!(timeout.text_size, normal.text_size);
-                assert_eq!(timeout.color, cx.theme().danger);
+                assert_eq!(timeout.color, ink(c::DESTRUCTIVE, cx));
                 let english = DelayPresentation::new(false, Some(0), None, Lang::En, cx);
                 assert!(english.text_size < normal.text_size);
 
@@ -968,17 +947,16 @@ mod tests {
                 );
                 let failed = DelayPresentation::new(false, None, Some(&failed_err), Lang::En, cx);
                 assert_eq!(failed.label, "Failed");
-                assert_eq!(failed.color, cx.theme().danger);
+                assert_eq!(failed.color, ink(c::DESTRUCTIVE, cx));
 
                 let hover = delay_button_hover_bg(cx);
                 let active = delay_button_active_bg(cx);
-                assert!(hover.a >= 0.08);
-                assert!(active.a > hover.a);
+                assert_ne!(hover, active);
                 assert_eq!(
                     normal.button_style(cx),
                     ButtonCustomVariant::new(cx)
                         .foreground(normal.color)
-                        .color(transparent_black())
+                        .color(normal.pill_bg)
                         .hover(hover)
                         .active(active)
                 );

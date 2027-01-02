@@ -6,9 +6,12 @@ use crate::{
     i18n::{Lang, tr},
     view::MainView,
 };
+use cell_ui::Icon as CellIcon;
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
 use gpui_kit::base::{ColorSwatch, Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     color_picker::ColorPickerState,
     h_flex,
@@ -67,12 +70,12 @@ fn chip(color: Hsla, cx: &App) -> Div {
         .rounded(px(5.))
         .bg(color)
         .border_1()
-        .border_color(cx.theme().foreground.opacity(0.18))
+        .border_color(ink(c::HAIRLINE_STRONG, cx))
 }
 
 fn swatch(id: SharedString, color: Hsla, selected: bool, cx: &App) -> ColorSwatch {
-    let ink = contrasting_swatch_ink(color);
-    let outline = cx.theme().foreground;
+    let check_ink = contrasting_swatch_ink(color);
+    let outline = ink(c::FOREGROUND, cx);
     ColorSwatch::new(id.clone(), color)
         .debug_selector(move || id.to_string())
         .selected(selected)
@@ -88,9 +91,7 @@ fn swatch(id: SharedString, color: Hsla, selected: bool, cx: &App) -> ColorSwatc
         .hover(move |s| s.border_color(outline))
         .focus_visible(move |s| s.border_2().border_color(outline))
         .cursor_pointer()
-        .when(selected, |s| {
-            s.child(Icon::new(IconName::Check).size(px(12.)).text_color(ink))
-        })
+        .when(selected, |s| s.child(CellIcon::Check.el(12., check_ink)))
 }
 
 fn panel(

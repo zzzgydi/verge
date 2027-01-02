@@ -2280,5 +2280,6 @@
   "startup.fatal.title": "Verge 无法启动",
   "startup.fatal.body": "{reason}\n\n日志目录：{log_dir}",
   "startup.fatal.ok": "确定",
-  "startup.quarantine.files_more": "{files} 等（另有 {more} 个）"
+  "startup.quarantine.files_more": "{files} 等（另有 {more} 个）",
+  "nav.design_system": "设计系统"
 }

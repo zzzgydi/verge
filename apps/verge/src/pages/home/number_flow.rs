@@ -4,9 +4,10 @@
 //! request animation frames while `sample(...)` reports active slots or cross-fades.
 
 use crate::appearance;
+use cell_ui::weight;
 use gpui_kit::component::{StyledExt as _, h_flex};
 use gpui_kit::{
-    AnyElement, Font, FontWeight, Hsla, IntoElement as _, ParentElement as _, Pixels, SharedString,
+    AnyElement, Font, Hsla, IntoElement as _, ParentElement as _, Pixels, SharedString,
     Styled as _, TextRun, Window, div, px,
 };
 use std::collections::HashMap;
@@ -650,7 +651,7 @@ impl GlyphMetrics {
         let font = Font {
             family: font_family.clone(),
             features: appearance::tabular_nums(),
-            weight: FontWeight::SEMIBOLD,
+            weight: weight::MEDIUM,
             ..Default::default()
         };
         let measure_char = |text: &'static str, fallback_ratio: f32| -> f32 {
@@ -715,7 +716,7 @@ pub fn render_number_flow(
             .font_family(font_family)
             .text_size(font_size)
             .line_height(line_height)
-            .font_semibold()
+            .font_weight(weight::MEDIUM)
             .font_features(appearance::tabular_nums())
             .text_color(color)
             .child(incoming)
@@ -740,7 +741,7 @@ pub fn render_number_flow(
             .font_family(font_family)
             .text_size(font_size)
             .line_height(line_height)
-            .font_semibold()
+            .font_weight(weight::MEDIUM)
             .font_features(appearance::tabular_nums())
             .truncate()
             .text_color(color)
@@ -752,7 +753,7 @@ pub fn render_number_flow(
                 .font_family(font_family)
                 .text_size(font_size)
                 .line_height(line_height)
-                .font_semibold()
+                .font_weight(weight::MEDIUM)
                 .font_features(appearance::tabular_nums())
                 .text_color(color)
                 .into_any_element()

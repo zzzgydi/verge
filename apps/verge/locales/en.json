@@ -2280,5 +2280,6 @@
   "startup.fatal.title": "Verge Failed to Start",
   "startup.fatal.body": "{reason}\n\nLog directory: {log_dir}",
   "startup.fatal.ok": "OK",
-  "startup.quarantine.files_more": "{files} (+{more} more)"
+  "startup.quarantine.files_more": "{files} (+{more} more)",
+  "nav.design_system": "Design System"
 }

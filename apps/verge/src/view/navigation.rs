@@ -1,5 +1,13 @@
 use super::*;
-use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha};
+use cell_ui::tokens::{
+    icon as cell_icon, radius as cell_radius, rail as cell_rail, role::line, space,
+};
+use cell_ui::{
+    Icon as CellIcon, Look, Rounding, SidebarButton, SurfaceExt as _, TwExt as _,
+    TwSurfaceExt as _, click_center_sq, hrule_subtle, row, style,
+};
 use gpui_kit::component::tooltip::Tooltip;
 
 const SIDEBAR_SPARKLINE_SAMPLES: usize = 36;
@@ -213,18 +221,17 @@ impl Render for SidebarTrafficStrip {
         let tooltip_text = self.rendered.tooltip_text.clone();
         let down_text = self.rendered.down_text.clone();
         let up_text = self.rendered.up_text.clone();
-        let mono = cx.theme().mono_font_family.clone();
-        let down_accent = cx.theme().chart_1;
-        let up_accent = cx.theme().chart_2;
+        let down_accent = ink(c::AZURE, cx);
+        let up_accent = ink(c::NEON, cx);
         let down_color = if self.rendered.has_down {
-            cx.theme().foreground
+            ink(c::FOREGROUND, cx)
         } else {
-            cx.theme().muted_foreground
+            ink(c::MUTED_FOREGROUND, cx)
         };
         let up_color = if self.rendered.has_up {
-            cx.theme().foreground
+            ink(c::FOREGROUND, cx)
         } else {
-            cx.theme().muted_foreground
+            ink(c::MUTED_FOREGROUND, cx)
         };
 
         if self.rendered.collapsed {
@@ -233,23 +240,21 @@ impl Render for SidebarTrafficStrip {
                 .debug_selector(|| "sidebar-traffic".into())
                 .w_full()
                 .overflow_hidden()
-                .px(px(4.))
-                .pt(px(8.))
-                .pb(px(16.))
-                .gap(px(3.))
+                .px(px(space::_4))
+                .pt(px(space::_8))
+                .pb(px(space::_16))
+                .gap(px(space::_2))
                 .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_center()
-                        .gap(px(2.))
+                        .gap(px(space::_2))
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(10.))
-                                .line_height(px(13.))
-                                .font_semibold()
+                                .type_style(style::CAPTION_MEDIUM)
                                 .text_color(up_accent)
                                 .child("↑"),
                         )
@@ -257,11 +262,8 @@ impl Render for SidebarTrafficStrip {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(mono.clone())
-                                .font_features(crate::appearance::tabular_nums())
-                                .text_size(px(10.5))
-                                .line_height(px(13.))
-                                .font_medium()
+                                .type_style(style::CAPTION.tabular())
+                                .mono()
                                 .text_color(up_color)
                                 .child(up_text),
                         ),
@@ -271,13 +273,11 @@ impl Render for SidebarTrafficStrip {
                         .w_full()
                         .items_center()
                         .justify_center()
-                        .gap(px(2.))
+                        .gap(px(space::_2))
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(10.))
-                                .line_height(px(13.))
-                                .font_semibold()
+                                .type_style(style::CAPTION_MEDIUM)
                                 .text_color(down_accent)
                                 .child("↓"),
                         )
@@ -285,11 +285,8 @@ impl Render for SidebarTrafficStrip {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(mono)
-                                .font_features(crate::appearance::tabular_nums())
-                                .text_size(px(10.5))
-                                .line_height(px(13.))
-                                .font_medium()
+                                .type_style(style::CAPTION.tabular())
+                                .mono()
                                 .text_color(down_color)
                                 .child(down_text),
                         ),
@@ -298,7 +295,7 @@ impl Render for SidebarTrafficStrip {
         }
 
         let sparkline_samples = self.rendered.sparkline.clone();
-        let baseline_color = cx.theme().border.opacity(if dark { 0.45 } else { 0.6 });
+        let baseline_color = ink(c::HAIRLINE, cx);
         let sparkline = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -377,10 +374,10 @@ impl Render for SidebarTrafficStrip {
             .debug_selector(|| "sidebar-traffic".into())
             .w_full()
             .overflow_hidden()
-            .px(px(8.))
-            .pt(px(8.))
-            .pb(px(16.))
-            .gap(px(6.))
+            .px(px(space::_8))
+            .pt(px(space::_8))
+            .pb(px(space::_16))
+            .gap(px(space::_6))
             .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             .child(
                 div()
@@ -393,7 +390,7 @@ impl Render for SidebarTrafficStrip {
             .child(
                 v_flex()
                     .w_full()
-                    .gap(px(3.))
+                    .gap(px(space::_2))
                     .child(
                         h_flex()
                             .w_full()
@@ -404,13 +401,11 @@ impl Render for SidebarTrafficStrip {
                                 h_flex()
                                     .min_w_0()
                                     .items_center()
-                                    .gap(px(5.))
+                                    .gap(px(space::_4))
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_xs()
-                                            .line_height(px(15.))
-                                            .font_semibold()
+                                            .type_style(style::CAPTION_MEDIUM)
                                             .text_color(up_accent)
                                             .child("↑"),
                                     )
@@ -418,9 +413,8 @@ impl Render for SidebarTrafficStrip {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.5))
-                                            .line_height(px(15.))
-                                            .text_color(cx.theme().muted_foreground)
+                                            .type_style(style::CAPTION)
+                                            .muted_fg(cx)
                                             .child(tr(lang, "home.upload")),
                                     ),
                             )
@@ -428,11 +422,8 @@ impl Render for SidebarTrafficStrip {
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .font_family(mono.clone())
-                                    .font_features(crate::appearance::tabular_nums())
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.))
-                                    .font_medium()
+                                    .type_style(style::CAPTION.tabular())
+                                    .mono()
                                     .text_color(up_color)
                                     .child(up_text),
                             ),
@@ -447,13 +438,11 @@ impl Render for SidebarTrafficStrip {
                                 h_flex()
                                     .min_w_0()
                                     .items_center()
-                                    .gap(px(5.))
+                                    .gap(px(space::_4))
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_xs()
-                                            .line_height(px(15.))
-                                            .font_semibold()
+                                            .type_style(style::CAPTION_MEDIUM)
                                             .text_color(down_accent)
                                             .child("↓"),
                                     )
@@ -461,9 +450,8 @@ impl Render for SidebarTrafficStrip {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.5))
-                                            .line_height(px(15.))
-                                            .text_color(cx.theme().muted_foreground)
+                                            .type_style(style::CAPTION)
+                                            .muted_fg(cx)
                                             .child(tr(lang, "home.download")),
                                     ),
                             )
@@ -471,11 +459,8 @@ impl Render for SidebarTrafficStrip {
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .font_family(mono)
-                                    .font_features(crate::appearance::tabular_nums())
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.))
-                                    .font_medium()
+                                    .type_style(style::CAPTION.tabular())
+                                    .mono()
                                     .text_color(down_color)
                                     .child(down_text),
                             ),
@@ -485,53 +470,58 @@ impl Render for SidebarTrafficStrip {
     }
 }
 
-pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 9] = [
-    (Page::Home, "home.title", KubaiLineIcon::LayoutDashboard),
-    (Page::Proxies, "proxies.title", KubaiLineIcon::Globe),
-    (Page::Profiles, "profiles.title", KubaiLineIcon::FileText),
-    (Page::Rules, "rules.title", KubaiLineIcon::BookOpen),
-    (
-        Page::Connections,
-        "connections.title",
-        KubaiLineIcon::Network,
-    ),
-    (Page::Test, "test.title", KubaiLineIcon::Zap),
-    (Page::Mitm, "mitm.title", KubaiLineIcon::Inspect),
-    (Page::Logs, "logs.title", KubaiLineIcon::SquareTerminal),
-    (Page::Settings, "settings.title", KubaiLineIcon::Settings),
+pub(crate) const ENTRIES: [(Page, &str, CellIcon); 9] = [
+    (Page::Home, "home.title", CellIcon::Dashboard),
+    (Page::Proxies, "proxies.title", CellIcon::Globe),
+    (Page::Profiles, "profiles.title", CellIcon::FileText),
+    (Page::Rules, "rules.title", CellIcon::BookOpen),
+    (Page::Connections, "connections.title", CellIcon::Network),
+    (Page::Test, "test.title", CellIcon::Bolt),
+    (Page::Mitm, "mitm.title", CellIcon::Inspect),
+    (Page::Logs, "logs.title", CellIcon::SquareTerminal),
+    (Page::Settings, "settings.title", CellIcon::Settings),
 ];
 
-pub(crate) const fn icon_for_page(page: Page) -> KubaiLineIcon {
+pub(crate) const DESIGN_SYSTEM_ENTRY: (Page, &str, CellIcon) =
+    (Page::DesignSystem, "nav.design_system", CellIcon::Palette);
+
+#[allow(dead_code)]
+pub(crate) const fn icon_for_page(page: Page) -> CellIcon {
     match page {
-        Page::Home => KubaiLineIcon::LayoutDashboard,
-        Page::Proxies => KubaiLineIcon::Globe,
-        Page::Profiles => KubaiLineIcon::FileText,
-        Page::Rules => KubaiLineIcon::BookOpen,
-        Page::Connections => KubaiLineIcon::Network,
-        Page::Test => KubaiLineIcon::Zap,
-        Page::Mitm => KubaiLineIcon::Inspect,
-        Page::Logs => KubaiLineIcon::SquareTerminal,
-        Page::Settings => KubaiLineIcon::Settings,
+        Page::Home => CellIcon::Dashboard,
+        Page::Proxies => CellIcon::Globe,
+        Page::Profiles => CellIcon::FileText,
+        Page::Rules => CellIcon::BookOpen,
+        Page::Connections => CellIcon::Network,
+        Page::Test => CellIcon::Bolt,
+        Page::Mitm => CellIcon::Inspect,
+        Page::Logs => CellIcon::SquareTerminal,
+        Page::Settings => CellIcon::Settings,
+        Page::DesignSystem => CellIcon::Palette,
     }
 }
 
 pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
-    let (settings_key, page_keys): (&'static str, [&'static str; 9]) = match modifier {
-        "cmd" => (
-            "cmd-,",
-            [
-                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
-            ],
-        ),
-        "ctrl" => (
-            "ctrl-,",
-            [
-                "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
-                "ctrl-9",
-            ],
-        ),
-        other => panic!("unsupported navigation key modifier: {other}"),
-    };
+    let (settings_key, design_system_key, page_keys): (&'static str, &'static str, [&'static str; 9]) =
+        match modifier {
+            "cmd" => (
+                "cmd-,",
+                "cmd-0",
+                [
+                    "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8",
+                    "cmd-9",
+                ],
+            ),
+            "ctrl" => (
+                "ctrl-,",
+                "ctrl-0",
+                [
+                    "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7",
+                    "ctrl-8", "ctrl-9",
+                ],
+            ),
+            other => panic!("unsupported navigation key modifier: {other}"),
+        };
     let page_bindings = ENTRIES
         .iter()
         .zip(page_keys)
@@ -545,10 +535,16 @@ pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
             Page::Mitm => KeyBinding::new(key, GoToMitm, Some("Verge")),
             Page::Logs => KeyBinding::new(key, GoToLogs, Some("Verge")),
             Page::Settings => KeyBinding::new(key, GoToSettings, Some("Verge")),
+            Page::DesignSystem => KeyBinding::new(key, GoToDesignSystem, Some("Verge")),
         });
     // AppKit displays the first binding for an action; keep the standard shortcut first.
     std::iter::once(KeyBinding::new(settings_key, GoToSettings, Some("Verge")))
         .chain(page_bindings)
+        .chain(std::iter::once(KeyBinding::new(
+            design_system_key,
+            GoToDesignSystem,
+            Some("Verge"),
+        )))
         .collect()
 }
 
@@ -584,15 +580,94 @@ fn reveal(element: Div, id: impl Into<ElementId>, expanded: f32) -> impl IntoEle
 impl MainView {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
-        let toggle_icon = if self.sidebar_collapsed {
-            KubaiLineIcon::PanelLeftOpen
-        } else {
-            KubaiLineIcon::PanelLeftClose
-        };
-        self.kubai_icons.update(cx, |icons, cx| {
-            icons.trigger_play(KubaiIconSlot::SidebarToggle, toggle_icon, cx);
-        });
         cx.notify();
+    }
+
+    fn render_sidebar_nav_item(
+        &self,
+        page: Page,
+        label_key: &'static str,
+        icon: CellIcon,
+        collapsed: bool,
+        lang: Lang,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.state.page == page;
+        let label_raw = tr(lang, label_key);
+        let tooltip_label: SharedString = label_raw.into();
+        let mitm_live_dot = (page == Page::Mitm && self.state.tap_status.running).then(|| {
+            let dot_color = if self
+                .state
+                .tap_status
+                .diagnosis
+                .as_ref()
+                .is_some_and(|d| !d.taken_over)
+            {
+                ink(c::WARNING, cx)
+            } else {
+                ink(c::SUCCESS, cx)
+            };
+            div()
+                .debug_selector(|| "nav-mitm-live-dot".into())
+                .absolute()
+                .right(px(if collapsed { 9. } else { 11. }))
+                .top(px(if collapsed { 8. } else { 13. }))
+                .size(px(6.))
+                .rounded_full()
+                .bg(dot_color)
+        });
+
+        if collapsed {
+            let icon_color = if active {
+                ink(c::FOREGROUND, cx)
+            } else {
+                ink_alpha(c::FOREGROUND, 0.75, cx)
+            };
+            let look = if active {
+                Look::new().fill(ink(c::SIDEBAR_SELECTED, cx))
+            } else {
+                Look::new()
+                    .hover(ink(c::HOVER, cx))
+                    .press(ink(c::ACCENT_PRESSED, cx))
+            };
+            return row()
+                .id(SharedString::from(format!("nav-row-{page:?}")))
+                .relative()
+                .w_full()
+                .justify_center()
+                .child(
+                    click_center_sq(
+                        SharedString::from(format!("nav-{page:?}")),
+                        cell_rail::ITEM,
+                    )
+                    .debug_selector(move || format!("nav-{page:?}"))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(tooltip_label.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
+                    .child(icon.el(cell_icon::MD, icon_color))
+                    .capsule_look(look),
+                )
+                .when_some(mitm_live_dot, |el, dot| el.child(dot))
+                .into_any_element();
+        }
+
+        let display_label = sidebar_nav_label(lang, label_raw);
+        div()
+            .id(SharedString::from(format!("nav-row-{page:?}")))
+            .debug_selector(move || format!("nav-{page:?}"))
+            .relative()
+            .w_full()
+            .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+            .child(
+                SidebarButton::new(SharedString::from(format!("nav-btn-{page:?}")))
+                    .icon(icon)
+                    .label(display_label)
+                    .active(active)
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx))),
+            )
+            .when_some(mitm_live_dot, |el, dot| el.child(dot))
+            .into_any_element()
     }
 
     pub(super) fn sidebar(
@@ -604,7 +679,6 @@ impl MainView {
         let collapsed = self.sidebar_collapsed;
         let expanded = if collapsed { 0. } else { 1. };
         let lang = self.lang();
-        let dark = cx.theme().is_dark();
         let top_safe_height = if cfg!(target_os = "macos") && !window.is_fullscreen() {
             metrics::MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT
         } else if crate::view::uses_desktop_titlebar(window) {
@@ -618,160 +692,77 @@ impl MainView {
                 .w_full()
                 .h(px(top_safe_height))
                 .flex_shrink_0();
-        let mut navigation = v_flex().gap(px(3.));
-        for (page, label, icon) in ENTRIES {
+
+        let mut navigation = v_flex().gap(px(space::_2));
+        for (page, label_key, icon) in ENTRIES {
             if page == Page::Settings {
-                navigation = navigation.child(
-                    div()
-                        .h(px(1.))
-                        .mx_2()
-                        .my_1()
-                        .bg(cx.theme().border.opacity(if dark { 0.85 } else { 0.9 })),
-                );
+                navigation = navigation.child(div().px(px(space::_8)).py(px(space::_4)).child(hrule_subtle(cx)));
             }
-            let active = self.state.page == page;
-            let slot = KubaiIconSlot::SidebarNav(page);
-            let hovered = self.kubai_icons.read(cx).is_hovered(slot);
-            let icon_color = if active {
-                cx.theme().sidebar_accent_foreground
-            } else if hovered {
-                cx.theme().foreground
-            } else {
-                cx.theme().sidebar_foreground
-            };
-            let icons_for_hover = self.kubai_icons.clone();
-            let button = Button::new(format!("nav-{page:?}"))
-                .debug_selector(move || format!("nav-{page:?}"))
-                .ghost()
-                .cursor_pointer()
-                .w_full()
-                .h(px(crate::appearance::metrics::NAV_ROW))
-                // Leave room for the icon and button borders when collapsed.
-                .px(px(11.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .text_color(if active {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().sidebar_foreground
-                })
-                .accessibility_label(tr(lang, label))
-                .toggled(active)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(kubai_line_icon(
-                            self.kubai_icons.clone(),
-                            slot,
-                            icon,
-                            px(17.),
-                            icon_color,
-                        ))
-                        .child(reveal(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(13.5))
-                                .child(sidebar_nav_label(lang, tr(lang, label))),
-                            SharedString::from(format!("sidebar-label-{page:?}")),
-                            expanded,
-                        ))
-                        .with_spring(
-                            SharedString::from(format!("sidebar-label-gap-{page:?}")),
-                            sidebar_motion(expanded),
-                            |row, value| {
-                                let value = value.clamp(0., 1.);
-                                row.gap(px(11. * value)).pl(px(11.5 * (1. - value)))
-                            },
-                        ),
-                )
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().sidebar_accent)
-                        .border_color(cx.theme().list_active_border.opacity(if dark {
-                            0.5
-                        } else {
-                            0.7
-                        }))
-                        .shadow(crate::appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .tooltip(tr(lang, label))
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)));
-            navigation = navigation.child(
-                div()
-                    .id(SharedString::from(format!("nav-row-{page:?}")))
-                    .relative()
-                    .w_full()
-                    .on_hover(move |is_hovered, window, cx| {
-                        let window_active = window.is_window_active();
-                        icons_for_hover.update(cx, |icons, cx| {
-                            icons.set_hovered(slot, icon, *is_hovered, window_active, cx);
-                        });
-                    })
-                    .child(button)
-                    .when(active, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .left(px(2.))
-                                .top(px(9.))
-                                .bottom(px(9.))
-                                .w(px(3.))
-                                .rounded_full()
-                                .bg(cx.theme().primary),
-                        )
-                    })
-                    .when(page == Page::Mitm && self.state.tap_status.running, |row| {
-                        let dot_color = if self
-                            .state
-                            .tap_status
-                            .diagnosis
-                            .as_ref()
-                            .is_some_and(|d| !d.taken_over)
-                        {
-                            cx.theme().warning
-                        } else {
-                            cx.theme().success
-                        };
-                        row.child(
-                            div()
-                                .debug_selector(|| "nav-mitm-live-dot".into())
-                                .absolute()
-                                .right(px(if collapsed { 9. } else { 11. }))
-                                .top(px(if collapsed { 8. } else { 15. }))
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(dot_color),
-                        )
-                    }),
-            );
+            navigation = navigation.child(self.render_sidebar_nav_item(
+                page,
+                label_key,
+                icon,
+                collapsed,
+                lang,
+                cx,
+            ));
         }
 
-        let toggle_slot = KubaiIconSlot::SidebarToggle;
+        // Dedicated Design System entry below Settings (`cmd-0` / `ctrl-0`).
+        let (ds_page, ds_label, ds_icon) = DESIGN_SYSTEM_ENTRY;
+        navigation = navigation.child(self.render_sidebar_nav_item(
+            ds_page,
+            ds_label,
+            ds_icon,
+            collapsed,
+            lang,
+            cx,
+        ));
+
         let toggle_icon = if collapsed {
-            KubaiLineIcon::PanelLeftOpen
+            CellIcon::SidebarOpen
         } else {
-            KubaiLineIcon::PanelLeftClose
+            CellIcon::SidebarClose
         };
-        let toggle_hovered = self.kubai_icons.read(cx).is_hovered(toggle_slot);
-        let toggle_color = if toggle_hovered {
-            cx.theme().foreground
-        } else {
-            cx.theme().sidebar_foreground
-        };
-        let icons_for_toggle = self.kubai_icons.clone();
+        let toggle_tip: SharedString = tr(lang, "sidebar.toggle").into();
+        let toggle_btn = click_center_sq("sidebar-toggle", space::_32)
+            .debug_selector(|| "sidebar-toggle".into())
+            .tooltip(move |window, cx| Tooltip::new(toggle_tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .child(toggle_icon.el(cell_icon::MD, ink(c::GLYPH, cx)))
+            .capsule_look(
+                Look::new()
+                    .hover(ink(c::HOVER, cx))
+                    .press(ink(c::ACCENT_PRESSED, cx)),
+            );
 
         let show_traffic = self.state.page != Page::Home;
         let offline = self.state.core_status == crate::ui::CoreStatus::Offline;
         self.sidebar_traffic.update(cx, |strip, cx| {
             strip.sync(show_traffic, collapsed, offline, lang, cx);
         });
+
+        let brand_emblem = div()
+            .size(px(space::_28))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .path("branding/logo.svg")
+                    .size(px(16.))
+                    .text_color(ink(c::FOREGROUND, cx)),
+            )
+            .surface(
+                Rounding::squircle(cell_radius::MD),
+                Look::new()
+                    .fill(ink(c::CARD, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                    .clip(),
+            );
 
         v_flex()
             .id("verge-sidebar")
@@ -786,7 +777,7 @@ impl MainView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .px(px(6.))
+                    .px(px(space::_6))
                     .pb(px(metrics::WINDOW_INSET))
                     .gap_2()
                     .child(
@@ -799,81 +790,20 @@ impl MainView {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .gap_2p5()
+                                    .gap(px(space::_10))
                                     .whitespace_nowrap()
-                                    .child(
-                                        div()
-                                            .size(px(28.))
-                                            .flex_shrink_0()
-                                            .rounded(px(8.))
-                                            .bg(crate::appearance::emblem_surface(cx))
-                                            .border_1()
-                                            .border_color(
-                                                cx.theme().list_active_border.opacity(if dark {
-                                                    0.48
-                                                } else {
-                                                    0.65
-                                                }),
-                                            )
-                                            .shadow(crate::appearance::elevated_pill_shadows(cx))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                svg()
-                                                    .path("branding/logo.svg")
-                                                    .size(px(17.))
-                                                    .text_color(cx.theme().primary),
-                                            ),
-                                    )
+                                    .child(brand_emblem)
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_base()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
+                                            .type_style(style::TITLE)
+                                            .fg(cx)
                                             .child("Verge"),
                                     ),
                                 "sidebar-brand",
                                 expanded,
                             ))
-                            .child(
-                                div()
-                                    .id("sidebar-toggle-hover")
-                                    .on_hover(move |is_hovered, window, cx| {
-                                        let window_active = window.is_window_active();
-                                        icons_for_toggle.update(cx, |icons, cx| {
-                                            icons.set_hovered(
-                                                toggle_slot,
-                                                toggle_icon,
-                                                *is_hovered,
-                                                window_active,
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
-                                        Button::new("sidebar-toggle")
-                                            .debug_selector(|| "sidebar-toggle".into())
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .small()
-                                            .p_0()
-                                            .size(px(32.))
-                                            .accessibility_label(tr(lang, "sidebar.toggle"))
-                                            .tooltip(tr(lang, "sidebar.toggle"))
-                                            .child(kubai_line_icon(
-                                                self.kubai_icons.clone(),
-                                                toggle_slot,
-                                                toggle_icon,
-                                                px(16.),
-                                                toggle_color,
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_sidebar(cx);
-                                            })),
-                                    ),
-                            )
+                            .child(toggle_btn)
                             .with_spring(
                                 "sidebar-brand-px",
                                 sidebar_motion(6. + 10. * (1. - expanded)),

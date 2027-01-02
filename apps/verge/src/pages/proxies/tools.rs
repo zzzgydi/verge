@@ -1,20 +1,22 @@
-use super::{
-    MIDDLE_PANE_LEFT_INSET, MIDDLE_PANE_RIGHT_INSET, ProxyPage, TOOLBAR_CONTROL_RADIUS,
-    TOOLBAR_ICON_SIZE,
-};
+use super::{MIDDLE_PANE_LEFT_INSET, MIDDLE_PANE_RIGHT_INSET, ProxyPage, TOOLBAR_ICON_SIZE};
 use crate::{
-    appearance::{self, metrics},
     i18n::{Lang, fmt, tr},
     pages::filters::{cmp_ignore_case, contains_ignore_case},
     ui::UiAction,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{
+    Button as CellButton, ButtonVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _,
+    ink,
+};
+use cell_ui::tip;
+use cell_ui::tokens::{icon as I, radius, role::{control, line}, space, style};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    Selectable as _, StyledExt as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, Input, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
-    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -268,16 +270,17 @@ pub(super) fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
     max_label_width + chrome
 }
 
-fn active_dropdown_style(button: Button, dark: bool, cx: &App) -> Button {
-    button
-        .bg(cx.theme().accent)
-        .text_color(cx.theme().accent_foreground)
-        .border_1()
-        .border_color(
-            cx.theme()
-                .list_active_border
-                .opacity(if dark { 0.65 } else { 0.8 }),
-        )
+fn cell_dropdown_variant(active: bool, cx: &App) -> ButtonCustomVariant {
+    let fill = if active {
+        ink(c::SIDEBAR_SELECTED, cx)
+    } else {
+        ink(c::CARD, cx)
+    };
+    ButtonCustomVariant::new(cx)
+        .foreground(ink(c::FOREGROUND, cx))
+        .color(fill)
+        .hover(ink(c::ACCENT, cx))
+        .active(ink(c::ACCENT_PRESSED, cx))
 }
 
 pub(super) fn render(
@@ -335,25 +338,30 @@ pub(super) fn render(
         None => tr(lang, "proxies.pick_fastest_empty").to_owned(),
     };
     let title_tip = name.clone();
-    let dark = cx.theme().is_dark();
+    let test_label = tr(
+        lang,
+        if can_cancel {
+            "proxies.stop_testing"
+        } else {
+            "proxies.test_group"
+        },
+    );
+    let test_disabled = !can_cancel && page.tests_blocked();
     let identity_row = h_flex()
         .w_full()
         .min_w_0()
         .items_center()
-        .gap_1p5()
+        .gap_n(space::_6)
         .child(
             div()
                 .id(SharedString::from(format!("proxy-group-title-{group}")))
                 .debug_selector(move || format!("proxy-group-title-{group}"))
-                .flex_1()
-                .min_w_0()
-                .mr(px(4.))
-                .truncate()
-                .text_size(px(14.))
-                .line_height(px(20.))
-                .font_semibold()
-                .text_color(cx.theme().foreground)
-                .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
+                .grow()
+                .mr_n(space::_4)
+                .truncate_line()
+                .type_style(style::BASE_MEDIUM)
+                .fg(cx)
+                .tooltip(tip(title_tip))
                 .child(name),
         )
         .child(super::rail::render_inline(
@@ -364,141 +372,112 @@ pub(super) fn render(
             cx,
         ))
         .child(
-            Button::new(("toggle-group-filters", group))
+            div()
+                .id(("toggle-group-filters-wrap", group))
                 .debug_selector(move || format!("toggle-group-filters-{group}"))
-                .small()
-                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink_0()
-                .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                .outline()
-                .cursor_pointer()
-                .icon(IconName::Settings2)
-                .accessibility_label(toggle_label)
-                .tooltip(toggle_label)
-                .selected(page.filters_expanded)
-                .when(has_filters || page.filters_expanded, |button| {
-                    active_dropdown_style(button, dark, cx)
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.filters_expanded = !this.filters_expanded;
-                    if !this.filters_expanded {
-                        this.node_focus.focus(window, cx);
-                    }
-                    cx.notify();
-                })),
-        )
-        .child(crate::kubai_icons::attach_kubai_button_icon(
-            Button::new(SharedString::from(format!("locate-{group}")))
-                .debug_selector(move || format!("locate-{group}"))
-                .small()
-                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .flex_shrink_0()
-                .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                .outline()
-                .when(entry.selected.is_some(), |button| button.cursor_pointer())
-                .accessibility_label(tr(lang, "proxies.locate"))
-                .tooltip(tr(lang, "proxies.locate"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.locate(group, window, cx);
-                })),
-            page.kubai_icons.clone(),
-            crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                group,
-                crate::kubai_icons::ProxyGroupActionSlot::HeaderLocate,
-            ),
-            crate::kubai_icons::KubaiLineIcon::LocateFixed,
-            px(TOOLBAR_ICON_SIZE),
-            None,
-            entry.selected.is_none(),
-            false,
-        ))
-        .when(is_selector, |row| {
-            row.child(crate::kubai_icons::attach_kubai_button_icon(
-                Button::new(("pick-fastest", group))
-                    .debug_selector(move || format!("pick-fastest-{group}"))
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .flex_shrink_0()
-                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                    .outline()
-                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .accessibility_label(tr(lang, "proxies.pick_fastest"))
-                    .tooltip(fastest_tooltip)
-                    .when(fastest_actionable, |button| {
-                        active_dropdown_style(button, dark, cx).cursor_pointer()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_fastest(group, cx);
-                    })),
-                page.kubai_icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                    group,
-                    crate::kubai_icons::ProxyGroupActionSlot::PickFastest,
-                ),
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(TOOLBAR_ICON_SIZE),
-                None,
-                !fastest_actionable,
-                false,
-            ))
-        })
-        .child({
-            let label = tr(
-                lang,
-                if can_cancel {
-                    "proxies.stop_testing"
-                } else {
-                    "proxies.test_group"
-                },
-            );
-            let disabled = !can_cancel && page.tests_blocked();
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new(("test-group", group))
-                    .debug_selector(move || format!("test-group-{group}"))
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .flex_shrink_0()
-                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                    .accessibility_label(label)
-                    .tooltip(label)
-                    .when(can_cancel, |button| button.danger())
-                    .when(!can_cancel, |button| button.outline())
-                    .when(!disabled, |button| button.cursor_pointer())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if can_cancel {
-                            this.cancel_group_tests(group, cx);
+                .tooltip(tip(toggle_label))
+                .child(
+                    CellButton::new(("toggle-group-filters", group))
+                        .variant(if page.filters_expanded || has_filters {
+                            ButtonVariant::Selected
                         } else {
-                            this.test_all(group, cx);
-                        }
-                    })),
-                page.kubai_icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                    group,
-                    crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                            ButtonVariant::Icon
+                        })
+                        .square()
+                        .icon(CellIcon::Sliders)
+                        .icon_size(I::MD)
+                        .pressed(page.filters_expanded)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.filters_expanded = !this.filters_expanded;
+                            if !this.filters_expanded {
+                                this.node_focus.focus(window, cx);
+                            }
+                            cx.notify();
+                        })),
                 ),
-                if can_cancel {
-                    crate::kubai_icons::KubaiLineIcon::CircleStop
-                } else {
-                    crate::kubai_icons::KubaiLineIcon::Gauge
-                },
-                px(TOOLBAR_ICON_SIZE),
-                None,
-                disabled,
-                false,
+        )
+        .child(
+            div()
+                .id(("locate-wrap", group))
+                .debug_selector(move || format!("locate-{group}"))
+                .flex_shrink_0()
+                .tooltip(tip(tr(lang, "proxies.locate")))
+                .child(
+                    CellButton::new(("locate", group))
+                        .variant(ButtonVariant::Icon)
+                        .icon(CellIcon::Locate)
+                        .icon_size(I::MD)
+                        .disabled(entry.selected.is_none())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.locate(group, window, cx);
+                        })),
+                ),
+        )
+        .when(is_selector, |row| {
+            row.child(
+                div()
+                    .id(("pick-fastest-wrap", group))
+                    .debug_selector(move || format!("pick-fastest-{group}"))
+                    .flex_shrink_0()
+                    .tooltip(tip(fastest_tooltip))
+                    .child(
+                        CellButton::new(("pick-fastest", group))
+                            .variant(if fastest_actionable {
+                                ButtonVariant::Selected
+                            } else {
+                                ButtonVariant::Icon
+                            })
+                            .square()
+                            .icon(CellIcon::Bolt)
+                            .icon_size(I::MD)
+                            .disabled(!fastest_actionable)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_fastest(group, cx);
+                            })),
+                    ),
             )
-        });
+        })
+        .child(
+            div()
+                .id(("test-group-wrap", group))
+                .debug_selector(move || format!("test-group-{group}"))
+                .flex_shrink_0()
+                .tooltip(tip(test_label))
+                .child(
+                    CellButton::new(("test-group", group))
+                        .variant(if can_cancel {
+                            ButtonVariant::Danger
+                        } else {
+                            ButtonVariant::Icon
+                        })
+                        .square()
+                        .icon(if can_cancel {
+                            CellIcon::ToolKill
+                        } else {
+                            CellIcon::Bolt
+                        })
+                        .icon_size(I::MD)
+                        .disabled(test_disabled)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if can_cancel {
+                                this.cancel_group_tests(group, cx);
+                            } else {
+                                this.test_all(group, cx);
+                            }
+                        })),
+                ),
+        );
 
     v_flex()
         .debug_selector(move || format!("proxy-tools-{group}"))
         .flex_shrink_0()
         .w_full()
-        .pl(px(MIDDLE_PANE_LEFT_INSET))
-        .pr(px(MIDDLE_PANE_RIGHT_INSET))
-        .py(px(10.))
-        .gap(px(8.))
+        .pl_n(MIDDLE_PANE_LEFT_INSET)
+        .pr_n(MIDDLE_PANE_RIGHT_INSET)
+        .py_n(space::_10)
+        .gap_n(space::_8)
+        .bg_canvas(cx)
         .border_b_1()
         .border_color(hairline)
         .child(identity_row)
@@ -528,7 +507,6 @@ fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -
     let filter_entity = cx.entity().downgrade();
     let sort_name = name.clone();
     let filter_name = name.clone();
-    let dark = cx.theme().is_dark();
     let active_filters = usize::from(udp_only) + usize::from(available);
     let sort_short_key = match sort {
         2 => "proxies.sort_delay_short",
@@ -547,26 +525,27 @@ fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -
         (true, true) => fmt(lang, "proxies.filter_count", &[("count", "2")]),
     };
     let filter_label = fmt(lang, "proxies.filter_trigger", &[("value", &filter_value)]);
+    let fg = ink(c::FOREGROUND, cx);
+    let glyph = ink(c::GLYPH, cx);
 
     h_flex()
         .w_full()
         .min_w_0()
         .items_center()
-        .gap_1p5()
+        .gap_n(space::_6)
         .child(
             div()
                 .debug_selector(move || format!("group-search-{group}"))
                 .flex_1()
-                .min_w(px(96.))
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .min_w_n(96.)
+                .h_n(control::SMALL)
                 .when_some(page.group_searches.get(&name), |slot, search| {
                     slot.child(Styled::h(
                         Input::new(search)
-                            .small()
-                            .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                            .rounded(px(radius::CONTROL))
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).size(px(TOOLBAR_ICON_SIZE))),
-                        px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                            .prefix(CellIcon::Search.el(I::SM, glyph)),
+                        px(control::SMALL),
                     ))
                 }),
         )
@@ -574,34 +553,48 @@ fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -
             bar.child(
                 h_flex()
                     .flex_shrink_0()
-                    .h(px(22.))
-                    .px_1p5()
+                    .h_n(24.)
+                    .px_n(space::_8)
                     .items_center()
-                    .rounded(px(5.))
-                    .bg(cx.theme().accent)
-                    .border_1()
-                    .border_color(cx.theme().list_active_border.opacity(0.6))
-                    .text_size(px(11.))
-                    .font_semibold()
-                    .font_features(appearance::tabular_nums())
-                    .text_color(cx.theme().accent_foreground)
-                    .child(format!("{shown_count}/{total_count}")),
+                    .mono()
+                    .type_style(style::CAPTION_MEDIUM.tabular())
+                    .fg(cx)
+                    .child(format!("{shown_count}/{total_count}"))
+                    .capsule_look(
+                        Look::new()
+                            .fill(ink(c::SIDEBAR_SELECTED, cx))
+                            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx)),
+                    ),
             )
         })
         .child(
             Button::new(("node-sort", group))
                 .debug_selector(move || format!("node-sort-{group}"))
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .h_n(control::SMALL)
+                .px_n(space::_12)
                 .flex_shrink_0()
-                .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                .outline()
+                .rounded(px(radius::FULL))
+                .border_1()
+                .border_color(if sort != 0 {
+                    ink(c::HAIRLINE_STRONG, cx)
+                } else {
+                    ink(c::HAIRLINE, cx)
+                })
+                .custom(cell_dropdown_variant(sort != 0, cx))
                 .cursor_pointer()
-                .dropdown_caret(true)
+                .dropdown_caret(false)
                 .selected(sort != 0)
                 .tooltip(sort_label.clone())
-                .label(sort_label)
-                .when(sort != 0, |button| active_dropdown_style(button, dark, cx))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_n(space::_6)
+                        .type_style(style::LABEL)
+                        .text_color(fg)
+                        .child(CellIcon::ArrowUpDown.el(I::SM, glyph))
+                        .child(sort_label)
+                        .child(CellIcon::ChevronDown.el(I::XS, glyph)),
+                )
                 .dropdown_menu(move |mut menu, _, _| {
                     for (value, key) in [
                         (0u8, "proxies.sort_default_short"),
@@ -626,19 +619,31 @@ fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -
         .child(
             Button::new(("node-filter", group))
                 .debug_selector(move || format!("node-filter-{group}"))
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .h_n(control::SMALL)
+                .px_n(space::_12)
                 .flex_shrink_0()
-                .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                .outline()
+                .rounded(px(radius::FULL))
+                .border_1()
+                .border_color(if active_filters > 0 {
+                    ink(c::HAIRLINE_STRONG, cx)
+                } else {
+                    ink(c::HAIRLINE, cx)
+                })
+                .custom(cell_dropdown_variant(active_filters > 0, cx))
                 .cursor_pointer()
-                .dropdown_caret(true)
+                .dropdown_caret(false)
                 .selected(active_filters > 0)
                 .tooltip(filter_label.clone())
-                .label(filter_label)
-                .when(active_filters > 0, |button| {
-                    active_dropdown_style(button, dark, cx)
-                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_n(space::_6)
+                        .type_style(style::LABEL)
+                        .text_color(fg)
+                        .child(CellIcon::Filter.el(I::SM, glyph))
+                        .child(filter_label)
+                        .child(CellIcon::ChevronDown.el(I::XS, glyph)),
+                )
                 .dropdown_menu(move |menu, _, _| {
                     let udp_entity = filter_entity.clone();
                     let udp_name = filter_name.clone();

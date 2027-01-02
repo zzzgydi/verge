@@ -13,8 +13,16 @@ use crate::pages::components::tag_pill;
 use crate::pages::filters::contains_ignore_case;
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
+use cell_ui::palette as c;
+use cell_ui::prelude::{TwExt as _, ink, ink_alpha};
+use cell_ui::tokens::{icon as I, space, style};
+use cell_ui::{
+    Button as CellButton, ButtonVariant as CellButtonVariant, Empty as CellEmpty,
+    EmptySize as CellEmptySize, Icon as CellIcon, SegmentItem as CellSegmentItem,
+    Segmented as CellSegmented, Switch as CellSwitch, SwitchSize as CellSwitchSize,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
     StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
@@ -24,8 +32,6 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     scroll::ScrollableElement as _,
-    spinner::Spinner,
-    switch::Switch,
     tooltip::Tooltip,
     v_flex,
 };
@@ -632,24 +638,28 @@ pub(crate) fn open_node_detail_dialog(
                             .child(short_id.clone()),
                     )
                     .child(
-                        Button::new("nodepool-detail-copy-id")
-                            .ghost()
-                            .xsmall()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .icon(IconName::Copy)
-                            .tooltip(tr(lang, "profiles.nodepool.detail.copy_id"))
-                            .accessibility_label(tr(lang, "profiles.nodepool.detail.copy_id"))
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_id_value.clone(),
-                                ));
-                                window.push_notification(
-                                    Notification::success(tr(lang, "common.copied")),
-                                    cx,
-                                );
-                            }),
+                        div()
+                            .id("nodepool-detail-copy-id-wrap")
+                            .flex_none()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tr(lang, "profiles.nodepool.detail.copy_id"))
+                                    .build(window, cx)
+                            })
+                            .child(
+                                CellButton::new("nodepool-detail-copy-id")
+                                    .variant(CellButtonVariant::Icon)
+                                    .icon(CellIcon::Copy)
+                                    .icon_size(I::SM)
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_id_value.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "common.copied")),
+                                            cx,
+                                        );
+                                    }),
+                            ),
                     )
                     .into_any_element(),
                 cx,
@@ -670,24 +680,27 @@ pub(crate) fn open_node_detail_dialog(
                             .child(node.node_ref.clone()),
                     )
                     .child(
-                        Button::new("nodepool-detail-copy-ref")
-                            .ghost()
-                            .xsmall()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .icon(IconName::Copy)
-                            .tooltip(tr(lang, "common.copy"))
-                            .accessibility_label(tr(lang, "common.copy"))
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_ref_value.clone(),
-                                ));
-                                window.push_notification(
-                                    Notification::success(tr(lang, "common.copied")),
-                                    cx,
-                                );
-                            }),
+                        div()
+                            .id("nodepool-detail-copy-ref-wrap")
+                            .flex_none()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tr(lang, "common.copy")).build(window, cx)
+                            })
+                            .child(
+                                CellButton::new("nodepool-detail-copy-ref")
+                                    .variant(CellButtonVariant::Icon)
+                                    .icon(CellIcon::Copy)
+                                    .icon_size(I::SM)
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_ref_value.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "common.copied")),
+                                            cx,
+                                        );
+                                    }),
+                            ),
                     )
                     .into_any_element(),
                 cx,
@@ -979,48 +992,56 @@ pub(crate) fn open_node_detail_dialog(
                                 .gap_1p5()
                                 .when_some(yaml_for_copy, |row, yaml_text| {
                                     row.child(
-                                        Button::new("nodepool-detail-copy-yaml")
+                                        div()
+                                            .flex_none()
                                             .debug_selector(|| "nodepool-detail-copy-yaml".into())
-                                            .ghost()
-                                            .xsmall()
-                                            .h(px(24.))
-                                            .px(px(8.))
-                                            .icon(IconName::Copy)
-                                            .label(tr(lang, "profiles.nodepool.detail.copy_yaml"))
-                                            .cursor_pointer()
-                                            .on_click(move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    yaml_text.clone(),
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success(tr(
+                                            .child(
+                                                CellButton::new("nodepool-detail-copy-yaml")
+                                                    .variant(CellButtonVariant::Ghost)
+                                                    .leading(CellIcon::Copy)
+                                                    .label(tr(
                                                         lang,
-                                                        "common.copied",
-                                                    )),
-                                                    cx,
-                                                );
-                                            }),
+                                                        "profiles.nodepool.detail.copy_yaml",
+                                                    ))
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                yaml_text.clone(),
+                                                            ),
+                                                        );
+                                                        window.push_notification(
+                                                            Notification::success(tr(
+                                                                lang,
+                                                                "common.copied",
+                                                            )),
+                                                            cx,
+                                                        );
+                                                    }),
+                                            ),
                                     )
                                 })
                                 .child(
-                                    Button::new("nodepool-detail-show-secrets")
+                                    div()
+                                        .flex_none()
                                         .debug_selector(|| "nodepool-detail-show-secrets".into())
-                                        .outline()
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .icon(IconName::Eye)
-                                        .label(tr(lang, "profiles.nodepool.detail.show_secrets"))
-                                        .cursor_pointer()
-                                        .on_click(move |_, window, cx| {
-                                            view_secrets.update(cx, |this, cx| {
-                                                this.request_node_yaml(
-                                                    edit_node.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                        .child(
+                                            CellButton::new("nodepool-detail-show-secrets")
+                                                .variant(CellButtonVariant::Secondary)
+                                                .leading(CellIcon::Eye)
+                                                .label(tr(
+                                                    lang,
+                                                    "profiles.nodepool.detail.show_secrets",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    view_secrets.update(cx, |this, cx| {
+                                                        this.request_node_yaml(
+                                                            edit_node.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -2138,7 +2159,8 @@ fn render_filter_toolbar(
     };
     let columns = tool_button("nodepool-columns")
         .w(control_height)
-        .icon(gpui_kit::assets::IconName::Table2)
+        .rounded_full()
+        .child(CellIcon::Table.el(I::MD, ink(c::GLYPH, cx)))
         .tooltip(tr(lang, "profiles.nodepool.columns"))
         .accessibility_label(tr(lang, "profiles.nodepool.columns"))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -2182,47 +2204,46 @@ fn render_filter_toolbar(
             )
         });
 
-    let source_tabs = h_flex()
-        .id("nodepool-source-tabs")
+    let seg_entity = cx.entity().downgrade();
+    let source_items: Vec<CellSegmentItem> = NodeSourceFilter::ALL
+        .iter()
+        .map(|tab| CellSegmentItem::new(tab.id(), tr(lang, tab.label_key())))
+        .collect();
+    let source_tabs = div()
+        .relative()
+        .flex_none()
+        .w(px(296.))
         .debug_selector(|| "nodepool-source-tabs".into())
-        .h(control_height)
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(NodeSourceFilter::ALL.map(|tab| {
-            let active = source_filter == tab;
-            let id = tab.id();
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .label(tr(lang, tab.label_key()))
-                .h_full()
-                .px_2()
-                .text_size(px(12.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .cursor_pointer()
-                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
-                .when(active, |btn| {
-                    btn.bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.profiles_page.node_pool.source_filter != tab {
-                        this.profiles_page.node_pool.source_filter = tab;
-                        cx.notify();
+        .child(
+            CellSegmented::new("nodepool-source-tabs", source_items, source_filter.id())
+                .full_width()
+                .glass(true)
+                .on_change(move |value, _, cx| {
+                    if let Some(tab) = NodeSourceFilter::ALL
+                        .into_iter()
+                        .find(|t| t.id() == value.as_ref())
+                    {
+                        let _ = seg_entity.update(cx, |this, cx| {
+                            if this.profiles_page.node_pool.source_filter != tab {
+                                this.profiles_page.node_pool.source_filter = tab;
+                                cx.notify();
+                            }
+                        });
                     }
-                }))
-        }));
+                }),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .children(NodeSourceFilter::ALL.map(|tab| {
+                    let id = tab.id();
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        );
 
     let hidden_label = i18n::fmt(
         lang,
@@ -2234,74 +2255,108 @@ fn render_filter_toolbar(
         &[("count", &hidden_count.to_string())],
     );
 
+    let hidden_entity = cx.entity().downgrade();
     let toggle_hidden_switch = h_flex()
         .id("nodepool-toggle-hidden-wrap")
         .debug_selector(|| "nodepool-toggle-hidden".into())
         .h(control_height)
+        .gap_n(space::_8)
         .items_center()
         .flex_shrink_0()
         .child(
-            Switch::new("nodepool-toggle-hidden-switch")
-                .small()
-                .label(hidden_label)
-                .checked(include_hidden)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    let next = *checked;
-                    this.state.nodes_include_hidden = next;
-                    this.dispatch(
-                        UiAction::ListNodes {
-                            source: "all".into(),
-                            include_hidden: next,
-                            profile_id: None,
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                })),
+            CellSwitch::new("nodepool-toggle-hidden-switch", include_hidden)
+                .size(CellSwitchSize::Small)
+                .on_change(move |next, _, cx| {
+                    let _ = hidden_entity.update(cx, |this, cx| {
+                        this.state.nodes_include_hidden = next;
+                        this.dispatch(
+                            UiAction::ListNodes {
+                                source: "all".into(),
+                                include_hidden: next,
+                                profile_id: None,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(
+            div()
+                .type_style(style::LABEL)
+                .fg(cx)
+                .child(hidden_label),
         );
 
-    let compose_btn = tool_button("nodepool-open-compose")
-        .when(!layout.compact, |b| b.px(px(10.)))
-        .icon(IconName::FileText)
-        .when(!layout.compact, |b| {
-            b.label(tr(lang, "profiles.nodepool.compose.button"))
-        })
-        .when(layout.compact, |b| {
-            b.tooltip(tr(lang, "profiles.nodepool.compose.button"))
-                .accessibility_label(tr(lang, "profiles.nodepool.compose.button"))
-        })
-        .on_click(cx.listener(|this, _, window, cx| {
-            open_compose_profile_dialog(this, window, cx);
-        }));
+    let compose_btn = if layout.compact {
+        let tip = tr(lang, "profiles.nodepool.compose.button");
+        div()
+            .id("nodepool-open-compose-wrap")
+            .flex_none()
+            .debug_selector(|| "nodepool-open-compose".into())
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .child(
+                CellButton::new("nodepool-open-compose")
+                    .variant(CellButtonVariant::Icon)
+                    .icon(CellIcon::FileText)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        open_compose_profile_dialog(this, window, cx);
+                    })),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .debug_selector(|| "nodepool-open-compose".into())
+            .child(
+                CellButton::new("nodepool-open-compose")
+                    .variant(CellButtonVariant::Ghost)
+                    .leading(CellIcon::FileText)
+                    .label(tr(lang, "profiles.nodepool.compose.button"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        open_compose_profile_dialog(this, window, cx);
+                    })),
+            )
+            .into_any_element()
+    };
 
-    let ip_provider_pill = tool_button("nodepool-ip-provider-indicator")
-        .when(!layout.compact, |b| b.px(px(10.)))
-        .icon(IconName::Globe)
-        .tooltip(format!("{provider_name} — {provider_tip}"))
-        .accessibility_label(provider_tip)
-        .when(!layout.compact, |b| b.label(provider_name).max_w(px(112.)))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.navigate(Page::Test, cx);
-        }));
+    let ip_provider_pill = {
+        let tip = format!("{provider_name} — {provider_tip}");
+        let btn = CellButton::new("nodepool-ip-provider-indicator");
+        let btn = if layout.compact {
+            btn.variant(CellButtonVariant::Icon).icon(CellIcon::Globe)
+        } else {
+            btn.variant(CellButtonVariant::Ghost)
+                .leading(CellIcon::Globe)
+                .label(provider_name)
+        };
+        div()
+            .id("nodepool-ip-provider-indicator-wrap")
+            .flex_none()
+            .debug_selector(|| "nodepool-ip-provider-indicator".into())
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(btn.on_click(cx.listener(|this, _, _, cx| {
+                this.navigate(Page::Test, cx);
+            })))
+    };
 
     h_flex()
         .debug_selector(|| "nodepool-filter-toolbar".into())
         .w_full()
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(8.))
-        .gap_2()
+        .px_n(space::_20)
+        .py_n(space::_8)
+        .gap_n(space::_8)
         .items_center()
         .justify_between()
         .flex_wrap()
-        .bg(cx.theme().background)
+        .bg_card(cx)
         .border_b_1()
         .border_color(hairline)
         .child(
             h_flex()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .flex_wrap()
                 .child(
                     div()
@@ -2318,7 +2373,7 @@ fn render_filter_toolbar(
                             Input::new(search_input)
                                 .small()
                                 .cleanable(true)
-                                .prefix(Icon::new(IconName::Search).size(px(13.))),
+                                .prefix(CellIcon::Search.el(I::SM, ink(c::GLYPH, cx))),
                             control_height,
                         )),
                 )
@@ -2458,17 +2513,19 @@ fn render_route_comparison(
                         .child(format!("{} · {exit}", tr(lang, "profiles.routes.compare"))),
                 )
                 .child(
-                    Button::new("dismiss-comparison")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "dismiss-comparison".into())
-                        .xsmall()
-                        .ghost()
-                        .cursor_pointer()
-                        .icon(IconName::Close)
-                        .label(tr(lang, "common.close"))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.state.route_comparison.clear();
-                            cx.notify();
-                        })),
+                        .child(
+                            CellButton::new("dismiss-comparison")
+                                .variant(CellButtonVariant::Ghost)
+                                .leading(CellIcon::Close)
+                                .label(tr(lang, "common.close"))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.state.route_comparison.clear();
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
         .child(
@@ -2546,7 +2603,6 @@ fn render_selection_bar(
     let lang = view.lang();
     let dark = cx.theme().is_dark();
     let probing = view.state.node_probe_pending;
-    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
 
     let count_text = i18n::fmt(
         lang,
@@ -2559,12 +2615,12 @@ fn render_selection_bar(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(7.))
-        .gap_3()
+        .px_n(space::_20)
+        .py_n(space::_8)
+        .gap_n(space::_12)
         .items_center()
         .justify_between()
-        .bg(cx.theme().accent.opacity(if dark { 0.45 } else { 0.55 }))
+        .bg(ink_alpha(c::ACCENT, if dark { 0.55 } else { 0.65 }, cx))
         .border_b_1()
         .border_color(hairline)
         .child(
@@ -2574,102 +2630,110 @@ fn render_selection_bar(
                 .top_0()
                 .bottom_0()
                 .w(px(3.))
-                .bg(cx.theme().primary),
+                .bg(ink(c::PRIMARY, cx)),
         )
         .child(
             h_flex()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(
                     div()
-                        .text_size(px(12.))
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().accent_foreground)
+                        .type_style(style::LABEL_MEDIUM.tabular())
+                        .fg(cx)
                         .child(count_text),
                 )
                 .child(
-                    Button::new("nodepool-clear-selection")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "nodepool-clear-selection".into())
-                        .ghost()
-                        .xsmall()
-                        .cursor_pointer()
-                        .label(tr(lang, "profiles.nodepool.clear_selection"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.profiles_page.node_pool.selected_refs.clear();
-                            cx.notify();
-                        })),
+                        .child(
+                            CellButton::new("nodepool-clear-selection")
+                                .variant(CellButtonVariant::Ghost)
+                                .label(tr(lang, "profiles.nodepool.clear_selection"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.profiles_page.node_pool.selected_refs.clear();
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
         .child(
             h_flex()
                 .items_center()
-                .gap_2()
+                .gap_n(space::_8)
                 .when(selected_count >= 2, |bar| {
                     bar.child(
-                        Button::new("compare-node-routes")
-                            .small()
-                            .outline()
+                        div()
+                            .flex_none()
                             .debug_selector(|| "compare-node-routes".into())
-                            .label(tr(lang, "profiles.routes.compare"))
-                            .disabled(probing)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                open_route_comparison(view, window, cx)
-                            })),
+                            .child(
+                                CellButton::new("compare-node-routes")
+                                    .variant(CellButtonVariant::Secondary)
+                                    .label(tr(lang, "profiles.routes.compare"))
+                                    .disabled(probing)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        open_route_comparison(view, window, cx)
+                                    })),
+                            ),
                     )
                 })
                 .child(
-                    Button::new("nodepool-probe-selected")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "nodepool-probe-selected".into())
-                        .small()
-                        .h(control_height)
-                        .px(px(10.))
-                        .text_size(px(12.))
-                        .outline()
-                        .loading(probing)
-                        .disabled(probing)
-                        .when(!probing, |b| b.cursor_pointer())
-                        .icon(IconName::Globe)
-                        .label(tr(lang, "profiles.nodepool.probe_selected"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let mut node_refs = Vec::new();
-                            for node in &this.state.nodes {
-                                if is_provider_readonly(node)
-                                    || !this
-                                        .profiles_page
-                                        .node_pool
-                                        .selected_refs
-                                        .contains(&node.node_ref)
-                                {
-                                    continue;
-                                }
-                                node_refs.push(node.node_ref.clone());
+                        .child({
+                            let btn = CellButton::new("nodepool-probe-selected")
+                                .variant(CellButtonVariant::Secondary)
+                                .disabled(probing)
+                                .label(tr(lang, "profiles.nodepool.probe_selected"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut node_refs = Vec::new();
+                                    for node in &this.state.nodes {
+                                        if is_provider_readonly(node)
+                                            || !this
+                                                .profiles_page
+                                                .node_pool
+                                                .selected_refs
+                                                .contains(&node.node_ref)
+                                        {
+                                            continue;
+                                        }
+                                        node_refs.push(node.node_ref.clone());
+                                    }
+                                    if !node_refs.is_empty() {
+                                        this.dispatch(
+                                            UiAction::ProbeNodeIp {
+                                                node_ids: Vec::new(),
+                                                node_refs,
+                                                timeout_secs: Some(PROBE_DEFAULT_TIMEOUT_SECS),
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }));
+                            if probing {
+                                btn.icon_slot(cell_ui::motion::spinner(
+                                    "nodepool-probe-selected-spin",
+                                    I::MD,
+                                    ink(c::GLYPH, cx),
+                                ))
+                            } else {
+                                btn.leading(CellIcon::Globe)
                             }
-                            if !node_refs.is_empty() {
-                                this.dispatch(
-                                    UiAction::ProbeNodeIp {
-                                        node_ids: Vec::new(),
-                                        node_refs,
-                                        timeout_secs: Some(PROBE_DEFAULT_TIMEOUT_SECS),
-                                    },
-                                    cx,
-                                );
-                            }
-                        })),
+                        }),
                 )
                 .child(
-                    Button::new("nodepool-compose-selected")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "nodepool-compose-selected".into())
-                        .small()
-                        .h(control_height)
-                        .px(px(10.))
-                        .text_size(px(12.))
-                        .primary()
-                        .cursor_pointer()
-                        .label(tr(lang, "profiles.nodepool.compose_selected"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            open_compose_profile_dialog(this, window, cx);
-                        })),
+                        .child(
+                            CellButton::new("nodepool-compose-selected")
+                                .variant(CellButtonVariant::Primary)
+                                .label(tr(lang, "profiles.nodepool.compose_selected"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    open_compose_profile_dialog(this, window, cx);
+                                })),
+                        ),
                 ),
         )
         .into_any_element()
@@ -2859,47 +2923,58 @@ fn render_table_body(
 
     if filtered_nodes.is_empty() {
         let empty = if view.state.nodes.is_empty() || !has_active_filter {
-            crate::pages::EmptyState::new(
-                IconName::Network,
-                tr(lang, "profiles.nodepool.empty_title"),
-                tr(lang, "profiles.nodepool.empty_desc"),
-            )
-            .action(
-                Button::new("nodepool-empty-import")
-                    .debug_selector(|| "nodepool-empty-import".into())
-                    .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .primary()
-                    .cursor_pointer()
-                    .icon(IconName::Plus)
-                    .label(tr(lang, "profiles.nodepool.import.button"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        open_import_node_dialog(this, window, cx);
-                    })),
-            )
-            .into_any_element()
+            v_flex()
+                .items_center()
+                .gap_n(space::_12)
+                .child(
+                    CellEmpty::new(tr(lang, "profiles.nodepool.empty_title"))
+                        .size(CellEmptySize::Small)
+                        .icon(CellIcon::Network)
+                        .description(tr(lang, "profiles.nodepool.empty_desc")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "nodepool-empty-import".into())
+                        .child(
+                            CellButton::new("nodepool-empty-import")
+                                .variant(CellButtonVariant::Primary)
+                                .leading(CellIcon::Plus)
+                                .label(tr(lang, "profiles.nodepool.import.button"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    open_import_node_dialog(this, window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
         } else {
             let clear_search = search_input.clone();
-            crate::pages::EmptyState::new(
-                IconName::Search,
-                tr(lang, "profiles.nodepool.empty_filtered_title"),
-                tr(lang, "profiles.nodepool.empty_filtered_desc"),
-            )
-            .action(
-                Button::new("nodepool-clear-filters")
-                    .debug_selector(|| "nodepool-clear-filters".into())
-                    .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .outline()
-                    .cursor_pointer()
-                    .label(tr(lang, "profiles.nodepool.clear_filters"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.profiles_page.node_pool.source_filter = NodeSourceFilter::All;
-                        clear_search.update(cx, |s, cx| s.set_value("", window, cx));
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
+            v_flex()
+                .items_center()
+                .gap_n(space::_12)
+                .child(
+                    CellEmpty::new(tr(lang, "profiles.nodepool.empty_filtered_title"))
+                        .size(CellEmptySize::Small)
+                        .icon(CellIcon::Search)
+                        .description(tr(lang, "profiles.nodepool.empty_filtered_desc")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "nodepool-clear-filters".into())
+                        .child(
+                            CellButton::new("nodepool-clear-filters")
+                                .variant(CellButtonVariant::Secondary)
+                                .label(tr(lang, "profiles.nodepool.clear_filters"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.profiles_page.node_pool.source_filter =
+                                        NodeSourceFilter::All;
+                                    clear_search.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element()
         };
 
         return v_flex()
@@ -3453,11 +3528,7 @@ fn render_exit_column(
                                     Tooltip::new(tr(lang, "profiles.nodepool.metrics_stale"))
                                         .build(window, cx)
                                 })
-                                .child(
-                                    Icon::new(gpui_kit::assets::IconName::Clock)
-                                        .size(px(12.))
-                                        .text_color(cx.theme().warning),
-                                ),
+                                .child(CellIcon::Clock.el(12., ink(c::WARNING, cx))),
                         )
                     })
                     .when_some(probe_error, |row, err| {
@@ -3493,11 +3564,7 @@ fn render_probe_error_indicator(idx: usize, err: String, cx: &App) -> AnyElement
         .flex_shrink_0()
         .items_center()
         .tooltip(move |window, cx| Tooltip::new(err.clone()).build(window, cx))
-        .child(
-            Icon::new(IconName::TriangleAlert)
-                .size(px(12.))
-                .text_color(cx.theme().danger),
-        )
+        .child(CellIcon::TriangleAlert.el(12., ink(c::DESTRUCTIVE, cx)))
         .into_any_element()
 }
 
@@ -3649,17 +3716,15 @@ fn render_delay_column(
                         div()
                             .debug_selector(move || format!("nodepool-delay-loading-{idx}"))
                             .size(px(12.))
-                            .child(
-                                Spinner::new().with_size(gpui_kit::component::Size::Size(px(12.))),
-                            ),
+                            .child(cell_ui::motion::spinner(
+                                ("nodepool-delay-spin", idx),
+                                12.,
+                                ink(c::GLYPH, cx),
+                            )),
                     )
                 })
                 .when(is_error && !pending, |row| {
-                    row.child(
-                        Icon::new(IconName::TriangleAlert)
-                            .size(px(12.))
-                            .text_color(cx.theme().danger),
-                    )
+                    row.child(CellIcon::TriangleAlert.el(12., ink(c::DESTRUCTIVE, cx)))
                 })
                 .when(!is_error && !pending, |row| {
                     row.child(
@@ -3750,20 +3815,20 @@ fn render_actions_column(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(delay_button(
-            icon_button("nodepool-test-row").icon(gpui_kit::assets::IconName::Gauge),
+            icon_button("nodepool-test-row").child(CellIcon::Gauge.el(I::SM, ink(c::GLYPH, cx))),
             node,
             view,
             cx,
         ))
         .child(if is_provider_readonly(node) {
             icon_button("nodepool-probe-readonly")
-                .icon(IconName::Globe)
+                .child(CellIcon::Globe.el(I::SM, ink_alpha(c::GLYPH, 0.45, cx)))
                 .accessibility_label(probe_label)
                 .tooltip(tr(lang, "profiles.nodepool.provider_readonly_tip"))
                 .disabled(true)
         } else {
             icon_button("nodepool-probe-row")
-                .icon(IconName::Globe)
+                .child(CellIcon::Globe.el(I::SM, ink(c::GLYPH, cx)))
                 .accessibility_label(probe_label)
                 .tooltip(probe_label)
                 .disabled(view.state.node_probe_pending)
@@ -3782,7 +3847,7 @@ fn render_actions_column(
         .child(
             icon_button("nodepool-more")
                 .cursor_pointer()
-                .icon(IconName::Ellipsis)
+                .child(CellIcon::More.el(I::SM, ink(c::GLYPH, cx)))
                 .accessibility_label(tr(lang, "common.more"))
                 .tooltip(tr(lang, "common.more"))
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
@@ -3936,13 +4001,9 @@ fn render_checkbox(
         .border_1()
         .when(checked && !disabled, |box_el| {
             box_el
-                .bg(cx.theme().primary)
-                .border_color(cx.theme().primary)
-                .child(
-                    Icon::new(IconName::Check)
-                        .size(px(11.))
-                        .text_color(check_ink),
-                )
+                .bg(ink(c::PRIMARY, cx))
+                .border_color(ink(c::PRIMARY, cx))
+                .child(CellIcon::Check.el(11., ink(c::PRIMARY_FOREGROUND, cx)))
         })
         .when(!checked || disabled, |box_el| {
             box_el

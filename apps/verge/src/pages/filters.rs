@@ -1,6 +1,7 @@
 //! Local display filters. No filter changes subscriptions or backend data.
 use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
 
+use cell_ui::{TwExt as _, style};
 use gpui_kit::component::{
     Sizable as _,
     button::Button,
@@ -427,6 +428,7 @@ pub fn search(input: &Entity<InputState>, id: &'static str) -> impl IntoElement 
         .flex_1()
         .min_w(px(110.))
         .h(height)
+        .type_style(style::LABEL)
         .child(gpui_kit::Styled::h(
             Input::new(input).small().cleanable(true),
             height,
@@ -485,6 +487,7 @@ pub fn choice(view: &MainView, mut choice: Choice, cx: &mut Context<MainView>) -
         .debug_selector(move || id.into())
         .small()
         .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+        .type_style(style::LABEL)
         .outline()
         .max_w(px(145.))
         .dropdown_caret(true)

@@ -1,7 +1,7 @@
 //! Cache dimensions only: unchanged messages are not shaped again on every frame.
 use std::{collections::VecDeque, rc::Rc};
 
-use gpui_kit::component::ActiveTheme as _;
+use cell_ui::typeface;
 use gpui_kit::*;
 
 use super::{
@@ -66,8 +66,8 @@ fn collect_extra_levels<'a>(levels: impl IntoIterator<Item = &'a str>) -> Vec<St
 }
 
 impl LogLayout {
-    pub fn sync(&mut self, source: LogSource, buffer: &LogBuffer, window: &Window, cx: &App) {
-        let font = font(cx.theme().mono_font_family.clone());
+    pub fn sync(&mut self, source: LogSource, buffer: &LogBuffer, window: &Window, _cx: &App) {
+        let font = font(SharedString::new_static(typeface::MONO));
         if self.source != source {
             *self = Self {
                 source,

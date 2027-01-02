@@ -41,66 +41,64 @@ impl MainView {
             let _observation = &observation;
             let state = draft.read(cx);
             let toggle = draft.clone();
-            let content =
-                if dns {
-                    v_form()
-                        .px(px(4.))
-                        .py(px(4.))
-                        .child(
-                            field().label(tr(lang, "network.dns")).child(
-                                div()
-                                    .id("dns-toggle-wrapper")
-                                    .debug_selector(|| "dialog-dns-enabled".into())
-                                    .child(
-                                        Switch::new("dialog-dns-enabled")
-                                            .accessibility_label(tr(lang, "network.dns"))
-                                            .checked(state.settings.dns_override)
-                                            .cursor_pointer()
-                                            .on_click(move |checked, _, cx| {
-                                                toggle.update(cx, |draft, cx| {
-                                                    draft.settings.dns_override = *checked;
-                                                    cx.notify();
-                                                })
-                                            }),
-                                    ),
-                            ),
-                        )
-                        .child(Textarea::new(&state.dns).h(px(240.)))
-                } else {
-                    v_form()
-                        .px(px(4.))
-                        .py(px(4.))
-                        .child(
-                            field().label(tr(lang, "network.controller.enable")).child(
-                                Switch::new("dialog-controller-enabled")
-                                    .accessibility_label(tr(lang, "network.controller.enable"))
-                                    .checked(state.settings.external_controller.enabled)
-                                    .cursor_pointer()
-                                    .on_click(move |checked, _, cx| {
-                                        toggle.update(cx, |draft, cx| {
-                                            draft.settings.external_controller.enabled = *checked;
-                                            cx.notify();
-                                        })
-                                    }),
-                            ),
-                        )
-                        .child(field().label(tr(lang, "network.controller.address")).child(
-                            copy_input(
-                                "copy-controller-address",
-                                &state.address,
-                                !state.settings.external_controller.enabled,
-                                lang,
-                            ),
-                        ))
-                        .child(field().label(tr(lang, "network.controller.secret")).child(
-                            copy_input(
-                                "copy-controller-secret",
-                                &state.secret,
-                                !state.settings.external_controller.enabled,
-                                lang,
-                            ),
-                        ))
-                };
+            let content = if dns {
+                v_form()
+                    .px(px(4.))
+                    .py(px(4.))
+                    .child(
+                        field().label(tr(lang, "network.dns")).child(
+                            div()
+                                .id("dns-toggle-wrapper")
+                                .debug_selector(|| "dialog-dns-enabled".into())
+                                .child(
+                                    Switch::new("dialog-dns-enabled", state.settings.dns_override)
+                                        .size(SwitchSize::Small)
+                                        .on_change(move |checked, _, cx| {
+                                            toggle.update(cx, |draft, cx| {
+                                                draft.settings.dns_override = checked;
+                                                cx.notify();
+                                            })
+                                        }),
+                                ),
+                        ),
+                    )
+                    .child(Textarea::new(&state.dns).h(px(240.)))
+            } else {
+                v_form()
+                    .px(px(4.))
+                    .py(px(4.))
+                    .child(
+                        field().label(tr(lang, "network.controller.enable")).child(
+                            Switch::new(
+                                "dialog-controller-enabled",
+                                state.settings.external_controller.enabled,
+                            )
+                            .size(SwitchSize::Small)
+                            .on_change(move |checked, _, cx| {
+                                toggle.update(cx, |draft, cx| {
+                                    draft.settings.external_controller.enabled = checked;
+                                    cx.notify();
+                                })
+                            }),
+                        ),
+                    )
+                    .child(field().label(tr(lang, "network.controller.address")).child(
+                        copy_input(
+                            "copy-controller-address",
+                            &state.address,
+                            !state.settings.external_controller.enabled,
+                            lang,
+                        ),
+                    ))
+                    .child(field().label(tr(lang, "network.controller.secret")).child(
+                        copy_input(
+                            "copy-controller-secret",
+                            &state.secret,
+                            !state.settings.external_controller.enabled,
+                            lang,
+                        ),
+                    ))
+            };
             let save = draft.clone();
             let owner = owner.clone();
             let cancel_owner = owner.clone();
@@ -122,11 +120,12 @@ impl MainView {
                 .footer(
                     h_flex()
                         .justify_end()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             Button::new("network-dialog-cancel")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.cancel"))
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cancel_owner.update(cx, |this, _| {
                                         this.network_form.pending_dialog = None
@@ -134,12 +133,12 @@ impl MainView {
                                     window.close_dialog(cx);
                                 }),
                         )
-                        .child(
+                        .child(cell_button_box(
+                            "network-dialog-save",
                             Button::new("network-dialog-save")
-                                .debug_selector(|| "network-dialog-save".into())
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
                                 .label(tr(lang, "common.save"))
-                                .primary()
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     let draft = save.read(cx);
                                     let mut settings = draft.settings.clone();
@@ -191,7 +190,7 @@ impl MainView {
                                             .zip(focus);
                                     });
                                 }),
-                        ),
+                        )),
                 )
         });
     }
@@ -206,20 +205,25 @@ fn copy_input(
     h_flex()
         .w_full()
         .items_center()
-        .gap_2()
-        .child(Input::new(input).disabled(disabled))
+        .gap_n(space::_8)
         .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(CellInput::new(input).size(ControlSize::Small).disabled(disabled)),
+        )
+        .child(cell_button_tip(
+            SharedString::from(format!("{id}-tip")),
+            None,
+            tr(lang, "common.copy"),
             Button::new(id)
-                .accessibility_label(tr(lang, "common.copy"))
-                .tooltip(tr(lang, "common.copy"))
-                .icon(IconName::Copy)
-                .ghost()
+                .variant(ButtonVariant::Icon)
+                .icon(Icon::Copy)
                 .disabled(disabled)
-                .when(!disabled, |b| b.cursor_pointer())
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         copy.read(cx).value().to_string(),
                     ))
                 }),
-        )
+        ))
 }

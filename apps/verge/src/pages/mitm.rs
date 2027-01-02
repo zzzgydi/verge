@@ -13,12 +13,18 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha, is_dark};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::typeface;
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon, Look,
+    Rounding, SegmentItem, Segmented, SurfaceExt, TwExt, TwSurfaceExt,
+};
 use futures::StreamExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    WindowExt as _,
     alert::Alert,
-    button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState, TextareaState},
     notification::Notification,
@@ -27,7 +33,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::components::{PageHeader, full_bleed_topbar, status_pill};
+use super::components::{PageHeader, full_bleed_topbar};
 use crate::appearance::{self, metrics};
 use crate::domain::{MitmUiPrefs, TapCaptureConfig, TapScopeMode, TapSessionStatus};
 use crate::i18n::{self, Lang, tr};
@@ -1595,7 +1601,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         });
     }
 
-    let hairline = cx.theme().border;
+    let hairline = ink(c::HAIRLINE, cx);
     let running = view.state.tap_status.running;
     let active_tab = view.mitm_page.read(cx).active_tab;
 
@@ -1645,170 +1651,235 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
     let current_tab = page_state.active_tab;
     let paused = page_state.is_paused(tap_status);
 
-    let (status_color, status_label) = if running {
+    let (status_variant, status_tone, status_label) = if running {
         if paused {
-            (cx.theme().warning, tr(lang, "mitm.status.paused"))
+            (
+                BadgeVariant::Outline,
+                c::WARNING,
+                tr(lang, "mitm.status.paused"),
+            )
         } else {
-            (cx.theme().success, tr(lang, "mitm.status.running"))
+            (
+                BadgeVariant::Primary,
+                c::SUCCESS,
+                tr(lang, "mitm.status.running"),
+            )
         }
     } else {
-        (cx.theme().muted_foreground, tr(lang, "mitm.status.stopped"))
+        (
+            BadgeVariant::Secondary,
+            c::MUTED_FOREGROUND,
+            tr(lang, "mitm.status.stopped"),
+        )
     };
-    let status_badge =
-        status_pill(status_color, status_label, cx).debug_selector(|| "mitm-status-badge".into());
+    let status_badge = div()
+        .debug_selector(|| "mitm-status-badge".into())
+        .flex_shrink_0()
+        .child(if running && !paused {
+            div()
+                .h(px(22.))
+                .px_n(space::_8)
+                .flex()
+                .items_center()
+                .gap_n(space::_6)
+                .type_style(style::CAPTION_MEDIUM)
+                .text_color(ink(status_tone, cx))
+                .capsule_look(
+                    Look::new()
+                        .fill(ink_alpha(status_tone, 0.12, cx))
+                        .border(line::HAIRLINE, ink_alpha(status_tone, 0.28, cx)),
+                )
+                .child(div().sq(6.).round_full().bg(ink(status_tone, cx)))
+                .child(status_label)
+                .into_any_element()
+        } else {
+            Badge::new(status_label)
+                .variant(status_variant)
+                .into_any_element()
+        });
 
-    let tabs = h_flex()
+    let tab_key = |tab: MitmTab| -> &'static str {
+        match tab {
+            MitmTab::Routing => "routing",
+            MitmTab::Flows => "flows",
+            MitmTab::Rules => "rules",
+        }
+    };
+    let tab_items: Vec<SegmentItem> = TABS
+        .into_iter()
+        .map(|tab| {
+            let label = match tab {
+                MitmTab::Routing => tr(lang, "mitm.tab.routing"),
+                MitmTab::Flows => tr(lang, "mitm.tab.flows"),
+                MitmTab::Rules => tr(lang, "mitm.tab.rules"),
+            };
+            SegmentItem::new(tab_key(tab), label)
+        })
+        .collect();
+    let tab_entity = cx.entity();
+    let tabs = div()
         .id("mitm-tab-group")
         .debug_selector(|| "mitm-tab-group".into())
+        .relative()
         .flex_shrink_0()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(TABS.map(|tab| {
-            let active = current_tab == tab;
-            let (id, label) = match tab {
-                MitmTab::Routing => ("mitm-tab-routing", tr(lang, "mitm.tab.routing")),
-                MitmTab::Flows => ("mitm-tab-flows", tr(lang, "mitm.tab.flows")),
-                MitmTab::Rules => ("mitm-tab-rules", tr(lang, "mitm.tab.rules")),
-            };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .cursor_pointer()
-                .xsmall()
-                .label(label)
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .when(!active, |button| {
-                    button.text_color(cx.theme().muted_foreground)
-                })
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut switched_to_routing = false;
-                    let mut should_load_rules = false;
-                    this.mitm_page.update(cx, |page, cx| {
-                        if page.active_tab != tab {
-                            page.active_tab = tab;
-                            switched_to_routing = tab == MitmTab::Routing;
-                            should_load_rules = tab == MitmTab::Rules
-                                && (!page.rules_loaded || !page.is_rules_dirty(cx))
-                                && !page.has_pending_rules_request();
-                            cx.notify();
+        .w(px(240.))
+        .child(
+            Segmented::new("mitm-tab-segmented", tab_items, tab_key(current_tab))
+                .glass(true)
+                .full_width()
+                .on_change(move |value, _, cx| {
+                    let tab = match value.as_ref() {
+                        "flows" => MitmTab::Flows,
+                        "rules" => MitmTab::Rules,
+                        _ => MitmTab::Routing,
+                    };
+                    tab_entity.update(cx, |this, cx| {
+                        let mut switched_to_routing = false;
+                        let mut should_load_rules = false;
+                        this.mitm_page.update(cx, |page, cx| {
+                            if page.active_tab != tab {
+                                page.active_tab = tab;
+                                switched_to_routing = tab == MitmTab::Routing;
+                                should_load_rules = tab == MitmTab::Rules
+                                    && (!page.rules_loaded || !page.is_rules_dirty(cx))
+                                    && !page.has_pending_rules_request();
+                                cx.notify();
+                            }
+                        });
+                        if should_load_rules {
+                            this.load_mitm_rules(cx);
+                        }
+                        if switched_to_routing
+                            && this.state.rules.is_empty()
+                            && this.state.core_status == CoreStatus::Running
+                        {
+                            this.dispatch(UiAction::RefreshRules, cx);
                         }
                     });
-                    if should_load_rules {
-                        this.load_mitm_rules(cx);
-                    }
-                    if switched_to_routing
-                        && this.state.rules.is_empty()
-                        && this.state.core_status == CoreStatus::Running
-                    {
-                        this.dispatch(UiAction::RefreshRules, cx);
-                    }
-                }))
-        }));
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(TABS.map(|tab| {
+                    let id = match tab {
+                        MitmTab::Routing => "mitm-tab-routing",
+                        MitmTab::Flows => "mitm-tab-flows",
+                        MitmTab::Rules => "mitm-tab-rules",
+                    };
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        );
 
+    let power_entity = cx.entity();
     let power_btn = if running {
-        Button::new("mitm-stop-btn")
+        div()
             .debug_selector(|| "mitm-stop-btn".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .danger()
-            .loading(busy)
-            .disabled(busy)
-            .when(!busy, |btn| btn.cursor_pointer())
-            .icon(IconName::CircleX)
-            .label(tr(lang, "mitm.action.stop_short"))
-            .tooltip(tr(lang, "mitm.action.stop"))
-            .accessibility_label(tr(lang, "mitm.action.stop"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dispatch(UiAction::StopTap, cx);
-            }))
+            .flex_shrink_0()
+            .child(
+                CellButton::new("mitm-stop-btn")
+                    .variant(ButtonVariant::Danger)
+                    .size(ControlSize::Small)
+                    .disabled(busy)
+                    .leading(if busy {
+                        CellIcon::Spinner
+                    } else {
+                        CellIcon::ToolKill
+                    })
+                    .label(tr(lang, "mitm.action.stop_short"))
+                    .on_click(move |_, _, cx| {
+                        power_entity.update(cx, |this, cx| {
+                            this.dispatch(UiAction::StopTap, cx);
+                        });
+                    }),
+            )
             .into_any_element()
     } else {
-        Button::new("mitm-start-btn")
+        div()
             .debug_selector(|| "mitm-start-btn".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .primary()
-            .loading(busy)
-            .disabled(busy || !tap_status.binary_available)
-            .when(!busy && tap_status.binary_available, |btn| {
-                btn.cursor_pointer()
-            })
-            .icon(IconName::Play)
-            .label(tr(lang, "mitm.action.start"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.start_mitm_capture(window, cx);
-            }))
+            .flex_shrink_0()
+            .child(
+                CellButton::new("mitm-start-btn")
+                    .variant(ButtonVariant::Primary)
+                    .size(ControlSize::Small)
+                    .disabled(busy || !tap_status.binary_available)
+                    .leading(if busy {
+                        CellIcon::Spinner
+                    } else {
+                        CellIcon::Play
+                    })
+                    .label(tr(lang, "mitm.action.start"))
+                    .on_click(move |_, window, cx| {
+                        power_entity.update(cx, |this, cx| {
+                            this.start_mitm_capture(window, cx);
+                        });
+                    }),
+            )
             .into_any_element()
     };
 
     let title_suffix = h_flex()
         .flex_shrink_0()
         .items_center()
-        .gap_2p5()
+        .gap_n(space::_10)
         .child(tabs)
         .child(status_badge);
 
+    let settings_entity = cx.entity();
     let mut header = PageHeader::new(tr(lang, "mitm.title"))
         .title_suffix(title_suffix)
         .child(
-            Button::new("mitm-open-settings")
+            div()
                 .debug_selector(|| "mitm-open-settings".into())
-                .ghost()
-                .cursor_pointer()
-                .small()
-                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .icon(IconName::Settings2)
-                .accessibility_label(tr(lang, "mitm.action.settings"))
-                .tooltip(tr(lang, "mitm.action.settings"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_mitm_settings(cx);
-                })),
+                .flex_shrink_0()
+                .child(
+                    CellButton::new("mitm-open-settings")
+                        .variant(ButtonVariant::Icon)
+                        .icon(CellIcon::Sliders)
+                        .on_click(move |_, _, cx| {
+                            settings_entity.update(cx, |this, cx| {
+                                this.open_mitm_settings(cx);
+                            });
+                        }),
+                ),
         );
     if running {
+        let pause_entity = cx.entity();
         header = header.child(
-            Button::new("mitm-pause-toggle")
+            div()
                 .debug_selector(|| "mitm-pause-toggle".into())
-                .small()
-                .cursor_pointer()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .outline()
-                .icon(if paused {
-                    IconName::Play
-                } else {
-                    IconName::Pause
-                })
-                .label(tr(
-                    lang,
-                    if paused {
-                        "mitm.action.resume"
-                    } else {
-                        "mitm.action.pause"
-                    },
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mitm_page.update(cx, |page, cx| {
-                        page.toggle_pause(!paused, cx);
-                    });
-                })),
+                .flex_shrink_0()
+                .child(
+                    CellButton::new("mitm-pause-toggle")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .leading(if paused {
+                            CellIcon::Play
+                        } else {
+                            CellIcon::Pause
+                        })
+                        .label(tr(
+                            lang,
+                            if paused {
+                                "mitm.action.resume"
+                            } else {
+                                "mitm.action.pause"
+                            },
+                        ))
+                        .on_click(move |_, _, cx| {
+                            pause_entity.update(cx, |this, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.toggle_pause(!paused, cx);
+                                });
+                            });
+                        }),
+                ),
         );
     }
     header = header.child(power_btn);
@@ -1903,20 +1974,21 @@ fn render_diagnosis_banner(
     let instance_id = tap_status.instance_id.clone()?;
     let takeover_id = instance_id.clone();
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     let busy = view.state.tap_busy;
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
 
     let owner = if diagnosis.owner.trim().is_empty() {
         tr(lang, "common.unknown")
     } else {
         diagnosis.owner.as_str()
     };
-    let accent = if diagnosis.taken_over {
-        cx.theme().chart_2
+    let accent_tone = if diagnosis.taken_over {
+        c::INFO
     } else {
-        cx.theme().warning
+        c::WARNING
     };
+    let accent = ink(accent_tone, cx);
     let badge_label = tr(
         lang,
         if diagnosis.taken_over {
@@ -1950,6 +2022,8 @@ fn render_diagnosis_banner(
         .as_deref()
         .filter(|id| !id.is_empty())
         .map(|id| format!("[{}]", short_instance_id(id)));
+    let take_over_entity = cx.entity();
+    let stop_entity = cx.entity();
 
     Some(
         h_flex()
@@ -1958,11 +2032,11 @@ fn render_diagnosis_banner(
             .w_full()
             .flex_shrink_0()
             .px(px(metrics::PAGE_INSET))
-            .py(px(8.))
-            .gap_3()
+            .py_n(space::_8)
+            .gap_n(space::_12)
             .items_center()
             .justify_between()
-            .bg(accent.opacity(if dark { 0.12 } else { 0.08 }))
+            .bg(ink_alpha(accent_tone, if dark { 0.14 } else { 0.08 }, cx))
             .border_b_1()
             .border_color(hairline)
             .child(
@@ -1971,47 +2045,42 @@ fn render_diagnosis_banner(
                     .min_w_0()
                     .items_center()
                     .flex_wrap()
-                    .gap_2()
+                    .gap_n(space::_8)
                     .child(
-                        semantic_pill(badge_label, accent, cx)
-                            .debug_selector(|| "mitm-diagnosis-badge".into()),
+                        div()
+                            .debug_selector(|| "mitm-diagnosis-badge".into())
+                            .flex_shrink_0()
+                            .child(semantic_pill(badge_label, accent, cx)),
                     )
                     .when_some(instance_tag, |row, tag| {
                         row.child(
                             div()
                                 .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(cx.theme().muted)
-                                .border_1()
-                                .border_color(cx.theme().border.opacity(0.7))
+                                .px_n(space::_6)
+                                .py_n(space::_2)
                                 .font_family(mono.clone())
-                                .text_size(px(10.5))
-                                .text_color(cx.theme().muted_foreground)
+                                .type_style(style::CAPTION.tabular())
+                                .muted_fg(cx)
+                                .hairline_card(radius::SM, c::MUTED, cx)
                                 .child(tag),
                         )
                     })
                     .child(
                         div()
                             .min_w_0()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
+                            .type_style(style::LABEL_MEDIUM)
+                            .fg(cx)
                             .child(meta_text),
                     )
                     .child(
                         div()
                             .min_w_0()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(cx.theme().muted)
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.6))
+                            .px_n(space::_6)
+                            .py_n(space::_2)
                             .font_family(mono)
-                            .text_size(px(10.5))
-                            .text_color(cx.theme().muted_foreground)
+                            .type_style(style::CAPTION)
+                            .muted_fg(cx)
+                            .hairline_card(radius::SM, c::MUTED, cx)
                             .child(scope_summary),
                     ),
             )
@@ -2019,35 +2088,43 @@ fn render_diagnosis_banner(
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_1p5()
+                    .gap_n(space::_6)
                     .when(!diagnosis.taken_over, |actions| {
                         actions.child(
-                            Button::new("mitm-diagnosis-take-over")
+                            div()
                                 .debug_selector(|| "mitm-diagnosis-take-over".into())
-                                .xsmall()
-                                .outline()
-                                .disabled(busy)
-                                .when(!busy, |btn| btn.cursor_pointer())
-                                .label(tr(lang, "mitm.diagnosis.take_over"))
-                                .tooltip(tr(lang, "mitm.diagnosis.take_over_tooltip"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch(UiAction::TakeOverTap(takeover_id.clone()), cx);
-                                })),
+                                .child(
+                                    CellButton::new("mitm-diagnosis-take-over")
+                                        .variant(ButtonVariant::Secondary)
+                                        .size(ControlSize::Small)
+                                        .disabled(busy)
+                                        .label(tr(lang, "mitm.diagnosis.take_over"))
+                                        .on_click(move |_, _, cx| {
+                                            let id = takeover_id.clone();
+                                            take_over_entity.update(cx, |this, cx| {
+                                                this.dispatch(UiAction::TakeOverTap(id), cx);
+                                            });
+                                        }),
+                                ),
                         )
                     })
                     .child(
-                        Button::new("mitm-diagnosis-stop")
+                        div()
                             .debug_selector(|| "mitm-diagnosis-stop".into())
-                            .xsmall()
-                            .danger()
-                            .disabled(busy)
-                            .when(!busy, |btn| btn.cursor_pointer())
-                            .icon(IconName::CircleX)
-                            .label(tr(lang, "mitm.action.stop_short"))
-                            .tooltip(tr(lang, "mitm.action.stop"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch(UiAction::StopTapInstance(instance_id.clone()), cx);
-                            })),
+                            .child(
+                                CellButton::new("mitm-diagnosis-stop")
+                                    .variant(ButtonVariant::Danger)
+                                    .size(ControlSize::Small)
+                                    .disabled(busy)
+                                    .leading(CellIcon::ToolKill)
+                                    .label(tr(lang, "mitm.action.stop_short"))
+                                    .on_click(move |_, _, cx| {
+                                        let id = instance_id.clone();
+                                        stop_entity.update(cx, |this, cx| {
+                                            this.dispatch(UiAction::StopTapInstance(id), cx);
+                                        });
+                                    }),
+                            ),
                     ),
             )
             .into_any_element(),
@@ -2056,7 +2133,6 @@ fn render_diagnosis_banner(
 
 fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
     let tap_status = &view.state.tap_status;
     let busy = view.state.tap_busy;
     let config = tap_status.active_config();
@@ -2099,6 +2175,9 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
         );
     }
 
+    let idle_start_entity = cx.entity();
+    let idle_settings_entity = cx.entity();
+
     div()
         .id("mitm-idle-scroll")
         .debug_selector(|| "mitm-idle-scroll".into())
@@ -2121,44 +2200,32 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                         .debug_selector(|| "mitm-idle-content".into())
                         .w_full()
                         .items_center()
-                        .gap_4()
+                        .gap_n(space::_16)
                         .child(
                             div()
-                                .size(px(52.))
-                                .rounded(px(14.))
-                                .bg(appearance::emblem_surface(cx))
-                                .border_1()
-                                .border_color(cx.theme().list_active_border.opacity(if dark {
-                                    0.4
-                                } else {
-                                    0.55
-                                }))
-                                .shadow(appearance::panel_shadows(cx))
+                                .sq(52.)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(
-                                    Icon::new(IconName::Inspector)
-                                        .size_6()
-                                        .text_color(cx.theme().primary),
-                                ),
+                                .hairline_card(radius::CARD, c::CARD, cx)
+                                .child(CellIcon::Inspect.el(I::_2XL, ink(c::FOREGROUND, cx))),
                         )
                         .child(
                             v_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_base()
-                                        .font_semibold()
+                                        .type_style(style::TITLE)
+                                        .fg(cx)
                                         .child(tr(lang, "mitm.idle.title")),
                                 )
                                 .child(
                                     div()
                                         .max_w(px(480.))
-                                        .text_sm()
+                                        .type_style(style::CHAT)
                                         .text_center()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .muted_fg(cx)
                                         .child(tr(lang, "mitm.idle.desc")),
                                 ),
                         )
@@ -2177,67 +2244,66 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                             v_flex()
                                 .w_full()
                                 .max_w(px(480.))
-                                .rounded(px(metrics::PANEL_RADIUS))
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().group_box)
                                 .overflow_hidden()
+                                .hairline_card(radius::CARD, c::CARD, cx)
                                 .child(
                                     h_flex()
-                                        .px(px(14.))
-                                        .py(px(10.))
+                                        .px_n(space::_14)
+                                        .py_n(space::_10)
                                         .border_b_1()
-                                        .border_color(cx.theme().border.opacity(0.7))
+                                        .border_color(ink(c::HAIRLINE, cx))
                                         .items_center()
                                         .justify_between()
-                                        .gap_3()
+                                        .gap_n(space::_12)
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(cx.theme().muted_foreground)
+                                                .type_style(style::LABEL_MEDIUM)
+                                                .muted_fg(cx)
                                                 .child(tr(lang, "mitm.scope.mode_label")),
                                         )
                                         .child(
-                                            div().text_xs().font_semibold().child(scope_summary),
+                                            div()
+                                                .type_style(style::LABEL_MEDIUM)
+                                                .fg(cx)
+                                                .child(scope_summary),
                                         ),
                                 )
                                 .when(!target_chips.is_empty(), |box_el| {
-                                    let mono = cx.theme().mono_font_family.clone();
+                                    let mono = SharedString::new_static(typeface::MONO);
                                     box_el.child(
                                         h_flex()
-                                            .px(px(14.))
-                                            .py(px(9.))
+                                            .px_n(space::_14)
+                                            .py_n(space::_10)
                                             .border_b_1()
-                                            .border_color(cx.theme().border.opacity(0.7))
+                                            .border_color(ink(c::HAIRLINE, cx))
                                             .items_center()
                                             .justify_between()
-                                            .gap_3()
+                                            .gap_n(space::_12)
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
+                                                    .type_style(style::LABEL)
+                                                    .muted_fg(cx)
                                                     .child(tr(lang, "mitm.idle.targets_label")),
                                             )
                                             .child(
                                                 h_flex()
                                                     .flex_wrap()
                                                     .justify_end()
-                                                    .gap_1()
+                                                    .gap_n(space::_4)
                                                     .children(target_chips.into_iter().map(
                                                         |chip| {
                                                             div()
-                                                                .px(px(6.))
-                                                                .py(px(1.))
-                                                                .rounded(px(5.))
-                                                                .bg(cx.theme().muted)
-                                                                .border_1()
-                                                                .border_color(
-                                                                    cx.theme().border.opacity(0.7),
-                                                                )
+                                                                .px_n(space::_6)
+                                                                .py_n(space::_2)
                                                                 .font_family(mono.clone())
-                                                                .text_size(px(11.))
+                                                                .type_style(style::CAPTION)
+                                                                .fg(cx)
+                                                                .hairline_card(
+                                                                    radius::SM,
+                                                                    c::MUTED,
+                                                                    cx,
+                                                                )
                                                                 .child(chip)
                                                         },
                                                     )),
@@ -2246,16 +2312,15 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                 })
                                 .child(
                                     h_flex()
-                                        .px(px(14.))
-                                        .py(px(10.))
+                                        .px_n(space::_14)
+                                        .py_n(space::_10)
                                         .items_center()
                                         .justify_between()
-                                        .gap_3()
+                                        .gap_n(space::_12)
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(cx.theme().muted_foreground)
+                                                .type_style(style::LABEL_MEDIUM)
+                                                .muted_fg(cx)
                                                 .child(tr(lang, "mitm.cert.title")),
                                         )
                                         .child(semantic_pill(ca_label, ca_color, cx)),
@@ -2264,38 +2329,43 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_2p5()
+                                .gap_n(space::_10)
                                 .child(
-                                    Button::new("mitm-idle-start")
+                                    div()
                                         .debug_selector(|| "mitm-idle-start".into())
-                                        .primary()
-                                        .small()
-                                        .h(px(metrics::CONTROL))
-                                        .px_4()
-                                        .loading(busy)
-                                        .disabled(busy || !tap_status.binary_available)
-                                        .when(!busy && tap_status.binary_available, |btn| {
-                                            btn.cursor_pointer()
-                                        })
-                                        .icon(IconName::Play)
-                                        .label(tr(lang, "mitm.action.start"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.start_mitm_capture(window, cx);
-                                        })),
+                                        .child(
+                                            CellButton::new("mitm-idle-start")
+                                                .variant(ButtonVariant::Primary)
+                                                .size(ControlSize::Medium)
+                                                .disabled(busy || !tap_status.binary_available)
+                                                .leading(if busy {
+                                                    CellIcon::Spinner
+                                                } else {
+                                                    CellIcon::Play
+                                                })
+                                                .label(tr(lang, "mitm.action.start"))
+                                                .on_click(move |_, window, cx| {
+                                                    idle_start_entity.update(cx, |this, cx| {
+                                                        this.start_mitm_capture(window, cx);
+                                                    });
+                                                }),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("mitm-idle-settings")
+                                    div()
                                         .debug_selector(|| "mitm-idle-settings".into())
-                                        .outline()
-                                        .cursor_pointer()
-                                        .small()
-                                        .h(px(metrics::CONTROL))
-                                        .px_3()
-                                        .icon(IconName::Settings2)
-                                        .label(tr(lang, "mitm.action.settings"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_mitm_settings(cx);
-                                        })),
+                                        .child(
+                                            CellButton::new("mitm-idle-settings")
+                                                .variant(ButtonVariant::Secondary)
+                                                .size(ControlSize::Medium)
+                                                .leading(CellIcon::Sliders)
+                                                .label(tr(lang, "mitm.action.settings"))
+                                                .on_click(move |_, _, cx| {
+                                                    idle_settings_entity.update(cx, |this, cx| {
+                                                        this.open_mitm_settings(cx);
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 ),
@@ -2307,50 +2377,47 @@ pub(super) fn section_bar(cx: &App) -> Div {
     h_flex()
         .w_full()
         .px(px(metrics::PAGE_INSET))
-        .py(px(7.))
-        .bg(cx.theme().muted)
+        .py_n(space::_6)
+        .bg_muted(cx)
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(ink(c::HAIRLINE, cx))
         .items_center()
         .justify_between()
-        .gap_2()
-        .text_xs()
-        .font_semibold()
+        .gap_n(space::_8)
+        .type_style(style::LABEL_MEDIUM)
+        .fg(cx)
 }
 
-pub(crate) fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
+pub(crate) fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> impl IntoElement {
+    let dark = is_dark(cx);
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_semibold()
-        .bg(color.opacity(if dark { 0.16 } else { 0.11 }))
+        .px_n(space::_8)
+        .py_n(space::_2)
+        .type_style(style::CAPTION_MEDIUM)
         .text_color(color)
+        .capsule_look(Look::new().fill(color.opacity(if dark { 0.16 } else { 0.11 })))
         .child(label.into())
 }
 
 pub(super) fn method_color(method: &str, cx: &App) -> Hsla {
     match method.to_ascii_uppercase().as_str() {
-        "GET" | "HEAD" => cx.theme().chart_2,
-        "POST" => cx.theme().primary,
-        "PUT" | "PATCH" => cx.theme().warning,
-        "DELETE" => cx.theme().danger,
-        _ => cx.theme().muted_foreground,
+        "GET" | "HEAD" => ink(c::INFO, cx),
+        "POST" => ink(c::PRIMARY, cx),
+        "PUT" | "PATCH" => ink(c::WARNING, cx),
+        "DELETE" => ink(c::DESTRUCTIVE, cx),
+        _ => ink(c::MUTED_FOREGROUND, cx),
     }
 }
 
 pub(super) fn status_color(status: i32, cx: &App) -> Hsla {
     match status {
-        101 => cx.theme().chart_2,
-        200..=299 => cx.theme().success,
-        300..=399 => cx.theme().chart_2,
-        400..=599 | 0 => cx.theme().danger,
-        _ => cx.theme().muted_foreground,
+        101 => ink(c::INFO, cx),
+        200..=299 => ink(c::SUCCESS, cx),
+        300..=399 => ink(c::INFO, cx),
+        400..=599 | 0 => ink(c::DESTRUCTIVE, cx),
+        _ => ink(c::MUTED_FOREGROUND, cx),
     }
 }
 
@@ -2394,9 +2461,9 @@ pub(crate) fn ca_trust_badge(
 ) -> (&'static str, Hsla) {
     let label = tr(lang, ca_trust_badge_key(ca_trusted, ca_cert_path));
     let color = match ca_trusted {
-        Some(true) => cx.theme().success,
-        Some(false) => cx.theme().warning,
-        None => cx.theme().muted_foreground,
+        Some(true) => ink(c::SUCCESS, cx),
+        Some(false) => ink(c::WARNING, cx),
+        None => ink(c::MUTED_FOREGROUND, cx),
     };
     (label, color)
 }

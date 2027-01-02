@@ -4,9 +4,11 @@ use crate::{
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
+use cell_ui::prelude::{TwExt as _, ink};
+use cell_ui::tokens::space;
+use cell_ui::{Button as CellButton, ButtonVariant as CellButtonVariant, palette as c};
 use gpui_kit::component::{
     Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
@@ -175,11 +177,11 @@ impl MainView {
                 )
                 .footer(
                     h_flex()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .justify_end()
                         .child(
-                            Button::new("profile-details-cancel")
-                                .cursor_pointer()
+                            CellButton::new("profile-details-cancel")
+                                .variant(CellButtonVariant::Secondary)
                                 .label(tr(lang, "common.cancel"))
                                 .on_click({
                                     let view = view.clone();
@@ -195,15 +197,26 @@ impl MainView {
                                 }),
                         )
                         .child(
-                            Button::new("profile-details-save")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "profile-details-save".into())
-                                .label(tr(lang, "common.save"))
-                                .primary()
-                                .loading(busy)
-                                .disabled(busy)
-                                .when(!busy, |b| b.cursor_pointer())
-                                .on_click(move |event, window, cx| {
-                                    save_click(event, window, cx);
+                                .child({
+                                    let save_btn = CellButton::new("profile-details-save")
+                                        .variant(CellButtonVariant::Primary)
+                                        .label(tr(lang, "common.save"))
+                                        .disabled(busy)
+                                        .on_click(move |event, window, cx| {
+                                            save_click(event, window, cx);
+                                        });
+                                    if busy {
+                                        save_btn.icon_slot(cell_ui::motion::spinner(
+                                            "profile-details-save-spin",
+                                            cell_ui::tokens::icon::MD,
+                                            ink(c::PRIMARY_FOREGROUND, cx),
+                                        ))
+                                    } else {
+                                        save_btn
+                                    }
                                 }),
                         ),
                 )

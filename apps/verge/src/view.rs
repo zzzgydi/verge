@@ -41,6 +41,7 @@ actions!(
         GoToMitm,
         GoToLogs,
         GoToSettings,
+        GoToDesignSystem,
         RefreshPage
     ]
 );
@@ -153,6 +154,7 @@ pub struct MainView {
     pub proxy_page: Entity<pages::proxies::ProxyPage>,
     pub test_page: Entity<pages::test::TestPageState>,
     pub mitm_page: Entity<pages::mitm::MitmPageState>,
+    pub design_system: pages::design_system::DesignSystemState,
     pub rule_scroll: VirtualListScrollHandle,
     pub rule_layout: pages::rules::RuleLayout,
     /// 各数据页的本地筛选条件和输入框。
@@ -163,7 +165,6 @@ pub struct MainView {
     /// so returning to Home or Test refreshes the local network interface snapshot immediately.
     pub(crate) pending_local_network_refresh: bool,
     focus_handle: FocusHandle,
-    pub(crate) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     sidebar_collapsed: bool,
     applied_theme: Option<(ThemeMode, Option<AccentColor>)>,
     /// 已同步进主题色选择器的 `(accent_color, effective_mode)`；外部重置或导入时回填。
@@ -235,9 +236,6 @@ impl MainView {
                     cx.notify();
                 }
             }
-            view.kubai_icons.update(cx, |icons, cx| {
-                icons.set_window_active(active, cx);
-            });
             view.pipeline_beam.update(cx, |beam, cx| {
                 beam.set_window_active(active, cx);
             });
@@ -248,9 +246,6 @@ impl MainView {
         .detach();
         let actions = cx.entity().downgrade();
         let initial_window_active = window.is_window_active();
-        let kubai_icons =
-            cx.new(|cx| crate::kubai_icons::KubaiIcons::new(initial_window_active, cx));
-        let kubai_icons_subscription = cx.observe(&kubai_icons, |_, _, cx| cx.notify());
         let telemetry = cx.new(|_| pages::home::telemetry::Telemetry::new());
         let traffic_chart =
             cx.new(|cx| pages::home::telemetry::TrafficChartView::new(telemetry.clone(), cx));
@@ -258,7 +253,6 @@ impl MainView {
             pages::home::telemetry::TelemetryKpiStrip::new(
                 telemetry.clone(),
                 actions.clone(),
-                kubai_icons.clone(),
                 cx,
             )
         });
@@ -268,7 +262,7 @@ impl MainView {
         let pipeline_beam =
             cx.new(|_| pages::home::pipeline_beam::PipelineBeam::new(initial_window_active));
         let proxy_page = cx.new(|cx| {
-            pages::proxies::ProxyPage::new(actions.clone(), kubai_icons.clone(), window, cx)
+            pages::proxies::ProxyPage::new(actions.clone(), window, cx)
         });
         let test_page = cx.new(|cx| pages::test::TestPageState::new(window, cx));
         let test_page_subscription = cx.observe(&test_page, |_, _, cx| cx.notify());
@@ -501,6 +495,7 @@ impl MainView {
             proxy_page,
             test_page,
             mitm_page,
+            design_system: pages::design_system::DesignSystemState::default(),
             rule_scroll: VirtualListScrollHandle::new(),
             rule_layout: Default::default(),
             filters: pages::filters::PageFilters::new(window, cx),
@@ -515,7 +510,6 @@ impl MainView {
             settings_search,
             pending_clear_settings_search: false,
             focus_handle,
-            kubai_icons,
             sidebar_collapsed: false,
             applied_theme: None,
             accent_picker_applied: None,
@@ -538,7 +532,6 @@ impl MainView {
                 mitm_search_subscription,
                 column_subscription,
                 sheet_subscription,
-                kubai_icons_subscription,
             ],
             next_request_id: 1,
             next_operation_id: 1,
@@ -552,12 +545,9 @@ impl MainView {
             return;
         }
         self.placeholders_lang = Some(lang);
-        let locale = match lang {
-            Lang::ZhCn => "zh-CN",
-            Lang::En => "en",
-            Lang::Other(code) => code,
-        };
+        let locale = lang.code();
         gpui_kit::component::set_locale(locale);
+        cell_ui::theme::set_language(locale, cx);
         let search = self.proxy_page.read(cx).search.clone();
         search.update(cx, |input, cx| {
             input.set_placeholder(tr(lang, "proxies.search_global"), window, cx)
@@ -1687,16 +1677,7 @@ impl MainView {
         self.sidebar_traffic.update(cx, |strip, cx| {
             strip.set_visible(page != Page::Home, cx);
         });
-        self.kubai_icons.update(cx, |icons, cx| {
-            if changing_page {
-                icons.clear_page_hovers();
-            }
-            icons.trigger_play(
-                crate::kubai_icons::KubaiIconSlot::SidebarNav(page),
-                navigation::icon_for_page(page),
-                cx,
-            );
-        });
+        let _ = changing_page;
         self.dispatch(UiAction::Navigate(page), cx);
         if page == Page::Connections {
             self.sync_connections(cx);
@@ -1988,6 +1969,7 @@ impl MainView {
             }
             Page::Connections => {}
             Page::Test => {}
+            Page::DesignSystem => {}
             Page::Mitm => {
                 self.dispatch(UiAction::RefreshTapStatus, cx);
                 let should_load_rules = {
@@ -2093,7 +2075,6 @@ impl MainView {
             Theme::change(mode, Some(window), cx);
             crate::appearance::apply_with_accent(mode, accent, cx);
             crate::gui::configure_windows_window_chrome(window, mode.is_dark());
-            self.kubai_icons.update(cx, |icons, _| icons.clear_cache());
             cx.refresh_windows();
         }
     }
@@ -2514,9 +2495,6 @@ impl Render for MainView {
                 .child(tr(self.lang(), "updates.installing"))
                 .into_any_element();
         }
-        self.kubai_icons.update(cx, |icons, cx| {
-            icons.begin_frame(window, cx);
-        });
         self.optimization_overlay.begin_frame(window, cx);
         let optimization_open = self.optimization_overlay.is_open();
         let page = self.state.page;
@@ -2580,6 +2558,7 @@ impl Render for MainView {
             Page::Mitm => pages::mitm::render(self, window, cx),
             Page::Logs => pages::logs::render(self, window, cx),
             Page::Settings => pages::settings::render(self, window, cx),
+            Page::DesignSystem => pages::design_system::render(self, window, cx),
         };
 
         // Each page owns its scrollable body; shared chrome never retains page offsets.
@@ -2637,6 +2616,14 @@ impl Render for MainView {
                 .h(px(window_inset))
                 .flex_shrink_0()
         });
+        let cell_window_bg = cell_ui::theme::ink(cell_ui::palette::WINDOW, cx);
+        let cell_content_bg = cell_ui::theme::ink(cell_ui::palette::BACKGROUND, cx);
+        let cell_hairline = cell_ui::theme::ink(cell_ui::palette::HAIRLINE, cx);
+        let cell_fg = cell_ui::theme::ink(cell_ui::palette::FOREGROUND, cx);
+        let content_pane_look = cell_ui::Look::new()
+            .fill(cell_content_bg)
+            .border(cell_ui::tokens::role::line::HAIRLINE, cell_hairline)
+            .clip();
         let content_column = v_flex()
             .flex_1()
             .min_w_0()
@@ -2645,119 +2632,120 @@ impl Render for MainView {
             .pb(px(window_inset))
             .when_some(top_drag, |this, drag| this.child(drag))
             .child(
-                v_flex()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .debug_selector(|| "content-pane".into())
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(px(crate::appearance::metrics::CONTENT_RADIUS))
-                    .shadow(crate::appearance::content_pane_shadows(cx))
-                    .overflow_hidden()
-                    .child(content_area)
-                    .when(
-                        !runtime_notices.is_empty()
-                            || self.state.startup_config_quarantine.is_some()
-                            || error.is_some(),
-                        |this| {
-                            let overlay_max_h =
-                                (window.viewport_size().height - px(96.)).max(px(220.));
-                            this.child(
-                                div()
-                                    .debug_selector(|| "floating-bottom-right-overlays".into())
-                                    .absolute()
-                                    .bottom(px(16.))
-                                    .right(px(16.))
-                                    .w(px(420.))
-                                    .max_w(px(420.))
-                                    .max_h(overlay_max_h)
-                                    .flex()
-                                    .flex_col()
-                                    .min_h_0()
-                                    .child(
-                                        v_flex()
-                                            .id("floating-bottom-right-overlays-scroll")
-                                            .w_full()
-                                            .h_auto()
-                                            .max_h(overlay_max_h)
-                                            .min_h_0()
-                                            .overflow_y_scrollbar()
-                                            .child(
-                                                v_flex()
-                                                    .w_full()
-                                                    .gap(px(8.))
-                                                    .children(runtime_notices)
-                                                    .when_some(
-                                                        self.state
-                                                            .startup_config_quarantine
-                                                            .as_ref(),
-                                                        |stack, notice| {
-                                                            stack.child(
-                                                                self.render_startup_config_quarantine_toast(
-                                                                    notice, cx,
-                                                                ),
-                                                            )
-                                                        },
-                                                    )
-                                                    .when_some(error, |stack, error| {
-                                                        let detail = i18n::operation_error_message(self.lang(), &error);
-                                                        let message = compact_overlay_text(
-                                                            detail,
-                                                            MAX_OPERATION_ERROR_CHARS,
-                                                        )
-                                                        .unwrap_or_else(|| detail.to_owned());
-                                                        stack.child(
-                                                            div()
-                                                                .debug_selector(|| {
-                                                                    "global-operation-error-overlay"
-                                                                        .into()
-                                                                })
-                                                                .block_mouse_except_scroll()
-                                                                .rounded(px(
-                                                                    crate::appearance::metrics::PANEL_RADIUS,
-                                                                ))
-                                                                .bg(cx.theme().background)
-                                                                .shadow(
-                                                                    crate::appearance::panel_shadows(
-                                                                        cx,
+                cell_ui::SurfaceExt::surface(
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .debug_selector(|| "content-pane".into())
+                        .child(content_area)
+                        .when(
+                            !runtime_notices.is_empty()
+                                || self.state.startup_config_quarantine.is_some()
+                                || error.is_some(),
+                            |this| {
+                                let overlay_max_h =
+                                    (window.viewport_size().height - px(96.)).max(px(220.));
+                                this.child(
+                                    div()
+                                        .debug_selector(|| "floating-bottom-right-overlays".into())
+                                        .absolute()
+                                        .bottom(px(16.))
+                                        .right(px(16.))
+                                        .w(px(420.))
+                                        .max_w(px(420.))
+                                        .max_h(overlay_max_h)
+                                        .flex()
+                                        .flex_col()
+                                        .min_h_0()
+                                        .child(
+                                            v_flex()
+                                                .id("floating-bottom-right-overlays-scroll")
+                                                .w_full()
+                                                .h_auto()
+                                                .max_h(overlay_max_h)
+                                                .min_h_0()
+                                                .overflow_y_scrollbar()
+                                                .child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .gap(px(8.))
+                                                        .children(runtime_notices)
+                                                        .when_some(
+                                                            self.state
+                                                                .startup_config_quarantine
+                                                                .as_ref(),
+                                                            |stack, notice| {
+                                                                stack.child(
+                                                                    self.render_startup_config_quarantine_toast(
+                                                                        notice, cx,
                                                                     ),
                                                                 )
-                                                                .child(
-                                                                    Alert::error(
-                                                                        "global-operation-error",
-                                                                        message,
-                                                                    )
-                                                                    .title(i18n::fmt_alert_title(
-                                                                        self.lang(),
-                                                                        &format!(
-                                                                            "{:?}",
-                                                                            error.code
-                                                                        ),
-                                                                    ))
-                                                                    .on_close(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.state
-                                                                                .clear_error();
-                                                                            this.suppressed_error_overlay = None;
-                                                                            cx.notify();
-                                                                        },
-                                                                    )),
-                                                                ),
+                                                            },
                                                         )
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                        },
-                    )
-                    .child(pages::components::content_pane_corner_mask(
-                        cx.theme().sidebar,
-                        px(crate::appearance::metrics::CONTENT_RADIUS),
-                    )),
+                                                        .when_some(error, |stack, error| {
+                                                            let detail = i18n::operation_error_message(self.lang(), &error);
+                                                            let message = compact_overlay_text(
+                                                                detail,
+                                                                MAX_OPERATION_ERROR_CHARS,
+                                                            )
+                                                            .unwrap_or_else(|| detail.to_owned());
+                                                            stack.child(
+                                                                div()
+                                                                    .debug_selector(|| {
+                                                                        "global-operation-error-overlay"
+                                                                            .into()
+                                                                    })
+                                                                    .block_mouse_except_scroll()
+                                                                    .rounded(px(
+                                                                        crate::appearance::metrics::PANEL_RADIUS,
+                                                                    ))
+                                                                    .bg(cx.theme().background)
+                                                                    .shadow(
+                                                                        crate::appearance::panel_shadows(
+                                                                            cx,
+                                                                        ),
+                                                                    )
+                                                                    .child(
+                                                                        Alert::error(
+                                                                            "global-operation-error",
+                                                                            message,
+                                                                        )
+                                                                        .title(i18n::fmt_alert_title(
+                                                                            self.lang(),
+                                                                            &format!(
+                                                                                "{:?}",
+                                                                                error.code
+                                                                            ),
+                                                                        ))
+                                                                        .on_close(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.state
+                                                                                    .clear_error();
+                                                                                this.suppressed_error_overlay = None;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                            },
+                        )
+                        .child(pages::components::content_pane_corner_mask(
+                            cell_window_bg,
+                            px(crate::appearance::metrics::CONTENT_RADIUS),
+                        )),
+                    cell_ui::Rounding::squircle(cell_ui::tokens::radius::SURFACE),
+                    content_pane_look,
+                ),
             );
+
+        let cell_toast = cell_ui::toast_layer(window, cx);
+        let root_font = cell_ui::typeface::ui(cx);
 
         v_flex()
             .id("verge-root")
@@ -2788,6 +2776,9 @@ impl Render for MainView {
             .on_action(
                 cx.listener(|this, _: &GoToSettings, _, cx| this.navigate(Page::Settings, cx)),
             )
+            .on_action(cx.listener(|this, _: &GoToDesignSystem, _, cx| {
+                this.navigate(Page::DesignSystem, cx)
+            }))
             .on_action(cx.listener(|this, _: &RefreshPage, _, cx| {
                 if this.state.page == Page::Test {
                     this.trigger_test_page_full_probe(cx);
@@ -2796,7 +2787,8 @@ impl Render for MainView {
                 }
             }))
             .size_full()
-            .bg(cx.theme().sidebar)
+            .font(root_font)
+            .bg(cell_window_bg)
             .when(cfg!(target_os = "linux"), |this| {
                 #[cfg(target_os = "linux")]
                 {
@@ -2811,7 +2803,7 @@ impl Render for MainView {
                 }
             })
             .text_size(px(crate::appearance::metrics::BODY))
-            .text_color(cx.theme().foreground)
+            .text_color(cell_fg)
             .when(desktop_titlebar, |this| {
                 this.child(
                     div()
@@ -2821,7 +2813,7 @@ impl Render for MainView {
                         .child(
                             TitleBar::new()
                                 .h(px(crate::appearance::metrics::DESKTOP_TITLEBAR_HEIGHT))
-                                .bg(cx.theme().sidebar)
+                                .bg(cell_window_bg)
                                 .border_b_0(),
                         ),
                 )
@@ -2837,6 +2829,7 @@ impl Render for MainView {
             .when(self.optimization_overlay.is_mounted(), |root| {
                 root.child(pages::home::optimization::render_overlay(self, window, cx))
             })
+            .when_some(cell_toast, |root, toast| root.child(toast))
             .into_any_element()
     }
 }

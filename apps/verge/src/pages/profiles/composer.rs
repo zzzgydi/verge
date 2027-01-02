@@ -16,9 +16,14 @@ use crate::pages::components::tag_pill;
 use crate::pages::filters::contains_ignore_case;
 use crate::ui::UiAction;
 use crate::view::MainView;
+use cell_ui::palette as c;
+use cell_ui::prelude::{TwExt as _, ink};
+use cell_ui::tokens::{icon as I, space, style};
+use cell_ui::{
+    Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -1890,62 +1895,78 @@ pub(crate) fn open(
                             .justify_between()
                             .gap_2()
                             .child(
-                                Button::new("composer-preview-btn")
+                                div()
+                                    .flex_none()
                                     .debug_selector(|| "composer-preview-btn".into())
-                                    .outline()
-                                    .icon(IconName::Eye)
-                                    .disabled(pending)
-                                    .when(!pending, |b| b.cursor_pointer())
-                                    .label(tr(lang, "profiles.composer.preview"))
-                                    .on_click(move |_, _, cx| {
-                                        dispatch_preview(&preview_state, &preview_view, cx);
-                                    }),
+                                    .child(
+                                        CellButton::new("composer-preview-btn")
+                                            .variant(CellButtonVariant::Secondary)
+                                            .leading(CellIcon::Eye)
+                                            .disabled(pending)
+                                            .label(tr(lang, "profiles.composer.preview"))
+                                            .on_click(move |_, _, cx| {
+                                                dispatch_preview(
+                                                    &preview_state,
+                                                    &preview_view,
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
                             )
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_n(space::_8)
                                     .child(
-                                        Button::new("nodepool-compose-cancel")
+                                        div()
+                                            .flex_none()
                                             .debug_selector(|| "nodepool-compose-cancel".into())
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label(tr(lang, "common.cancel"))
-                                            .on_click(|_, window, cx| {
-                                                window.close_dialog(cx);
-                                            }),
+                                            .child(
+                                                CellButton::new("nodepool-compose-cancel")
+                                                    .variant(CellButtonVariant::Secondary)
+                                                    .label(tr(lang, "common.cancel"))
+                                                    .on_click(|_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                    }),
+                                            ),
                                     )
                                     .when_some(step.prev(), |bar, prev_step| {
                                         bar.child(
-                                            Button::new("composer-prev-btn")
+                                            div()
+                                                .flex_none()
                                                 .debug_selector(|| "composer-prev-btn".into())
-                                                .outline()
-                                                .disabled(pending)
-                                                .when(!pending, |b| b.cursor_pointer())
-                                                .icon(IconName::ChevronLeft)
-                                                .label(tr(lang, "profiles.composer.prev"))
-                                                .on_click(move |_, _, cx| {
-                                                    prev_state.update(cx, |s, cx| {
-                                                        s.step = prev_step;
-                                                        cx.notify();
-                                                    });
-                                                }),
+                                                .child(
+                                                    CellButton::new("composer-prev-btn")
+                                                        .variant(CellButtonVariant::Secondary)
+                                                        .leading(CellIcon::Back)
+                                                        .disabled(pending)
+                                                        .label(tr(lang, "profiles.composer.prev"))
+                                                        .on_click(move |_, _, cx| {
+                                                            prev_state.update(cx, |s, cx| {
+                                                                s.step = prev_step;
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                ),
                                         )
                                     })
                                     .when_some(step.next(), |bar, next_step| {
                                         bar.child(
-                                            Button::new("composer-next-btn")
+                                            div()
+                                                .flex_none()
                                                 .debug_selector(|| "composer-next-btn".into())
-                                                .primary()
-                                                .disabled(pending)
-                                                .when(!pending, |b| b.cursor_pointer())
-                                                .label(tr(lang, "profiles.composer.next"))
-                                                .on_click(move |_, _, cx| {
-                                                    next_state.update(cx, |s, cx| {
-                                                        s.step = next_step;
-                                                        cx.notify();
-                                                    });
-                                                }),
+                                                .child(
+                                                    CellButton::new("composer-next-btn")
+                                                        .variant(CellButtonVariant::Primary)
+                                                        .disabled(pending)
+                                                        .label(tr(lang, "profiles.composer.next"))
+                                                        .on_click(move |_, _, cx| {
+                                                            next_state.update(cx, |s, cx| {
+                                                                s.step = next_step;
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                ),
                                         )
                                     })
                                     .child({
@@ -2158,7 +2179,7 @@ fn render_step_nodes(
                             Input::new(&state.search_input)
                                 .small()
                                 .cleanable(true)
-                                .prefix(Icon::new(IconName::Search).size(px(13.))),
+                                .prefix(CellIcon::Search.el(I::SM, ink(c::GLYPH, cx))),
                         ),
                 ),
         )
@@ -2272,26 +2293,29 @@ fn render_step_nodes(
                                         ),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(btn_id))
+                                    div()
+                                        .id(SharedString::from(format!("{btn_id}-wrap")))
+                                        .flex_none()
                                         .debug_selector(move || dbg_id)
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px(px(7.))
-                                        .outline()
-                                        .cursor_pointer()
-                                        .icon(IconName::Plus)
-                                        .tooltip(add_tip)
-                                        .accessibility_label(add_tip)
-                                        .on_click(move |_, window, cx| {
-                                            add_state.update(cx, |s, cx| {
-                                                s.add_node_instance(
-                                                    add_id.clone(),
-                                                    add_name.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(add_tip).build(window, cx)
+                                        })
+                                        .child(
+                                            CellButton::new(SharedString::from(btn_id))
+                                                .variant(CellButtonVariant::Icon)
+                                                .icon(CellIcon::Plus)
+                                                .icon_size(I::SM)
+                                                .on_click(move |_, window, cx| {
+                                                    add_state.update(cx, |s, cx| {
+                                                        s.add_node_instance(
+                                                            add_id.clone(),
+                                                            add_name.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
                                 )
                         }))
                         .into_any_element()
@@ -2544,53 +2568,75 @@ fn render_step_nodes(
                                                         )
                                                     })
                                                     .child(
-                                                        Button::new(SharedString::from(dup_id))
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "{dup_id}-wrap"
+                                                            )))
+                                                            .flex_none()
                                                             .debug_selector(move || dup_dbg)
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .w(px(22.))
-                                                            .h(px(22.))
-                                                            .icon(IconName::Plus)
-                                                            .tooltip(tr(
-                                                                lang,
-                                                                "profiles.composer.nodes.add_line",
-                                                            ))
-                                                            .accessibility_label(tr(
-                                                                lang,
-                                                                "profiles.composer.nodes.add_line",
-                                                            ))
-                                                            .cursor_pointer()
-                                                            .on_click(move |_, window, cx| {
-                                                                dup_state.update(cx, |s, cx| {
-                                                                    s.add_node_instance(
-                                                                        dup_node_id.clone(),
-                                                                        dup_base.clone(),
-                                                                        window,
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(tr(
+                                                                    lang,
+                                                                    "profiles.composer.nodes.add_line",
+                                                                ))
+                                                                .build(window, cx)
+                                                            })
+                                                            .child(
+                                                                CellButton::new(SharedString::from(
+                                                                    dup_id,
+                                                                ))
+                                                                .variant(CellButtonVariant::Icon)
+                                                                .icon(CellIcon::Plus)
+                                                                .icon_size(I::SM)
+                                                                .on_click(move |_, window, cx| {
+                                                                    dup_state.update(
                                                                         cx,
+                                                                        |s, cx| {
+                                                                            s.add_node_instance(
+                                                                                dup_node_id.clone(),
+                                                                                dup_base.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
                                                                     );
-                                                                });
-                                                            }),
+                                                                }),
+                                                            ),
                                                     )
                                                     .child(
-                                                        Button::new(SharedString::from(del_id))
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "{del_id}-wrap"
+                                                            )))
+                                                            .flex_none()
                                                             .debug_selector(move || del_dbg)
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .w(px(22.))
-                                                            .h(px(22.))
-                                                            .icon(gpui_kit::assets::IconName::Trash)
-                                                            .tooltip(tr(lang, "common.delete"))
-                                                            .accessibility_label(tr(
-                                                                lang,
-                                                                "common.delete",
-                                                            ))
-                                                            .text_color(cx.theme().danger)
-                                                            .cursor_pointer()
-                                                            .on_click(move |_, _, cx| {
-                                                                remove_state.update(cx, |s, cx| {
-                                                                    s.remove_node_line(uid, cx);
-                                                                });
-                                                            }),
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(tr(
+                                                                    lang,
+                                                                    "common.delete",
+                                                                ))
+                                                                .build(window, cx)
+                                                            })
+                                                            .child(
+                                                                CellButton::new(SharedString::from(
+                                                                    del_id,
+                                                                ))
+                                                                .variant(CellButtonVariant::Icon)
+                                                                .icon_slot(CellIcon::Trash.el(
+                                                                    I::SM,
+                                                                    ink(c::DESTRUCTIVE, cx),
+                                                                ))
+                                                                .on_click(move |_, _, cx| {
+                                                                    remove_state.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.remove_node_line(
+                                                                                uid, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            ),
                                                     ),
                                             ),
                                     )
@@ -2815,18 +2861,18 @@ fn render_step_groups(
                         .child(list_header),
                 )
                 .child(
-                    Button::new("composer-group-add")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "composer-group-add".into())
-                        .xsmall()
-                        .h(px(24.))
-                        .px(px(7.))
-                        .outline()
-                        .cursor_pointer()
-                        .icon(IconName::Plus)
-                        .label(tr(lang, "profiles.composer.groups.add"))
-                        .on_click(move |_, window, cx| {
-                            add_group_state.update(cx, |s, cx| s.add_group(window, cx));
-                        }),
+                        .child(
+                            CellButton::new("composer-group-add")
+                                .variant(CellButtonVariant::Secondary)
+                                .leading(CellIcon::Plus)
+                                .label(tr(lang, "profiles.composer.groups.add"))
+                                .on_click(move |_, window, cx| {
+                                    add_group_state.update(cx, |s, cx| s.add_group(window, cx));
+                                }),
+                        ),
                 ),
         )
         .child(
@@ -2959,16 +3005,13 @@ fn render_step_groups(
                                             })
                                             .on_click(|_, _, cx| cx.stop_propagation())
                                             .child(
-                                                Button::new(SharedString::from(format!(
+                                                CellButton::new(SharedString::from(format!(
                                                     "composer-group-up-{idx}"
                                                 )))
-                                                .ghost()
-                                                .xsmall()
-                                                .w(px(20.))
-                                                .h(px(20.))
-                                                .icon(IconName::ChevronUp)
+                                                .variant(CellButtonVariant::Icon)
+                                                .icon(CellIcon::ChevronUp)
+                                                .icon_size(I::SM)
                                                 .disabled(idx == 0)
-                                                .when(idx > 0, |b| b.cursor_pointer())
                                                 .on_click(move |_, _, cx| {
                                                     up_state.update(cx, |s, cx| {
                                                         s.move_group(g_uid, -1, cx);
@@ -2976,18 +3019,13 @@ fn render_step_groups(
                                                 }),
                                             )
                                             .child(
-                                                Button::new(SharedString::from(format!(
+                                                CellButton::new(SharedString::from(format!(
                                                     "composer-group-down-{idx}"
                                                 )))
-                                                .ghost()
-                                                .xsmall()
-                                                .w(px(20.))
-                                                .h(px(20.))
-                                                .icon(IconName::ChevronDown)
+                                                .variant(CellButtonVariant::Icon)
+                                                .icon(CellIcon::ChevronDown)
+                                                .icon_size(I::SM)
                                                 .disabled(idx + 1 >= total_groups)
-                                                .when(idx + 1 < total_groups, |b| {
-                                                    b.cursor_pointer()
-                                                })
                                                 .on_click(move |_, _, cx| {
                                                     down_state.update(cx, |s, cx| {
                                                         s.move_group(g_uid, 1, cx);
@@ -2995,22 +3033,29 @@ fn render_step_groups(
                                                 }),
                                             )
                                             .child(
-                                                Button::new(SharedString::from(del_id))
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "{del_id}-wrap"
+                                                    )))
+                                                    .flex_none()
                                                     .debug_selector(move || del_dbg)
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w(px(20.))
-                                                    .h(px(20.))
-                                                    .icon(gpui_kit::assets::IconName::Trash)
-                                                    .text_color(cx.theme().danger)
-                                                    .tooltip(tr(lang, "common.delete"))
-                                                    .accessibility_label(tr(lang, "common.delete"))
-                                                    .cursor_pointer()
-                                                    .on_click(move |_, _, cx| {
-                                                        del_state.update(cx, |s, cx| {
-                                                            s.remove_group(g_uid, cx);
-                                                        });
-                                                    }),
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tr(lang, "common.delete"))
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        CellButton::new(SharedString::from(del_id))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon_slot(CellIcon::Trash.el(
+                                                                I::SM,
+                                                                ink(c::DESTRUCTIVE, cx),
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                del_state.update(cx, |s, cx| {
+                                                                    s.remove_group(g_uid, cx);
+                                                                });
+                                                            }),
+                                                    ),
                                             ),
                                     )
                             },
@@ -3258,11 +3303,19 @@ fn render_step_groups(
                                                             .outline()
                                                             .dropdown_caret(true)
                                                             .cursor_pointer()
-                                                            .icon(IconName::Plus)
-                                                            .label(tr(
-                                                                lang,
-                                                                "profiles.composer.groups.add_member",
-                                                            ))
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_n(space::_4)
+                                                                    .child(CellIcon::Plus.el(
+                                                                        I::XS,
+                                                                        ink(c::GLYPH, cx),
+                                                                    ))
+                                                                    .child(tr(
+                                                                        lang,
+                                                                        "profiles.composer.groups.add_member",
+                                                                    )),
+                                                            )
                                                             .dropdown_menu(move |menu, _, cx| {
                                                                 let state =
                                                                     add_member_state.read(cx);
@@ -3562,85 +3615,106 @@ fn render_step_groups(
                                                                 .items_center()
                                                                 .gap(px(2.))
                                                                 .child(
-                                                                    Button::new(SharedString::from(
-                                                                        up_id,
-                                                                    ))
-                                                                    .debug_selector(move || {
-                                                                        up_dbg
-                                                                    })
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .w(px(22.))
-                                                                    .h(px(22.))
-                                                                    .icon(IconName::ChevronUp)
-                                                                    .disabled(i == 0)
-                                                                    .when(i > 0, |b| {
-                                                                        b.cursor_pointer()
-                                                                    })
-                                                                    .on_click(move |_, _, cx| {
-                                                                        up_st.update(
-                                                                            cx,
-                                                                            |s, cx| {
-                                                                                s.move_group_member(
-                                                                                    uid, i, -1, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .debug_selector(move || {
+                                                                            up_dbg
+                                                                        })
+                                                                        .child(
+                                                                            CellButton::new(
+                                                                                SharedString::from(
+                                                                                    up_id,
+                                                                                ),
+                                                                            )
+                                                                            .variant(
+                                                                                CellButtonVariant::Icon,
+                                                                            )
+                                                                            .icon(
+                                                                                CellIcon::ChevronUp,
+                                                                            )
+                                                                            .icon_size(I::SM)
+                                                                            .disabled(i == 0)
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    up_st.update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.move_group_member(
+                                                                                                uid, i, -1, cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        ),
                                                                 )
                                                                 .child(
-                                                                    Button::new(SharedString::from(
-                                                                        dn_id,
-                                                                    ))
-                                                                    .debug_selector(move || {
-                                                                        dn_dbg
-                                                                    })
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .w(px(22.))
-                                                                    .h(px(22.))
-                                                                    .icon(IconName::ChevronDown)
-                                                                    .disabled(
-                                                                        i + 1 >= member_total,
-                                                                    )
-                                                                    .when(
-                                                                        i + 1 < member_total,
-                                                                        |b| b.cursor_pointer(),
-                                                                    )
-                                                                    .on_click(move |_, _, cx| {
-                                                                        down_st.update(
-                                                                            cx,
-                                                                            |s, cx| {
-                                                                                s.move_group_member(
-                                                                                    uid, i, 1, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .debug_selector(move || {
+                                                                            dn_dbg
+                                                                        })
+                                                                        .child(
+                                                                            CellButton::new(
+                                                                                SharedString::from(
+                                                                                    dn_id,
+                                                                                ),
+                                                                            )
+                                                                            .variant(
+                                                                                CellButtonVariant::Icon,
+                                                                            )
+                                                                            .icon(
+                                                                                CellIcon::ChevronDown,
+                                                                            )
+                                                                            .icon_size(I::SM)
+                                                                            .disabled(
+                                                                                i + 1
+                                                                                    >= member_total,
+                                                                            )
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    down_st.update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.move_group_member(
+                                                                                                uid, i, 1, cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        ),
                                                                 )
                                                                 .child(
-                                                                    Button::new(SharedString::from(
-                                                                        rm_id,
-                                                                    ))
-                                                                    .debug_selector(move || {
-                                                                        rm_dbg
-                                                                    })
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .w(px(22.))
-                                                                    .h(px(22.))
-                                                                    .icon(IconName::Close)
-                                                                    .cursor_pointer()
-                                                                    .on_click(move |_, _, cx| {
-                                                                        rm_st.update(
-                                                                            cx,
-                                                                            |s, cx| {
-                                                                                s.remove_group_member(
-                                                                                    uid, i, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .debug_selector(move || {
+                                                                            rm_dbg
+                                                                        })
+                                                                        .child(
+                                                                            CellButton::new(
+                                                                                SharedString::from(
+                                                                                    rm_id,
+                                                                                ),
+                                                                            )
+                                                                            .variant(
+                                                                                CellButtonVariant::Icon,
+                                                                            )
+                                                                            .icon(CellIcon::Close)
+                                                                            .icon_size(I::SM)
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    rm_st.update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.remove_group_member(
+                                                                                                uid, i, cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        ),
                                                                 ),
                                                         )
                                                 },
@@ -4031,8 +4105,16 @@ fn render_step_routing(
                                         .outline()
                                         .dropdown_caret(true)
                                         .cursor_pointer()
-                                        .icon(IconName::Plus)
-                                        .label(tr(lang, "profiles.composer.routing.add_ruleset"))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_n(space::_4)
+                                                .child(CellIcon::Plus.el(I::XS, ink(c::GLYPH, cx)))
+                                                .child(tr(
+                                                    lang,
+                                                    "profiles.composer.routing.add_ruleset",
+                                                )),
+                                        )
                                         .dropdown_menu(move |menu, _, cx| {
                                             let state = add_rs_state.read(cx);
                                             let mut menu = menu.scrollable(true).max_h(px(280.));
@@ -4073,20 +4155,23 @@ fn render_step_routing(
                                         }),
                                 )
                                 .child(
-                                    Button::new("composer-route-add-custom")
+                                    div()
+                                        .flex_none()
                                         .debug_selector(|| "composer-route-add-custom".into())
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .outline()
-                                        .cursor_pointer()
-                                        .icon(IconName::Plus)
-                                        .label(tr(lang, "profiles.composer.routing.add_custom"))
-                                        .on_click(move |_, window, cx| {
-                                            add_custom_state.update(cx, |s, cx| {
-                                                s.add_custom_route(window, cx);
-                                            });
-                                        }),
+                                        .child(
+                                            CellButton::new("composer-route-add-custom")
+                                                .variant(CellButtonVariant::Secondary)
+                                                .leading(CellIcon::Plus)
+                                                .label(tr(
+                                                    lang,
+                                                    "profiles.composer.routing.add_custom",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    add_custom_state.update(cx, |s, cx| {
+                                                        s.add_custom_route(window, cx);
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -4341,59 +4426,69 @@ fn render_step_routing(
                                                 .items_center()
                                                 .gap(px(2.))
                                                 .child(
-                                                    Button::new(SharedString::from(up_id))
+                                                    div()
+                                                        .flex_none()
                                                         .debug_selector(move || up_dbg)
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(22.))
-                                                        .h(px(22.))
-                                                        .icon(IconName::ChevronUp)
-                                                        .disabled(idx == 0)
-                                                        .when(idx > 0, |b| b.cursor_pointer())
-                                                        .on_click(move |_, _, cx| {
-                                                            up_state.update(cx, |s, cx| {
-                                                                s.move_route(uid, -1, cx);
-                                                            });
-                                                        }),
+                                                        .child(
+                                                            CellButton::new(SharedString::from(
+                                                                up_id,
+                                                            ))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon(CellIcon::ChevronUp)
+                                                            .icon_size(I::SM)
+                                                            .disabled(idx == 0)
+                                                            .on_click(move |_, _, cx| {
+                                                                up_state.update(cx, |s, cx| {
+                                                                    s.move_route(uid, -1, cx);
+                                                                });
+                                                            }),
+                                                        ),
                                                 )
                                                 .child(
-                                                    Button::new(SharedString::from(dn_id))
+                                                    div()
+                                                        .flex_none()
                                                         .debug_selector(move || dn_dbg)
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(22.))
-                                                        .h(px(22.))
-                                                        .icon(IconName::ChevronDown)
-                                                        .disabled(idx + 1 >= route_total)
-                                                        .when(idx + 1 < route_total, |b| {
-                                                            b.cursor_pointer()
-                                                        })
-                                                        .on_click(move |_, _, cx| {
-                                                            dn_state.update(cx, |s, cx| {
-                                                                s.move_route(uid, 1, cx);
-                                                            });
-                                                        }),
+                                                        .child(
+                                                            CellButton::new(SharedString::from(
+                                                                dn_id,
+                                                            ))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon(CellIcon::ChevronDown)
+                                                            .icon_size(I::SM)
+                                                            .disabled(idx + 1 >= route_total)
+                                                            .on_click(move |_, _, cx| {
+                                                                dn_state.update(cx, |s, cx| {
+                                                                    s.move_route(uid, 1, cx);
+                                                                });
+                                                            }),
+                                                        ),
                                                 )
                                                 .child(
-                                                    Button::new(SharedString::from(del_id))
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "{del_id}-wrap"
+                                                        )))
+                                                        .flex_none()
                                                         .debug_selector(move || del_dbg)
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(22.))
-                                                        .h(px(22.))
-                                                        .icon(gpui_kit::assets::IconName::Trash)
-                                                        .text_color(cx.theme().danger)
-                                                        .tooltip(tr(lang, "common.delete"))
-                                                        .accessibility_label(tr(
-                                                            lang,
-                                                            "common.delete",
-                                                        ))
-                                                        .cursor_pointer()
-                                                        .on_click(move |_, _, cx| {
-                                                            del_state.update(cx, |s, cx| {
-                                                                s.remove_route(uid, cx);
-                                                            });
-                                                        }),
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(tr(lang, "common.delete"))
+                                                                .build(window, cx)
+                                                        })
+                                                        .child(
+                                                            CellButton::new(SharedString::from(
+                                                                del_id,
+                                                            ))
+                                                            .variant(CellButtonVariant::Icon)
+                                                            .icon_slot(CellIcon::Trash.el(
+                                                                I::SM,
+                                                                ink(c::DESTRUCTIVE, cx),
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                del_state.update(cx, |s, cx| {
+                                                                    s.remove_route(uid, cx);
+                                                                });
+                                                            }),
+                                                        ),
                                                 ),
                                         )
                                 }))
@@ -4437,13 +4532,12 @@ fn render_step_routing(
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    Icon::new(if merge_expanded {
-                                        IconName::ChevronDown
+                                    if merge_expanded {
+                                        CellIcon::ChevronDown
                                     } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size(px(13.))
-                                    .text_color(cx.theme().muted_foreground),
+                                        CellIcon::ChevronRight
+                                    }
+                                    .el(I::SM, ink(c::GLYPH, cx)),
                                 )
                                 .child(
                                     div()

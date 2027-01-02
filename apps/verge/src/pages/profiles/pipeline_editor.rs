@@ -27,14 +27,21 @@ use crate::{
     ui::UiAction,
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{Look, TwExt as _, TwSurfaceExt as _, ink};
+use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::{
+    Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon,
+    SegmentItem as CellSegmentItem, Segmented as CellSegmented, Switch as CellSwitch,
+    SwitchSize as CellSwitchSize,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
-    switch::Switch,
     tooltip::Tooltip,
     v_flex,
 };
@@ -1598,119 +1605,121 @@ impl RenderOnce for PipelineEditorElement {
             "sheet.profile_merge.desc"
         };
 
-        let back_button = Button::new("profiles-back-overview")
+        let back_tip = tr(lang, "common.back");
+        let back_button = div()
+            .id("profiles-back-overview-wrap")
+            .flex_none()
             .debug_selector(|| "profiles-back-overview".into())
-            .icon(IconName::ArrowLeft)
-            .accessibility_label(tr(lang, "common.back"))
-            .tooltip(tr(lang, "common.back"))
-            .small()
-            .w(control_h)
-            .h(control_h)
-            .ghost()
-            .cursor_pointer()
-            .on_click({
-                let view = self.view.clone();
-                move |_, _, cx| {
-                    view.update(cx, |this, cx| {
-                        if is_global {
-                            if let Some(target_id) = this
-                                .state
-                                .selected_profile
-                                .clone()
-                                .or_else(|| this.state.profiles.first().map(|p| p.id.clone()))
-                            {
-                                this.select_profile_inspect(target_id, cx);
-                            } else {
-                                this.return_to_profile_overview(cx);
-                            }
-                        } else {
-                            this.return_to_profile_overview(cx);
+            .tooltip(move |window, cx| Tooltip::new(back_tip).build(window, cx))
+            .child(
+                CellButton::new("profiles-back-overview")
+                    .variant(CellButtonVariant::Icon)
+                    .icon(CellIcon::ArrowLeft)
+                    .on_click({
+                        let view = self.view.clone();
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                if is_global {
+                                    if let Some(target_id) = this
+                                        .state
+                                        .selected_profile
+                                        .clone()
+                                        .or_else(|| {
+                                            this.state.profiles.first().map(|p| p.id.clone())
+                                        })
+                                    {
+                                        this.select_profile_inspect(target_id, cx);
+                                    } else {
+                                        this.return_to_profile_overview(cx);
+                                    }
+                                } else {
+                                    this.return_to_profile_overview(cx);
+                                }
+                            });
                         }
-                    });
-                }
-            });
+                    }),
+            );
 
-        let segmented_tabs = h_flex()
-            .id("pipeline-mode-tabs")
+        let mode_value = match mode {
+            PipelineViewMode::Steps => "pipeline-tab-steps",
+            PipelineViewMode::RawYaml => "pipeline-tab-raw-yaml",
+        };
+        let segmented_tabs = div()
+            .relative()
+            .flex_none()
+            .w(px(176.))
             .debug_selector(|| "pipeline-mode-tabs".into())
-            .flex_shrink_0()
-            .h(control_h)
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(cx.theme().border)
-            .children(
-                [
-                    (
-                        PipelineViewMode::Steps,
-                        "pipeline-tab-steps",
-                        "pipeline.tab.steps",
-                    ),
-                    (
-                        PipelineViewMode::RawYaml,
-                        "pipeline-tab-raw-yaml",
-                        "pipeline.tab.raw_yaml",
-                    ),
-                ]
-                .map(|(tab_mode, id, label_key)| {
-                    let active = mode == tab_mode;
+            .child(
+                CellSegmented::new(
+                    "pipeline-mode-tabs",
+                    vec![
+                        CellSegmentItem::new("pipeline-tab-steps", tr(lang, "pipeline.tab.steps")),
+                        CellSegmentItem::new(
+                            "pipeline-tab-raw-yaml",
+                            tr(lang, "pipeline.tab.raw_yaml"),
+                        ),
+                    ],
+                    mode_value,
+                )
+                .full_width()
+                .glass(true)
+                .disabled(loading)
+                .on_change({
                     let ui_state = ui_state.clone();
                     let merge_editor = self.merge_editor.clone();
                     let view = self.view.clone();
-                    Button::new(id)
-                        .debug_selector(move || id.into())
-                        .ghost()
-                        .small()
-                        .label(tr(lang, label_key))
-                        .h_full()
-                        .px(px(10.))
-                        .text_xs()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(transparent_black())
-                        .disabled(loading)
-                        .when(!loading, |b| b.cursor_pointer())
-                        .selected(active)
-                        .when(!active, |b| b.text_color(cx.theme().muted_foreground))
-                        .when(active, |b| {
-                            b.bg(cx.theme().group_box)
-                                .text_color(cx.theme().accent_foreground)
-                                .border_color(cx.theme().list_active_border.opacity(0.75))
-                                .shadow(appearance::elevated_pill_shadows(cx))
-                                .font_medium()
-                        })
-                        .on_click(move |_, window, cx| {
-                            if tab_mode == PipelineViewMode::RawYaml
-                                && ui_state.read(cx).mode == PipelineViewMode::Steps
-                                && let Err(err) = flush_active_form_if_modified(
-                                    &ui_state,
-                                    &merge_editor,
-                                    &view,
-                                    lang,
-                                    window,
-                                    cx,
-                                )
-                            {
-                                ui_state.update(cx, |s, cx| {
-                                    s.step_error = Some(err);
-                                    cx.notify();
-                                });
-                                view.update(cx, |_, cx| cx.notify());
-                                return;
-                            }
-                            ui_state.update(cx, |state, cx| {
-                                state.mode = tab_mode;
-                                if tab_mode == PipelineViewMode::RawYaml {
-                                    state.clear_active_form();
-                                }
-                                state.step_error = None;
+                    move |value, window, cx| {
+                        let tab_mode = if value.as_ref() == "pipeline-tab-raw-yaml" {
+                            PipelineViewMode::RawYaml
+                        } else {
+                            PipelineViewMode::Steps
+                        };
+                        if tab_mode == PipelineViewMode::RawYaml
+                            && ui_state.read(cx).mode == PipelineViewMode::Steps
+                            && let Err(err) = flush_active_form_if_modified(
+                                &ui_state,
+                                &merge_editor,
+                                &view,
+                                lang,
+                                window,
+                                cx,
+                            )
+                        {
+                            ui_state.update(cx, |s, cx| {
+                                s.step_error = Some(err);
                                 cx.notify();
                             });
                             view.update(cx, |_, cx| cx.notify());
-                        })
+                            return;
+                        }
+                        ui_state.update(cx, |state, cx| {
+                            state.mode = tab_mode;
+                            if tab_mode == PipelineViewMode::RawYaml {
+                                state.clear_active_form();
+                            }
+                            state.step_error = None;
+                            cx.notify();
+                        });
+                        view.update(cx, |_, cx| cx.notify());
+                    }
                 }),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .debug_selector(|| "pipeline-tab-steps".into()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .debug_selector(|| "pipeline-tab-raw-yaml".into()),
+                    ),
             );
 
         let switch_debug_id = if is_global {
@@ -1748,49 +1757,52 @@ impl RenderOnce for PipelineEditorElement {
             .debug_selector(move || toolbar_debug_id.into())
             .w_full()
             .flex_shrink_0()
-            .px(px(metrics::PAGE_INSET))
-            .py(px(10.))
-            .gap_2()
+            .px_n(space::_20)
+            .py_n(space::_10)
+            .gap_n(space::_8)
             .items_center()
             .justify_between()
             .flex_wrap()
-            .bg(cx.theme().group_box)
+            .bg_card(cx)
             .border_b_1()
             .border_color(hairline)
             .child(
                 h_flex()
                     .min_w_0()
                     .items_center()
-                    .gap_2()
+                    .gap_n(space::_8)
                     .child(back_button)
                     .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
-                    .child(div().text_sm().font_semibold().truncate().child(title))
+                    .child(
+                        div()
+                            .type_style(style::BASE_MEDIUM)
+                            .fg(cx)
+                            .truncate_line()
+                            .child(title),
+                    )
                     .child(help_tip(lang, help_desc_key, cx))
                     .child(segmented_tabs),
             )
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .gap_1p5()
+                    .gap_n(space::_8)
                     .items_center()
                     .child(
                         h_flex()
                             .debug_selector(move || switch_debug_id.into())
                             .flex_shrink_0()
                             .h(control_h)
+                            .gap_n(space::_8)
                             .items_center()
                             .child(
-                                Switch::new(switch_id)
-                                    .small()
-                                    .label(tr(lang, "script.enable_toggle"))
-                                    .checked(self.merge_enabled)
+                                CellSwitch::new(switch_id, self.merge_enabled)
+                                    .size(CellSwitchSize::Small)
                                     .disabled(busy)
-                                    .when(!busy, |s| s.cursor_pointer())
-                                    .on_click({
+                                    .on_change({
                                         let view = self.view.clone();
                                         let scope = self.scope.clone();
-                                        move |checked: &bool, _, cx| {
-                                            let checked = *checked;
+                                        move |checked, _, cx| {
                                             let scope = scope.clone();
                                             view.update(cx, |this, cx| match scope {
                                                 None => this.dispatch(
@@ -1807,6 +1819,12 @@ impl RenderOnce for PipelineEditorElement {
                                             });
                                         }
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .type_style(style::LABEL)
+                                    .fg(cx)
+                                    .child(tr(lang, "script.enable_toggle")),
                             ),
                     )
                     .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
@@ -1818,120 +1836,129 @@ impl RenderOnce for PipelineEditorElement {
                             Some(id) => super::ProfileDraftKey::ProfileMerge(id.clone()),
                         };
                         row.child(
-                            Button::new("profiles-discard-draft")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "profiles-discard-draft".into())
-                                .label(tr(lang, "profiles.discard_draft"))
-                                .small()
-                                .h(control_h)
-                                .ghost()
-                                .disabled(busy)
-                                .when(!busy, |b| b.cursor_pointer())
-                                .on_click(move |_, window, cx| {
-                                    ui_state.update(cx, |state, cx| {
-                                        state.expanded_step_id = None;
-                                        state.clear_active_form();
-                                        state.replaced_original_node_ids.clear();
-                                        state.step_error = None;
-                                        cx.notify();
-                                    });
-                                    view.update(cx, |this, cx| {
-                                        this.discard_inline_draft(draft_key.clone(), window, cx);
-                                    });
-                                }),
+                                .child(
+                                    CellButton::new("profiles-discard-draft")
+                                        .variant(CellButtonVariant::Ghost)
+                                        .label(tr(lang, "profiles.discard_draft"))
+                                        .disabled(busy)
+                                        .on_click(move |_, window, cx| {
+                                            ui_state.update(cx, |state, cx| {
+                                                state.expanded_step_id = None;
+                                                state.clear_active_form();
+                                                state.replaced_original_node_ids.clear();
+                                                state.step_error = None;
+                                                cx.notify();
+                                            });
+                                            view.update(cx, |this, cx| {
+                                                this.discard_inline_draft(
+                                                    draft_key.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
                         )
                     })
                     .child(
-                        Button::new(preview_id)
+                        div()
+                            .flex_none()
                             .debug_selector(move || preview_id.into())
-                            .label(tr(lang, "pipeline.preview"))
-                            .small()
-                            .h(control_h)
-                            .outline()
-                            .disabled(loading || self.selected_profile.is_none())
-                            .when(!(loading || self.selected_profile.is_none()), |b| {
-                                b.cursor_pointer()
-                            })
-                            .on_click({
-                                let view = self.view.clone();
-                                let ui_state = ui_state.clone();
-                                let merge_editor = self.merge_editor.clone();
-                                let scope = self.scope.clone();
-                                let selected_profile = self.selected_profile.clone();
-                                move |_, window, cx| {
-                                    if ui_state.read(cx).mode == PipelineViewMode::Steps
-                                        && let Err(err) = flush_active_form_if_modified(
-                                            &ui_state,
-                                            &merge_editor,
-                                            &view,
-                                            lang,
-                                            window,
-                                            cx,
-                                        )
-                                    {
-                                        ui_state.update(cx, |s, cx| {
-                                            s.step_error = Some(err);
-                                            cx.notify();
-                                        });
-                                        view.update(cx, |_, cx| cx.notify());
-                                        return;
-                                    }
-                                    view.update(cx, |this, cx| match &scope {
-                                        None => {
-                                            if let Some(id) = selected_profile.clone() {
-                                                this.preview_merge_draft(id, window, cx);
+                            .child(
+                                CellButton::new(preview_id)
+                                    .variant(CellButtonVariant::Secondary)
+                                    .label(tr(lang, "pipeline.preview"))
+                                    .disabled(loading || self.selected_profile.is_none())
+                                    .on_click({
+                                        let view = self.view.clone();
+                                        let ui_state = ui_state.clone();
+                                        let merge_editor = self.merge_editor.clone();
+                                        let scope = self.scope.clone();
+                                        let selected_profile = self.selected_profile.clone();
+                                        move |_, window, cx| {
+                                            if ui_state.read(cx).mode == PipelineViewMode::Steps
+                                                && let Err(err) = flush_active_form_if_modified(
+                                                    &ui_state,
+                                                    &merge_editor,
+                                                    &view,
+                                                    lang,
+                                                    window,
+                                                    cx,
+                                                )
+                                            {
+                                                ui_state.update(cx, |s, cx| {
+                                                    s.step_error = Some(err);
+                                                    cx.notify();
+                                                });
+                                                view.update(cx, |_, cx| cx.notify());
+                                                return;
                                             }
+                                            view.update(cx, |this, cx| match &scope {
+                                                None => {
+                                                    if let Some(id) = selected_profile.clone() {
+                                                        this.preview_merge_draft(id, window, cx);
+                                                    }
+                                                }
+                                                Some(id) => {
+                                                    this.preview_profile_merge_draft(
+                                                        id.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
                                         }
-                                        Some(id) => {
-                                            this.preview_profile_merge_draft(
-                                                id.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }
-                            }),
+                                    }),
+                            ),
                     )
                     .child(
-                        Button::new(save_id)
+                        div()
+                            .flex_none()
                             .debug_selector(move || save_id.into())
-                            .label(tr(lang, "common.save"))
-                            .small()
-                            .h(control_h)
-                            .primary()
-                            .disabled(busy || metadata_refreshing)
-                            .when(!(busy || metadata_refreshing), |b| b.cursor_pointer())
-                            .on_click({
-                                let view = self.view.clone();
-                                let ui_state = ui_state.clone();
-                                let merge_editor = self.merge_editor.clone();
-                                let scope = self.scope.clone();
-                                move |_, window, cx| {
-                                    if ui_state.read(cx).mode == PipelineViewMode::Steps
-                                        && let Err(err) = flush_active_form_if_modified(
-                                            &ui_state,
-                                            &merge_editor,
-                                            &view,
-                                            lang,
-                                            window,
-                                            cx,
-                                        )
-                                    {
-                                        ui_state.update(cx, |s, cx| {
-                                            s.step_error = Some(err);
-                                            cx.notify();
-                                        });
-                                        view.update(cx, |_, cx| cx.notify());
-                                        return;
-                                    }
-                                    view.update(cx, |this, cx| match &scope {
-                                        None => this.confirm_save_merge(window, cx),
-                                        Some(id) => {
-                                            this.confirm_save_profile_merge(id.clone(), window, cx);
+                            .child(
+                                CellButton::new(save_id)
+                                    .variant(CellButtonVariant::Primary)
+                                    .label(tr(lang, "common.save"))
+                                    .disabled(busy || metadata_refreshing)
+                                    .on_click({
+                                        let view = self.view.clone();
+                                        let ui_state = ui_state.clone();
+                                        let merge_editor = self.merge_editor.clone();
+                                        let scope = self.scope.clone();
+                                        move |_, window, cx| {
+                                            if ui_state.read(cx).mode == PipelineViewMode::Steps
+                                                && let Err(err) = flush_active_form_if_modified(
+                                                    &ui_state,
+                                                    &merge_editor,
+                                                    &view,
+                                                    lang,
+                                                    window,
+                                                    cx,
+                                                )
+                                            {
+                                                ui_state.update(cx, |s, cx| {
+                                                    s.step_error = Some(err);
+                                                    cx.notify();
+                                                });
+                                                view.update(cx, |_, cx| cx.notify());
+                                                return;
+                                            }
+                                            view.update(cx, |this, cx| match &scope {
+                                                None => this.confirm_save_merge(window, cx),
+                                                Some(id) => {
+                                                    this.confirm_save_profile_merge(
+                                                        id.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
                                         }
-                                    });
-                                }
-                            }),
+                                    }),
+                            ),
                     ),
             );
 
@@ -1941,8 +1968,8 @@ impl RenderOnce for PipelineEditorElement {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .font_family(mono)
-                .text_xs()
+                .mono()
+                .type_style(style::LABEL)
                 .child(
                     Editor::new(&self.merge_editor)
                         .bordered(false)
@@ -2162,11 +2189,7 @@ fn render_steps_view(
                         .py(px(8.))
                         .gap_2()
                         .items_center()
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(13.))
-                                .text_color(warn_color),
-                        )
+                        .child(CellIcon::TriangleAlert.el(13., warn_color))
                         .child(
                             div()
                                 .flex_1()
@@ -2236,16 +2259,16 @@ fn render_steps_view(
             .border_b_1()
             .border_color(hairline)
             .child(
-                Button::new("pipeline-add-step-btn")
+                div()
+                    .flex_none()
                     .debug_selector(|| "pipeline-add-step-btn".into())
-                    .icon(IconName::Plus)
-                    .label(tr(lang, "pipeline.add_step"))
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .outline()
-                    .disabled(busy)
-                    .when(!busy, |b| b.cursor_pointer())
-                    .on_click({
+                    .child(
+                        CellButton::new("pipeline-add-step-btn")
+                            .variant(CellButtonVariant::Secondary)
+                            .leading(CellIcon::Plus)
+                            .label(tr(lang, "pipeline.add_step"))
+                            .disabled(busy)
+                            .on_click({
                         let ui_state = ui_state.clone();
                         let view = el.view.clone();
                         let merge_editor = el.merge_editor.clone();
@@ -2291,6 +2314,7 @@ fn render_steps_view(
                             });
                         }
                     }),
+                ),
             )
             .child(
                 div()
@@ -2604,120 +2628,130 @@ fn render_step_row(
                             })
                         })
                         .child(
-                            Button::new(SharedString::from(format!("pipeline-up-{step_id}")))
+                            div()
+                                .id(SharedString::from(format!("pipeline-up-wrap-{step_id}")))
+                                .flex_none()
                                 .debug_selector({
                                     let step_id = step_id.clone();
                                     move || format!("pipeline-step-up-{step_id}")
                                 })
-                                .icon(IconName::ArrowUp)
-                                .accessibility_label(tr(lang, "pipeline.action.move_up"))
-                                .tooltip(tr(lang, "pipeline.action.move_up"))
-                                .xsmall()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .ghost()
-                                .disabled(busy || index == 0)
-                                .when(!(busy || index == 0), |b| b.cursor_pointer())
-                                .on_click({
-                                    let ui_state = ui_state.clone();
-                                    let merge_editor = el.merge_editor.clone();
-                                    let view = el.view.clone();
-                                    move |_, window, cx| {
-                                        if let Err(err) = flush_active_form_if_modified(
-                                            &ui_state,
-                                            &merge_editor,
-                                            &view,
-                                            lang,
-                                            window,
-                                            cx,
-                                        ) {
-                                            ui_state.update(cx, |s, cx| {
-                                                s.step_error = Some(err);
-                                                cx.notify();
-                                            });
-                                            view.update(cx, |_, cx| cx.notify());
-                                            return;
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tr(lang, "pipeline.action.move_up"))
+                                        .build(window, cx)
+                                })
+                                .child(
+                                    CellButton::new(SharedString::from(format!(
+                                        "pipeline-up-{step_id}"
+                                    )))
+                                    .variant(CellButtonVariant::Icon)
+                                    .icon(CellIcon::ArrowUp)
+                                    .icon_size(I::SM)
+                                    .disabled(busy || index == 0)
+                                    .on_click({
+                                        let ui_state = ui_state.clone();
+                                        let merge_editor = el.merge_editor.clone();
+                                        let view = el.view.clone();
+                                        move |_, window, cx| {
+                                            if let Err(err) = flush_active_form_if_modified(
+                                                &ui_state,
+                                                &merge_editor,
+                                                &view,
+                                                lang,
+                                                window,
+                                                cx,
+                                            ) {
+                                                ui_state.update(cx, |s, cx| {
+                                                    s.step_error = Some(err);
+                                                    cx.notify();
+                                                });
+                                                view.update(cx, |_, cx| cx.notify());
+                                                return;
+                                            }
+                                            let _ = mutate_pipeline_yaml(
+                                                &merge_editor,
+                                                &view,
+                                                window,
+                                                cx,
+                                                |cfg| {
+                                                    if index > 0 && index < cfg.steps.len() {
+                                                        cfg.steps.swap(index - 1, index);
+                                                    }
+                                                    Ok(())
+                                                },
+                                            );
                                         }
-                                        let _ = mutate_pipeline_yaml(
-                                            &merge_editor,
-                                            &view,
-                                            window,
-                                            cx,
-                                            |cfg| {
-                                                if index > 0 && index < cfg.steps.len() {
-                                                    cfg.steps.swap(index - 1, index);
-                                                }
-                                                Ok(())
-                                            },
-                                        );
-                                    }
-                                }),
+                                    }),
+                                ),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("pipeline-down-{step_id}")))
+                            div()
+                                .id(SharedString::from(format!("pipeline-down-wrap-{step_id}")))
+                                .flex_none()
                                 .debug_selector({
                                     let step_id = step_id.clone();
                                     move || format!("pipeline-step-down-{step_id}")
                                 })
-                                .icon(IconName::ArrowDown)
-                                .accessibility_label(tr(lang, "pipeline.action.move_down"))
-                                .tooltip(tr(lang, "pipeline.action.move_down"))
-                                .xsmall()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .ghost()
-                                .disabled(busy || index + 1 >= total)
-                                .when(!(busy || index + 1 >= total), |b| b.cursor_pointer())
-                                .on_click({
-                                    let ui_state = ui_state.clone();
-                                    let merge_editor = el.merge_editor.clone();
-                                    let view = el.view.clone();
-                                    move |_, window, cx| {
-                                        if let Err(err) = flush_active_form_if_modified(
-                                            &ui_state,
-                                            &merge_editor,
-                                            &view,
-                                            lang,
-                                            window,
-                                            cx,
-                                        ) {
-                                            ui_state.update(cx, |s, cx| {
-                                                s.step_error = Some(err);
-                                                cx.notify();
-                                            });
-                                            view.update(cx, |_, cx| cx.notify());
-                                            return;
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tr(lang, "pipeline.action.move_down"))
+                                        .build(window, cx)
+                                })
+                                .child(
+                                    CellButton::new(SharedString::from(format!(
+                                        "pipeline-down-{step_id}"
+                                    )))
+                                    .variant(CellButtonVariant::Icon)
+                                    .icon(CellIcon::ArrowDown)
+                                    .icon_size(I::SM)
+                                    .disabled(busy || index + 1 >= total)
+                                    .on_click({
+                                        let ui_state = ui_state.clone();
+                                        let merge_editor = el.merge_editor.clone();
+                                        let view = el.view.clone();
+                                        move |_, window, cx| {
+                                            if let Err(err) = flush_active_form_if_modified(
+                                                &ui_state,
+                                                &merge_editor,
+                                                &view,
+                                                lang,
+                                                window,
+                                                cx,
+                                            ) {
+                                                ui_state.update(cx, |s, cx| {
+                                                    s.step_error = Some(err);
+                                                    cx.notify();
+                                                });
+                                                view.update(cx, |_, cx| cx.notify());
+                                                return;
+                                            }
+                                            let _ = mutate_pipeline_yaml(
+                                                &merge_editor,
+                                                &view,
+                                                window,
+                                                cx,
+                                                |cfg| {
+                                                    if index + 1 < cfg.steps.len() {
+                                                        cfg.steps.swap(index, index + 1);
+                                                    }
+                                                    Ok(())
+                                                },
+                                            );
                                         }
-                                        let _ = mutate_pipeline_yaml(
-                                            &merge_editor,
-                                            &view,
-                                            window,
-                                            cx,
-                                            |cfg| {
-                                                if index + 1 < cfg.steps.len() {
-                                                    cfg.steps.swap(index, index + 1);
-                                                }
-                                                Ok(())
-                                            },
-                                        );
-                                    }
-                                }),
+                                    }),
+                                ),
                         )
                         .child(
-                            Switch::new(SharedString::from(format!(
-                                "pipeline-step-switch-{step_id}"
-                            )))
-                            .small()
-                            .checked(step.enabled)
+                            CellSwitch::new(
+                                SharedString::from(format!("pipeline-step-switch-{step_id}")),
+                                step.enabled,
+                            )
+                            .size(CellSwitchSize::Small)
                             .disabled(busy)
-                            .when(!busy, |s| s.cursor_pointer())
-                            .on_click({
+                            .on_change({
                                 let ui_state = ui_state.clone();
                                 let merge_editor = el.merge_editor.clone();
                                 let view = el.view.clone();
                                 let target_id = step_id.clone();
-                                move |checked: &bool, window, cx| {
-                                    let checked = *checked;
+                                move |checked, window, cx| {
                                     if let Err(err) = flush_active_form_if_modified(
                                         &ui_state,
                                         &merge_editor,
@@ -2751,77 +2785,77 @@ fn render_step_row(
                             }),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("pipeline-del-{step_id}")))
+                            div()
+                                .id(SharedString::from(format!("pipeline-del-wrap-{step_id}")))
+                                .flex_none()
                                 .debug_selector({
                                     let step_id = step_id.clone();
                                     move || format!("pipeline-step-delete-{step_id}")
                                 })
-                                .icon(Icon::new(gpui_kit::assets::IconName::Trash).size(px(13.)))
-                                .accessibility_label(tr(
-                                    lang,
-                                    if is_pinned {
-                                        "pipeline.badge.pinned_protected"
-                                    } else {
-                                        "pipeline.action.delete_step"
-                                    },
-                                ))
-                                .tooltip(tr(
-                                    lang,
-                                    if is_pinned {
-                                        "pipeline.badge.pinned_protected"
-                                    } else {
-                                        "pipeline.action.delete_step"
-                                    },
-                                ))
-                                .xsmall()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .ghost()
-                                .disabled(busy || is_pinned)
-                                .when(!(busy || is_pinned), |b| b.cursor_pointer())
-                                .on_click({
-                                    let ui_state = ui_state.clone();
-                                    let merge_editor = el.merge_editor.clone();
-                                    let view = el.view.clone();
-                                    move |_, window, cx| {
-                                        if step_id == PINNED_ROUTES_STEP_ID {
-                                            return;
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tr(
+                                        lang,
+                                        if is_pinned {
+                                            "pipeline.badge.pinned_protected"
+                                        } else {
+                                            "pipeline.action.delete_step"
+                                        },
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .child(
+                                    CellButton::new(SharedString::from(format!(
+                                        "pipeline-del-{step_id}"
+                                    )))
+                                    .variant(CellButtonVariant::Icon)
+                                    .icon(CellIcon::Trash)
+                                    .icon_size(I::SM)
+                                    .disabled(busy || is_pinned)
+                                    .on_click({
+                                        let ui_state = ui_state.clone();
+                                        let merge_editor = el.merge_editor.clone();
+                                        let view = el.view.clone();
+                                        move |_, window, cx| {
+                                            if step_id == PINNED_ROUTES_STEP_ID {
+                                                return;
+                                            }
+                                            if mutate_pipeline_yaml(
+                                                &merge_editor,
+                                                &view,
+                                                window,
+                                                cx,
+                                                |cfg| {
+                                                    cfg.steps.retain(|s| s.id != step_id);
+                                                    Ok(())
+                                                },
+                                            )
+                                            .is_ok()
+                                            {
+                                                ui_state.update(cx, |state, cx| {
+                                                    if state.expanded_step_id.as_deref()
+                                                        == Some(step_id.as_str())
+                                                    {
+                                                        state.expanded_step_id = None;
+                                                        state.clear_active_form();
+                                                    }
+                                                    state
+                                                        .replaced_original_node_ids
+                                                        .remove(&step_id);
+                                                    state.step_error = None;
+                                                    cx.notify();
+                                                });
+                                            }
                                         }
-                                        if mutate_pipeline_yaml(
-                                            &merge_editor,
-                                            &view,
-                                            window,
-                                            cx,
-                                            |cfg| {
-                                                cfg.steps.retain(|s| s.id != step_id);
-                                                Ok(())
-                                            },
-                                        )
-                                        .is_ok()
-                                        {
-                                            ui_state.update(cx, |state, cx| {
-                                                if state.expanded_step_id.as_deref()
-                                                    == Some(step_id.as_str())
-                                                {
-                                                    state.expanded_step_id = None;
-                                                    state.clear_active_form();
-                                                }
-                                                state.replaced_original_node_ids.remove(&step_id);
-                                                state.step_error = None;
-                                                cx.notify();
-                                            });
-                                        }
-                                    }
-                                }),
+                                    }),
+                                ),
                         )
                         .child(
-                            Icon::new(if is_expanded {
-                                IconName::ChevronDown
+                            if is_expanded {
+                                CellIcon::ChevronDown
                             } else {
-                                IconName::ChevronRight
-                            })
-                            .size(px(13.))
-                            .text_color(cx.theme().muted_foreground),
+                                CellIcon::ChevronRight
+                            }
+                            .el(I::SM, ink(c::GLYPH, cx)),
                         ),
                 ),
         );
@@ -3496,18 +3530,20 @@ fn render_step_form(
                     ),
             )
             .child(
-                h_flex().items_center().gap_2().child(
-                    Switch::new(SharedString::from(format!("allow-rm-match-{step_id}")))
-                        .small()
-                        .label(tr(lang, "pipeline.field.allow_remove_match"))
-                        .checked(*allow_remove_match)
+                h_flex()
+                    .items_center()
+                    .gap_n(space::_8)
+                    .child(
+                        CellSwitch::new(
+                            SharedString::from(format!("allow-rm-match-{step_id}")),
+                            *allow_remove_match,
+                        )
+                        .size(CellSwitchSize::Small)
                         .disabled(busy)
-                        .when(!busy, |s| s.cursor_pointer())
-                        .on_click({
+                        .on_change({
                             let ui_state = ui_state.clone();
                             let view = el.view.clone();
-                            move |checked: &bool, _, cx| {
-                                let checked = *checked;
+                            move |checked, _, cx| {
                                 ui_state.update(cx, |state, cx| {
                                     if let Some(StepFormState {
                                         op_form:
@@ -3524,29 +3560,39 @@ fn render_step_form(
                                 view.update(cx, |_, cx| cx.notify());
                             }
                         }),
-                ),
+                    )
+                    .child(
+                        div()
+                            .type_style(style::LABEL)
+                            .fg(cx)
+                            .child(tr(lang, "pipeline.field.allow_remove_match")),
+                    ),
             )
             .into_any_element(),
         StepOpForm::RawYaml { yaml } => v_flex()
             .w_full()
-            .gap_1p5()
+            .gap_n(space::_6)
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::CAPTION)
+                    .muted_fg(cx)
                     .child(tr(lang, "pipeline.field.raw_yaml_hint")),
             )
             .child(
                 div()
                     .w_full()
                     .h(px(164.))
-                    .font_family(mono.clone())
-                    .text_xs()
-                    .border_1()
-                    .border_color(hairline)
-                    .rounded(px(6.))
+                    .mono()
+                    .type_style(style::LABEL)
                     .overflow_hidden()
-                    .child(Editor::new(yaml).bordered(false).readonly(busy).h_full()),
+                    .child(Editor::new(yaml).bordered(false).readonly(busy).h_full())
+                    .squircle_look(
+                        radius::MD,
+                        Look::new()
+                            .fill(ink(c::CARD, cx))
+                            .border(1., ink(c::HAIRLINE, cx))
+                            .clip(),
+                    ),
             )
             .into_any_element(),
         StepOpForm::Js { mode, code, file } => {
@@ -3595,13 +3641,17 @@ fn render_step_form(
                         div()
                             .w_full()
                             .h(px(164.))
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .border_1()
-                            .border_color(hairline)
-                            .rounded(px(6.))
+                            .mono()
+                            .type_style(style::LABEL)
                             .overflow_hidden()
-                            .child(Editor::new(code).bordered(false).readonly(busy).h_full()),
+                            .child(Editor::new(code).bordered(false).readonly(busy).h_full())
+                            .squircle_look(
+                                radius::MD,
+                                Look::new()
+                                    .fill(ink(c::CARD, cx))
+                                    .border(1., ink(c::HAIRLINE, cx))
+                                    .clip(),
+                            ),
                         cx,
                     )
                     .w_full()
@@ -3910,7 +3960,7 @@ fn missing_node_pill(label: &'static str, color: Hsla, dark: bool) -> Div {
         .line_height(px(16.))
         .font_semibold()
         .text_color(color)
-        .child(Icon::new(IconName::TriangleAlert).size(px(11.)))
+        .child(CellIcon::TriangleAlert.el(11., color))
         .child(label)
 }
 
@@ -4025,11 +4075,7 @@ fn render_node_ref_card(
                                 .min_w_0()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
-                                    Icon::new(IconName::TriangleAlert)
-                                        .size(px(13.))
-                                        .text_color(missing_accent),
-                                )
+                                .child(CellIcon::TriangleAlert.el(13., missing_accent))
                                 .child(
                                     div()
                                         .text_xs()
@@ -4281,7 +4327,7 @@ fn open_node_picker_dialog(
                         Input::new(&search_input)
                             .small()
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).size(px(13.))),
+                            .prefix(CellIcon::Search.el(I::SM, ink(c::GLYPH, cx))),
                     ),
             )
             .child(
@@ -4310,24 +4356,27 @@ fn open_node_picker_dialog(
                     })),
             )
             .child(
-                Button::new("pipeline-node-picker-refresh")
+                div()
+                    .id("pipeline-node-picker-refresh-wrap")
+                    .flex_none()
                     .debug_selector(|| "pipeline-node-picker-refresh".into())
-                    .icon(IconName::RefreshCw)
-                    .accessibility_label(tr(lang, "pipeline.node_picker.refresh"))
-                    .tooltip(tr(lang, "pipeline.node_picker.refresh"))
-                    .xsmall()
-                    .w(px(28.))
-                    .h(px(28.))
-                    .ghost()
-                    .disabled(nodes_loading)
-                    .when(!nodes_loading, |b| b.cursor_pointer())
-                    .on_click({
-                        let view = view.clone();
-                        let ui_state = ui_state.clone();
-                        move |_, _, cx| {
-                            dispatch_full_node_pool_list(&view, &ui_state, cx);
-                        }
-                    }),
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(tr(lang, "pipeline.node_picker.refresh")).build(window, cx)
+                    })
+                    .child(
+                        CellButton::new("pipeline-node-picker-refresh")
+                            .variant(CellButtonVariant::Icon)
+                            .icon(CellIcon::RotateCw)
+                            .icon_size(I::SM)
+                            .disabled(nodes_loading)
+                            .on_click({
+                                let view = view.clone();
+                                let ui_state = ui_state.clone();
+                                move |_, _, cx| {
+                                    dispatch_full_node_pool_list(&view, &ui_state, cx);
+                                }
+                            }),
+                    ),
             );
 
         let list_content: AnyElement = if nodes_loading && pool_nodes.nodes.is_empty() {
@@ -4491,7 +4540,7 @@ fn open_node_picker_dialog(
                                     .text_size(px(10.5))
                                     .font_medium()
                                     .text_color(cx.theme().primary)
-                                    .child(Icon::new(IconName::Check).size(px(11.)))
+                                    .child(CellIcon::Check.el(11., ink(c::PRIMARY, cx)))
                                     .child(tr(lang, "pipeline.node_picker.current")),
                             )
                         })
@@ -4535,11 +4584,7 @@ fn open_node_picker_dialog(
                                         .py_2()
                                         .gap_1p5()
                                         .items_center()
-                                        .child(
-                                            Icon::new(IconName::TriangleAlert)
-                                                .size(px(13.))
-                                                .text_color(warn_color),
-                                        )
+                                        .child(CellIcon::TriangleAlert.el(13., warn_color))
                                         .child(
                                             div()
                                                 .text_xs()

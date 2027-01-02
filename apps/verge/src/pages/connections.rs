@@ -7,20 +7,27 @@ use std::{
     time::Instant,
 };
 
-use crate::appearance::{self, metrics};
+use crate::appearance::metrics;
 use crate::domain::{Connection, ConnectionPinCandidates, ConnectionSnapshot, ProxySnapshot};
 use crate::ui::UiAction;
+use cell_ui::{
+    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, Icon as CellIcon,
+    Look, Menu, MenuItem, Placement, SegmentItem, Segmented, Shown, Side, TwExt as _,
+    TwSurfaceExt as _, motion as cell_motion, palette as c, popup, skin,
+    theme::{ink, ink_alpha, is_dark},
+    tip,
+    tokens::{icon as I, radius, role::line, space, style},
+};
+#[cfg(test)]
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    Sizable as _, WindowExt as _,
     dialog::DialogButtonProps,
     h_flex,
     input::Input,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
-    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -31,7 +38,7 @@ use crate::{
     view::MainView,
 };
 
-use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
+use super::components::{PageHeader, full_bleed_topbar};
 use super::filters::{self, Choice, ConnectionFilter, ConnectionOutboundFilter};
 use crate::ui::Page;
 
@@ -41,7 +48,7 @@ pub(crate) mod pin;
 
 use cards::{
     CardListItem, card_sizes, chain_pill, connection_chain_label, connection_rule,
-    connection_target, outbound_color, outbound_kind, render_cards,
+    connection_target, outbound_kind, render_cards,
 };
 pub use inspector::InspectorPanelState;
 
@@ -1304,9 +1311,8 @@ impl TableDelegate for ConnectionsDelegate {
             .flex()
             .items_center()
             .when((4..=7).contains(&col_ix), |el| el.justify_end())
-            .text_xs()
-            .font_medium()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::CAPTION_MEDIUM)
+            .muted_fg(cx)
             .child(self.columns[col_ix].name.clone())
     }
 
@@ -1357,9 +1363,9 @@ impl TableDelegate for ConnectionsDelegate {
         let is_active = self.tab == ConnectionTab::Active;
         let text = |content: String| {
             div()
-                .text_sm()
-                .overflow_x_hidden()
-                .truncate()
+                .type_style(style::LABEL)
+                .truncate_line()
+                .fg(cx)
                 .child(content)
                 .into_any_element()
         };
@@ -1373,14 +1379,13 @@ impl TableDelegate for ConnectionsDelegate {
                 let target = connection_target(connection);
                 div()
                     .id(SharedString::from(format!("conn-target-{}", connection.id)))
-                    .text_sm()
-                    .overflow_x_hidden()
-                    .truncate()
-                    .text_color(cx.theme().link)
+                    .type_style(style::LABEL_MEDIUM)
+                    .truncate_line()
+                    .tone_fg(c::AZURE, cx)
                     .cursor_pointer()
                     .hover(|style| style.underline())
                     .child(target.clone())
-                    .tooltip(move |window, cx| Tooltip::new(target.clone()).build(window, cx))
+                    .tooltip(tip(target))
                     .into_any_element()
             }
             2 => text(if connection.rule_payload.is_empty() {
@@ -1390,36 +1395,40 @@ impl TableDelegate for ConnectionsDelegate {
             }),
             3 => text(connection_chain_label(self.language, connection)),
             4 => div()
-                .text_sm()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::LABEL.tabular())
+                .mono()
+                .muted_fg(cx)
                 .child(format::bytes(connection.upload))
                 .into_any_element(),
             5 => div()
-                .text_sm()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::LABEL.tabular())
+                .mono()
+                .muted_fg(cx)
                 .child(format::bytes(connection.download))
                 .into_any_element(),
             6 | 7 => {
                 if !is_active {
                     return div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::LABEL)
+                        .muted_fg(cx)
                         .child("—")
                         .into_any_element();
                 }
                 let value = if col_ix == 6 { up_rate } else { down_rate };
-                let active_color = if col_ix == 6 {
-                    cx.theme().chart_2
+                let active_tone = if col_ix == 6 {
+                    c::NEON_TYPE
                 } else {
-                    cx.theme().chart_1
+                    c::AZURE
                 };
                 div()
-                    .text_sm()
-                    .font_features(appearance::tabular_nums())
-                    .when(value > 0, |el| el.font_medium().text_color(active_color))
-                    .when(value == 0, |el| el.text_color(cx.theme().muted_foreground))
+                    .type_style(if value > 0 {
+                        style::LABEL_MEDIUM.tabular()
+                    } else {
+                        style::LABEL.tabular()
+                    })
+                    .mono()
+                    .when(value > 0, |el| el.tone_fg(active_tone, cx))
+                    .when(value == 0, |el| el.muted_fg(cx))
                     .child(format::rate(value))
                     .into_any_element()
             }
@@ -1435,16 +1444,27 @@ impl TableDelegate for ConnectionsDelegate {
                         cx.stop_propagation();
                     })
                     .child(
-                        Button::new(SharedString::from(format!("close-conn-{}", connection.id)))
-                            .label(tr(self.language, "connections.close"))
-                            .xsmall()
-                            .ghost()
+                        div()
+                            .id(SharedString::from(format!("close-conn-{}", connection.id)))
+                            .fixed_box()
+                            .h_n(22.)
+                            .px_n(space::_8)
+                            .centered()
                             .cursor_pointer()
+                            .type_style(style::CAPTION_MEDIUM)
+                            .destructive_fg(cx)
+                            .child(tr(self.language, "connections.close"))
                             .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
                                 let _ = actions.update(cx, |view, cx| {
                                     view.dispatch(UiAction::CloseConnection(id.clone()), cx)
                                 });
-                            }),
+                            })
+                            .capsule_look(
+                                Look::new()
+                                    .hover(ink_alpha(c::DESTRUCTIVE, 0.12, cx))
+                                    .press(ink_alpha(c::DESTRUCTIVE, 0.18, cx)),
+                            ),
                     )
                     .into_any_element()
             }
@@ -1546,7 +1566,7 @@ impl TableDelegate for ConnectionsDelegate {
 
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let hairline = cx.theme().border;
+    let hairline = ink(c::HAIRLINE, cx);
     let content_width = available_content_width(view, window);
     let narrow = content_width < metrics::CONNECTIONS_NARROW_BREAKPOINT;
     let compact_topbar = content_width < 1040.0;
@@ -1605,39 +1625,67 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         let close_all_disabled = view.state.connection_notice.is_some()
             || view.is_pending(&["connections_write"])
             || active_count == 0;
-        Button::new("close-all-connections")
+        let dark = is_dark(cx);
+        div()
+            .id("close-all-connections")
             .debug_selector(|| "close-all-connections".into())
-            .label(tr(lang, "connections.close_all"))
-            .small()
-            .h(px(metrics::COMPACT_CONTROL))
-            .outline()
-            .text_color(cx.theme().danger)
-            .disabled(close_all_disabled)
-            .when(!close_all_disabled, |b| b.cursor_pointer())
-            .on_click(
-                cx.listener(|view, _, window, cx| view.confirm_close_all_connections(window, cx)),
+            .fixed_box()
+            .h_n(metrics::COMPACT_CONTROL)
+            .px_n(space::_10)
+            .centered()
+            .gap_n(space::_6)
+            .type_style(style::LABEL_MEDIUM)
+            .text_color(ink(c::DESTRUCTIVE, cx))
+            .when(close_all_disabled, |el| el.opacity(0.45).cursor_not_allowed())
+            .when(!close_all_disabled, |el| {
+                el.cursor_pointer().on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_close_all_connections(window, cx)
+                }))
+            })
+            .child(tr(lang, "connections.close_all"))
+            .capsule_look(
+                Look::new()
+                    .fill(ink_alpha(c::DESTRUCTIVE, if dark { 0.14 } else { 0.08 }, cx))
+                    .border(
+                        line::HAIRLINE,
+                        ink_alpha(c::DESTRUCTIVE, if dark { 0.34 } else { 0.24 }, cx),
+                    )
+                    .hover(ink_alpha(c::DESTRUCTIVE, if dark { 0.20 } else { 0.14 }, cx))
+                    .press(ink_alpha(c::DESTRUCTIVE, if dark { 0.26 } else { 0.18 }, cx)),
             )
             .into_any_element()
     } else {
-        crate::kubai_icons::attach_kubai_button_icon(
-            Button::new("clear-closed-connections")
-                .debug_selector(|| "clear-closed-connections".into())
-                .small()
-                .h(px(metrics::COMPACT_CONTROL))
-                .outline()
-                .when(closed_count > 0, |b| b.cursor_pointer())
-                .on_click(cx.listener(|view, _, _, cx| view.clear_closed_connections(cx))),
-            view.kubai_icons.clone(),
-            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                crate::kubai_icons::ToolbarIconSlot::ConnectionsClearClosed,
-            ),
-            crate::kubai_icons::KubaiLineIcon::Trash,
-            px(14.),
-            Some(tr(lang, "connections.clear_closed").into()),
-            closed_count == 0,
-            false,
-        )
-        .into_any_element()
+        let disabled = closed_count == 0;
+        div()
+            .id("clear-closed-connections")
+            .debug_selector(|| "clear-closed-connections".into())
+            .fixed_box()
+            .h_n(metrics::COMPACT_CONTROL)
+            .px_n(space::_10)
+            .centered()
+            .gap_n(space::_6)
+            .type_style(style::LABEL_MEDIUM)
+            .fg(cx)
+            .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
+            .when(!disabled, |el| {
+                el.cursor_pointer().on_click(
+                    cx.listener(|view, _, _, cx| view.clear_closed_connections(cx)),
+                )
+            })
+            .child(CellIcon::Trash.el(I::SM, ink(c::GLYPH, cx)))
+            .child(tr(lang, "connections.clear_closed"))
+            .capsule_look(if disabled {
+                Look::new()
+                    .fill(ink(c::MUTED, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+            } else {
+                Look::new()
+                    .fill(ink(c::CARD, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+                    .hover(ink(c::ACCENT, cx))
+                    .press(ink(c::ACCENT_PRESSED, cx))
+            })
+            .into_any_element()
     };
 
     let search_width = if narrow {
@@ -1650,20 +1698,20 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let title_suffix = h_flex()
         .min_w_0()
         .items_center()
-        .gap_2()
+        .gap_n(space::_8)
         .child(tab_switcher(tab, active_count, closed_count, lang, cx))
         .child(
             div()
                 .debug_selector(|| "connections-search".into())
-                .w(px(search_width))
-                .min_w(px(120.))
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .w_n(search_width)
+                .min_w_n(120.)
+                .h_n(metrics::TOOLBAR_CONTROL_HEIGHT)
                 .flex_shrink(1.)
                 .child(gpui_kit::Styled::h(
                     Input::new(&view.filters.connection_search)
                         .small()
                         .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).size(px(13.))),
+                        .prefix(CellIcon::Search.el(I::SM, ink(c::GLYPH, cx))),
                     px(metrics::TOOLBAR_CONTROL_HEIGHT),
                 )),
         );
@@ -1671,20 +1719,8 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let topbar = full_bleed_topbar("connections-topbar", hairline).child(
         PageHeader::new(tr(lang, "connections.title"))
             .title_suffix(title_suffix)
-            .child(layout_switcher(
-                view.kubai_icons.clone(),
-                layout,
-                compact_topbar,
-                lang,
-                cx,
-            ))
-            .child(pause_button(
-                view.kubai_icons.clone(),
-                paused,
-                compact_topbar,
-                lang,
-                cx,
-            ))
+            .child(layout_switcher(layout, compact_topbar, lang, cx))
+            .child(pause_button(paused, compact_topbar, lang, cx))
             .child(header_action),
     );
 
@@ -1713,6 +1749,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         narrow,
         lang,
         hairline,
+        window,
         cx,
     );
 
@@ -1720,7 +1757,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         div()
             .flex_1()
             .min_h_0()
-            .p(px(metrics::PAGE_INSET))
+            .p_n(metrics::PAGE_INSET)
             .child(super::skeleton_rows(6))
             .into_any_element()
     } else if filtered_count == 0 && view.filters.active(Page::Connections) {
@@ -1729,11 +1766,11 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .size_full()
             .items_center()
             .justify_center()
-            .child(super::EmptyState::new(
-                IconName::Search,
-                tr(lang, "filters.empty"),
-                tr(lang, "filters.empty.desc"),
-            ))
+            .child(
+                Empty::new(tr(lang, "filters.empty"))
+                    .icon(CellIcon::Search)
+                    .description(tr(lang, "filters.empty.desc")),
+            )
             .into_any_element()
     } else if filtered_count == 0 {
         v_flex()
@@ -1741,25 +1778,25 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .size_full()
             .items_center()
             .justify_center()
-            .child(super::EmptyState::new(
-                IconName::Network,
-                tr(
+            .child(
+                Empty::new(tr(
                     lang,
                     if tab == ConnectionTab::Active {
                         "connections.empty.title"
                     } else {
                         "connections.closed_empty.title"
                     },
-                ),
-                tr(
+                ))
+                .icon(CellIcon::Network)
+                .description(tr(
                     lang,
                     if tab == ConnectionTab::Active {
                         "connections.empty.desc"
                     } else {
                         "connections.closed_empty.desc"
                     },
-                ),
-            ))
+                )),
+            )
             .into_any_element()
     } else if layout == ConnectionLayout::Table {
         div()
@@ -1768,7 +1805,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .bg_canvas(cx)
             .child(
                 DataTable::new(&view.connections_table)
                     .small()
@@ -1787,7 +1824,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .flex_1()
         .min_h_0()
         .w_full()
-        .bg(cx.theme().background)
+        .bg_canvas(cx)
         .child(topbar)
         .child(summary_band)
         .child(secondary_band)
@@ -1837,9 +1874,10 @@ fn render_summary_strip(
     h_flex()
         .debug_selector(|| "connections-summary-strip".into())
         .w_full()
-        .h(px(SUMMARY_STRIP_HEIGHT))
+        .h_n(SUMMARY_STRIP_HEIGHT)
         .items_stretch()
-        .flex_shrink_0()
+        .shrink0()
+        .bg_card(cx)
         .border_b_1()
         .border_color(hairline)
         .child(
@@ -1850,61 +1888,66 @@ fn render_summary_strip(
                 .min_w_0()
                 .h_full()
                 .justify_center()
-                .gap_1()
-                .px(px(metrics::PAGE_INSET))
-                .py(px(9.))
+                .gap_n(space::_4)
+                .pxy(metrics::PAGE_INSET, 9.)
                 .border_r_1()
                 .border_color(hairline)
-                .tooltip(move |window, cx| Tooltip::new(total_tip.clone()).build(window, cx))
+                .tooltip(tip(total_tip))
                 .child(
                     h_flex()
                         .debug_selector(|| "connections-summary-total-label".into())
-                        .h(px(SUMMARY_LABEL_ROW_HEIGHT))
-                        .flex_shrink_0()
+                        .h_n(SUMMARY_LABEL_ROW_HEIGHT)
+                        .shrink0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_n(space::_6)
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
+                                .type_style(style::CAPTION)
+                                .muted_fg(cx)
                                 .child(tr(lang, "connections.summary.total")),
                         )
                         .when(paused, |row| {
-                            row.child(status_pill(
-                                cx.theme().warning,
-                                tr(lang, "connections.paused"),
-                                cx,
-                            ))
+                            row.child(
+                                Badge::new(tr(lang, "connections.paused"))
+                                    .variant(BadgeVariant::Secondary)
+                                    .icon(CellIcon::Pause),
+                            )
                         }),
                 )
                 .child(
                     h_flex()
                         .debug_selector(|| "connections-summary-total-value".into())
                         .min_w_0()
-                        .min_h(px(SUMMARY_VALUE_ROW_MIN_HEIGHT))
+                        .min_h_n(SUMMARY_VALUE_ROW_MIN_HEIGHT)
                         .items_baseline()
-                        .gap_2p5()
+                        .gap_n(space::_10)
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .text_size(px(15.))
-                                .font_semibold()
-                                .font_features(appearance::tabular_nums())
-                                .text_color(cx.theme().foreground)
+                                .shrink0()
+                                .type_style(style::TITLE.tabular())
+                                .mono()
+                                .fg(cx)
                                 .child(format::bytes(up_total.saturating_add(down_total))),
                         )
                         .child(
-                            div()
+                            h_flex()
                                 .min_w_0()
-                                .text_size(px(11.5))
-                                .font_features(appearance::tabular_nums())
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(format!(
-                                    "↑ {} · ↓ {}",
-                                    format::bytes(up_total),
-                                    format::bytes(down_total)
-                                )),
+                                .gap_n(space::_6)
+                                .type_style(style::CAPTION_MEDIUM.tabular())
+                                .mono()
+                                .child(
+                                    div()
+                                        .shrink0()
+                                        .tone_fg(c::NEON_TYPE, cx)
+                                        .child(format!("↑ {}", format::bytes(up_total))),
+                                )
+                                .child(div().whisper_fg(cx).child("·"))
+                                .child(
+                                    div()
+                                        .truncate_line()
+                                        .tone_fg(c::AZURE, cx)
+                                        .child(format!("↓ {}", format::bytes(down_total))),
+                                ),
                         ),
                 ),
         )
@@ -1915,48 +1958,46 @@ fn render_summary_strip(
                 .min_w_0()
                 .h_full()
                 .justify_center()
-                .gap_1()
-                .px(px(metrics::PAGE_INSET))
-                .py(px(9.))
+                .gap_n(space::_4)
+                .pxy(metrics::PAGE_INSET, 9.)
                 .child(
                     h_flex()
                         .debug_selector(|| "connections-summary-outbound-label".into())
-                        .h(px(SUMMARY_LABEL_ROW_HEIGHT))
-                        .flex_shrink_0()
+                        .h_n(SUMMARY_LABEL_ROW_HEIGHT)
+                        .shrink0()
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
+                                .type_style(style::CAPTION)
+                                .muted_fg(cx)
                                 .child(tr(lang, "connections.summary.outbound")),
                         ),
                 )
                 .child(
                     h_flex()
                         .debug_selector(|| "connections-summary-outbound-value".into())
-                        .min_h(px(SUMMARY_VALUE_ROW_MIN_HEIGHT))
+                        .min_h_n(SUMMARY_VALUE_ROW_MIN_HEIGHT)
                         .items_center()
                         .flex_wrap()
-                        .gap_x(px(14.))
-                        .gap_y(px(4.))
-                        .font_features(appearance::tabular_nums())
+                        .gap_x_n(space::_14)
+                        .gap_y_n(space::_4)
                         .child(outbound_split_chip(
                             "connections-summary-outbound-proxy",
-                            outbound_color(ConnectionOutboundKind::Proxy, cx),
+                            c::AZURE,
                             tr(lang, "connections.outbound.proxy"),
                             proxy_count,
                             cx,
                         ))
                         .child(outbound_split_chip(
                             "connections-summary-outbound-direct",
-                            outbound_color(ConnectionOutboundKind::Direct, cx),
+                            c::SUCCESS,
                             tr(lang, "connections.outbound.direct"),
                             direct_count,
                             cx,
                         ))
                         .child(outbound_split_chip(
                             "connections-summary-outbound-tailscale",
-                            outbound_color(ConnectionOutboundKind::Tailscale, cx),
+                            c::WARNING,
                             tr(lang, "connections.outbound.tailscale"),
                             tailscale_count,
                             cx,
@@ -1967,27 +2008,28 @@ fn render_summary_strip(
 
 fn outbound_split_chip(
     debug_id: &'static str,
-    color: Hsla,
+    tone: cell_ui::Tone,
     label: &str,
     count: usize,
     cx: &App,
 ) -> Div {
     h_flex()
         .debug_selector(move || debug_id.into())
-        .flex_shrink_0()
+        .shrink0()
         .items_center()
-        .gap_1p5()
-        .text_size(px(12.5))
-        .child(div().size(px(6.)).rounded_full().bg(color))
+        .gap_n(space::_6)
+        .child(div().sq(6.).round_full().bg_tone(tone, cx))
         .child(
             div()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::CAPTION)
+                .muted_fg(cx)
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .font_semibold()
-                .text_color(cx.theme().foreground)
+                .type_style(style::TITLE.tabular())
+                .mono()
+                .fg(cx)
                 .child(count.to_string()),
         )
 }
@@ -2008,6 +2050,7 @@ fn render_secondary_toolbar(
     narrow: bool,
     lang: Lang,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> Div {
     let filter = &view.filters.connections;
@@ -2020,19 +2063,20 @@ fn render_secondary_toolbar(
     h_flex()
         .debug_selector(|| "connections-filters".into())
         .w_full()
-        .h(px(40.))
-        .flex_shrink_0()
-        .pl(px(FILTER_BAR_LEFT_INSET))
-        .pr(px(metrics::PAGE_INSET))
-        .gap_2()
+        .h_n(40.)
+        .shrink0()
+        .pl_n(FILTER_BAR_LEFT_INSET)
+        .pr_n(metrics::PAGE_INSET)
+        .gap_n(space::_8)
         .items_center()
         .justify_between()
+        .bg_card(cx)
         .border_b_1()
         .border_color(hairline)
         .child(
             h_flex()
                 .min_w_0()
-                .gap_1p5()
+                .gap_n(space::_6)
                 .items_center()
                 .child(outbound_filter_pills(filter.outbound, lang, cx))
                 .child(filters::choice(
@@ -2050,8 +2094,8 @@ fn render_secondary_toolbar(
         )
         .child(
             h_flex()
-                .flex_shrink_0()
-                .gap_1p5()
+                .shrink0()
+                .gap_n(space::_6)
                 .items_center()
                 .when(layout == ConnectionLayout::Radar, |el| {
                     el.child(radar_group_switcher(radar_group_by, lang, cx))
@@ -2060,22 +2104,10 @@ fn render_secondary_toolbar(
                     el.child(stream_group_switcher(stream_group_by, lang, cx))
                 })
                 .when(show_expand, |el| {
-                    el.child(expand_all_button(
-                        view.kubai_icons.clone(),
-                        all_expanded,
-                        lang,
-                        cx,
-                    ))
+                    el.child(expand_all_button(all_expanded, lang, cx))
                 })
-                .child(sort_controls(
-                    view.kubai_icons.clone(),
-                    sort_key,
-                    sort_desc,
-                    lang,
-                    cx,
-                ))
+                .child(sort_controls(sort_key, sort_desc, lang, window, cx))
                 .child(inspector_toggle_button(
-                    view.kubai_icons.clone(),
                     inspector_open,
                     narrow,
                     filtered_count == 0,
@@ -2083,6 +2115,44 @@ fn render_secondary_toolbar(
                     cx,
                 )),
         )
+}
+
+fn segmented_track_look(cx: &App) -> Look {
+    Look::new()
+        .fill(ink(c::MUTED, cx))
+        .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+}
+
+fn segmented_pill_look(active: bool, cx: &App) -> Look {
+    if active {
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+            .shadows(skin::selected(cx))
+    } else {
+        Look::new()
+            .hover(ink_alpha(c::CARD, 0.55, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
+    }
+}
+
+fn compact_toolbar_button_look(active: bool, disabled: bool, cx: &App) -> Look {
+    if disabled {
+        Look::new()
+            .fill(ink(c::MUTED, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+    } else if active {
+        Look::new()
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+            .shadows(skin::selected(cx))
+    } else {
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+            .hover(ink(c::ACCENT, cx))
+            .press(ink(c::ACCENT_PRESSED, cx))
+    }
 }
 
 fn outbound_filter_pills(
@@ -2099,67 +2169,59 @@ fn outbound_filter_pills(
     h_flex()
         .id("connections-outbound-filter")
         .debug_selector(|| "connections-outbound-filter".into())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .h_n(metrics::TOOLBAR_CONTROL_HEIGHT)
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
         .children(OPTIONS.map(|option| {
             let active = current == option;
-            let (id, label_key, dot_color) = match option {
+            let (id, label_key, dot_tone) = match option {
                 ConnectionOutboundFilter::All => {
                     ("connections-outbound-all", "connections.outbound.all", None)
                 }
                 ConnectionOutboundFilter::Proxy => (
                     "connections-outbound-proxy",
                     "connections.outbound.proxy",
-                    Some(outbound_color(ConnectionOutboundKind::Proxy, cx)),
+                    Some(c::AZURE),
                 ),
                 ConnectionOutboundFilter::Direct => (
                     "connections-outbound-direct",
                     "connections.outbound.direct",
-                    Some(outbound_color(ConnectionOutboundKind::Direct, cx)),
+                    Some(c::SUCCESS),
                 ),
                 ConnectionOutboundFilter::Tailscale => (
                     "connections-outbound-tailscale",
                     "connections.outbound.tailscale",
-                    Some(outbound_color(ConnectionOutboundKind::Tailscale, cx)),
+                    Some(c::WARNING),
                 ),
             };
-            Button::new(id)
+            div()
+                .id(id)
                 .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .cursor_pointer()
                 .h_full()
-                .px_2()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
+                .px_n(space::_8)
+                .centered()
+                .gap_n(space::_4)
+                .cursor_pointer()
+                .type_style(if active {
+                    style::LABEL_MEDIUM
+                } else {
+                    style::LABEL
                 })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .when_some(dot_color, |row, color| {
-                            row.child(div().size(px(5.)).rounded_full().bg(color))
-                        })
-                        .child(tr(lang, label_key)),
-                )
+                .text_color(if active {
+                    ink(c::FOREGROUND, cx)
+                } else {
+                    ink(c::MUTED_FOREGROUND, cx)
+                })
+                .when_some(dot_tone, |row, tone| {
+                    row.child(div().sq(5.).round_full().bg_tone(tone, cx))
+                })
+                .child(tr(lang, label_key))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.set_connections_outbound_filter(option, cx);
                 }))
+                .squircle_look(radius::MD, segmented_pill_look(active, cx))
         }))
+        .squircle_look(radius::CONTROL, segmented_track_look(cx))
 }
 
 fn tab_switcher(
@@ -2169,58 +2231,34 @@ fn tab_switcher(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    const TABS: [ConnectionTab; 2] = [ConnectionTab::Active, ConnectionTab::Closed];
-    h_flex()
-        .id("connections-tab-group")
-        .flex_shrink_0()
-        .h(px(metrics::COMPACT_CONTROL))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(TABS.map(|tab| {
-            let active = current == tab;
-            let (id, label) = match tab {
-                ConnectionTab::Active => (
-                    "connections-tab-active",
-                    format!("{} {active_count}", tr(lang, "connections.tab.active")),
-                ),
-                ConnectionTab::Closed => (
-                    "connections-tab-closed",
-                    format!("{} {closed_count}", tr(lang, "connections.tab.closed")),
-                ),
+    let mut active_item = SegmentItem::new("active", tr(lang, "connections.tab.active"));
+    active_item.count = active_count as u64;
+    active_item.count_muted = current != ConnectionTab::Active;
+
+    let mut closed_item = SegmentItem::new("closed", tr(lang, "connections.tab.closed"));
+    closed_item.count = closed_count as u64;
+    closed_item.count_muted = current != ConnectionTab::Closed;
+
+    let selected = match current {
+        ConnectionTab::Active => "active",
+        ConnectionTab::Closed => "closed",
+    };
+    let view_handle = cx.entity().downgrade();
+    Segmented::new("connections-tab-group", vec![active_item, closed_item], selected)
+        .tone(ink(c::CARD, cx))
+        .on_change(move |value, _, cx| {
+            let tab = if value.as_ref() == "closed" {
+                ConnectionTab::Closed
+            } else {
+                ConnectionTab::Active
             };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .cursor_pointer()
-                .label(label)
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .font_features(appearance::tabular_nums())
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.set_connections_tab(tab, cx);
-                }))
-        }))
+            let _ = view_handle.update(cx, |view, cx| {
+                view.set_connections_tab(tab, cx);
+            });
+        })
 }
 
 fn pause_button(
-    icons: Entity<crate::kubai_icons::KubaiIcons>,
     paused: bool,
     compact: bool,
     lang: Lang,
@@ -2234,131 +2272,108 @@ fn pause_button(
             "connections.pause"
         },
     );
-    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::ConnectionsPauseToggle,
-    );
     let icon = if paused {
-        crate::kubai_icons::KubaiLineIcon::Play
+        CellIcon::Play
     } else {
-        crate::kubai_icons::KubaiLineIcon::Pause
+        CellIcon::Pause
     };
-    let next_icon = if paused {
-        crate::kubai_icons::KubaiLineIcon::Pause
+    let dark = is_dark(cx);
+    let look = if paused {
+        Look::new()
+            .fill(ink_alpha(c::WARNING, if dark { 0.16 } else { 0.10 }, cx))
+            .border(
+                line::HAIRLINE,
+                ink_alpha(c::WARNING, if dark { 0.36 } else { 0.26 }, cx),
+            )
+            .hover(ink_alpha(c::WARNING, if dark { 0.22 } else { 0.14 }, cx))
+            .press(ink_alpha(c::WARNING, if dark { 0.28 } else { 0.18 }, cx))
     } else {
-        crate::kubai_icons::KubaiLineIcon::Play
+        compact_toolbar_button_look(false, false, cx)
     };
-    crate::kubai_icons::attach_kubai_button_icon(
-        Button::new("connections-pause-toggle")
-            .debug_selector(|| "connections-pause-toggle".into())
-            .small()
-            .h(px(metrics::COMPACT_CONTROL))
-            .when(compact, |btn| btn.w(px(metrics::COMPACT_CONTROL)))
-            .tooltip(label)
-            .accessibility_label(label)
-            .outline()
-            .cursor_pointer()
-            .when(paused, |btn| btn.text_color(cx.theme().warning))
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.kubai_icons.update(cx, |state, cx| {
-                    state.trigger_play(slot, next_icon, cx);
-                });
-                view.toggle_connections_pause(cx);
-            })),
-        icons,
-        slot,
-        icon,
-        px(14.),
-        (!compact).then(|| label.into()),
-        false,
-        false,
-    )
+    let fg = if paused {
+        ink(c::WARNING, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
+    div()
+        .id("connections-pause-toggle")
+        .debug_selector(|| "connections-pause-toggle".into())
+        .fixed_box()
+        .h_n(metrics::COMPACT_CONTROL)
+        .when(compact, |el| el.w_n(metrics::COMPACT_CONTROL))
+        .when(!compact, |el| el.px_n(space::_10))
+        .centered()
+        .gap_n(space::_6)
+        .cursor_pointer()
+        .tooltip(tip(label))
+        .type_style(style::LABEL_MEDIUM)
+        .text_color(fg)
+        .child(icon.el(I::SM, if paused { fg } else { ink(c::GLYPH, cx) }))
+        .when(!compact, |el| el.child(label))
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.toggle_connections_pause(cx);
+        }))
+        .capsule_look(look)
 }
 
 fn layout_switcher(
-    icons: Entity<crate::kubai_icons::KubaiIcons>,
     current: ConnectionLayout,
     compact: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    const LAYOUTS: [ConnectionLayout; 3] = [
-        ConnectionLayout::Radar,
-        ConnectionLayout::Stream,
-        ConnectionLayout::Table,
+    let items = vec![
+        SegmentItem::new("radar", tr(lang, "connections.view.radar")).icon(CellIcon::Layers),
+        SegmentItem::new("stream", tr(lang, "connections.view.stream")).icon(CellIcon::LayoutList),
+        SegmentItem::new("table", tr(lang, "connections.view.table")).icon(CellIcon::Table),
     ];
-    h_flex()
-        .id("connections-layout-group")
-        .h(px(metrics::COMPACT_CONTROL))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(LAYOUTS.map(|layout| {
-            let active = current == layout;
-            let (id, slot, icon, label) = match layout {
-                ConnectionLayout::Radar => (
-                    "connections-view-radar",
-                    crate::kubai_icons::KubaiIconSlot::Toolbar(
-                        crate::kubai_icons::ToolbarIconSlot::ConnectionsViewRadar,
-                    ),
-                    crate::kubai_icons::KubaiLineIcon::Layers,
-                    tr(lang, "connections.view.radar"),
-                ),
-                ConnectionLayout::Stream => (
-                    "connections-view-stream",
-                    crate::kubai_icons::KubaiIconSlot::Toolbar(
-                        crate::kubai_icons::ToolbarIconSlot::ConnectionsViewCards,
-                    ),
-                    crate::kubai_icons::KubaiLineIcon::LayoutList,
-                    tr(lang, "connections.view.stream"),
-                ),
-                ConnectionLayout::Table => (
-                    "connections-view-table",
-                    crate::kubai_icons::KubaiIconSlot::Toolbar(
-                        crate::kubai_icons::ToolbarIconSlot::ConnectionsViewTable,
-                    ),
-                    crate::kubai_icons::KubaiLineIcon::Table,
-                    tr(lang, "connections.view.table"),
-                ),
-            };
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .ghost()
-                    .xsmall()
-                    .cursor_pointer()
-                    .tooltip(label)
-                    .accessibility_label(label)
-                    .h_full()
-                    .when(compact, |btn| btn.w(px(28.)))
-                    .when(!compact, |btn| btn.px_2())
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(gpui_kit::transparent_black())
-                    .selected(active)
-                    .when(active, |button| {
-                        button
-                            .bg(cx.theme().group_box)
-                            .text_color(cx.theme().accent_foreground)
-                            .border_color(cx.theme().list_active_border.opacity(0.75))
-                            .shadow(appearance::elevated_pill_shadows(cx))
-                            .font_medium()
-                    })
-                    .on_click(cx.listener(move |view, _, _, cx| {
+    let selected = match current {
+        ConnectionLayout::Radar => "radar",
+        ConnectionLayout::Stream => "stream",
+        ConnectionLayout::Table => "table",
+    };
+    let view_handle = cx.entity().downgrade();
+    let bar_w = if compact { 120. } else { 276. };
+    div()
+        .relative()
+        .fixed_box()
+        .w_n(bar_w)
+        .child(
+            Segmented::new("connections-layout-group", items, selected)
+                .full_width()
+                .icon_only(compact)
+                .tone(ink(c::CARD, cx))
+                .on_change(move |value, _, cx| {
+                    let layout = match value.as_ref() {
+                        "stream" => ConnectionLayout::Stream,
+                        "table" => ConnectionLayout::Table,
+                        _ => ConnectionLayout::Radar,
+                    };
+                    let _ = view_handle.update(cx, |view, cx| {
                         view.set_connections_layout(layout, cx);
-                    })),
-                icons.clone(),
-                slot,
-                icon,
-                px(12.),
-                (!compact).then(|| label.into()),
-                false,
-                false,
-            )
-            .h_full()
-        }))
+                    });
+                }),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .gap_n(space::_6)
+                .children(
+                    [
+                        "connections-view-radar",
+                        "connections-view-stream",
+                        "connections-view-table",
+                    ]
+                    .into_iter()
+                    .map(|id| {
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .debug_selector(move || id.into())
+                    }),
+                ),
+        )
 }
 
 fn radar_group_switcher(
@@ -2374,13 +2389,9 @@ fn radar_group_switcher(
     h_flex()
         .id("connections-radar-group-switcher")
         .debug_selector(|| "connections-radar-group-switcher".into())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .h_n(metrics::TOOLBAR_CONTROL_HEIGHT)
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
         .children(GROUPS.map(|mode| {
             let active = current == mode;
             let (id, label_key) = match mode {
@@ -2388,30 +2399,30 @@ fn radar_group_switcher(
                 RadarGroupBy::Chain => ("connections-radar-chain", "connections.group.chain"),
                 RadarGroupBy::Process => ("connections-radar-process", "connections.group.process"),
             };
-            Button::new(id)
+            div()
+                .id(id)
                 .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .cursor_pointer()
-                .label(tr(lang, label_key))
                 .h_full()
-                .px_2()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
+                .px_n(space::_8)
+                .centered()
+                .cursor_pointer()
+                .type_style(if active {
+                    style::LABEL_MEDIUM
+                } else {
+                    style::LABEL
                 })
+                .text_color(if active {
+                    ink(c::FOREGROUND, cx)
+                } else {
+                    ink(c::MUTED_FOREGROUND, cx)
+                })
+                .child(tr(lang, label_key))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.set_connections_radar_group_by(mode, cx);
                 }))
+                .squircle_look(radius::MD, segmented_pill_look(active, cx))
         }))
+        .squircle_look(radius::CONTROL, segmented_track_look(cx))
 }
 
 fn stream_group_switcher(
@@ -2427,13 +2438,9 @@ fn stream_group_switcher(
     h_flex()
         .id("connections-group-switcher")
         .debug_selector(|| "connections-group-switcher".into())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .h_n(metrics::TOOLBAR_CONTROL_HEIGHT)
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
         .children(GROUPS.map(|mode| {
             let active = current == mode;
             let (id, label_key) = match mode {
@@ -2444,54 +2451,45 @@ fn stream_group_switcher(
                     ("connections-group-process", "connections.group.process")
                 }
             };
-            Button::new(id)
+            div()
+                .id(id)
                 .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .cursor_pointer()
-                .label(tr(lang, label_key))
                 .h_full()
-                .px_2()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
+                .px_n(space::_8)
+                .centered()
+                .cursor_pointer()
+                .type_style(if active {
+                    style::LABEL_MEDIUM
+                } else {
+                    style::LABEL
                 })
+                .text_color(if active {
+                    ink(c::FOREGROUND, cx)
+                } else {
+                    ink(c::MUTED_FOREGROUND, cx)
+                })
+                .child(tr(lang, label_key))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.set_connections_group_by(mode, cx);
                 }))
+                .squircle_look(radius::MD, segmented_pill_look(active, cx))
         }))
+        .squircle_look(radius::CONTROL, segmented_track_look(cx))
 }
 
 fn inspector_toggle_button(
-    icons: Entity<crate::kubai_icons::KubaiIcons>,
     open: bool,
     narrow: bool,
     empty: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::ConnectionsInspectorToggle,
-    );
     let icon = if open {
-        crate::kubai_icons::KubaiLineIcon::PanelRightClose
+        CellIcon::SidebarRightClose
     } else {
-        crate::kubai_icons::KubaiLineIcon::PanelRightOpen
+        CellIcon::SidebarRightOpen
     };
-    let next_icon = if open {
-        crate::kubai_icons::KubaiLineIcon::PanelRightOpen
-    } else {
-        crate::kubai_icons::KubaiLineIcon::PanelRightClose
-    };
-    let tip = if narrow {
+    let tip_text = if narrow {
         tr(lang, "connections.details")
     } else if open {
         tr(lang, "connections.inspector.hide")
@@ -2499,45 +2497,43 @@ fn inspector_toggle_button(
         tr(lang, "connections.inspector.show")
     };
     let disabled = empty;
-    crate::kubai_icons::attach_kubai_button_icon(
-        Button::new("connections-inspector-toggle")
-            .debug_selector(|| "connections-inspector-toggle".into())
-            .xsmall()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .when(narrow, |btn| btn.w(px(metrics::TOOLBAR_CONTROL_HEIGHT)))
-            .outline()
-            .when(!disabled, |btn| btn.cursor_pointer())
-            .selected(open)
-            .when(open, |btn| {
-                btn.bg(cx.theme().accent)
-                    .text_color(cx.theme().accent_foreground)
-                    .border_color(cx.theme().list_active_border.opacity(0.75))
-            })
-            .tooltip(tip)
-            .accessibility_label(tip)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.kubai_icons.update(cx, |state, cx| {
-                    state.trigger_play(slot, next_icon, cx);
-                });
+    div()
+        .id("connections-inspector-toggle")
+        .debug_selector(|| "connections-inspector-toggle".into())
+        .fixed_box()
+        .h_n(metrics::TOOLBAR_CONTROL_HEIGHT)
+        .when(narrow, |el| el.w_n(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .when(!narrow, |el| el.px_n(space::_8))
+        .centered()
+        .gap_n(space::_4)
+        .tooltip(tip(tip_text))
+        .type_style(if open {
+            style::LABEL_MEDIUM
+        } else {
+            style::LABEL
+        })
+        .text_color(if open {
+            ink(c::FOREGROUND, cx)
+        } else {
+            ink(c::MUTED_FOREGROUND, cx)
+        })
+        .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
+        .when(!disabled, |el| {
+            el.cursor_pointer().on_click(cx.listener(|view, _, window, cx| {
                 view.toggle_connections_inspector(window, cx);
-            })),
-        icons,
-        slot,
-        icon,
-        px(12.),
-        (!narrow).then(|| tr(lang, "connections.inspector.toggle").into()),
-        disabled,
-        false,
-    )
+            }))
+        })
+        .child(icon.el(I::SM, if open { ink(c::FOREGROUND, cx) } else { ink(c::GLYPH, cx) }))
+        .when(!narrow, |el| el.child(tr(lang, "connections.inspector.toggle")))
+        .squircle_look(radius::CONTROL, compact_toolbar_button_look(open, disabled, cx))
 }
 
 fn expand_all_button(
-    icons: Entity<crate::kubai_icons::KubaiIcons>,
     all_expanded: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let tip = tr(
+    let tip_text = tr(
         lang,
         if all_expanded {
             "connections.collapse_all"
@@ -2545,114 +2541,131 @@ fn expand_all_button(
             "connections.expand_all"
         },
     );
-    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::ConnectionsExpandAll,
-    );
     let icon = if all_expanded {
-        crate::kubai_icons::KubaiLineIcon::ChevronsDownUp
+        CellIcon::ChevronsDownUp
     } else {
-        crate::kubai_icons::KubaiLineIcon::ChevronsUpDown
+        CellIcon::ChevronsUpDown
     };
-    let next_icon = if all_expanded {
-        crate::kubai_icons::KubaiLineIcon::ChevronsUpDown
-    } else {
-        crate::kubai_icons::KubaiLineIcon::ChevronsDownUp
-    };
-    crate::kubai_icons::attach_kubai_button_icon(
-        Button::new("connections-expand-all")
-            .debug_selector(|| "connections-expand-all".into())
-            .xsmall()
-            .outline()
-            .cursor_pointer()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .tooltip(tip)
-            .accessibility_label(tip)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.kubai_icons.update(cx, |state, cx| {
-                    state.trigger_play(slot, next_icon, cx);
-                });
-                view.set_all_connection_groups_expanded(!all_expanded, cx);
-            })),
-        icons,
-        slot,
-        icon,
-        px(12.),
-        None,
-        false,
-        false,
-    )
+    div()
+        .id("connections-expand-all")
+        .debug_selector(|| "connections-expand-all".into())
+        .sq(metrics::TOOLBAR_CONTROL_HEIGHT)
+        .centered()
+        .cursor_pointer()
+        .tooltip(tip(tip_text))
+        .child(icon.el(I::SM, ink(c::GLYPH, cx)))
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.set_all_connection_groups_expanded(!all_expanded, cx);
+        }))
+        .squircle_look(radius::CONTROL, compact_toolbar_button_look(false, false, cx))
 }
 
 fn sort_controls(
-    icons: Entity<crate::kubai_icons::KubaiIcons>,
     current: ConnectionSortKey,
     descending: bool,
     lang: Lang,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let view_handle = cx.entity().downgrade();
+    let open = window.use_keyed_state("connections-sort-open", cx, |_, _| false);
+    let is_open = *open.read(cx);
+    let shown = Shown::reveal(
+        "connections-sort-menu",
+        is_open,
+        cell_motion::transition::MENU,
+        window,
+        cx,
+    );
+    let toggle = open.clone();
+    let trigger = div()
+        .id("connections-sort")
+        .debug_selector(|| "connections-sort".into())
+        .fixed_box()
+        .h_n(metrics::TOOLBAR_CONTROL_HEIGHT)
+        .px_n(space::_8)
+        .centered()
+        .gap_n(space::_4)
+        .cursor_pointer()
+        .tooltip(tip(tr(lang, "connections.sort.label")))
+        .type_style(style::LABEL_MEDIUM)
+        .fg(cx)
+        .child(CellIcon::ArrowUpDown.el(I::SM, ink(c::GLYPH, cx)))
+        .child(tr(lang, current.label_key()))
+        .on_click(move |_, _, cx| {
+            toggle.update(cx, |o, cx| {
+                *o = !*o;
+                cx.notify();
+            });
+        })
+        .squircle_look(radius::CONTROL, {
+            let look = compact_toolbar_button_look(false, false, cx);
+            if is_open {
+                look.border(line::HAIRLINE, ink(c::RING, cx))
+            } else {
+                look
+            }
+        });
+    let menu_layer = shown.map(|shown| {
+        let mut menu = Menu::new("connections-sort-menu").width(180.);
+        for (ix, option) in ConnectionSortKey::ALL.into_iter().enumerate() {
+            let on = current == option;
+            let state = open.clone();
+            let handle = view_handle.clone();
+            menu = menu.item(
+                MenuItem::new(("connections-sort-item", ix), tr(lang, option.label_key()))
+                    .active(on)
+                    .trailing(on.then_some(CellIcon::Check))
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |o, cx| {
+                            *o = false;
+                            cx.notify();
+                        });
+                        let _ = handle.update(cx, |view, cx| {
+                            view.set_connections_sort(option, cx);
+                        });
+                    }),
+            );
+        }
+        let close = open.clone();
+        let dismiss = move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+            close.update(cx, |o, cx| {
+                *o = false;
+                cx.notify();
+            });
+        };
+        let placement = Placement::new(Side::Below, Align::End).gap(space::_6);
+        popup(placement, None, shown, menu, dismiss, window, cx)
+    });
+
     h_flex()
-        .gap_1()
+        .gap_n(space::_4)
         .items_center()
-        .child(crate::kubai_icons::kubai_hover_wrap(
-            crate::kubai_icons::kubai_button_content(
-                Button::new("connections-sort")
-                    .debug_selector(|| "connections-sort".into())
-                    .xsmall()
-                    .outline()
-                    .cursor_pointer()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .tooltip(tr(lang, "connections.sort.label")),
-                icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::Toolbar(
-                    crate::kubai_icons::ToolbarIconSlot::ConnectionsSort,
-                ),
-                crate::kubai_icons::KubaiLineIcon::ArrowUpDown,
-                px(12.),
-                Some(tr(lang, current.label_key()).into()),
-                false,
-                false,
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                for option in ConnectionSortKey::ALL {
-                    let handle = view_handle.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(tr(lang, option.label_key()))
-                            .checked(current == option)
-                            .on_click(move |_, _, cx| {
-                                let _ = handle.update(cx, |view, cx| {
-                                    view.set_connections_sort(option, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            }),
-            icons,
-            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                crate::kubai_icons::ToolbarIconSlot::ConnectionsSort,
-            ),
-            crate::kubai_icons::KubaiLineIcon::ArrowUpDown,
-            true,
-        ))
+        .child(
+            div()
+                .relative()
+                .fixed_box()
+                .child(trigger)
+                .children(menu_layer),
+        )
         .when(current != ConnectionSortKey::Default, |el| {
+            let dir_icon = if descending {
+                CellIcon::ArrowDown
+            } else {
+                CellIcon::ArrowUp
+            };
             el.child(
-                Button::new("connections-sort-dir")
+                div()
+                    .id("connections-sort-dir")
                     .debug_selector(|| "connections-sort-dir".into())
-                    .xsmall()
-                    .outline()
+                    .sq(metrics::TOOLBAR_CONTROL_HEIGHT)
+                    .centered()
                     .cursor_pointer()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .icon(if descending {
-                        IconName::ArrowDown
-                    } else {
-                        IconName::ArrowUp
-                    })
+                    .child(dir_icon.el(I::SM, ink(c::GLYPH, cx)))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_connections_sort_direction(cx);
-                    })),
+                    }))
+                    .squircle_look(radius::CONTROL, compact_toolbar_button_look(false, false, cx)),
             )
         })
 }
@@ -3031,7 +3044,6 @@ impl MainView {
             let close_id = close_id.clone();
             let pin_connection = pin_connection.clone();
             let view_for_pin = view_entity.clone();
-            let sheet_icons = view_entity.read(cx).kubai_icons.clone();
             let view_entity = view_entity.clone();
             sheet
                 .title(tr(lang, "connections.details"))
@@ -3040,142 +3052,90 @@ impl MainView {
                     v_flex()
                         .flex_1()
                         .min_h_0()
-                        .gap_3p5()
+                        .gap_n(space::_14)
                         .overflow_y_scrollbar()
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap_n(space::_8)
                                 .flex_wrap()
                                 .when(!target_for_btn.is_empty(), |el| {
                                     el.child(
-                                        crate::kubai_icons::attach_kubai_button_icon(
-                                            Button::new("detail-copy-target")
-                                                .small()
-                                                .outline()
-                                                .cursor_pointer()
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            target_for_btn.clone(),
-                                                        ),
-                                                    );
-                                                }),
-                                            sheet_icons.clone(),
-                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailCopyTarget,
-                                            ),
-                                            crate::kubai_icons::KubaiLineIcon::Copy,
-                                            px(14.),
-                                            Some(tr(lang, "connections.copy_target").into()),
-                                            false,
-                                            false,
-                                        ),
+                                        CellButton::new("detail-copy-target")
+                                            .variant(ButtonVariant::Secondary)
+                                            .leading(CellIcon::Copy)
+                                            .label(tr(lang, "connections.copy_target"))
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    target_for_btn.clone(),
+                                                ));
+                                            }),
                                     )
                                 })
                                 .when(!rule_for_btn.is_empty(), |el| {
                                     el.child(
-                                        crate::kubai_icons::attach_kubai_button_icon(
-                                            Button::new("detail-copy-rule")
-                                                .small()
-                                                .outline()
-                                                .cursor_pointer()
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            rule_for_btn.clone(),
-                                                        ),
-                                                    );
-                                                }),
-                                            sheet_icons.clone(),
-                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailCopyRule,
-                                            ),
-                                            crate::kubai_icons::KubaiLineIcon::Copy,
-                                            px(14.),
-                                            Some(tr(lang, "connections.copy_rule").into()),
-                                            false,
-                                            false,
-                                        ),
+                                        CellButton::new("detail-copy-rule")
+                                            .variant(ButtonVariant::Secondary)
+                                            .leading(CellIcon::Copy)
+                                            .label(tr(lang, "connections.copy_rule"))
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    rule_for_btn.clone(),
+                                                ));
+                                            }),
                                     )
                                 })
                                 .when(can_pin, |el| {
                                     el.child(
-                                        crate::kubai_icons::attach_kubai_button_icon(
-                                            Button::new("detail-pin-route")
-                                                .debug_selector(|| "detail-pin-route".into())
-                                                .small()
-                                                .outline()
-                                                .cursor_pointer()
-                                                .on_click(move |_, window, cx| {
-                                                    let conn = pin_connection.clone();
-                                                    window.close_sheet(cx);
-                                                    view_for_pin.update(cx, |view, cx| {
-                                                        view.open_pin_route_dialog(
-                                                            conn, window, cx,
-                                                        );
-                                                    });
-                                                }),
-                                            sheet_icons.clone(),
-                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailPinRoute,
+                                        div()
+                                            .debug_selector(|| "detail-pin-route".into())
+                                            .child(
+                                                CellButton::new("detail-pin-route")
+                                                    .variant(ButtonVariant::Primary)
+                                                    .leading(CellIcon::Plus)
+                                                    .label(tr(lang, "connections.pin_route"))
+                                                    .on_click(move |_, window, cx| {
+                                                        let conn = pin_connection.clone();
+                                                        window.close_sheet(cx);
+                                                        view_for_pin.update(cx, |view, cx| {
+                                                            view.open_pin_route_dialog(
+                                                                conn, window, cx,
+                                                            );
+                                                        });
+                                                    }),
                                             ),
-                                            crate::kubai_icons::KubaiLineIcon::Plus,
-                                            px(14.),
-                                            Some(tr(lang, "connections.pin_route").into()),
-                                            false,
-                                            false,
-                                        ),
                                     )
                                 })
                                 .when(is_active && !close_id.is_empty(), |el| {
                                     el.child(
-                                        crate::kubai_icons::attach_kubai_button_icon(
-                                            Button::new("detail-close-connection")
-                                                .small()
-                                                .outline()
-                                                .cursor_pointer()
-                                                .text_color(cx.theme().danger)
-                                                .on_click(move |_, window, cx| {
-                                                    view_entity.update(cx, |view, cx| {
-                                                        view.dispatch(
-                                                            UiAction::CloseConnection(
-                                                                close_id.clone(),
-                                                            ),
-                                                            cx,
-                                                        );
-                                                    });
-                                                    window.close_sheet(cx);
-                                                }),
-                                            sheet_icons.clone(),
-                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailClose,
-                                            ),
-                                            crate::kubai_icons::KubaiLineIcon::X,
-                                            px(14.),
-                                            Some(tr(lang, "connections.close_menu").into()),
-                                            false,
-                                            false,
-                                        ),
+                                        CellButton::new("detail-close-connection")
+                                            .variant(ButtonVariant::Danger)
+                                            .leading(CellIcon::Close)
+                                            .label(tr(lang, "connections.close_menu"))
+                                            .on_click(move |_, window, cx| {
+                                                view_entity.update(cx, |view, cx| {
+                                                    view.dispatch(
+                                                        UiAction::CloseConnection(close_id.clone()),
+                                                        cx,
+                                                    );
+                                                });
+                                                window.close_sheet(cx);
+                                            }),
                                     )
                                 }),
                         )
                         .child(
                             v_flex()
-                                .gap_1p5()
-                                .p_2p5()
-                                .rounded(px(8.))
-                                .bg(appearance::well_background(cx))
-                                .border_1()
-                                .border_color(cx.theme().border.opacity(0.75))
+                                .gap_n(space::_6)
+                                .p_n(space::_12)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::CAPTION_MEDIUM)
+                                        .muted_fg(cx)
                                         .child(tr(lang, "connections.route")),
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_1p5()
+                                        .gap_n(space::_6)
                                         .flex_wrap()
                                         .items_center()
                                         .children(route_nodes.iter().enumerate().flat_map(
@@ -3183,9 +3143,8 @@ impl MainView {
                                                 let mut parts: Vec<AnyElement> = Vec::new();
                                                 if ix > 0 {
                                                     parts.push(
-                                                        Icon::new(IconName::ArrowRight)
-                                                            .size(px(12.))
-                                                            .text_color(cx.theme().muted_foreground)
+                                                        CellIcon::ArrowRight
+                                                            .el(I::XS, ink(c::GLYPH, cx))
                                                             .into_any_element(),
                                                     );
                                                 }
@@ -3201,21 +3160,23 @@ impl MainView {
                                                     )
                                                     .into_any_element()
                                                 } else {
-                                                    tag_pill(node.clone(), false, cx)
+                                                    Badge::new(node.clone())
+                                                        .variant(BadgeVariant::Outline)
                                                         .into_any_element()
                                                 });
                                                 parts
                                             },
                                         )),
-                                ),
+                                )
+                                .hairline_card(radius::CARD, c::MUTED, cx),
                         )
                         .children(rows.iter().map(|(label, value)| {
                             v_flex()
-                                .gap_1()
+                                .gap_n(space::_4)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::CAPTION)
+                                        .muted_fg(cx)
                                         .child(*label),
                                 )
                                 .child(super::selectable_text(

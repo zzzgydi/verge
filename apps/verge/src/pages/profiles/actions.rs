@@ -5,10 +5,14 @@ use crate::{
     ui::{UiAction, UiResponseEnvelope},
     view::MainView,
 };
+use cell_ui::prelude::TwExt as _;
+use cell_ui::tokens::{space, style};
+use cell_ui::{
+    Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon,
+};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
-    button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
@@ -485,29 +489,47 @@ impl MainView {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .font_medium()
+                                                        .type_style(style::BASE_MEDIUM)
                                                         .child(tr(lang, "dialog.import.yaml")),
                                                 )
                                                 .child(
-                                                    Button::new("import-choose-local-file")
+                                                    div()
+                                                        .flex_none()
                                                         .debug_selector(|| {
                                                             "import-choose-local-file".into()
                                                         })
-                                                        .label(tr(lang, "profiles.choose_file"))
-                                                        .small()
-                                                        .h(px(appearance::metrics::COMPACT_CONTROL))
-                                                        .outline()
-                                                        .disabled(busy)
-                                                        .when(!busy, |b| b.cursor_pointer())
-                                                        .on_click(move |_, _, cx| {
-                                                            view_file.update(cx, |this, cx| {
-                                                                this.choose_local_profile_file(cx);
-                                                            });
-                                                        }),
+                                                        .child(
+                                                            CellButton::new(
+                                                                "import-choose-local-file",
+                                                            )
+                                                            .variant(CellButtonVariant::Secondary)
+                                                            .leading(CellIcon::Folder)
+                                                            .label(tr(
+                                                                lang,
+                                                                "profiles.choose_file",
+                                                            ))
+                                                            .disabled(busy)
+                                                            .on_click(move |_, _, cx| {
+                                                                view_file.update(cx, |this, cx| {
+                                                                    this.choose_local_profile_file(
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                        ),
                                                 ),
                                         )
-                                        .child(Editor::new(&yaml_input).readonly(busy).h(px(180.))),
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .mono()
+                                                .type_style(style::LABEL)
+                                                .child(
+                                                    Editor::new(&yaml_input)
+                                                        .readonly(busy)
+                                                        .h(px(180.)),
+                                                ),
+                                        ),
                                 ),
                             )
                         }),
@@ -540,11 +562,11 @@ impl MainView {
                         })
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap_n(space::_8)
                                 .justify_end()
                                 .child(
-                                    Button::new("cancel")
-                                        .cursor_pointer()
+                                    CellButton::new("cancel")
+                                        .variant(CellButtonVariant::Secondary)
                                         .label(tr(
                                             lang,
                                             if busy {
@@ -562,17 +584,20 @@ impl MainView {
                                         }),
                                 )
                                 .child(
-                                    Button::new("import-submit")
+                                    div()
+                                        .flex_none()
                                         .debug_selector(|| "import-submit".into())
-                                        .label(tr(lang, "dialog.import.submit"))
-                                        .primary()
-                                        .disabled(busy)
-                                        .when(!busy, |b| b.cursor_pointer())
-                                        .on_click(move |_, _, cx| {
-                                            submit.update(cx, |this, cx| {
-                                                this.import_profile(!local, cx)
-                                            });
-                                        }),
+                                        .child(
+                                            CellButton::new("import-submit")
+                                                .variant(CellButtonVariant::Primary)
+                                                .label(tr(lang, "dialog.import.submit"))
+                                                .disabled(busy)
+                                                .on_click(move |_, _, cx| {
+                                                    submit.update(cx, |this, cx| {
+                                                        this.import_profile(!local, cx)
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )

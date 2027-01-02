@@ -1,10 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha, is_dark};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::typeface;
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
+    Icon as CellIcon, Look, SegmentItem, Segmented, TwExt, TwSurfaceExt,
+};
 use futures::StreamExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     form::{field as form_field, v_form as dialog_v_form},
@@ -18,9 +26,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::EmptyState;
 use super::components::{PageHeader, full_bleed_topbar};
 use crate::appearance::{self, metrics};
+use crate::cell_bridge::delay_tone;
 use crate::domain::{
     BUILTIN_IP_PROVIDERS, Connection, CustomIpFieldMapping, CustomIpProviderConfig,
     CustomIpResponseFormat, IpEndpointInfo, IpProviderKind, IpProviderSettings,
@@ -34,7 +42,6 @@ use crate::domain::{
     validate_custom_site_input, validate_ip_provider_settings,
 };
 use crate::i18n::{self, Lang, tr};
-use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, ToolbarIconSlot, attach_kubai_button_icon};
 use crate::network_test::{
     ERROR_CONNECT_FAILED, ERROR_PROXY_UNAVAILABLE, ERROR_TIMEOUT, LocalNetworkInterface,
     LocalNetworkSnapshot, MULTI_SOURCE_NAMES, SingleSiteProbeSample, resolve_local_proxy_url,
@@ -1942,67 +1949,89 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
     let active_provider_kind = provider_settings.active;
     let active_provider_text = active_ip_provider_label(&provider_settings, lang);
 
-    let tabs = h_flex()
+    let tab_key = |tab: TestTab| -> &'static str {
+        match tab {
+            TestTab::Overview => "overview",
+            TestTab::RouteProbe => "route",
+        }
+    };
+    let tab_items: Vec<SegmentItem> = TABS
+        .into_iter()
+        .map(|tab| {
+            let label = match tab {
+                TestTab::Overview => tr(lang, "test.tab.overview"),
+                TestTab::RouteProbe => tr(lang, "test.tab.route"),
+            };
+            SegmentItem::new(tab_key(tab), label)
+        })
+        .collect();
+    let tab_entity = cx.entity();
+    let tabs = div()
         .id("test-tab-group")
         .debug_selector(|| "test-tab-group".into())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(TABS.map(|tab| {
-            let active = current_tab == tab;
-            let (id, label) = match tab {
-                TestTab::Overview => ("test-tab-overview", tr(lang, "test.tab.overview")),
-                TestTab::RouteProbe => ("test-tab-route", tr(lang, "test.tab.route")),
-            };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .label(label)
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .cursor_pointer()
-                .when(!active, |button| {
-                    button.text_color(cx.theme().muted_foreground)
-                })
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.test_page.update(cx, |page, cx| {
-                        if page.active_tab != tab {
-                            page.active_tab = tab;
-                            cx.notify();
-                        }
+        .relative()
+        .flex_shrink_0()
+        .w(px(196.))
+        .child(
+            Segmented::new("test-tab-segmented", tab_items, tab_key(current_tab))
+                .glass(true)
+                .full_width()
+                .on_change(move |value, _, cx| {
+                    let tab = if value.as_ref() == "route" {
+                        TestTab::RouteProbe
+                    } else {
+                        TestTab::Overview
+                    };
+                    tab_entity.update(cx, |this, cx| {
+                        this.test_page.update(cx, |page, cx| {
+                            if page.active_tab != tab {
+                                page.active_tab = tab;
+                                cx.notify();
+                            }
+                        });
                     });
-                }))
-        }));
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(TABS.map(|tab| {
+                    let id = match tab {
+                        TestTab::Overview => "test-tab-overview",
+                        TestTab::RouteProbe => "test-tab-route",
+                    };
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        );
 
     let cache_pill = if snapshot.revalidating_in_background && probing {
         Some(
-            neutral_pill(tr(lang, "test.cache.refreshing"), cx)
-                .debug_selector(|| "test-cache-badge".into()),
+            div()
+                .debug_selector(|| "test-cache-badge".into())
+                .flex_shrink_0()
+                .child(
+                    Badge::new(tr(lang, "test.cache.refreshing")).variant(BadgeVariant::Outline),
+                ),
         )
     } else if !probing {
         snapshot.cache_updated_at_ms.map(|updated_at_ms| {
-            neutral_pill(
-                format_cache_age_label(updated_at_ms, current_unix_ms(), lang),
-                cx,
-            )
-            .debug_selector(|| "test-cache-badge".into())
+            div()
+                .debug_selector(|| "test-cache-badge".into())
+                .flex_shrink_0()
+                .child(
+                    Badge::new(format_cache_age_label(
+                        updated_at_ms,
+                        current_unix_ms(),
+                        lang,
+                    ))
+                    .variant(BadgeVariant::Outline),
+                )
         })
     } else {
         None
@@ -2028,12 +2057,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                     .min_w_0()
                     .items_center()
                     .gap(px(5.))
-                    .child(
-                        Icon::new(IconName::Globe)
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .text_color(cx.theme().muted_foreground),
-                    )
+                    .child(CellIcon::Globe.el(I::SM, ink(c::GLYPH, cx)))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2120,57 +2144,55 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             .gap_1p5()
             .child(provider_selector)
             .when(active_provider_kind == IpProviderKind::Custom, |row| {
+                let cfg_entity = cx.entity();
                 row.child(
-                    Button::new("test-ip-provider-configure")
+                    div()
                         .debug_selector(|| "test-ip-provider-configure".into())
-                        .small()
-                        .outline()
-                        .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .cursor_pointer()
-                        .icon(IconName::Settings2)
-                        .tooltip(tr(lang, "test.ip_provider.configure"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_custom_ip_provider_dialog(window, cx);
-                        })),
+                        .flex_shrink_0()
+                        .child(
+                            CellButton::new("test-ip-provider-configure")
+                                .variant(ButtonVariant::Icon)
+                                .icon(CellIcon::Sliders)
+                                .icon_size(I::SM)
+                                .on_click(move |_, window, cx| {
+                                    cfg_entity.update(cx, |this, cx| {
+                                        this.open_custom_ip_provider_dialog(window, cx);
+                                    });
+                                }),
+                        ),
                 )
             })
     });
 
-    let retest_btn = if probing {
-        Button::new("test-retest-all")
-            .debug_selector(|| "test-retest-all".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .px_2p5()
-            .text_size(px(12.))
-            .primary()
-            .loading(true)
-            .label(tr(lang, "test.retesting"))
-            .into_any_element()
-    } else {
-        attach_kubai_button_icon(
-            Button::new("test-retest-all")
-                .debug_selector(|| "test-retest-all".into())
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .px_2p5()
-                .text_size(px(12.))
-                .primary()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.force_test_page_full_probe(cx);
-                })),
-            view.kubai_icons.clone(),
-            KubaiIconSlot::Toolbar(ToolbarIconSlot::TestRetestAll),
-            KubaiLineIcon::RotateCw,
-            px(14.),
-            Some(tr(lang, "test.retest_all").into()),
-            false,
-            false,
+    let retest_entity = cx.entity();
+    let retest_btn = div()
+        .debug_selector(|| "test-retest-all".into())
+        .flex_shrink_0()
+        .child(
+            CellButton::new("test-retest-all")
+                .variant(ButtonVariant::Primary)
+                .size(ControlSize::Small)
+                .disabled(probing)
+                .leading(if probing {
+                    CellIcon::Spinner
+                } else {
+                    CellIcon::RotateCw
+                })
+                .label(tr(
+                    lang,
+                    if probing {
+                        "test.retesting"
+                    } else {
+                        "test.retest_all"
+                    },
+                ))
+                .on_click(move |_, _, cx| {
+                    retest_entity.update(cx, |this, cx| {
+                        this.force_test_page_full_probe(cx);
+                    });
+                }),
         )
-        .into_any_element()
-    };
+        .into_any_element();
 
     let header = PageHeader::new(tr(lang, "test.title"))
         .title_suffix(tabs)
@@ -2196,16 +2218,14 @@ fn render_overview_tab(view: &MainView, narrow: bool, cx: &mut Context<MainView>
 }
 
 fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_semibold()
+        .px_n(space::_8)
+        .py_n(space::_2)
+        .rounded_full()
+        .type_style(style::CAPTION_MEDIUM)
         .bg(color.opacity(if dark { 0.16 } else { 0.11 }))
         .text_color(color)
         .child(label.into())
@@ -2214,17 +2234,15 @@ fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
 fn neutral_pill(label: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .max_w(px(220.))
-        .truncate()
-        .px(px(7.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_medium()
-        .bg(cx.theme().group_box)
+        .truncate_line()
+        .px_n(space::_8)
+        .py_n(space::_2)
+        .rounded_full()
+        .type_style(style::CAPTION_MEDIUM)
+        .bg_card(cx)
         .border_1()
-        .border_color(cx.theme().border.opacity(0.75))
-        .text_color(cx.theme().muted_foreground)
+        .border_color(ink(c::HAIRLINE, cx))
+        .muted_fg(cx)
         .child(label.into())
 }
 
@@ -2232,14 +2250,15 @@ fn section_bar(cx: &App) -> Div {
     h_flex()
         .w_full()
         .px(px(metrics::PAGE_INSET))
-        .py(px(7.))
-        .bg(cx.theme().muted)
+        .py_n(space::_6)
+        .bg_muted(cx)
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(ink(c::HAIRLINE, cx))
         .items_center()
         .justify_between()
-        .gap_2()
-        .text_xs()
+        .gap_n(space::_8)
+        .type_style(style::LABEL_MEDIUM)
+        .fg(cx)
 }
 
 fn render_ip_outbound_section(
@@ -2383,8 +2402,7 @@ fn render_ip_outbound_section(
     v_flex()
         .debug_selector(|| "test-outbound-section".into())
         .w_full()
-        .border_b_1()
-        .border_color(hairline)
+        .hairline_card(radius::CARD, c::CARD, cx)
         .child(columns)
         .into_any_element()
 }
@@ -2479,7 +2497,7 @@ fn render_local_network_card(
     let dark = cx.theme().is_dark();
     let hairline = cx.theme().border;
     let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
 
     let active_iface = snapshot.and_then(|snap| snap.resolve_interface(selected_interface));
     let interfaces: Vec<LocalNetworkInterface> = snapshot
@@ -2676,24 +2694,22 @@ fn render_local_network_card(
         .and_then(|iface| iface.lan_ipv4.as_deref());
     let ipv4_copy_btn = ipv4_opt.map(|ip| {
         let ip_copy = ip.to_owned();
-        Button::new("test-local-net-copy-v4")
+        div()
             .debug_selector(|| "test-local-net-copy-v4".into())
-            .xsmall()
-            .ghost()
-            .h(px(20.))
-            .w(px(20.))
-            .p_0()
             .flex_shrink_0()
-            .rounded(px(5.))
-            .cursor_pointer()
-            .icon(Icon::new(IconName::Copy).size(px(11.5)))
-            .text_color(cx.theme().muted_foreground)
-            .tooltip(tr(lang, "common.copy"))
-            .accessibility_label(format!("{} {ip}", tr(lang, "common.copy")))
-            .on_click(move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
-                window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
-            })
+            .child(
+                CellButton::new("test-local-net-copy-v4")
+                    .variant(ButtonVariant::Icon)
+                    .icon(CellIcon::Copy)
+                    .icon_size(I::XS)
+                    .on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
+                        window.push_notification(
+                            Notification::success(tr(lang, "common.copied")),
+                            cx,
+                        );
+                    }),
+            )
     });
     let ipv4_value: AnyElement = match ipv4_opt {
         Some(ip) => div()
@@ -2743,24 +2759,22 @@ fn render_local_network_card(
         .and_then(|iface| iface.local_ipv6.as_deref());
     let ipv6_copy_btn = ipv6_opt.map(|ip| {
         let ip_copy = ip.to_owned();
-        Button::new("test-local-net-copy-v6")
+        div()
             .debug_selector(|| "test-local-net-copy-v6".into())
-            .xsmall()
-            .ghost()
-            .h(px(20.))
-            .w(px(20.))
-            .p_0()
             .flex_shrink_0()
-            .rounded(px(5.))
-            .cursor_pointer()
-            .icon(Icon::new(IconName::Copy).size(px(11.5)))
-            .text_color(cx.theme().muted_foreground)
-            .tooltip(tr(lang, "common.copy"))
-            .accessibility_label(format!("{} {ip}", tr(lang, "common.copy")))
-            .on_click(move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
-                window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
-            })
+            .child(
+                CellButton::new("test-local-net-copy-v6")
+                    .variant(ButtonVariant::Icon)
+                    .icon(CellIcon::Copy)
+                    .icon_size(I::XS)
+                    .on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
+                        window.push_notification(
+                            Notification::success(tr(lang, "common.copied")),
+                            cx,
+                        );
+                    }),
+            )
     });
     let ipv6_value: AnyElement = match ipv6_opt {
         Some(ip) => div()
@@ -3139,7 +3153,7 @@ fn render_ipv4_row(
     lang: Lang,
     cx: &App,
 ) -> Div {
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
     let mut row = v_flex()
         .debug_selector(move || format!("test-{prefix}-ipv4-row"))
         .w_full()
@@ -3172,7 +3186,7 @@ fn render_ipv4_row(
                             .line_height(px(16.))
                             .whitespace_nowrap()
                             .font_semibold()
-                            .text_color(appearance::delay_color(ms, cx))
+                            .text_color(ink(delay_tone(ms), cx))
                             .child(format!("{ms} ms")),
                     )
                 })
@@ -3384,7 +3398,7 @@ fn render_ipv6_row(
     lang: Lang,
     cx: &App,
 ) -> Div {
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
     let mut row = v_flex()
         .debug_selector(move || format!("test-{prefix}-ipv6-row"))
         .w_full()
@@ -3415,7 +3429,7 @@ fn render_ipv6_row(
                             .line_height(px(16.))
                             .whitespace_nowrap()
                             .font_semibold()
-                            .text_color(appearance::delay_color(ms, cx))
+                            .text_color(ink(delay_tone(ms), cx))
                             .child(format!("{ms} ms")),
                     )
                 })
@@ -3543,8 +3557,15 @@ fn card_refresh_button(
         .p_0()
         .flex_shrink_0()
         .rounded(px(5.))
-        .icon(Icon::new(IconName::RotateCw).size(px(11.5)))
-        .text_color(cx.theme().muted_foreground)
+        .child(
+            if probing {
+                CellIcon::Spinner
+            } else {
+                CellIcon::RotateCw
+            }
+            .el(I::XS, ink(c::GLYPH, cx)),
+        )
+        .text_color(ink(c::MUTED_FOREGROUND, cx))
         .loading(probing)
         .disabled(probing)
         .when(!probing, |btn| btn.cursor_pointer())
@@ -3563,7 +3584,7 @@ fn render_multi_source_strip(
     let dark = cx.theme().is_dark();
     let hairline = cx.theme().border;
     let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
     let dns_override = view
         .state
         .core_network_settings
@@ -3650,7 +3671,7 @@ fn render_multi_source_strip(
                     .font_features(appearance::tabular_nums())
                     .text_size(px(11.5))
                     .font_semibold()
-                    .text_color(appearance::delay_color(ms, cx))
+                    .text_color(ink(delay_tone(ms), cx))
                     .child(format!("{ms} ms")),
                 None if source.error.is_some() => div()
                     .flex_shrink_0()
@@ -3948,67 +3969,80 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &Context<MainView>) -
     let in_flight = &state.in_flight_sites;
     let hovered_id = state.hovered_site_id.as_deref();
 
-    let filter_pills = h_flex()
+    let filter_key = |filter: SiteFilter| -> &'static str {
+        match filter {
+            SiteFilter::All => "all",
+            SiteFilter::Proxy => "proxy",
+            SiteFilter::Direct => "direct",
+            SiteFilter::Custom => "custom",
+        }
+    };
+    let filter_items: Vec<SegmentItem> = FILTERS
+        .iter()
+        .map(|&(filter, _, key)| SegmentItem::new(filter_key(filter), tr(lang, key)))
+        .collect();
+    let filter_entity = cx.entity();
+    let filter_pills = div()
         .id("test-site-filter-group")
         .debug_selector(|| "test-site-filter-group".into())
+        .relative()
         .flex_shrink_0()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().background)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(FILTERS.map(|(filter, id, key)| {
-            let active = active_filter == filter;
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .cursor_pointer()
-                .label(tr(lang, key))
-                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
-                .when(active, |btn| {
-                    btn.bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+        .w(px(268.))
+        .child(
+            Segmented::new(
+                "test-site-filter-segmented",
+                filter_items,
+                filter_key(active_filter),
+            )
+            .glass(true)
+            .full_width()
+            .on_change(move |value, _, cx| {
+                let filter = match value.as_ref() {
+                    "proxy" => SiteFilter::Proxy,
+                    "direct" => SiteFilter::Direct,
+                    "custom" => SiteFilter::Custom,
+                    _ => SiteFilter::All,
+                };
+                filter_entity.update(cx, |this, cx| {
                     this.test_page.update(cx, |page, cx| {
                         if page.site_filter != filter {
                             page.site_filter = filter;
                             cx.notify();
                         }
                     });
-                }))
-        }));
+                });
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(FILTERS.map(|(_, id, _)| {
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        );
 
-    let add_site_btn = attach_kubai_button_icon(
-        Button::new("test-add-site")
-            .debug_selector(|| "test-add-site".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .outline()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_add_test_site_dialog(window, cx);
-            })),
-        view.kubai_icons.clone(),
-        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestAddSite),
-        KubaiLineIcon::Plus,
-        px(13.),
-        Some(tr(lang, "test.sites.add").into()),
-        false,
-        false,
-    );
+    let add_site_entity = cx.entity();
+    let add_site_btn = div()
+        .debug_selector(|| "test-add-site".into())
+        .flex_shrink_0()
+        .child(
+            CellButton::new("test-add-site")
+                .variant(ButtonVariant::Secondary)
+                .size(ControlSize::Small)
+                .leading(CellIcon::Plus)
+                .label(tr(lang, "test.sites.add"))
+                .on_click(move |_, window, cx| {
+                    add_site_entity.update(cx, |this, cx| {
+                        this.open_add_test_site_dialog(window, cx);
+                    });
+                }),
+        );
 
     let bar = section_bar(cx)
         .child(
@@ -4044,19 +4078,19 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &Context<MainView>) -
         .collect();
 
     let grid: AnyElement = if filtered.is_empty() {
-        EmptyState::new(
-            IconName::Globe,
-            tr(lang, "test.sites.empty"),
-            tr(lang, "test.sites.empty_desc"),
-        )
-        .into_any_element()
+        Empty::new(tr(lang, "test.sites.empty"))
+            .size(EmptySize::Medium)
+            .icon(CellIcon::Globe)
+            .description(tr(lang, "test.sites.empty_desc"))
+            .into_any_element()
     } else {
         let cols = if narrow { 2 } else { 4 };
         let dark = cx.theme().is_dark();
         let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
         let mut rows = v_flex()
             .debug_selector(|| "test-sites-grid".into())
-            .w_full();
+            .w_full()
+            .hairline_card(radius::CARD, c::CARD, cx);
         for (row_ix, chunk) in filtered.chunks(cols).enumerate() {
             let mut row = h_flex().w_full().items_stretch();
             for (col_ix, (orig_ix, site, route_kind, route_label)) in chunk.iter().enumerate() {
@@ -4120,7 +4154,7 @@ fn render_site_cell(
     cx: &Context<MainView>,
 ) -> AnyElement {
     let dark = cx.theme().is_dark();
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
     let route_badge = match route_kind {
         SiteRouteKind::Direct => Some((tr(lang, "test.route.direct"), cx.theme().success)),
         SiteRouteKind::Proxy => Some((tr(lang, "test.route.proxy"), cx.theme().primary)),
@@ -4144,7 +4178,7 @@ fn render_site_cell(
         )
     } else if let Some(res) = result {
         if let Some(ms) = res.latest_ms {
-            (format!("{ms} ms"), appearance::delay_color(ms, cx))
+            (format!("{ms} ms"), ink(delay_tone(ms), cx))
         } else if res.error.is_some() || !res.history_ms.is_empty() {
             (
                 format_site_error_label(res.error.as_deref(), lang),
@@ -4210,29 +4244,25 @@ fn render_site_cell(
         if site.custom {
             let del_selector = format!("test-site-del-{}", site.id);
             let del_id = SharedString::from(del_selector.clone());
+            let del_entity = cx.entity();
             actions = actions.child(
-                Button::new(del_id)
+                div()
                     .debug_selector(move || del_selector)
-                    .xsmall()
-                    .ghost()
-                    .h(px(20.))
-                    .w(px(20.))
-                    .p_0()
                     .flex_shrink_0()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .icon(Icon::new(IconName::Close).size(px(11.5)))
-                    .text_color(cx.theme().danger)
-                    .tooltip(tr(lang, "test.sites.remove"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.remove_custom_test_site(
-                            site_id_for_del.clone(),
-                            site_name_for_del.clone(),
-                            window,
-                            cx,
-                        );
-                    })),
+                    .child(
+                        CellButton::new(del_id)
+                            .variant(ButtonVariant::Icon)
+                            .icon(CellIcon::Close)
+                            .icon_size(I::XS)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let id = site_id_for_del.clone();
+                                let name = site_name_for_del.clone();
+                                del_entity.update(cx, |this, cx| {
+                                    this.remove_custom_test_site(id, name, window, cx);
+                                });
+                            }),
+                    ),
             );
         }
     }
@@ -4407,44 +4437,41 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
     let dark = cx.theme().is_dark();
     let hairline = cx.theme().border;
     let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
     let state = view.test_page.read(cx);
     let probe_input = state.probe_input.clone();
     let probing = state.route_probing;
     let result = state.route_probe_result.clone();
 
-    let run_btn = if probing {
-        Button::new("test-route-probe-run")
-            .debug_selector(|| "test-route-probe-run".into())
-            .small()
-            .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
-            .px_3()
-            .primary()
-            .loading(true)
-            .label(tr(lang, "test.probe.running"))
-            .into_any_element()
-    } else {
-        attach_kubai_button_icon(
-            Button::new("test-route-probe-run")
-                .debug_selector(|| "test-route-probe-run".into())
-                .small()
-                .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
-                .px_3()
-                .primary()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.run_test_page_route_probe(cx);
-                })),
-            view.kubai_icons.clone(),
-            KubaiIconSlot::Toolbar(ToolbarIconSlot::TestProbeRun),
-            KubaiLineIcon::Search,
-            px(13.),
-            Some(tr(lang, "test.probe.run").into()),
-            false,
-            false,
+    let run_entity = cx.entity();
+    let run_btn = div()
+        .debug_selector(|| "test-route-probe-run".into())
+        .flex_shrink_0()
+        .child(
+            CellButton::new("test-route-probe-run")
+                .variant(ButtonVariant::Primary)
+                .size(ControlSize::Small)
+                .disabled(probing)
+                .leading(if probing {
+                    CellIcon::Spinner
+                } else {
+                    CellIcon::Search
+                })
+                .label(tr(
+                    lang,
+                    if probing {
+                        "test.probe.running"
+                    } else {
+                        "test.probe.run"
+                    },
+                ))
+                .on_click(move |_, _, cx| {
+                    run_entity.update(cx, |this, cx| {
+                        this.run_test_page_route_probe(cx);
+                    });
+                }),
         )
-        .into_any_element()
-    };
+        .into_any_element();
 
     let result_card: AnyElement = match result {
         Some(mut res) => {
@@ -4462,7 +4489,7 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
                 let color = if code >= 500 {
                     cx.theme().danger
                 } else {
-                    appearance::delay_color(ms, cx)
+                    ink(delay_tone(ms), cx)
                 };
                 (format!("HTTP {code} · {ms} ms"), color)
             } else if let Some(err) = res.error.as_deref() {

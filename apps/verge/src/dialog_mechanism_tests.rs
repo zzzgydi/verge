@@ -689,6 +689,7 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
             crate::ui::Page::Mitm => "mitm-topbar",
             crate::ui::Page::Logs => "logs-topbar",
             crate::ui::Page::Settings => "settings-topbar",
+            crate::ui::Page::DesignSystem => "design-system-topbar",
         };
         let page_content = cx.debug_bounds("page-content").unwrap();
         let topbar = cx
@@ -807,12 +808,11 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                 assert!(kpi_lat.top() >= kpi_ul.bottom());
                 assert_eq!(kpi_lat.top(), kpi_conn.top());
                 let header = cx.debug_bounds("page-header").unwrap();
-                cx.simulate_event(gpui_kit::ScrollEvent {
+                cx.simulate_event(gpui_kit::ScrollWheelEvent {
                     position: gpui_kit::point(config.center().x, header.bottom() + px(40.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
-                    source: gpui_kit::ScrollSource::Pointer,
                 });
                 cx.run_until_parked();
                 assert_eq!(cx.debug_bounds("page-header").unwrap(), header);
@@ -825,12 +825,11 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                     scrolled_mode.bottom() <= px(height),
                     "bottom pipeline band remains reachable by scrolling"
                 );
-                cx.simulate_event(gpui_kit::ScrollEvent {
+                cx.simulate_event(gpui_kit::ScrollWheelEvent {
                     position: gpui_kit::point(config.center().x, header.bottom() + px(40.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
-                    source: gpui_kit::ScrollSource::Pointer,
                 });
                 cx.run_until_parked();
             } else {
@@ -889,12 +888,11 @@ fn overview_limits_routes_and_view_all_opens_proxies(cx: &mut TestAppContext) {
             assert!(pillar.bottom() <= rail.bottom());
             let more = cx.debug_bounds("home-view-routes").unwrap();
             if more.bottom() > px(height - 24.) {
-                cx.simulate_event(gpui_kit::ScrollEvent {
+                cx.simulate_event(gpui_kit::ScrollWheelEvent {
                     position: gpui_kit::point(traffic.left() + px(30.), px(height - 80.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
-                    source: gpui_kit::ScrollSource::Pointer,
                 });
                 cx.run_until_parked();
             }
@@ -999,12 +997,11 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
                     "{language} at {width}: {name} {btn:?} overlaps mode selector {mode:?}"
                 );
             }
-            cx.simulate_event(gpui_kit::ScrollEvent {
+            cx.simulate_event(gpui_kit::ScrollWheelEvent {
                 position: gpui_kit::point(rail.center().x, px(height - 80.)),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1000.))),
                 modifiers: Default::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
-                source: gpui_kit::ScrollSource::Pointer,
             });
             cx.run_until_parked();
             assert!(cx.debug_bounds("home-health-report").is_none());
@@ -1327,12 +1324,11 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
         e2_540.bottom() > pane_540.bottom() - px(1.),
         "scrolling activates once middle band hits its safe floor"
     );
-    cx.simulate_event(gpui_kit::ScrollEvent {
+    cx.simulate_event(gpui_kit::ScrollWheelEvent {
         position: gpui_kit::point(pipe_540.center().x, header_540.bottom() + px(40.)),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-200.))),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
-        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let scrolled_pipe_540 = cx.debug_bounds("home-configuration").unwrap();
@@ -1340,12 +1336,11 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
         scrolled_pipe_540.bottom() <= pane_540.bottom() - px(1.),
         "scrolling brings bottom pipeline cleanly into view when window is shorter than safe floor: {scrolled_pipe_540:?} vs {pane_540:?}"
     );
-    cx.simulate_event(gpui_kit::ScrollEvent {
+    cx.simulate_event(gpui_kit::ScrollWheelEvent {
         position: gpui_kit::point(pipe_540.center().x, header_540.bottom() + px(40.)),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(200.))),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
-        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
 
@@ -2252,16 +2247,12 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
         let _ = window.simulate_next_frame(app);
     });
     cx.run_until_parked();
-
-    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
     let advance_frame = |cx: &mut VisualTestContext,
                          view: &gpui_kit::Entity<MainView>,
-                         icons: &gpui_kit::Entity<crate::kubai_icons::KubaiIcons>,
                          delta_ms: f64|
      -> usize {
         let frames = cx.update(|window, app| {
             view.update(app, |v, _| v.home_overlay.advance_test_clock_ms(delta_ms));
-            icons.update(app, |ic, _| ic.advance_test_clock_ms(delta_ms));
             window.simulate_next_frame(app)
         });
         cx.run_until_parked();
@@ -2306,7 +2297,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
         assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
         assert!(cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()) > frames_before);
 
-        let mid_frames = advance_frame(cx, &view, &icons, 30.0);
+        let mid_frames = advance_frame(cx, &view, 30.0);
         assert!(mid_frames > 0, "{popover_sel} must schedule enter frames");
         let (mid_opacity, mid_slide) =
             cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
@@ -2339,10 +2330,10 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
         }
 
         // Converge enter -> settles at ~8px left of rail and stops scheduling frames.
-        let _ = advance_frame(cx, &view, &icons, 180.0);
+        let _ = advance_frame(cx, &view, 180.0);
         // Drain any icon hover animation frames so global simulate_next_frame reaches 0.
         for _ in 0..3 {
-            let _ = advance_frame(cx, &view, &icons, 400.0);
+            let _ = advance_frame(cx, &view, 400.0);
         }
         let (settled_opacity, settled_slide) =
             cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
@@ -2380,7 +2371,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
         );
         assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
 
-        let exit_frames = advance_frame(cx, &view, &icons, 55.0);
+        let exit_frames = advance_frame(cx, &view, 55.0);
         assert!(exit_frames > 0, "{popover_sel} must schedule exit frames");
         let (exit_opacity, exit_slide) =
             cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
@@ -2408,14 +2399,14 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
                 && (rev_start_slide - exit_slide).abs() < 0.5,
             "{popover_sel}: interruptible reversal must continue from mid-exit state without jumping"
         );
-        let _ = advance_frame(cx, &view, &icons, 50.0);
+        let _ = advance_frame(cx, &view, 50.0);
         let (rev_mid_opacity, rev_mid_slide) =
             cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
         assert!(rev_mid_opacity > rev_start_opacity);
         assert!(rev_mid_slide < rev_start_slide);
 
         for _ in 0..3 {
-            let _ = advance_frame(cx, &view, &icons, 400.0);
+            let _ = advance_frame(cx, &view, 400.0);
         }
         let (re_settled_opacity, re_settled_slide) =
             cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
@@ -2428,7 +2419,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
         cx.executor().advance_clock(Duration::from_millis(220));
         cx.run_until_parked();
         for _ in 0..3 {
-            let _ = advance_frame(cx, &view, &icons, 200.0);
+            let _ = advance_frame(cx, &view, 200.0);
         }
         assert!(cx.debug_bounds(popover_sel).is_none());
         assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
@@ -2445,7 +2436,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
-    let _ = advance_frame(cx, &view, &icons, 50.0);
+    let _ = advance_frame(cx, &view, 50.0);
     assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
     cx.deactivate_window();
     cx.run_until_parked();
@@ -2471,7 +2462,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
-    let _ = advance_frame(cx, &view, &icons, 30.0);
+    let _ = advance_frame(cx, &view, 30.0);
     assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
     cx.update(|_, app| {
         view.update(app, |v, cx| v.navigate(Page::Proxies, cx));
@@ -2481,7 +2472,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
     let frames_after_nav = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
     for _ in 0..3 {
-        let _ = advance_frame(cx, &view, &icons, 400.0);
+        let _ = advance_frame(cx, &view, 400.0);
     }
     assert_eq!(
         cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
@@ -2505,7 +2496,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
-    let _ = advance_frame(cx, &view, &icons, 30.0);
+    let _ = advance_frame(cx, &view, 30.0);
     assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
     cx.update(|window, app| {
         view.update(app, |v, cx| v.open_optimization(false, window, cx));
@@ -2515,7 +2506,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
     let frames_after_sheet = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
     for _ in 0..3 {
-        let _ = advance_frame(cx, &view, &icons, 400.0);
+        let _ = advance_frame(cx, &view, 400.0);
     }
     assert_eq!(
         cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
@@ -2533,7 +2524,7 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
                 v.optimization_overlay.advance_test_clock_ms(400.0)
             });
         });
-        let _ = advance_frame(cx, &view, &icons, 400.0);
+        let _ = advance_frame(cx, &view, 400.0);
     }
     assert!(cx.debug_bounds("optimization-floating-card").is_none());
     assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
@@ -2930,8 +2921,6 @@ fn pipeline_beam_respects_reduce_motion_inactive_window_page_switch_and_proxy_of
     cx.run_until_parked();
 
     let beam = cx.read_entity(&view, |v, _| v.pipeline_beam.clone());
-    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
-
     // Waiting phase: enabled with cancellable timer, 0 animation frames scheduled.
     cx.update(|window, app| {
         let state = beam.read(app);
@@ -2981,7 +2970,6 @@ fn pipeline_beam_respects_reduce_motion_inactive_window_page_switch_and_proxy_of
             let before = cx.read_entity(&beam, |b, _| b.frames_requested());
             for _ in 0..3 {
                 cx.update(|window, app| {
-                    icons.update(app, |i, _| i.advance_test_clock_ms(2000.0));
                     let _ = window.simulate_next_frame(app);
                 });
                 cx.run_until_parked();
@@ -3323,7 +3311,6 @@ fn overview_kpi_number_flow_animates_then_stops_at_zero_frames(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert!(cx.read_entity(&kpi, |k, _| k.is_animating()));
-    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
     cx.update(|_, app| {
         view.update(app, |v, cx| {
             v.navigate(Page::Proxies, cx);
@@ -3335,7 +3322,6 @@ fn overview_kpi_number_flow_animates_then_stops_at_zero_frames(cx: &mut TestAppC
     let kpi_frames_after_nav = cx.read_entity(&kpi, |k, _| k.frames_requested());
     for _ in 0..3 {
         cx.update(|window, app| {
-            icons.update(app, |i, _| i.advance_test_clock_ms(2000.0));
             let _ = window.simulate_next_frame(app);
         });
         cx.run_until_parked();
@@ -3941,7 +3927,7 @@ fn populated_proxy_and_rule_lists_scroll_inside_viewport(cx: &mut TestAppContext
             bounds.size.height > gpui_kit::px(100.) && bounds.size.height < gpui_kit::px(550.),
             "{id}: {bounds:?}"
         );
-        cx.simulate_event(gpui_kit::ScrollEvent {
+        cx.simulate_event(gpui_kit::ScrollWheelEvent {
             position: bounds.center(),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3949,7 +3935,6 @@ fn populated_proxy_and_rule_lists_scroll_inside_viewport(cx: &mut TestAppContext
             )),
             modifiers: Default::default(),
             touch_phase: gpui_kit::TouchPhase::Moved,
-            source: gpui_kit::ScrollSource::Pointer,
         });
         cx.run_until_parked();
         cx.update(|_, cx| {
@@ -4413,7 +4398,7 @@ fn system_proxy_dialog_keeps_draft_until_success_and_fits_small_window(cx: &mut 
     }
     let bounds = cx.debug_bounds("system-proxy-dialog-scroll").unwrap();
     let before = cx.debug_bounds("proxy-bypass-editor").unwrap();
-    cx.simulate_event(gpui_kit::ScrollEvent {
+    cx.simulate_event(gpui_kit::ScrollWheelEvent {
         position: bounds.center(),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
             gpui_kit::px(0.),
@@ -4421,7 +4406,6 @@ fn system_proxy_dialog_keeps_draft_until_success_and_fits_small_window(cx: &mut 
         )),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
-        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let after = cx.debug_bounds("proxy-bypass-editor").unwrap();
@@ -4433,12 +4417,11 @@ fn system_proxy_dialog_keeps_draft_until_success_and_fits_small_window(cx: &mut 
         after.bottom() <= bounds.bottom(),
         "custom bypass editor must be reachable"
     );
-    cx.simulate_event(gpui_kit::ScrollEvent {
+    cx.simulate_event(gpui_kit::ScrollWheelEvent {
         position: bounds.center(),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(500.))),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
-        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let toggle = cx.debug_bounds("proxy-pac-mode").unwrap();
@@ -4768,7 +4751,7 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
         ApplicationSettings, ApplicationSettingsSnapshot, Profile, ProfileId, ProfileSource,
         UpdatePolicy,
     };
-    use gpui_kit::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px, size};
+    use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
     let (_, holder, cx) = setup(cx);
     let view = holder.borrow().clone().unwrap();
     cx.simulate_resize(size(px(960.), px(640.)));
@@ -4809,12 +4792,11 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
         });
         cx.run_until_parked();
         let header = cx.debug_bounds("page-header").unwrap();
-        cx.simulate_event(ScrollEvent {
+        cx.simulate_event(ScrollWheelEvent {
             position: point(px(800.), px(480.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
-            source: ScrollSource::Pointer,
         });
         cx.run_until_parked();
         assert_eq!(cx.debug_bounds("page-header").unwrap(), header);
@@ -4999,7 +4981,7 @@ fn settings_menu_and_standard_shortcut_preserve_modal_context(cx: &mut TestAppCo
             .find(|binding| binding.action().as_any().is::<GoToSettings>())
             .unwrap();
         assert_eq!(
-            settings.keystrokes()[0].unparse(gpui_kit::OperatingSystem::Mac),
+            settings.keystrokes()[0].unparse(),
             "cmd-,"
         );
         cx.bind_keys(bindings);
@@ -6067,7 +6049,7 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     use crate::pages::settings::SettingsCategory;
     use crate::ui::Page;
     use gpui_kit::{
-        Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px, size,
+        Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size,
     };
 
     let (_, holder, cx) = setup(cx);
@@ -6123,12 +6105,11 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     );
     let pane_bounds = cx.debug_bounds("settings-scroll-pane").unwrap();
     let initial_proxy_top = cx.debug_bounds("settings-system-proxy").unwrap().top();
-    cx.simulate_event(ScrollEvent {
+    cx.simulate_event(ScrollWheelEvent {
         position: pane_bounds.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
         modifiers: Default::default(),
         touch_phase: TouchPhase::Moved,
-        source: ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let scrolled_proxy_top = cx.debug_bounds("settings-system-proxy").unwrap().top();
@@ -8262,12 +8243,11 @@ fn system_proxy_dialog_copy_status_and_default_bypass_grouping(cx: &mut TestAppC
     );
 
     let scroll = cx.debug_bounds("system-proxy-dialog-scroll").unwrap();
-    cx.simulate_event(gpui_kit::ScrollEvent {
+    cx.simulate_event(gpui_kit::ScrollWheelEvent {
         position: scroll.center(),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-280.))),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
-        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
 
@@ -8827,10 +8807,8 @@ fn test_page_topbar_privacy_filters_add_dialog_and_route_probe_idle(cx: &mut Tes
     // Move pointer off interactive buttons and drain any one-shot hover/focus callbacks.
     cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
     cx.run_until_parked();
-    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
     for _ in 0..8 {
         let frames = cx.update(|window, app| {
-            icons.update(app, |icons, _| icons.advance_test_clock_ms(200.0));
             window.simulate_next_frame(app)
         });
         cx.run_until_parked();

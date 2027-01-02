@@ -1,21 +1,24 @@
 use std::rc::Rc;
 
+use cell_ui::{
+    Badge, BadgeVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _,
+    palette as c,
+    theme::{ink, ink_alpha, is_dark},
+    tip,
+    tokens::{icon as I, radius, role::line, space, style},
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
     h_flex,
     scroll::Scrollbar,
-    tooltip::Tooltip,
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
-    appearance::{self, metrics},
+    appearance::metrics,
     domain::{Connection, ProxySnapshot},
     format,
     i18n::{Lang, tr},
-    pages::components::tag_pill,
     pages::filters::{is_direct_connection, is_tailscale_connection},
     ui::UiAction,
     view::MainView,
@@ -66,19 +69,19 @@ pub fn outbound_kind(
 }
 
 pub fn outbound_color(kind: ConnectionOutboundKind, cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    let hex = match kind {
-        ConnectionOutboundKind::Proxy => return appearance::default_accent_hsla(cx.theme().mode),
-        ConnectionOutboundKind::Direct => {
-            if dark {
-                0x4ade80
-            } else {
-                0x16a34a
-            }
-        }
-        ConnectionOutboundKind::Tailscale => return appearance::tailscale_outbound_color(cx),
-    };
-    Hsla::from(rgb(hex))
+    match kind {
+        ConnectionOutboundKind::Proxy => ink(c::AZURE, cx),
+        ConnectionOutboundKind::Direct => ink(c::SUCCESS, cx),
+        ConnectionOutboundKind::Tailscale => ink(c::WARNING, cx),
+    }
+}
+
+fn outbound_tone(kind: ConnectionOutboundKind) -> cell_ui::Tone {
+    match kind {
+        ConnectionOutboundKind::Proxy => c::AZURE,
+        ConnectionOutboundKind::Direct => c::SUCCESS,
+        ConnectionOutboundKind::Tailscale => c::WARNING,
+    }
 }
 
 pub fn outbound_label(lang: Lang, kind: ConnectionOutboundKind) -> &'static str {
@@ -89,27 +92,26 @@ pub fn outbound_label(lang: Lang, kind: ConnectionOutboundKind) -> &'static str 
     }
 }
 
-pub fn outbound_badge(kind: ConnectionOutboundKind, lang: Lang, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    let color = outbound_color(kind, cx);
+pub fn outbound_badge(kind: ConnectionOutboundKind, lang: Lang, cx: &App) -> impl IntoElement {
+    let dark = is_dark(cx);
+    let tone = outbound_tone(kind);
+    let fg = ink(tone, cx);
     div()
-        .flex_shrink_0()
+        .fixed_box()
         .whitespace_nowrap()
-        .px(px(6.))
+        .px_n(space::_6)
         .py(px(1.))
-        .rounded(px(4.))
-        .text_size(px(10.5))
-        .line_height(px(15.))
-        .font_medium()
-        .bg(if kind == ConnectionOutboundKind::Proxy {
-            cx.theme().accent
-        } else {
-            color.opacity(if dark { 0.16 } else { 0.09 })
-        })
-        .border_1()
-        .border_color(color.opacity(if dark { 0.34 } else { 0.24 }))
-        .text_color(color)
+        .type_style(style::CAPTION_MEDIUM)
+        .text_color(fg)
         .child(outbound_label(lang, kind))
+        .capsule_look(
+            Look::new()
+                .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
+                .border(
+                    line::HAIRLINE,
+                    ink_alpha(tone, if dark { 0.34 } else { 0.24 }, cx),
+                ),
+        )
 }
 
 pub fn bandwidth_share_bar(
@@ -117,26 +119,23 @@ pub fn bandwidth_share_bar(
     fill_color: Hsla,
     fixed_width: Option<f32>,
     cx: &App,
-) -> Div {
+) -> impl IntoElement {
     const BAR_HEIGHT: f32 = 5.0;
-    const BAR_RADIUS: f32 = BAR_HEIGHT / 2.0;
     let ratio = share_ratio.clamp(0.0, 1.0);
     div()
-        .when_some(fixed_width, |bar, width| bar.w(px(width)))
+        .when_some(fixed_width, |bar, width| bar.w_n(width))
         .when(fixed_width.is_none(), |bar| bar.w_full())
-        .h(px(BAR_HEIGHT))
-        .rounded(px(BAR_RADIUS))
-        .bg(cx.theme().muted)
+        .h_n(BAR_HEIGHT)
         .when(ratio > 0.001, |bar| {
             bar.child(
                 div()
                     .h_full()
                     .w(relative(ratio))
-                    .min_w(px(BAR_HEIGHT))
-                    .rounded(px(BAR_RADIUS))
-                    .bg(fill_color),
+                    .min_w_n(BAR_HEIGHT)
+                    .capsule_look(Look::new().fill(fill_color)),
             )
         })
+        .capsule_look(Look::new().fill(ink(c::MUTED, cx)).clip())
 }
 
 pub fn bandwidth_share_pie(
@@ -145,7 +144,7 @@ pub fn bandwidth_share_pie(
     debug_id: Option<String>,
     cx: &App,
 ) -> Div {
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     let ratio = share_ratio.clamp(0.0, 1.0);
     let track_fill = fill_color.opacity(if dark { 0.14 } else { 0.10 });
     let track_ring = fill_color.opacity(if dark { 0.36 } else { 0.30 });
@@ -470,7 +469,7 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .flex_1()
         .min_h_0()
         .overflow_hidden()
-        .bg(cx.theme().background)
+        .bg_canvas(cx)
         .child(list)
         .child(Scrollbar::vertical(&view.connections_scroll))
         .into_any_element()
@@ -548,25 +547,24 @@ fn render_connection_row(
         .h(height)
         .w_full()
         .justify_center()
-        .gap_1()
-        .pl(px(if nested {
+        .gap_n(space::_4)
+        .pl_n(if nested {
             GROUP_CHILD_INDENT
         } else {
             metrics::PAGE_INSET
-        }))
-        .pr(px(metrics::PAGE_INSET))
-        .when(selected, |el| el.bg(cx.theme().list_active))
+        })
+        .pr_n(metrics::PAGE_INSET)
+        .when(selected, |el| el.bg_tone(c::SIDEBAR_SELECTED, cx))
         .when(!selected && nested, |el| {
-            el.bg(appearance::well_background(cx).opacity(0.4))
+            el.bg_tone_alpha(c::MUTED, 0.55, cx)
         })
-        .when(!nested || is_last_child, |el| {
-            el.border_b_1().border_color(cx.theme().border)
-        })
+        .when(!selected && !nested, |el| el.bg_card(cx))
+        .when(!nested || is_last_child, |el| el.hairline_b(cx))
         .hover(|style| {
             if selected {
-                style.bg(cx.theme().list_active)
+                style.bg(ink(c::SIDEBAR_SELECTED, cx))
             } else {
-                style.bg(cx.theme().list_hover)
+                style.bg(ink(c::ACCENT, cx))
             }
         })
         .cursor_pointer()
@@ -591,39 +589,38 @@ fn render_connection_row(
             h_flex()
                 .w_full()
                 .min_w_0()
-                .gap_2()
+                .gap_n(space::_8)
                 .items_center()
                 .justify_between()
                 .child(
                     h_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_1p5()
+                        .gap_n(space::_6)
                         .items_center()
                         .child(protocol_badge(&protocol, is_udp, cx))
                         .child(
                             div()
                                 .id(target_id)
                                 .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
+                                .truncate_line()
+                                .type_style(style::LABEL_MEDIUM)
+                                .fg(cx)
                                 .child(host_port)
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(target_tooltip.clone()).build(window, cx)
-                                }),
+                                .tooltip(tip(target_tooltip)),
                         )
                         .when(!nested, |el| el.child(outbound_badge(outbound, lang, cx)))
                         .when(!connection.process.is_empty(), |el| {
-                            el.child(tag_pill(connection.process.clone(), false, cx))
+                            el.child(
+                                Badge::new(connection.process.clone())
+                                    .variant(BadgeVariant::Outline),
+                            )
                         }),
                 )
                 .child(
                     h_flex()
-                        .flex_shrink_0()
-                        .gap_1p5()
+                        .shrink0()
+                        .gap_n(space::_6)
                         .items_center()
                         .when(has_rate, |el| {
                             el.child(live_rate_group(up_rate, down_rate, cx))
@@ -631,9 +628,9 @@ fn render_connection_row(
                         .when_some(duration, |el, text| {
                             el.child(
                                 div()
-                                    .text_xs()
-                                    .font_features(appearance::tabular_nums())
-                                    .text_color(cx.theme().muted_foreground)
+                                    .type_style(style::CAPTION.tabular())
+                                    .mono()
+                                    .muted_fg(cx)
                                     .child(text),
                             )
                         })
@@ -647,24 +644,28 @@ fn render_connection_row(
                             }
                             el.child(
                                 wrap.child(
-                                    Button::new(SharedString::from(format!(
-                                        "close-card-conn-{}",
-                                        connection.id
-                                    )))
-                                    .icon(IconName::Close)
-                                    .tooltip(tr(lang, "connections.close_menu"))
-                                    .accessibility_label(tr(lang, "connections.close_menu"))
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.dispatch(
-                                            UiAction::CloseConnection(close_id.clone()),
-                                            cx,
-                                        );
-                                    })),
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "close-card-conn-{}",
+                                            connection.id
+                                        )))
+                                        .sq(22.)
+                                        .centered()
+                                        .cursor_pointer()
+                                        .tooltip(tip(tr(lang, "connections.close_menu")))
+                                        .child(CellIcon::Close.el(I::XS, ink(c::GLYPH, cx)))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            cx.stop_propagation();
+                                            view.dispatch(
+                                                UiAction::CloseConnection(close_id.clone()),
+                                                cx,
+                                            );
+                                        }))
+                                        .capsule_look(
+                                            Look::new()
+                                                .hover(ink(c::ACCENT, cx))
+                                                .press(ink(c::ACCENT_PRESSED, cx)),
+                                        ),
                                 ),
                             )
                         }),
@@ -674,14 +675,14 @@ fn render_connection_row(
             h_flex()
                 .w_full()
                 .min_w_0()
-                .gap_2()
+                .gap_n(space::_8)
                 .items_center()
                 .justify_between()
                 .child(
                     h_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .items_center()
                         .overflow_hidden()
                         .child(chain_pill(chain_id, chain_label, outbound, cx))
@@ -690,23 +691,20 @@ fn render_connection_row(
                             el.child(
                                 div()
                                     .id(rule_id)
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate_line()
+                                    .type_style(style::CAPTION)
+                                    .muted_fg(cx)
                                     .child(rule)
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(rule_tip.clone()).build(window, cx)
-                                    }),
+                                    .tooltip(tip(rule_tip)),
                             )
                         }),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().muted_foreground)
+                        .shrink0()
+                        .type_style(style::CAPTION.tabular())
+                        .mono()
+                        .muted_fg(cx)
                         .child(format!(
                             "↑ {} · ↓ {}",
                             format::bytes(connection.upload),
@@ -724,10 +722,10 @@ fn render_connection_row(
             el.child(
                 div()
                     .absolute()
-                    .left(px(0.))
-                    .top(px(0.))
-                    .bottom(px(0.))
-                    .w(px(2.5))
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w_n(2.5)
                     .bg(accent),
             )
         })
@@ -739,10 +737,10 @@ fn render_connection_row(
                     })
                     .absolute()
                     .left(px(GROUP_CHILD_INDENT))
-                    .right(px(0.))
-                    .top(px(0.))
-                    .h(px(1.))
-                    .bg(cx.theme().border),
+                    .right_0()
+                    .top_0()
+                    .h_n(line::HAIRLINE)
+                    .bg_tone(c::HAIRLINE, cx),
             )
         })
         .into_any_element()
@@ -780,23 +778,22 @@ fn render_group_header(
         .debug_selector(move || format!("connection-group-{group_ix}"))
         .h(height)
         .w_full()
-        .pl(px(GROUP_HEADER_LEFT_INSET))
-        .pr(px(metrics::PAGE_INSET))
-        .gap_2p5()
+        .pl_n(GROUP_HEADER_LEFT_INSET)
+        .pr_n(metrics::PAGE_INSET)
+        .gap_n(space::_10)
         .items_center()
         .justify_between()
-        .when(selected, |el| el.bg(cx.theme().list_active))
+        .when(selected, |el| el.bg_tone(c::SIDEBAR_SELECTED, cx))
         .when(!selected && expanded, |el| {
-            el.bg(appearance::well_background(cx).opacity(0.65))
+            el.bg_tone_alpha(c::MUTED, 0.72, cx)
         })
-        .when(!expanded || count == 0, |el| {
-            el.border_b_1().border_color(cx.theme().border)
-        })
+        .when(!selected && !expanded, |el| el.bg_card(cx))
+        .when(!expanded || count == 0, |el| el.hairline_b(cx))
         .hover(|style| {
             if selected {
-                style.bg(cx.theme().list_active)
+                style.bg(ink(c::SIDEBAR_SELECTED, cx))
             } else {
-                style.bg(cx.theme().list_hover)
+                style.bg(ink(c::ACCENT, cx))
             }
         })
         .cursor_pointer()
@@ -807,52 +804,49 @@ fn render_group_header(
             h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_2()
+                .gap_n(space::_8)
                 .items_center()
                 .child(
-                    Icon::new(if expanded {
-                        IconName::ChevronDown
+                    if expanded {
+                        CellIcon::ChevronDown
                     } else {
-                        IconName::ChevronRight
-                    })
-                    .size(px(13.))
-                    .text_color(cx.theme().muted_foreground),
+                        CellIcon::ChevronRight
+                    }
+                    .el(I::SM, ink(c::GLYPH, cx)),
                 )
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(if radar { 3. } else { 0. }))
+                        .gap_n(if radar { 3. } else { 0. })
                         .child(
                             h_flex()
                                 .w_full()
                                 .min_w_0()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .items_center()
                                 .child(
                                     div()
                                         .id(SharedString::from(format!(
                                             "conn-group-title-{group_ix}"
                                         )))
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(cx.theme().foreground)
+                                        .truncate_line()
+                                        .type_style(style::CHAT_MEDIUM)
+                                        .fg(cx)
                                         .child(title)
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(title_tip.clone()).build(window, cx)
-                                        }),
+                                        .tooltip(tip(title_tip)),
                                 )
                                 .child(outbound_badge(outbound, lang, cx))
-                                .child(tag_pill(count.to_string(), true, cx))
+                                .child(
+                                    Badge::new(count.to_string())
+                                        .variant(BadgeVariant::Secondary),
+                                )
                                 .when(!radar && !subtitle.is_empty(), |el| {
                                     el.child(
                                         div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate_line()
+                                            .type_style(style::CAPTION)
+                                            .muted_fg(cx)
                                             .child(subtitle.clone()),
                                     )
                                 }),
@@ -861,10 +855,9 @@ fn render_group_header(
                             col.child(
                                 div()
                                     .w_full()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate_line()
+                                    .type_style(style::CAPTION)
+                                    .muted_fg(cx)
                                     .child(subtitle),
                             )
                         }),
@@ -872,24 +865,24 @@ fn render_group_header(
         )
         .child(
             h_flex()
-                .flex_shrink_0()
-                .gap_1p5()
+                .shrink0()
+                .gap_n(space::_6)
                 .items_center()
                 .child(
                     v_flex()
                         .debug_selector(move || format!("connection-group-traffic-{group_ix}"))
-                        .flex_shrink_0()
+                        .shrink0()
                         .items_end()
-                        .gap_0p5()
+                        .gap_n(space::_2)
                         .when(has_rate, |col| {
                             col.child(live_rate_group(group.upload_rate, group.download_rate, cx))
                         })
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .text_xs()
-                                .font_features(appearance::tabular_nums())
-                                .text_color(cx.theme().muted_foreground)
+                                .type_style(style::CAPTION.tabular())
+                                .mono()
+                                .muted_fg(cx)
                                 .child(format!(
                                     "↑ {} · ↓ {}",
                                     format::bytes(group.upload),
@@ -902,11 +895,11 @@ fn render_group_header(
                     el.child(
                         v_flex()
                             .debug_selector(move || format!("connection-group-share-{group_ix}"))
-                            .w(px(GROUP_SHARE_WIDTH))
-                            .flex_shrink_0()
+                            .w_n(GROUP_SHARE_WIDTH)
+                            .shrink0()
                             .items_center()
                             .justify_center()
-                            .gap(px(2.))
+                            .gap_n(space::_2)
                             .child(bandwidth_share_pie(
                                 group.share_ratio,
                                 accent,
@@ -920,12 +913,9 @@ fn render_group_header(
                                     })
                                     .whitespace_nowrap()
                                     .text_center()
-                                    .text_size(px(10.))
-                                    .line_height(px(12.))
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .font_medium()
-                                    .font_features(appearance::tabular_nums())
-                                    .text_color(cx.theme().muted_foreground)
+                                    .type_style(style::CAPTION_MEDIUM.tabular().in_line(12.))
+                                    .mono()
+                                    .muted_fg(cx)
                                     .child(format!("{pct}%")),
                             ),
                     )
@@ -942,21 +932,25 @@ fn render_group_header(
                         }
                         el.child(
                             wrap.child(
-                                Button::new(SharedString::from(format!("close-group-{group_ix}")))
+                                div()
+                                    .id(SharedString::from(format!("close-group-{group_ix}")))
                                     .debug_selector(move || {
                                         format!("close-connection-group-{group_ix}")
                                     })
-                                    .icon(IconName::Close)
-                                    .tooltip(tr(lang, "connections.close_group"))
-                                    .accessibility_label(tr(lang, "connections.close_group"))
-                                    .xsmall()
-                                    .ghost()
+                                    .sq(22.)
+                                    .centered()
                                     .cursor_pointer()
-                                    .w(px(22.))
-                                    .h(px(22.))
+                                    .tooltip(tip(tr(lang, "connections.close_group")))
+                                    .child(CellIcon::Close.el(I::XS, ink(c::GLYPH, cx)))
                                     .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
                                         view.close_connection_group(&group.active_ids, cx);
-                                    })),
+                                    }))
+                                    .capsule_look(
+                                        Look::new()
+                                            .hover(ink(c::ACCENT, cx))
+                                            .press(ink(c::ACCENT_PRESSED, cx)),
+                                    ),
                             ),
                         )
                     },
@@ -971,38 +965,44 @@ fn render_group_header(
         .child(
             div()
                 .absolute()
-                .left(px(0.))
-                .top(px(0.))
-                .bottom(px(0.))
-                .w(px(2.5))
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w_n(2.5)
                 .bg(accent),
         )
         .into_any_element()
 }
 
-pub fn protocol_badge(label: &str, is_udp: bool, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
+pub fn protocol_badge(label: &str, is_udp: bool, cx: &App) -> impl IntoElement {
+    let dark = is_dark(cx);
+    let (fg, look) = if is_udp {
+        (
+            ink(c::NEON_TYPE, cx),
+            Look::new()
+                .fill(ink_alpha(c::NEON, if dark { 0.16 } else { 0.10 }, cx))
+                .border(
+                    line::HAIRLINE,
+                    ink_alpha(c::NEON, if dark { 0.36 } else { 0.26 }, cx),
+                ),
+        )
+    } else {
+        (
+            ink(c::MUTED_FOREGROUND, cx),
+            Look::new()
+                .fill(ink(c::MUTED, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
+        )
+    };
     div()
-        .flex_shrink_0()
+        .fixed_box()
         .px(px(5.))
         .py(px(1.))
-        .rounded(px(4.))
-        .text_size(px(10.5))
-        .line_height(px(15.))
-        .font_medium()
-        .font_family(cx.theme().mono_font_family.clone())
-        .border_1()
-        .when(is_udp, |el| {
-            el.bg(cx.theme().chart_2.opacity(if dark { 0.18 } else { 0.1 }))
-                .border_color(cx.theme().chart_2.opacity(if dark { 0.4 } else { 0.28 }))
-                .text_color(cx.theme().chart_2)
-        })
-        .when(!is_udp, |el| {
-            el.bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
-                .border_color(cx.theme().border.opacity(0.65))
-                .text_color(cx.theme().muted_foreground)
-        })
+        .type_style(style::CAPTION_MEDIUM)
+        .mono()
+        .text_color(fg)
         .child(label.to_owned())
+        .squircle_look(radius::SM, look)
 }
 
 pub fn chain_pill(
@@ -1010,47 +1010,49 @@ pub fn chain_pill(
     label: String,
     outbound: ConnectionOutboundKind,
     cx: &App,
-) -> Stateful<Div> {
-    let dark = cx.theme().is_dark();
-    let color = outbound_color(outbound, cx);
-    let tip = label.clone();
+) -> impl IntoElement {
+    let dark = is_dark(cx);
+    let tone = outbound_tone(outbound);
+    let tip_text = label.clone();
     div()
         .id(id)
-        .flex_shrink_0()
-        .max_w(px(220.))
-        .truncate()
-        .px(px(6.))
+        .fixed_box()
+        .max_w_n(220.)
+        .truncate_line()
+        .px_n(space::_6)
         .py(px(1.))
-        .rounded(px(5.))
-        .text_size(px(11.))
-        .line_height(px(16.))
-        .font_medium()
-        .border_1()
-        .bg(color.opacity(if dark { 0.16 } else { 0.09 }))
-        .border_color(color.opacity(if dark { 0.34 } else { 0.24 }))
-        .text_color(color)
+        .type_style(style::CAPTION_MEDIUM)
+        .tone_fg(tone, cx)
         .child(label)
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tooltip(tip(tip_text))
+        .squircle_look(
+            radius::SM,
+            Look::new()
+                .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
+                .border(
+                    line::HAIRLINE,
+                    ink_alpha(tone, if dark { 0.34 } else { 0.24 }, cx),
+                ),
+        )
 }
 
 pub fn live_rate_group(up_rate: u64, down_rate: u64, cx: &App) -> Div {
     h_flex()
-        .flex_shrink_0()
-        .gap_1p5()
-        .text_xs()
-        .font_medium()
-        .font_features(appearance::tabular_nums())
+        .shrink0()
+        .gap_n(space::_6)
+        .type_style(style::CAPTION_MEDIUM.tabular())
+        .mono()
         .when(up_rate > 0, |el| {
             el.child(
                 div()
-                    .text_color(cx.theme().chart_2)
+                    .tone_fg(c::NEON_TYPE, cx)
                     .child(format!("↑ {}", format::rate(up_rate))),
             )
         })
         .when(down_rate > 0, |el| {
             el.child(
                 div()
-                    .text_color(cx.theme().chart_1)
+                    .tone_fg(c::AZURE, cx)
                     .child(format!("↓ {}", format::rate(down_rate))),
             )
         })

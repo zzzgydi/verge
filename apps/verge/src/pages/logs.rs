@@ -7,11 +7,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha, is_dark};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::typeface;
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
+    Icon as CellIcon, Look, Rounding, SegmentItem, Segmented, SurfaceExt, TwExt, TwSurfaceExt,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    ActiveTheme as _, Sizable as _, WindowExt as _, h_flex,
     input::Input,
     notification::Notification,
     scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
@@ -576,14 +581,18 @@ fn append_normalized(out: &mut String, text: &str) {
     }
 }
 
-fn level_color(level: &str, cx: &App) -> Hsla {
+fn level_tone(level: &str) -> cell_ui::Tone {
     match normalized_level(level).as_ref() {
-        "error" | "fatal" | "panic" => cx.theme().danger,
-        "warning" => cx.theme().warning,
-        "info" => cx.theme().chart_2,
-        "debug" | "trace" => cx.theme().muted_foreground,
-        _ => cx.theme().muted_foreground,
+        "error" | "fatal" | "panic" => c::DESTRUCTIVE,
+        "warning" => c::WARNING,
+        "info" => c::INFO,
+        "debug" | "trace" => c::MUTED_FOREGROUND,
+        _ => c::MUTED_FOREGROUND,
     }
+}
+
+fn level_color(level: &str, cx: &App) -> Hsla {
+    ink(level_tone(level), cx)
 }
 
 fn level_badge_label(level: &str) -> String {
@@ -596,24 +605,29 @@ fn level_badge_label(level: &str) -> String {
     }
 }
 
-fn render_level_badge(level: &str, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    let color = level_color(level, cx);
+fn render_level_badge(level: &str, cx: &App) -> impl IntoElement {
+    let dark = is_dark(cx);
+    let tone = level_tone(level);
+    let fg = ink(tone, cx);
     div()
         .flex_shrink_0()
         .h(px(17.))
-        .px(px(5.))
-        .rounded(px(4.))
-        .bg(color.opacity(if dark { 0.14 } else { 0.08 }))
-        .border_1()
-        .border_color(color.opacity(if dark { 0.30 } else { 0.22 }))
+        .px(px(6.))
         .flex()
         .items_center()
         .justify_center()
+        .type_style(style::CAPTION_MEDIUM)
         .text_size(px(10.))
         .line_height(px(12.))
-        .font_medium()
-        .text_color(color)
+        .text_color(fg)
+        .capsule_look(
+            Look::new()
+                .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
+                .border(
+                    line::HAIRLINE,
+                    ink_alpha(tone, if dark { 0.32 } else { 0.24 }, cx),
+                ),
+        )
         .child(level_badge_label(level))
 }
 
@@ -626,8 +640,8 @@ fn render_log_row(
     selected_log: Option<&SelectedLog>,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let dark = cx.theme().is_dark();
-    let hairline = cx.theme().border.opacity(if dark { 0.55 } else { 0.7 });
+    let dark = is_dark(cx);
+    let hairline = ink(c::HAIRLINE, cx);
     let selected =
         selected_log.is_some_and(|item| item.matches_row(source_index, row, first, epoch));
     let norm_level = normalized_level(&row.level);
@@ -635,26 +649,27 @@ fn render_log_row(
     let is_warning = norm_level.as_ref() == "warning";
 
     let left_bar = if is_error {
-        Some(cx.theme().danger)
+        Some(ink(c::DESTRUCTIVE, cx))
     } else if is_warning {
-        Some(cx.theme().warning)
+        Some(ink(c::WARNING, cx))
     } else if selected {
-        Some(cx.theme().primary)
+        Some(ink(c::PRIMARY, cx))
     } else {
         None
     };
 
     let row_bg = if selected {
-        Some(cx.theme().list_active)
+        Some(ink(c::SIDEBAR_SELECTED, cx))
     } else if is_error {
-        Some(cx.theme().danger.opacity(if dark { 0.06 } else { 0.035 }))
+        Some(ink_alpha(c::DESTRUCTIVE, if dark { 0.08 } else { 0.04 }, cx))
     } else if is_warning {
-        Some(cx.theme().warning.opacity(if dark { 0.05 } else { 0.03 }))
+        Some(ink_alpha(c::WARNING, if dark { 0.06 } else { 0.035 }, cx))
     } else {
         None
     };
 
-    let hover_bg = cx.theme().list_hover;
+    let hover_bg = ink(c::HOVER, cx);
+    let mono = SharedString::new_static(typeface::MONO);
     let line_number = source_index + 1;
     let click_snapshot = SelectedLog {
         seq_id: first + source_index as u64,
@@ -696,7 +711,7 @@ fn render_log_row(
                 .left_0()
                 .right(px(0.))
                 .bottom_0()
-                .h(px(1.))
+                .h(px(line::HAIRLINE))
                 .bg(hairline),
         )
         .child(
@@ -714,13 +729,13 @@ fn render_log_row(
                         .items_center()
                         .justify_start()
                         .text_left()
-                        .font_family(cx.theme().mono_font_family.clone())
+                        .font_family(mono.clone())
                         .font_features(appearance::tabular_nums())
                         .text_size(px(11.))
                         .text_color(if selected {
-                            cx.theme().accent_foreground
+                            ink(c::FOREGROUND, cx)
                         } else {
-                            cx.theme().muted_foreground.opacity(0.75)
+                            ink(c::FAINT_FOREGROUND, cx)
                         })
                         .child(line_number.to_string()),
                 )
@@ -741,8 +756,8 @@ fn render_log_row(
                         .whitespace_nowrap()
                         .line_height(px(LOG_ROW_HEIGHT))
                         .text_size(px(LOG_FONT_SIZE))
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().foreground)
+                        .font_family(mono)
+                        .text_color(ink(c::FOREGROUND, cx))
                         .child(display_payload(row)),
                 ),
         )
@@ -754,8 +769,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     let buffer = view.state.logs_for(source);
     view.log_layout.sync(source, buffer, window, cx);
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
-    let hairline = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
+    let hairline = ink(c::HAIRLINE, cx);
 
     let sidebar_width = if view.sidebar_collapsed() {
         metrics::SIDEBAR_COLLAPSED_WIDTH
@@ -794,76 +808,98 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
 
     const SOURCES: [LogSource; 3] = [LogSource::App, LogSource::Mihomo, LogSource::Tap];
-    let source_switcher = h_flex()
+    let source_key = |item: LogSource| -> &'static str {
+        match item {
+            LogSource::App => "app",
+            LogSource::Mihomo => "mihomo",
+            LogSource::Tap => "tap",
+        }
+    };
+    let source_items: Vec<SegmentItem> = SOURCES
+        .into_iter()
+        .map(|item| {
+            let label = match item {
+                LogSource::Mihomo => tr(lang, "logs.source.mihomo"),
+                LogSource::App => tr(lang, "logs.source.app"),
+                LogSource::Tap => tr(lang, "logs.source.tap"),
+            };
+            SegmentItem::new(source_key(item), label)
+        })
+        .collect();
+    let source_entity = cx.entity();
+    let segmented_width = if narrow { 216. } else { 252. };
+    let source_switcher = div()
         .id("logs-source-group")
         .debug_selector(|| "logs-source-group".into())
-        .h(control_height)
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(SOURCES.map(|item| {
-            let active = source == item;
-            let (id, label) = match item {
-                LogSource::Mihomo => ("logs-source-mihomo", tr(lang, "logs.source.mihomo")),
-                LogSource::App => ("logs-source-app", tr(lang, "logs.source.app")),
-                LogSource::Tap => ("logs-source-tap", tr(lang, "logs.source.tap")),
-            };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .cursor_pointer()
-                .xsmall()
-                .label(label)
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.log_source != item {
-                        this.log_source = item;
+        .relative()
+        .flex_shrink_0()
+        .w(px(segmented_width))
+        .child(
+            Segmented::new("logs-source-segmented", source_items, source_key(source))
+                .glass(true)
+                .full_width()
+                .on_change(move |value, _, cx| {
+                    let item = match value.as_ref() {
+                        "app" => LogSource::App,
+                        "tap" => LogSource::Tap,
+                        _ => LogSource::Mihomo,
+                    };
+                    source_entity.update(cx, |this, cx| {
+                        if this.log_source != item {
+                            this.log_source = item;
+                            this.log_drawer.reset_closed();
+                            this.log_scroll.set_offset(point(px(0.), px(0.)));
+                            if item == LogSource::Tap {
+                                this.dispatch(UiAction::RefreshTapStatus, cx);
+                                this.dispatch(UiAction::RefreshTapLogs, cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(SOURCES.map(|item| {
+                    let id = match item {
+                        LogSource::Mihomo => "logs-source-mihomo",
+                        LogSource::App => "logs-source-app",
+                        LogSource::Tap => "logs-source-tap",
+                    };
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        );
+
+    let clear_entity = cx.entity();
+    let clear_logs_btn = div()
+        .debug_selector(|| "logs-clear-entries".into())
+        .flex_shrink_0()
+        .child(
+            CellButton::new("logs-clear-entries")
+                .variant(ButtonVariant::Secondary)
+                .size(ControlSize::Small)
+                .leading(CellIcon::Trash)
+                .label(tr(lang, "logs.clear_short"))
+                .disabled(total_count == 0)
+                .on_click(move |_, _, cx| {
+                    clear_entity.update(cx, |this, cx| {
+                        this.state.clear_logs(source);
+                        if source == LogSource::Tap {
+                            this.dispatch(UiAction::ClearTapLogs, cx);
+                        }
                         this.log_drawer.reset_closed();
                         this.log_scroll.set_offset(point(px(0.), px(0.)));
-                        if item == LogSource::Tap {
-                            this.dispatch(UiAction::RefreshTapStatus, cx);
-                            this.dispatch(UiAction::RefreshTapLogs, cx);
-                        }
                         cx.notify();
-                    }
-                }))
-        }));
-
-    let clear_logs_btn = Button::new("logs-clear-entries")
-        .debug_selector(|| "logs-clear-entries".into())
-        .outline()
-        .small()
-        .h(control_height)
-        .label(tr(lang, "logs.clear_short"))
-        .tooltip(tr(lang, "logs.clear_logs"))
-        .accessibility_label(tr(lang, "logs.clear_logs"))
-        .disabled(total_count == 0)
-        .when(total_count > 0, |button| button.cursor_pointer())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.clear_logs(source);
-            if source == LogSource::Tap {
-                this.dispatch(UiAction::ClearTapLogs, cx);
-            }
-            this.log_drawer.reset_closed();
-            this.log_scroll.set_offset(point(px(0.), px(0.)));
-            cx.notify();
-        }));
+                    });
+                }),
+        );
 
     let topbar = full_bleed_topbar("logs-topbar", hairline).child(
         PageHeader::new(tr(lang, "logs.title"))
@@ -898,45 +934,56 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     let level_band = level_filter_band(view, &level_counts, hairline, cx);
 
     let stream_area: AnyElement = if rows.is_empty() {
-        let empty_state = if view.filters.active(Page::Logs) {
-            super::EmptyState::new(
-                IconName::SquareTerminal,
-                tr(lang, "filters.empty"),
-                tr(lang, "filters.empty.desc"),
-            )
+        let empty_state: AnyElement = if view.filters.active(Page::Logs) {
+            Empty::new(tr(lang, "filters.empty"))
+                .size(EmptySize::Medium)
+                .icon(CellIcon::SquareTerminal)
+                .description(tr(lang, "filters.empty.desc"))
+                .into_any_element()
         } else if source == LogSource::Tap && !view.state.tap_status.running && total_count == 0 {
-            super::EmptyState::new(
-                IconName::SquareTerminal,
-                tr(lang, "logs.tap.empty.stopped.title"),
-                tr(lang, "logs.tap.empty.stopped.desc"),
-            )
-            .action(
-                Button::new("logs-open-mitm")
-                    .debug_selector(|| "logs-open-mitm".into())
-                    .small()
-                    .outline()
-                    .cursor_pointer()
-                    .label(tr(lang, "logs.tap.empty.open_mitm"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.navigate(Page::Mitm, cx);
-                    })),
-            )
+            let nav_entity = cx.entity();
+            v_flex()
+                .items_center()
+                .gap_n(space::_8)
+                .child(
+                    Empty::new(tr(lang, "logs.tap.empty.stopped.title"))
+                        .size(EmptySize::Medium)
+                        .icon(CellIcon::SquareTerminal)
+                        .description(tr(lang, "logs.tap.empty.stopped.desc")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "logs-open-mitm".into())
+                        .child(
+                            CellButton::new("logs-open-mitm")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
+                                .leading(CellIcon::ArrowUpRight)
+                                .label(tr(lang, "logs.tap.empty.open_mitm"))
+                                .on_click(move |_, _, cx| {
+                                    nav_entity.update(cx, |this, cx| {
+                                        this.navigate(Page::Mitm, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element()
         } else if source == LogSource::Tap {
-            super::EmptyState::new(
-                IconName::SquareTerminal,
-                tr(lang, "logs.empty.title"),
-                tr(lang, "logs.tap.empty.running"),
-            )
+            Empty::new(tr(lang, "logs.empty.title"))
+                .size(EmptySize::Medium)
+                .icon(CellIcon::SquareTerminal)
+                .description(tr(lang, "logs.tap.empty.running"))
+                .into_any_element()
         } else {
-            super::EmptyState::new(
-                IconName::SquareTerminal,
-                tr(lang, "logs.empty.title"),
-                if source == LogSource::App {
+            Empty::new(tr(lang, "logs.empty.title"))
+                .size(EmptySize::Medium)
+                .icon(CellIcon::SquareTerminal)
+                .description(if source == LogSource::App {
                     tr(lang, "logs.app.empty")
                 } else {
                     tr(lang, "logs.empty.unfiltered")
-                },
-            )
+                })
+                .into_any_element()
         };
         div()
             .debug_selector(|| "log-viewport".into())
@@ -1035,23 +1082,22 @@ fn level_filter_band(
     cx: &mut Context<MainView>,
 ) -> Div {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
+    let dark = is_dark(cx);
     let current = view.filters.logs.level.as_deref();
 
     struct PillSpec {
         key: String,
         value: Option<String>,
         label: String,
-        tooltip: String,
         count: usize,
-        dot: Hsla,
-        accent: Option<Hsla>,
+        tone: cell_ui::Tone,
+        accent: Option<cell_ui::Tone>,
     }
 
-    let problem_dot = if counts.error > 0 || counts.warning == 0 {
-        cx.theme().danger
+    let problem_tone = if counts.error > 0 || counts.warning == 0 {
+        c::DESTRUCTIVE
     } else {
-        cx.theme().warning
+        c::WARNING
     };
 
     let mut pills = vec![
@@ -1059,68 +1105,61 @@ fn level_filter_band(
             key: "all".into(),
             value: None,
             label: tr(lang, "logs.level.all").into(),
-            tooltip: tr(lang, "logs.level.all").into(),
             count: counts.all,
-            dot: cx.theme().primary,
+            tone: c::PRIMARY,
             accent: None,
         },
         PillSpec {
             key: "problems".into(),
             value: Some("problems".into()),
             label: tr(lang, "logs.level.problems_short").into(),
-            tooltip: tr(lang, "logs.level.problems").into(),
             count: counts.problems,
-            dot: problem_dot,
-            accent: Some(problem_dot),
+            tone: problem_tone,
+            accent: Some(problem_tone),
         },
         PillSpec {
             key: "error".into(),
             value: Some("error".into()),
             label: "ERROR".into(),
-            tooltip: tr(lang, "logs.level.error").into(),
             count: counts.error,
-            dot: cx.theme().danger,
-            accent: Some(cx.theme().danger),
+            tone: c::DESTRUCTIVE,
+            accent: Some(c::DESTRUCTIVE),
         },
         PillSpec {
             key: "warning".into(),
             value: Some("warning".into()),
             label: "WARNING".into(),
-            tooltip: tr(lang, "logs.level.warning").into(),
             count: counts.warning,
-            dot: cx.theme().warning,
-            accent: Some(cx.theme().warning),
+            tone: c::WARNING,
+            accent: Some(c::WARNING),
         },
         PillSpec {
             key: "info".into(),
             value: Some("info".into()),
             label: "INFO".into(),
-            tooltip: tr(lang, "logs.level.info").into(),
             count: counts.info,
-            dot: cx.theme().chart_2,
-            accent: Some(cx.theme().chart_2),
+            tone: c::INFO,
+            accent: Some(c::INFO),
         },
         PillSpec {
             key: "debug".into(),
             value: Some("debug".into()),
             label: "DEBUG".into(),
-            tooltip: tr(lang, "logs.level.debug").into(),
             count: counts.debug,
-            dot: cx.theme().muted_foreground,
-            accent: Some(cx.theme().muted_foreground),
+            tone: c::MUTED_FOREGROUND,
+            accent: Some(c::MUTED_FOREGROUND),
         },
     ];
 
     for extra in view.log_layout.extra_levels() {
-        let color = level_color(extra, cx);
+        let tone = level_tone(extra);
         pills.push(PillSpec {
             key: extra.clone(),
             value: Some(extra.clone()),
             label: extra.to_ascii_uppercase(),
-            tooltip: extra.clone(),
             count: counts.extras.get(extra).copied().unwrap_or(0),
-            dot: color,
-            accent: Some(color),
+            tone,
+            accent: Some(tone),
         });
     }
 
@@ -1130,15 +1169,14 @@ fn level_filter_band(
             .iter()
             .any(|pill| pill.value.as_deref() == Some(selected_level))
     {
-        let color = level_color(selected_level, cx);
+        let tone = level_tone(selected_level);
         pills.push(PillSpec {
             key: selected_level.to_owned(),
             value: Some(selected_level.to_owned()),
             label: selected_level.to_ascii_uppercase(),
-            tooltip: selected_level.to_owned(),
             count: 0,
-            dot: color,
-            accent: Some(color),
+            tone,
+            accent: Some(tone),
         });
     }
 
@@ -1153,32 +1191,36 @@ fn level_filter_band(
         .child(
             h_flex()
                 .debug_selector(|| "log-level-filter".into())
-                .gap_1p5()
+                .gap_n(space::_6)
                 .flex_wrap()
                 .children(pills.into_iter().map(|pill| {
                     let selected = current == pill.value.as_deref();
-                    let (pill_bg, pill_border, text_color) = if selected {
+                    let (look, text_color) = if selected {
                         match pill.accent {
-                            Some(color) => (
-                                color.opacity(if dark { 0.14 } else { 0.08 }),
-                                color.opacity(if dark { 0.36 } else { 0.28 }),
-                                color,
+                            Some(tone) => (
+                                Look::new()
+                                    .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
+                                    .border(
+                                        line::HAIRLINE,
+                                        ink_alpha(tone, if dark { 0.36 } else { 0.28 }, cx),
+                                    ),
+                                ink(tone, cx),
                             ),
                             None => (
-                                cx.theme().accent,
-                                cx.theme().list_active_border.opacity(if dark {
-                                    0.55
-                                } else {
-                                    0.75
-                                }),
-                                cx.theme().accent_foreground,
+                                Look::new()
+                                    .fill(ink(c::SIDEBAR_SELECTED, cx))
+                                    .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx)),
+                                ink(c::FOREGROUND, cx),
                             ),
                         }
                     } else {
                         (
-                            cx.theme().muted.opacity(if dark { 0.5 } else { 0.65 }),
-                            cx.theme().border.opacity(0.75),
-                            cx.theme().muted_foreground,
+                            Look::new()
+                                .fill(ink(c::MUTED, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                                .hover(ink(c::ACCENT, cx))
+                                .press(ink(c::ACCENT_PRESSED, cx)),
+                            ink(c::MUTED_FOREGROUND, cx),
                         )
                     };
                     let next_level = if selected && pill.value.is_some() {
@@ -1187,56 +1229,45 @@ fn level_filter_band(
                         pill.value.clone()
                     };
                     let debug_key = pill.key.clone();
-                    let accessible = format!("{} ({})", pill.tooltip, pill.count);
 
-                    Button::new(format!("log-level-pill-{}", pill.key))
+                    div()
+                        .id(SharedString::from(format!("log-level-pill-{}", pill.key)))
                         .debug_selector(move || format!("log-level-pill-{debug_key}"))
-                        .ghost()
                         .cursor_pointer()
-                        .xsmall()
                         .h(px(24.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(pill_border)
-                        .accessibility_label(accessible)
-                        .tooltip(pill.tooltip)
+                        .px_n(space::_10)
+                        .flex()
+                        .items_center()
+                        .gap_n(space::_6)
+                        .type_style(if selected {
+                            style::CAPTION_MEDIUM.tabular()
+                        } else {
+                            style::CAPTION.tabular()
+                        })
                         .child(
-                            h_flex()
-                                .gap(px(5.))
-                                .items_center()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
-                                .child(
-                                    div()
-                                        .size(px(6.))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(pill.dot),
-                                )
-                                .child(
-                                    div()
-                                        .when(selected, |el| el.font_medium())
-                                        .text_color(text_color)
-                                        .child(pill.label),
-                                )
-                                .child(
-                                    div()
-                                        .font_features(appearance::tabular_nums())
-                                        .text_color(if selected {
-                                            text_color
-                                        } else {
-                                            cx.theme().muted_foreground.opacity(0.85)
-                                        })
-                                        .child(pill.count.to_string()),
-                                ),
+                            div()
+                                .size(px(6.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(ink(pill.tone, cx)),
+                        )
+                        .child(div().text_color(text_color).child(pill.label))
+                        .child(
+                            div()
+                                .mono()
+                                .text_color(if selected {
+                                    text_color
+                                } else {
+                                    ink(c::FAINT_FOREGROUND, cx)
+                                })
+                                .child(pill.count.to_string()),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.filters.logs.level = next_level.clone();
                             this.log_scroll.set_offset(point(px(0.), px(0.)));
                             cx.notify();
                         }))
+                        .capsule_look(look)
                 })),
         )
 }
@@ -1274,7 +1305,7 @@ fn render_detail_drawer(
     let copy_text = display_text(&item.event);
     let copy_seq = item.seq_id;
     let copy_epoch = item.epoch;
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
 
     let raw_content: AnyElement = if raw_payload.len() <= SELECTABLE_RAW_LIMIT_BYTES {
         super::selectable_text(
@@ -1290,7 +1321,7 @@ fn render_detail_drawer(
             .font_family(mono.clone())
             .text_size(px(12.))
             .line_height(px(19.))
-            .text_color(cx.theme().foreground)
+            .text_color(ink(c::FOREGROUND, cx))
             .children(raw_payload.split('\n').map(|line| {
                 div()
                     .w_full()
@@ -1301,20 +1332,23 @@ fn render_detail_drawer(
             .into_any_element()
     };
 
+    let close_entity = cx.entity();
+    let copy_entity = cx.entity();
+
     let inner = v_flex()
         .debug_selector(|| "log-detail-drawer".into())
         .w(px(target_width))
         .h_full()
-        .rounded_br(px(metrics::CONTENT_RADIUS))
-        .when(overlay, |panel| panel.bg(cx.theme().background))
+        .when(overlay, |panel| panel.bg_canvas(cx))
+        .when(!overlay, |panel| panel.bg_panel(cx))
         .opacity(progress.clamp(0.0, 1.0))
         .child(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(14.))
-                .py(px(10.))
-                .gap_2()
+                .px_n(space::_14)
+                .py_n(space::_8)
+                .gap_n(space::_8)
                 .items_center()
                 .border_b_1()
                 .border_color(hairline)
@@ -1323,27 +1357,25 @@ fn render_detail_drawer(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_family(mono.clone())
-                        .font_features(appearance::tabular_nums())
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(line_label),
+                        .truncate_line()
+                        .child(Badge::new(line_label).variant(BadgeVariant::Outline)),
                 )
                 .child(
-                    Button::new("log-detail-close")
+                    div()
                         .debug_selector(|| "log-detail-close".into())
-                        .ghost()
-                        .cursor_pointer()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .accessibility_label(tr(lang, "logs.detail.close"))
-                        .tooltip(tr(lang, "logs.detail.close"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.log_drawer.close(window, cx);
-                            cx.notify();
-                        })),
+                        .flex_shrink_0()
+                        .child(
+                            CellButton::new("log-detail-close")
+                                .variant(ButtonVariant::Icon)
+                                .icon(CellIcon::Close)
+                                .icon_size(I::SM)
+                                .on_click(move |_, window, cx| {
+                                    close_entity.update(cx, |this, cx| {
+                                        this.log_drawer.close(window, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 ),
         )
         .child(
@@ -1356,30 +1388,26 @@ fn render_detail_drawer(
                 .child(
                     v_flex()
                         .w_full()
-                        .p(px(14.))
-                        .gap_3()
+                        .p_n(space::_14)
+                        .gap_n(space::_12)
                         .when(!meta_rows.is_empty(), |col| {
                             col.child(
                                 v_flex()
                                     .w_full()
-                                    .rounded(px(8.))
-                                    .bg(cx.theme().group_box)
-                                    .border_1()
-                                    .border_color(hairline)
                                     .children(meta_rows.into_iter().enumerate().map(
                                         |(ix, (label_key, value))| {
                                             v_flex()
                                                 .w_full()
-                                                .px(px(10.))
-                                                .py(px(8.))
-                                                .gap(px(2.))
+                                                .px_n(space::_12)
+                                                .py_n(space::_8)
+                                                .gap_n(space::_2)
                                                 .when(ix > 0, |row| {
                                                     row.border_t_1().border_color(hairline)
                                                 })
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.))
-                                                        .text_color(cx.theme().muted_foreground)
+                                                        .type_style(style::CAPTION)
+                                                        .muted_fg(cx)
                                                         .child(tr(lang, label_key)),
                                                 )
                                                 .child(
@@ -1387,38 +1415,35 @@ fn render_detail_drawer(
                                                         .w_full()
                                                         .whitespace_normal()
                                                         .font_family(mono.clone())
-                                                        .text_xs()
-                                                        .text_color(cx.theme().foreground)
+                                                        .type_style(style::LABEL)
+                                                        .fg(cx)
                                                         .child(value),
                                                 )
                                         },
-                                    )),
+                                    ))
+                                    .hairline_card(radius::CARD, c::CARD, cx),
                             )
                         })
                         .child(
                             v_flex()
                                 .w_full()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::LABEL_MEDIUM)
+                                        .muted_fg(cx)
                                         .child(tr(lang, "logs.detail.raw")),
                                 )
                                 .child(
                                     div()
                                         .debug_selector(|| "log-detail-raw".into())
                                         .w_full()
-                                        .p(px(12.))
-                                        .rounded(px(8.))
-                                        .bg(cx.theme().group_box)
-                                        .border_1()
-                                        .border_color(hairline)
+                                        .p_n(space::_12)
                                         .font_family(mono)
                                         .text_size(px(12.))
                                         .line_height(px(19.))
-                                        .text_color(cx.theme().foreground)
+                                        .fg(cx)
+                                        .hairline_card(radius::CARD, c::CARD, cx)
                                         .child(raw_content),
                                 ),
                         ),
@@ -1428,39 +1453,45 @@ fn render_detail_drawer(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(14.))
-                .py(px(12.))
+                .px_n(space::_14)
+                .py_n(space::_12)
                 .border_t_1()
                 .border_color(hairline)
                 .child(
-                    Button::new("log-detail-copy")
+                    div()
                         .debug_selector(|| "log-detail-copy".into())
-                        .primary()
-                        .cursor_pointer()
-                        .small()
                         .w_full()
-                        .icon(if is_copied {
-                            IconName::Check
-                        } else {
-                            IconName::Copy
-                        })
-                        .label(tr(
-                            lang,
-                            if is_copied {
-                                "logs.detail.copied"
-                            } else {
-                                "logs.detail.copy_full"
-                            },
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                            window.push_notification(
-                                Notification::success(tr(lang, "common.copied")),
-                                cx,
-                            );
-                            this.log_drawer.mark_copied(copy_seq, copy_epoch);
-                            cx.notify();
-                        })),
+                        .child(
+                            CellButton::new("log-detail-copy")
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
+                                .full_width()
+                                .leading(if is_copied {
+                                    CellIcon::Check
+                                } else {
+                                    CellIcon::Copy
+                                })
+                                .label(tr(
+                                    lang,
+                                    if is_copied {
+                                        "logs.detail.copied"
+                                    } else {
+                                        "logs.detail.copy_full"
+                                    },
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    let copy_text = copy_text.clone();
+                                    copy_entity.update(cx, |this, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "common.copied")),
+                                            cx,
+                                        );
+                                        this.log_drawer.mark_copied(copy_seq, copy_epoch);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 ),
         );
 
@@ -1468,9 +1499,9 @@ fn render_detail_drawer(
         .w(px(visible_width))
         .h_full()
         .overflow_hidden()
-        .rounded_br(px(metrics::CONTENT_RADIUS))
         .border_l_1()
         .border_color(hairline)
+        .surface(Rounding::squircle(radius::CARD), Look::new().clip())
         .child(inner);
 
     if overlay {

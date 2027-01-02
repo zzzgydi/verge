@@ -3,10 +3,18 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, Instant};
 
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha, is_dark};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::typeface;
+use cell_ui::{
+    Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon, Look, SegmentItem,
+    Segmented, TwExt, TwSurfaceExt,
+};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -757,7 +765,7 @@ fn teal_color(cx: &App) -> Hsla {
 pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
     let hairline = cx.theme().border;
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(typeface::MONO);
     let tap_status = &view.state.tap_status;
     let running = tap_status.running;
     let busy = view.state.tap_busy;
@@ -2090,54 +2098,62 @@ fn render_upstream_quick_toggle(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     const MODES: [TapUpstreamMode; 2] = [TapUpstreamMode::MihomoLoopback, TapUpstreamMode::Direct];
-    h_flex()
+    let mode_key = |mode: TapUpstreamMode| -> &'static str {
+        match mode {
+            TapUpstreamMode::MihomoLoopback => "loopback",
+            TapUpstreamMode::Direct => "direct",
+        }
+    };
+    let items: Vec<SegmentItem> = MODES
+        .into_iter()
+        .map(|mode| {
+            let label_key = match mode {
+                TapUpstreamMode::MihomoLoopback => "mitm.routing.upstream_loopback_short",
+                TapUpstreamMode::Direct => "mitm.routing.upstream_direct_short",
+            };
+            SegmentItem::new(mode_key(mode), tr(lang, label_key))
+        })
+        .collect();
+    let entity = cx.entity();
+    div()
         .id("mitm-routing-upstream-toggle")
         .debug_selector(|| "mitm-routing-upstream-toggle".into())
+        .relative()
         .flex_shrink_0()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().background)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(MODES.map(|mode| {
-            let active = current == mode;
-            let (id, label_key) = match mode {
-                TapUpstreamMode::MihomoLoopback => (
-                    "mitm-routing-upstream-loopback",
-                    "mitm.routing.upstream_loopback_short",
-                ),
-                TapUpstreamMode::Direct => (
-                    "mitm-routing-upstream-direct",
-                    "mitm.routing.upstream_direct_short",
-                ),
-            };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .h_full()
-                .px_2p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(transparent_black())
+        .w(px(196.))
+        .child(
+            Segmented::new("mitm-routing-upstream-segmented", items, mode_key(current))
+                .glass(true)
+                .full_width()
                 .disabled(disabled)
-                .when(!disabled, |btn| btn.cursor_pointer())
-                .selected(active)
-                .label(tr(lang, label_key))
-                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
-                .when(active, |btn| {
-                    btn.bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                        .font_medium()
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    switch_upstream_mode(this, mode, window, cx);
-                }))
-        }))
+                .on_change(move |value, window, cx| {
+                    let mode = if value.as_ref() == "direct" {
+                        TapUpstreamMode::Direct
+                    } else {
+                        TapUpstreamMode::MihomoLoopback
+                    };
+                    entity.update(cx, |this, cx| {
+                        switch_upstream_mode(this, mode, window, cx);
+                    });
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .children(MODES.map(|mode| {
+                    let id = match mode {
+                        TapUpstreamMode::MihomoLoopback => "mitm-routing-upstream-loopback",
+                        TapUpstreamMode::Direct => "mitm-routing-upstream-direct",
+                    };
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || id.into())
+                })),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2180,21 +2196,25 @@ fn render_capture_rules_section(
                             px(QUICK_ADD_CONTROL_HEIGHT),
                         )),
                 )
-                .child(
-                    Button::new("mitm-routing-quick-add-btn")
+                .child({
+                    let entity = cx.entity();
+                    div()
                         .debug_selector(|| "mitm-routing-quick-add-btn".into())
-                        .primary()
-                        .small()
-                        .h(px(QUICK_ADD_CONTROL_HEIGHT))
-                        .px_3()
-                        .disabled(busy)
-                        .when(!busy, |btn| btn.cursor_pointer())
-                        .icon(IconName::Plus)
-                        .label(tr(lang, "mitm.routing.add_domain"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            quick_add_target_domain(this, window, cx);
-                        })),
-                ),
+                        .flex_shrink_0()
+                        .child(
+                            CellButton::new("mitm-routing-quick-add-btn")
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
+                                .disabled(busy)
+                                .leading(CellIcon::Plus)
+                                .label(tr(lang, "mitm.routing.add_domain"))
+                                .on_click(move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        quick_add_target_domain(this, window, cx);
+                                    });
+                                }),
+                        )
+                }),
         )
         .when(show_bypass_chips, |col| {
             let mut chips = h_flex().w_full().items_center().gap_1p5().flex_wrap();
@@ -2409,31 +2429,29 @@ fn render_clean_rules_table(
                                 ),
                             ),
                         };
-                        let warning = cx.theme().warning;
-                        let dark = cx.theme().is_dark();
+                        let warning = ink(c::WARNING, cx);
+                        let dark = is_dark(cx);
                         h_flex()
                             .id(SharedString::from(format!(
                                 "mitm-routing-rule-conflict-{idx}-{c_idx}"
                             )))
                             .flex_shrink_0()
                             .items_center()
-                            .gap_1()
-                            .px(px(7.))
-                            .py(px(1.5))
-                            .rounded(px(999.))
-                            .bg(warning.opacity(if dark { 0.18 } else { 0.12 }))
-                            .border_1()
-                            .border_color(warning.opacity(if dark { 0.40 } else { 0.32 }))
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
-                            .font_semibold()
+                            .gap_n(space::_4)
+                            .px_n(space::_8)
+                            .py_n(space::_2)
+                            .type_style(style::CAPTION_MEDIUM)
                             .text_color(warning)
                             .cursor_default()
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .size(px(11.))
-                                    .text_color(warning),
+                            .capsule_look(
+                                Look::new()
+                                    .fill(ink_alpha(c::WARNING, if dark { 0.18 } else { 0.12 }, cx))
+                                    .border(
+                                        line::HAIRLINE,
+                                        ink_alpha(c::WARNING, if dark { 0.40 } else { 0.32 }, cx),
+                                    ),
                             )
+                            .child(CellIcon::TriangleAlert.el(I::XS, warning))
                             .child(badge_label)
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tooltip_text.clone()).build(window, cx)
@@ -2441,18 +2459,18 @@ fn render_clean_rules_table(
                     }))
                     .when_some(removable, |r, (kind, entry)| {
                         let btn_id = format!("mitm-routing-remove-rule-{idx}");
+                        let entity = cx.entity();
                         r.child(
-                            Button::new(SharedString::from(btn_id))
-                                .ghost()
-                                .xsmall()
-                                .h(px(22.))
-                                .w(px(22.))
+                            CellButton::new(SharedString::from(btn_id))
+                                .variant(ButtonVariant::Icon)
+                                .icon(CellIcon::Close)
+                                .icon_size(I::SM)
                                 .disabled(busy)
-                                .when(!busy, |btn| btn.cursor_pointer())
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    remove_target_and_dispatch(this, kind, &entry, window, cx);
-                                })),
+                                .on_click(move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        remove_target_and_dispatch(this, kind, &entry, window, cx);
+                                    });
+                                }),
                         )
                     }),
             ),

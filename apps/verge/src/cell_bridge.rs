@@ -7,8 +7,8 @@
 
 use cell_ui::palette as c;
 use cell_ui::prelude::*;
-use cell_ui::tokens::{self, icon as I, radius, role::line, space};
-use gpui_kit::{App, Hsla, Svg, px};
+use cell_ui::tokens::{icon as I, radius, role::line};
+use gpui_kit::{App, Hsla, ParentElement as _, Styled as _, Svg, px};
 
 /// Resolve any legacy `icons/<name>.svg` asset path (from gpui-kit components or Verge legacy calls)
 /// onto Cell's canonical Hugeicons Stroke Rounded SVG bytes (100% aligned with Cell iOS).
@@ -216,7 +216,3 @@ pub fn divider_h(cx: &App) -> gpui_kit::Div {
         .bg(ink(c::HAIRLINE, cx))
         .flex_shrink_0()
 }
-
-/// Compact Cell spacing tokens shortcut.
-pub use space as spacing;
-pub use tokens::style as type_scale;

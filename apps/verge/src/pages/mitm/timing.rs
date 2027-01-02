@@ -208,12 +208,13 @@ pub(super) fn render(flow: &TapFlowSummary, lang: Lang, cx: &App) -> AnyElement 
         ("mitm.timing.phases", phases),
         ("mitm.timing.points", points),
     ];
-    let theme = cx.theme();
+    let hairline = ink(c::HAIRLINE, cx);
+    let mono = SharedString::new_static(typeface::MONO);
     v_flex()
         .debug_selector(|| "mitm-timing-list".into())
         .w_full()
-        .p(px(14.))
-        .gap_3()
+        .p_n(space::_14)
+        .gap_n(space::_12)
         .children(
             sections
                 .into_iter()
@@ -221,43 +222,49 @@ pub(super) fn render(flow: &TapFlowSummary, lang: Lang, cx: &App) -> AnyElement 
                 .map(|(title, rows)| {
                     v_flex()
                         .w_full()
+                        .gap_n(space::_4)
                         .child(
                             div()
-                                .text_xs()
-                                .font_semibold()
-                                .pb_1()
+                                .type_style(style::LABEL_MEDIUM)
+                                .fg(cx)
+                                .pb_n(space::_2)
                                 .child(tr(lang, title)),
                         )
-                        .children(rows.into_iter().map(|(label, value)| {
-                            h_flex()
+                        .child(
+                            v_flex()
                                 .w_full()
-                                .py(px(6.))
-                                .gap_3()
-                                .items_start()
-                                .border_b_1()
-                                .border_color(theme.border.opacity(0.6))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(tr(lang, label)),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .max_w(relative(0.55))
-                                        .text_right()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .font_features(appearance::tabular_nums())
-                                        .text_xs()
-                                        .child(value),
-                                )
-                        }))
+                                .hairline_card(radius::CARD, c::CARD, cx)
+                                .children(rows.into_iter().enumerate().map(|(ix, (label, value))| {
+                                    h_flex()
+                                        .w_full()
+                                        .px_n(space::_12)
+                                        .py_n(space::_8)
+                                        .gap_n(space::_12)
+                                        .items_start()
+                                        .when(ix > 0, |row| row.border_t_1().border_color(hairline))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .type_style(style::LABEL)
+                                                .muted_fg(cx)
+                                                .child(tr(lang, label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .max_w(relative(0.55))
+                                                .text_right()
+                                                .font_family(mono.clone())
+                                                .type_style(style::LABEL.tabular())
+                                                .fg(cx)
+                                                .child(value),
+                                        )
+                                })),
+                        )
                 }),
         )
-        .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+        .child(div().type_style(style::CAPTION).muted_fg(cx).child(tr(
             lang,
             if no_samples {
                 "mitm.timing.no_samples"

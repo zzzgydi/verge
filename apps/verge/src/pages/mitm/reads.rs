@@ -1,12 +1,12 @@
-use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
-};
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
+use cell_ui::tokens::{radius, space, style};
+use cell_ui::typeface;
+use cell_ui::{Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, TwExt, TwSurfaceExt};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
-    appearance,
     domain::{McpAuditEntry, TapSessionStatus},
     i18n::{self, Lang, tr},
     pages::settings::mcp::{self, ParsedAuditReadScope},
@@ -95,20 +95,16 @@ pub(super) fn render_flow_reads(
         return None;
     }
 
-    let hairline = cx.theme().border;
-    let mono = cx.theme().mono_font_family.clone();
-    let dark = cx.theme().is_dark();
-    let muted_fg = cx.theme().muted_foreground;
+    let hairline = ink(c::HAIRLINE, cx);
+    let mono = SharedString::new_static(typeface::MONO);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
     let visible_count = summary.records.len();
     let total_count = summary.total_count;
 
     let rows = v_flex()
         .w_full()
-        .rounded(px(6.))
-        .bg(cx.theme().muted.opacity(if dark { 0.5 } else { 0.65 }))
-        .border_1()
-        .border_color(hairline.opacity(0.7))
         .overflow_hidden()
+        .hairline_card(radius::MD, c::MUTED, cx)
         .children(summary.records.into_iter().enumerate().map(|(ix, record)| {
             let entry_id = record.id;
             let scope_label = i18n::fmt(
@@ -119,26 +115,25 @@ pub(super) fn render_flow_reads(
             v_flex()
                 .debug_selector(move || format!("mitm-flow-read-{entry_id}"))
                 .w_full()
-                .px(px(10.))
-                .py(px(6.))
-                .gap(px(2.))
+                .px_n(space::_10)
+                .py_n(space::_6)
+                .gap_n(space::_2)
                 .when(ix + 1 < visible_count, |row| {
-                    row.border_b_1().border_color(hairline.opacity(0.5))
+                    row.border_b_1().border_color(hairline)
                 })
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
-                                .font_medium()
-                                .truncate()
-                                .text_color(cx.theme().foreground)
+                                .type_style(style::LABEL_MEDIUM)
+                                .truncate_line()
+                                .fg(cx)
                                 .child(record.caller),
                         )
                         .child(
@@ -146,8 +141,7 @@ pub(super) fn render_flow_reads(
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .font_family(mono.clone())
-                                .font_features(appearance::tabular_nums())
-                                .text_size(px(11.))
+                                .type_style(style::CAPTION.tabular())
                                 .text_color(muted_fg)
                                 .child(record.time_text),
                         ),
@@ -157,62 +151,56 @@ pub(super) fn render_flow_reads(
                         .debug_selector(move || format!("mitm-flow-read-scope-{entry_id}"))
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .text_color(cx.theme().primary)
+                        .type_style(style::CAPTION)
+                        .tone_fg(c::INFO, cx)
                         .child(scope_label),
                 )
         }));
 
+    let audit_entity = cx.entity();
     Some(
         v_flex()
             .debug_selector(|| "mitm-flow-reads".into())
             .w_full()
-            .gap_1p5()
-            .pt_2()
+            .gap_n(space::_6)
+            .pt_n(space::_8)
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_n(space::_8)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_n(space::_6)
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
+                                    .type_style(style::LABEL_MEDIUM)
+                                    .fg(cx)
                                     .child(tr(lang, "mitm.overview.reads.title")),
                             )
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(cx.theme().muted)
-                                    .font_family(mono)
-                                    .font_features(appearance::tabular_nums())
-                                    .text_size(px(10.5))
-                                    .text_color(muted_fg)
-                                    .child(total_count.to_string()),
+                                Badge::new(total_count.to_string())
+                                    .variant(BadgeVariant::Secondary),
                             ),
                     )
                     .child(
-                        Button::new("mitm-flow-reads-full-audit")
+                        div()
                             .debug_selector(|| "mitm-flow-reads-full-audit".into())
-                            .ghost()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label(tr(lang, "mitm.overview.reads.full_audit"))
-                            .tooltip(tr(lang, "mitm.overview.reads.full_audit_tooltip"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_mcp_audit_dialog(window, cx);
-                            })),
+                            .flex_shrink_0()
+                            .child(
+                                CellButton::new("mitm-flow-reads-full-audit")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ControlSize::Small)
+                                    .label(tr(lang, "mitm.overview.reads.full_audit"))
+                                    .on_click(move |_, window, cx| {
+                                        audit_entity.update(cx, |this, cx| {
+                                            this.open_mcp_audit_dialog(window, cx);
+                                        });
+                                    }),
+                            ),
                     ),
             )
             .child(rows)
@@ -220,7 +208,7 @@ pub(super) fn render_flow_reads(
                 col.child(
                     div()
                         .debug_selector(|| "mitm-flow-reads-truncated".into())
-                        .text_size(px(11.))
+                        .type_style(style::CAPTION)
                         .text_color(muted_fg)
                         .child(i18n::fmt(
                             lang,

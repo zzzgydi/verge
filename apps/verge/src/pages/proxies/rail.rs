@@ -1,11 +1,17 @@
 use super::ProxyPage;
 use crate::{
-    appearance::{self, metrics},
     domain::{AppError, ProxySnapshot, TailscaleSettings},
     i18n::tr,
-    pages::home::nodes::{NodeSummary, horizontal_segment_radii, lerp_hsla, scale_shadows},
+    pages::home::nodes::{NodeSummary, horizontal_segment_radii, lerp_hsla},
 };
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use cell_ui::palette as c;
+use cell_ui::prelude::{
+    Look, TwExt as _, TwSurfaceExt as _, ink, ink_alpha,
+};
+use cell_ui::skin;
+use cell_ui::theme::is_dark;
+use cell_ui::tokens::{radius, role::{control, line}, space, style};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -69,9 +75,18 @@ impl GroupSpectrumSummary {
 }
 
 fn subgroup_tier_color(cx: &App) -> Hsla {
-    cx.theme()
-        .primary
-        .opacity(if cx.theme().is_dark() { 0.65 } else { 0.55 })
+    ink_alpha(c::INFO, if is_dark(cx) { 0.72 } else { 0.62 }, cx)
+}
+
+fn cell_tier_color(label_key: &str, cx: &App) -> Hsla {
+    match label_key {
+        "home.nodes_low" => ink(c::SUCCESS, cx),
+        "home.nodes_slow" => ink(c::WARNING, cx),
+        "home.nodes_high" => ink(c::NEON_STRONG, cx),
+        "home.nodes_failed" => ink(c::DESTRUCTIVE, cx),
+        "home.nodes_untested" => ink(c::WHISPER_FOREGROUND, cx),
+        _ => subgroup_tier_color(cx),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -594,7 +609,7 @@ pub(super) fn render_inline(
     h_flex()
         .debug_selector(|| "proxies-latency-strip".into())
         .flex_shrink_0()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .h_n(control::SMALL)
         .items_center()
         .child(render_spectrum(
             group_index,
@@ -614,7 +629,6 @@ fn render_spectrum(
     cx: &mut Context<ProxyPage>,
 ) -> impl IntoElement {
     let lang = page.lang;
-    let dark = cx.theme().is_dark();
     let total = summary.total();
     let highlight_t = page.rail_overlay.spectrum_highlight.value.clamp(0.0, 1.0);
     let popover_frame = page.rail_overlay.popover.frame();
@@ -623,13 +637,13 @@ fn render_spectrum(
         .nodes
         .tiers(cx)
         .into_iter()
-        .map(|(_, count, color)| (count, color))
+        .map(|(label_key, count, _)| (count, cell_tier_color(label_key, cx)))
         .chain([(summary.subgroups, subgroup_tier_color(cx))])
         .filter(|(count, _)| *count > 0)
         .collect();
     let seg_count = active_segments.len();
-    let idle_border = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
-    let active_border = cx.theme().primary.opacity(if dark { 0.85 } else { 0.75 });
+    let idle_border = ink(c::HAIRLINE, cx);
+    let active_border = ink(c::HAIRLINE_STRONG, cx);
 
     let bounds_cell = page.rail_overlay.trigger_bounds.clone();
     let bounds_tracker = canvas(
@@ -641,53 +655,57 @@ fn render_spectrum(
     .absolute()
     .size_full();
 
-    let capsule =
-        h_flex()
-            .debug_selector(|| "proxies-latency-capsule".into())
-            .w_full()
-            .h(px(geom.capsule_height))
-            .p(px(1.))
-            .rounded(px(geom.capsule_radius))
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(lerp_hsla(idle_border, active_border, highlight_t))
-            .gap(px(1.5))
-            .when(total > 0 && seg_count > 0, |bar| {
-                bar.children(active_segments.into_iter().enumerate().map(
-                    |(index, (count, color))| {
-                        let radii = horizontal_segment_radii(index, seg_count, geom.inner_radius);
-                        div()
-                            .when(index == 0, |seg| {
-                                seg.debug_selector(|| "proxies-latency-segment-first".into())
-                            })
-                            .when(index + 1 == seg_count && index > 0, |seg| {
-                                seg.debug_selector(|| "proxies-latency-segment-last".into())
-                            })
-                            .h_full()
-                            .flex_grow(count as f32)
-                            .min_w(px(radii.min_extent))
-                            .rounded_l(px(radii.start))
-                            .rounded_r(px(radii.end))
-                            .bg(color)
-                    },
-                ))
-            });
+    let capsule = h_flex()
+        .debug_selector(|| "proxies-latency-capsule".into())
+        .w_full()
+        .h_n(geom.capsule_height)
+        .p(px(1.))
+        .gap(px(1.5))
+        .when(total > 0 && seg_count > 0, |bar| {
+            bar.children(active_segments.into_iter().enumerate().map(
+                |(index, (count, color))| {
+                    let radii = horizontal_segment_radii(index, seg_count, geom.inner_radius);
+                    div()
+                        .when(index == 0, |seg| {
+                            seg.debug_selector(|| "proxies-latency-segment-first".into())
+                        })
+                        .when(index + 1 == seg_count && index > 0, |seg| {
+                            seg.debug_selector(|| "proxies-latency-segment-last".into())
+                        })
+                        .h_full()
+                        .flex_grow(count as f32)
+                        .min_w_n(radii.min_extent)
+                        .rounded_l(px(radii.start))
+                        .rounded_r(px(radii.end))
+                        .bg(color)
+                },
+            ))
+        })
+        .capsule_look(
+            Look::new()
+                .fill(ink(c::MUTED, cx))
+                .border(
+                    line::HAIRLINE,
+                    lerp_hsla(idle_border, active_border, highlight_t),
+                ),
+        );
+
+    let halo_look = if highlight_t > 0.001 {
+        Look::new()
+            .fill(ink_alpha(c::ACCENT, highlight_t, cx))
+            .shadows(skin::shadows_at(skin::raised(cx), highlight_t))
+    } else {
+        Look::new()
+    };
 
     let halo = div()
         .w_full()
-        .h(px(geom.halo_height))
-        .rounded(px(geom.halo_radius))
+        .h_n(geom.halo_height)
         .flex()
         .items_center()
         .justify_center()
-        .when(highlight_t > 0.001, |wrap| {
-            wrap.bg(cx.theme().accent.opacity(highlight_t))
-                .shadow(scale_shadows(
-                    appearance::elevated_pill_shadows(cx),
-                    highlight_t,
-                ))
-        })
-        .child(capsule);
+        .child(capsule)
+        .capsule_look(halo_look);
 
     div()
         .id("proxies-latency-spectrum")
@@ -756,10 +774,10 @@ fn render_popover(
         .nodes
         .tiers(cx)
         .into_iter()
-        .map(|(label, count, color)| (label, count, color, None))
+        .map(|(label_key, count, _)| (label_key, count, cell_tier_color(label_key, cx), None))
         .chain(subgroup);
 
-    let tier_rows = v_flex().gap(px(8.)).children(tiers_with_subgroups.map(
+    let tier_rows = v_flex().gap_n(space::_8).children(tiers_with_subgroups.map(
         |(label_key, count, color, selector)| {
             let pct = summary.percent(count);
             let fraction = if total == 0 {
@@ -769,49 +787,40 @@ fn render_popover(
             };
             v_flex()
                 .when_some(selector, |row, sel| row.debug_selector(move || sel.into()))
-                .gap(px(4.))
+                .gap_n(space::_4)
                 .child(
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .text_xs()
-                        .line_height(px(16.))
+                        .gap_n(space::_8)
+                        .type_style(style::LABEL)
                         .child(
                             h_flex()
                                 .min_w_0()
                                 .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .size(px(7.))
-                                        .flex_shrink_0()
-                                        .rounded(px(3.5))
-                                        .bg(color),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(tr(lang, label_key)),
-                                ),
+                                .gap_n(space::_6)
+                                .child(div().sq(7.).round_full().bg(color))
+                                .child(div().muted_fg(cx).child(tr(lang, label_key))),
                         )
                         .child(
                             h_flex()
                                 .flex_shrink_0()
                                 .items_center()
-                                .gap_2()
-                                .font_features(appearance::tabular_nums())
+                                .gap_n(space::_8)
                                 .child(
                                     div()
-                                        .font_semibold()
-                                        .text_color(cx.theme().foreground)
+                                        .type_style(style::LABEL_MEDIUM.tabular())
+                                        .mono()
+                                        .fg(cx)
                                         .child(count.to_string()),
                                 )
                                 .child(
                                     div()
-                                        .w(px(32.))
+                                        .w_n(36.)
                                         .text_right()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::LABEL.tabular())
+                                        .mono()
+                                        .muted_fg(cx)
                                         .child(format!("{pct}%")),
                                 ),
                         ),
@@ -819,19 +828,18 @@ fn render_popover(
                 .child(
                     div()
                         .w_full()
-                        .h(px(TIER_TRACK_HEIGHT))
-                        .rounded(px(TIER_TRACK_HEIGHT / 2.0))
-                        .bg(cx.theme().muted)
+                        .h_n(TIER_TRACK_HEIGHT)
                         .when(count > 0, |track| {
                             track.child(
                                 div()
                                     .h_full()
                                     .w(relative(fraction))
-                                    .min_w(px(TIER_TRACK_HEIGHT))
-                                    .rounded(px(TIER_TRACK_HEIGHT / 2.0))
+                                    .min_w_n(TIER_TRACK_HEIGHT)
+                                    .round_full()
                                     .bg(color),
                             )
-                        }),
+                        })
+                        .pill_surface(c::MUTED, cx),
                 )
         },
     ));
@@ -840,7 +848,7 @@ fn render_popover(
 
     div()
         .id("proxies-latency-popover-bridge")
-        .pt(px(10.))
+        .pt_n(space::_10)
         .on_hover(cx.listener(|this, hovered, window, cx| {
             if window.is_window_active() {
                 this.rail_overlay.set_popover_hovered(*hovered, cx);
@@ -867,57 +875,48 @@ fn render_popover(
                 .relative()
                 .top(px(popover_frame.slide_y_px))
                 .opacity(popover_frame.opacity)
-                .w(px(320.))
-                .p(px(14.))
-                .gap(px(10.))
-                .rounded(px(metrics::PANEL_RADIUS))
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().border)
-                .shadow(appearance::panel_shadows(cx))
+                .w_n(320.)
+                .p_n(space::_14)
+                .gap_n(space::_10)
                 .child(
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             h_flex()
                                 .min_w_0()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(cx.theme().popover_foreground)
+                                        .truncate_line()
+                                        .type_style(style::BASE_MEDIUM)
+                                        .fg(cx)
                                         .child(tr(lang, "proxies.group_latency_gradient")),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(cx.theme().muted)
-                                        .text_size(px(11.))
-                                        .line_height(px(14.))
-                                        .font_medium()
-                                        .font_features(appearance::tabular_nums())
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(total.to_string()),
+                                        .pxy(space::_6, space::_2)
+                                        .type_style(style::CAPTION_MEDIUM.tabular())
+                                        .mono()
+                                        .muted_fg(cx)
+                                        .child(total.to_string())
+                                        .pill_surface(c::MUTED, cx),
                                 ),
                         )
                         .child(
                             div()
-                                .max_w(px(110.))
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .max_w_n(110.)
+                                .truncate_line()
+                                .type_style(style::LABEL)
+                                .muted_fg(cx)
                                 .child(group_name),
                         ),
                 )
-                .child(tier_rows),
+                .child(tier_rows)
+                .squircle_look(radius::CARD, skin::floating(cx)),
         )
 }

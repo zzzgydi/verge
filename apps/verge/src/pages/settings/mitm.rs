@@ -1,29 +1,29 @@
 use std::path::{Path, PathBuf};
 
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
+use cell_ui::tokens::{radius, role::line, space, style as ts};
+use cell_ui::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Look,
+    SegmentItem, Segmented, Switch, SwitchSize, TwExt as _, TwSurfaceExt as _,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::{Input, Textarea, TextareaState},
+    WindowExt as _, h_flex,
+    input::{Textarea, TextareaState},
     notification::Notification,
     scroll::ScrollableElement as _,
-    switch::Switch,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::components::{
-    SettingsSearch, SettingsSection, field, secondary_text_color, segmented_group, segmented_option,
+    SettingsSearch, SettingsSection, cell_button_box, cell_button_tip, cell_mono_chip,
+    cell_segmented_box, field, secondary_text_color,
 };
 use super::qr::{QrCode, render_qr_canvas};
-use crate::appearance::{self, metrics};
 use crate::domain::TapScopeMode;
 use crate::i18n::{self, Lang, tr};
-use crate::pages::components::status_pill;
-use crate::pages::mitm::{
-    ca_trust_badge, format_line_list, parse_line_list, semantic_pill, validate_storage_mb,
-};
-use crate::pages::selectable_text;
+use crate::pages::mitm::{format_line_list, parse_line_list, validate_storage_mb};
 use crate::tap::{TapCaptureConfig, TapUpstreamMode};
 use crate::ui::UiAction;
 use crate::view::MainView;
@@ -54,27 +54,25 @@ pub(crate) fn push_mitm_ca_exported_notification(
             let reveal_path = reveal_path.clone();
             let copy_path = copy_path.clone();
             h_flex()
-                .pt_2()
-                .gap_2()
+                .pt_n(space::_8)
+                .gap_n(space::_8)
                 .items_center()
-                .child(
+                .child(cell_button_box(
+                    "mitm-reveal-exported-ca",
                     Button::new("mitm-reveal-exported-ca")
-                        .debug_selector(|| "mitm-reveal-exported-ca".into())
-                        .outline()
-                        .xsmall()
-                        .cursor_pointer()
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
                         .label(tr(lang, "mitm.cert.reveal"))
                         .on_click(move |_, _, cx| {
                             cx.reveal_path(Path::new(&reveal_path));
                         }),
-                )
-                .child(
+                ))
+                .child(cell_button_box(
+                    "mitm-copy-exported-ca",
                     Button::new("mitm-copy-exported-ca")
-                        .debug_selector(|| "mitm-copy-exported-ca".into())
-                        .outline()
-                        .xsmall()
-                        .cursor_pointer()
-                        .icon(IconName::Copy)
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
+                        .leading(Icon::Copy)
                         .label(tr(lang, "mitm.action.copy"))
                         .on_click(move |_, window, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
@@ -83,10 +81,27 @@ pub(crate) fn push_mitm_ca_exported_notification(
                                 cx,
                             );
                         }),
-                )
+                ))
                 .into_any_element()
         });
     window.push_notification(note, cx);
+}
+
+fn ca_trust_cell_badge(
+    ca_trusted: Option<bool>,
+    ca_cert_path: Option<&str>,
+) -> (&'static str, BadgeVariant, Icon) {
+    match ca_trusted {
+        Some(true) => ("mitm.cert.trusted", BadgeVariant::Primary, Icon::CheckOk),
+        Some(false) => ("mitm.cert.untrusted", BadgeVariant::Danger, Icon::Alert),
+        None => {
+            if ca_cert_path.is_some_and(|p| !p.is_empty()) {
+                ("mitm.cert.unknown", BadgeVariant::Secondary, Icon::Info)
+            } else {
+                ("mitm.cert.uninitialized", BadgeVariant::Secondary, Icon::CircleDashed)
+            }
+        }
+    }
 }
 
 pub(super) fn render(
@@ -96,9 +111,6 @@ pub(super) fn render(
 ) -> Vec<SettingsSection> {
     let lang = view.lang();
     let category_label = tr(lang, "settings.nav.mitm");
-    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
-    let mono = cx.theme().mono_font_family.clone();
-    let hairline = cx.theme().border;
 
     let tap_status = &view.state.tap_status;
     let running = tap_status.running;
@@ -140,8 +152,8 @@ pub(super) fn render(
             .map(|info| info.path.as_str())
             .filter(|path| !path.is_empty())
     });
-    let (trust_label, trust_color) =
-        ca_trust_badge(lang, tap_status.ca_trusted, effective_ca_path, cx);
+    let (trust_key, trust_variant, trust_icon) =
+        ca_trust_cell_badge(tap_status.ca_trusted, effective_ca_path);
 
     let active_proxy_addr = running.then(|| {
         tap_status
@@ -162,10 +174,18 @@ pub(super) fn render(
 
     if let Some(proxy_addr) = active_proxy_addr {
         let copy_proxy_addr = proxy_addr.clone();
-        let (status_color, status_label) = if paused {
-            (cx.theme().warning, tr(lang, "mitm.status.paused"))
+        let (status_variant, status_icon, status_label) = if paused {
+            (
+                BadgeVariant::Outline,
+                Icon::Pause,
+                tr(lang, "mitm.status.paused"),
+            )
         } else {
-            (cx.theme().success, tr(lang, "mitm.status.running"))
+            (
+                BadgeVariant::Primary,
+                Icon::Activity,
+                tr(lang, "mitm.status.running"),
+            )
         };
         cert_section = cert_section.row(
             field()
@@ -179,35 +199,26 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_1p5()
-                        .child(status_pill(status_color, status_label, cx))
+                        .gap_n(space::_8)
                         .child(
-                            div()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(6.))
-                                .bg(cx.theme().muted)
-                                .border_1()
-                                .border_color(hairline.opacity(0.8))
-                                .font_features(appearance::tabular_nums())
-                                .child(
-                                    selectable_text("mitm-active-port-addr", proxy_addr)
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(cx.theme().foreground),
-                                ),
+                            Badge::new(status_label)
+                                .variant(status_variant)
+                                .icon(status_icon),
                         )
-                        .child(
+                        .child(cell_mono_chip(
+                            None,
+                            "mitm-active-port-addr",
+                            proxy_addr,
+                            false,
+                            cx,
+                        ))
+                        .child(cell_button_tip(
+                            "mitm-copy-active-port-tip",
+                            Some("mitm-copy-active-port"),
+                            tr(lang, "mitm.action.copy"),
                             Button::new("mitm-copy-active-port")
-                                .debug_selector(|| "mitm-copy-active-port".into())
-                                .outline()
-                                .small()
-                                .w(control_height)
-                                .h(control_height)
-                                .cursor_pointer()
-                                .icon(IconName::Copy)
-                                .accessibility_label(tr(lang, "mitm.action.copy"))
-                                .tooltip(tr(lang, "mitm.action.copy"))
+                                .variant(ButtonVariant::Icon)
+                                .icon(Icon::Copy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_proxy_addr.clone(),
@@ -217,7 +228,7 @@ pub(super) fn render(
                                         cx,
                                     );
                                 })),
-                        ),
+                        )),
                 ),
         );
     }
@@ -244,23 +255,24 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2()
-                        .child(semantic_pill(trust_label, trust_color, cx))
+                        .gap_n(space::_8)
                         .child(
+                            Badge::new(tr(lang, trust_key))
+                                .variant(trust_variant)
+                                .icon(trust_icon),
+                        )
+                        .child(cell_button_box(
+                            "mitm-trust-ca-btn",
                             Button::new("mitm-trust-ca-btn")
-                                .debug_selector(|| "mitm-trust-ca-btn".into())
-                                .primary()
-                                .small()
-                                .h(control_height)
-                                .loading(busy)
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Small)
                                 .disabled(busy || !has_ca_file)
-                                .when(!busy && has_ca_file, |b| b.cursor_pointer())
-                                .icon(IconName::Check)
+                                .leading(Icon::Check)
                                 .label(tr(lang, "mitm.cert.trust_action"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dispatch(UiAction::InstallTapCaCert, cx);
                                 })),
-                        ),
+                        )),
                 ),
         )
         .row(
@@ -275,33 +287,27 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2()
-                        .child(
+                        .gap_n(space::_8)
+                        .child(cell_button_box(
+                            "mitm-export-ca-btn",
                             Button::new("mitm-export-ca-btn")
-                                .debug_selector(|| "mitm-export-ca-btn".into())
-                                .outline()
-                                .small()
-                                .h(control_height)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .disabled(busy || !has_ca_file)
-                                .when(!busy && has_ca_file, |b| b.cursor_pointer())
-                                .icon(IconName::ExternalLink)
+                                .leading(Icon::ArrowUpRight)
                                 .label(tr(lang, "mitm.cert.export_action"))
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     prompt_and_export_ca(cx);
                                 })),
-                        )
+                        ))
                         .when(has_ca_file, |row| {
-                            row.child(
+                            row.child(cell_button_tip(
+                                "mitm-copy-ca-path-tip",
+                                Some("mitm-copy-ca-path"),
+                                tr(lang, "mitm.action.copy"),
                                 Button::new("mitm-copy-ca-path")
-                                    .debug_selector(|| "mitm-copy-ca-path".into())
-                                    .outline()
-                                    .small()
-                                    .w(control_height)
-                                    .h(control_height)
-                                    .cursor_pointer()
-                                    .icon(IconName::Copy)
-                                    .accessibility_label(tr(lang, "mitm.action.copy"))
-                                    .tooltip(tr(lang, "mitm.action.copy"))
+                                    .variant(ButtonVariant::Icon)
+                                    .icon(Icon::Copy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy_ca_path.clone(),
@@ -311,7 +317,7 @@ pub(super) fn render(
                                             cx,
                                         );
                                     })),
-                            )
+                            ))
                         }),
                 ),
         );
@@ -341,35 +347,22 @@ pub(super) fn render(
             ])
             .child(
                 h_flex()
-                    .w_full()
                     .justify_end()
                     .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(6.))
-                            .bg(cx.theme().muted)
-                            .border_1()
-                            .border_color(hairline.opacity(0.8))
-                            .font_features(appearance::tabular_nums())
-                            .child(
-                                selectable_text("mitm-mobile-cert-url", cert_download_url)
-                                    .font_family(mono)
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground),
-                            ),
-                    )
-                    .child(
+                    .gap_n(space::_8)
+                    .child(cell_mono_chip(
+                        None,
+                        "mitm-mobile-cert-url",
+                        cert_download_url,
+                        false,
+                        cx,
+                    ))
+                    .child(cell_button_box(
+                        "mitm-show-cert-qr",
                         Button::new("mitm-show-cert-qr")
-                            .debug_selector(|| "mitm-show-cert-qr".into())
-                            .outline()
-                            .small()
-                            .h(control_height)
-                            .cursor_pointer()
-                            .icon(IconName::LayoutDashboard)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
+                            .leading(Icon::QrCode)
                             .label(tr(lang, "mitm.cert.qr_button"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 open_cert_qr_dialog(
@@ -380,18 +373,14 @@ pub(super) fn render(
                                     cx,
                                 );
                             })),
-                    )
-                    .child(
+                    ))
+                    .child(cell_button_tip(
+                        "mitm-copy-cert-url-tip",
+                        Some("mitm-copy-cert-url"),
+                        tr(lang, "mitm.action.copy"),
                         Button::new("mitm-copy-cert-url")
-                            .debug_selector(|| "mitm-copy-cert-url".into())
-                            .outline()
-                            .small()
-                            .w(control_height)
-                            .h(control_height)
-                            .cursor_pointer()
-                            .icon(IconName::Copy)
-                            .accessibility_label(tr(lang, "mitm.action.copy"))
-                            .tooltip(tr(lang, "mitm.action.copy"))
+                            .variant(ButtonVariant::Icon)
+                            .icon(Icon::Copy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_cert_url.clone(),
@@ -401,7 +390,7 @@ pub(super) fn render(
                                     cx,
                                 );
                             })),
-                    ),
+                    )),
             ),
     );
 
@@ -420,6 +409,9 @@ pub(super) fn render(
             ("bypass", bypass_count.as_str()),
         ],
     );
+
+    let quic_owner = cx.entity();
+    let clear_owner = cx.entity();
 
     let scope_section = SettingsSection::new()
         .id("settings-mitm-scope")
@@ -457,19 +449,17 @@ pub(super) fn render(
                     "pinning", "tls", "rules", "域名", "目标", "进程", "应用", "直通", "忽略",
                     "绕过", "规则",
                 ])
-                .child(
+                .child(cell_button_box(
+                    "mitm-scope-rules-configure",
                     Button::new("mitm-scope-rules-configure")
-                        .debug_selector(|| "mitm-scope-rules-configure".into())
-                        .outline()
-                        .small()
-                        .h(control_height)
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Small)
                         .disabled(busy)
-                        .when(!busy, |b| b.cursor_pointer())
                         .label(tr(lang, "mitm.scope.rules_configure"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             open_scope_rules_dialog(this, window, cx);
                         })),
-                ),
+                )),
         )
         .row(
             field()
@@ -480,21 +470,20 @@ pub(super) fn render(
                     "mitm", "quic", "udp", "443", "http3", "auto", "自动", "拦截", "回退",
                 ])
                 .child(
-                    Switch::new("mitm-block-quic-switch")
-                        .accessibility_label(tr(lang, "mitm.scope.block_quic_label"))
-                        .checked(block_quic)
+                    Switch::new("mitm-block-quic-switch", block_quic)
+                        .size(SwitchSize::Medium)
                         .disabled(busy)
-                        .when(!busy, |s| s.cursor_pointer())
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            let checked = *checked;
-                            this.mitm_page.update(cx, |page, cx| {
-                                page.scope_block_quic = checked;
-                                cx.notify();
+                        .on_change(move |checked, window, cx| {
+                            quic_owner.update(cx, |this, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.scope_block_quic = checked;
+                                    cx.notify();
+                                });
+                                let mut config = this.state.tap_status.config.normalized();
+                                config.block_quic = checked;
+                                dispatch_scope_config(this, config, false, window, cx);
                             });
-                            let mut config = this.state.tap_status.config.normalized();
-                            config.block_quic = checked;
-                            dispatch_scope_config(this, config, false, window, cx);
-                        })),
+                        }),
                 ),
         )
         .row(
@@ -507,21 +496,20 @@ pub(super) fn render(
                     "历史", "开启", "抓包", "重置",
                 ])
                 .child(
-                    Switch::new("mitm-clear-on-start-switch")
-                        .accessibility_label(tr(lang, "mitm.scope.clear_on_start_label"))
-                        .checked(clear_on_start)
+                    Switch::new("mitm-clear-on-start-switch", clear_on_start)
+                        .size(SwitchSize::Medium)
                         .disabled(busy)
-                        .when(!busy, |s| s.cursor_pointer())
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            let checked = *checked;
-                            this.mitm_page.update(cx, |page, cx| {
-                                page.scope_clear_on_start = checked;
-                                cx.notify();
+                        .on_change(move |checked, window, cx| {
+                            clear_owner.update(cx, |this, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.scope_clear_on_start = checked;
+                                    cx.notify();
+                                });
+                                let mut config = this.state.tap_status.config.normalized();
+                                config.clear_on_start = checked;
+                                dispatch_scope_config(this, config, false, window, cx);
                             });
-                            let mut config = this.state.tap_status.config.normalized();
-                            config.clear_on_start = checked;
-                            dispatch_scope_config(this, config, false, window, cx);
-                        })),
+                        }),
                 ),
         )
         .row(
@@ -536,42 +524,36 @@ pub(super) fn render(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(
-                                    div()
-                                        .w(px(88.))
-                                        .h(control_height)
-                                        .flex_shrink_0()
-                                        .font_features(appearance::tabular_nums())
-                                        .child(gpui_kit::Styled::h(
-                                            Input::new(&storage_input).small().disabled(busy),
-                                            control_height,
-                                        )),
+                                    div().w(px(92.)).flex_shrink_0().child(
+                                        CellInput::new(&storage_input)
+                                            .size(ControlSize::Small)
+                                            .disabled(busy),
+                                    ),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(ts::LABEL)
+                                        .muted_fg(cx)
                                         .child("MB"),
                                 ),
                         )
-                        .child(
+                        .child(cell_button_box(
+                            "mitm-storage-save",
                             Button::new("mitm-storage-save")
-                                .debug_selector(|| "mitm-storage-save".into())
-                                .small()
-                                .h(control_height)
-                                .outline()
+                                .variant(ButtonVariant::Secondary)
+                                .size(ControlSize::Small)
                                 .disabled(busy)
-                                .when(!busy, |b| b.cursor_pointer())
                                 .label(tr(lang, "common.save"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     save_storage_limit(this, window, cx);
                                 })),
-                        ),
+                        )),
                 ),
         );
 
@@ -584,36 +566,40 @@ fn render_mode_toggle(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement + use<> {
-    const MODES: [TapScopeMode; 2] = [TapScopeMode::Targeted, TapScopeMode::AllHttp];
-    segmented_group(cx)
-        .id("mitm-scope-mode-group")
-        .debug_selector(|| "mitm-scope-mode-group".into())
-        .flex_shrink_0()
-        .children(MODES.map(|mode| {
-            let active = current == mode;
-            let (id, label_key) = match mode {
-                TapScopeMode::Targeted => ("mitm-mode-targeted", "mitm.scope.mode_targeted"),
-                TapScopeMode::AllHttp => ("mitm-mode-all", "mitm.scope.mode_all"),
+    let active_value = match current {
+        TapScopeMode::Targeted => "targeted",
+        TapScopeMode::AllHttp => "all",
+    };
+    cell_segmented_box(
+        "mitm-scope-mode-group",
+        Segmented::new(
+            "mitm-scope-mode-group",
+            vec![
+                SegmentItem::new("targeted", tr(lang, "mitm.scope.mode_targeted")),
+                SegmentItem::new("all", tr(lang, "mitm.scope.mode_all")),
+            ],
+            active_value,
+        )
+        .disabled(disabled)
+        .on_change(cx.listener(move |this, val: &SharedString, window, cx| {
+            let mode = match val.as_ref() {
+                "all" => TapScopeMode::AllHttp,
+                _ => TapScopeMode::Targeted,
             };
-            segmented_option(id, tr(lang, label_key), active, cx)
-                .debug_selector(move || id.into())
-                .disabled(disabled)
-                .when(!disabled, |b| b.cursor_pointer())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.state.tap_status.config.scope_mode == mode
-                        && this.mitm_page.read(cx).scope_mode == mode
-                    {
-                        return;
-                    }
-                    this.mitm_page.update(cx, |page, cx| {
-                        page.scope_mode = mode;
-                        cx.notify();
-                    });
-                    let mut config = this.state.tap_status.config.normalized();
-                    config.scope_mode = mode;
-                    dispatch_scope_config(this, config, false, window, cx);
-                }))
-        }))
+            if this.state.tap_status.config.scope_mode == mode
+                && this.mitm_page.read(cx).scope_mode == mode
+            {
+                return;
+            }
+            this.mitm_page.update(cx, |page, cx| {
+                page.scope_mode = mode;
+                cx.notify();
+            });
+            let mut config = this.state.tap_status.config.normalized();
+            config.scope_mode = mode;
+            dispatch_scope_config(this, config, false, window, cx);
+        })),
+    )
 }
 
 fn render_upstream_toggle(
@@ -622,38 +608,40 @@ fn render_upstream_toggle(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement + use<> {
-    const MODES: [TapUpstreamMode; 2] = [TapUpstreamMode::MihomoLoopback, TapUpstreamMode::Direct];
-    segmented_group(cx)
-        .id("mitm-scope-upstream-group")
-        .debug_selector(|| "mitm-scope-upstream-group".into())
-        .flex_shrink_0()
-        .children(MODES.map(|mode| {
-            let active = current == mode;
-            let (id, label_key) = match mode {
-                TapUpstreamMode::MihomoLoopback => {
-                    ("mitm-upstream-loopback", "mitm.scope.upstream_loopback")
-                }
-                TapUpstreamMode::Direct => ("mitm-upstream-direct", "mitm.scope.upstream_direct"),
+    let active_value = match current {
+        TapUpstreamMode::MihomoLoopback => "loopback",
+        TapUpstreamMode::Direct => "direct",
+    };
+    cell_segmented_box(
+        "mitm-scope-upstream-group",
+        Segmented::new(
+            "mitm-scope-upstream-group",
+            vec![
+                SegmentItem::new("loopback", tr(lang, "mitm.scope.upstream_loopback")),
+                SegmentItem::new("direct", tr(lang, "mitm.scope.upstream_direct")),
+            ],
+            active_value,
+        )
+        .disabled(disabled)
+        .on_change(cx.listener(move |this, val: &SharedString, window, cx| {
+            let mode = match val.as_ref() {
+                "direct" => TapUpstreamMode::Direct,
+                _ => TapUpstreamMode::MihomoLoopback,
             };
-            segmented_option(id, tr(lang, label_key), active, cx)
-                .debug_selector(move || id.into())
-                .disabled(disabled)
-                .when(!disabled, |b| b.cursor_pointer())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.state.tap_status.config.upstream_mode == mode
-                        && this.mitm_page.read(cx).scope_upstream_mode == mode
-                    {
-                        return;
-                    }
-                    this.mitm_page.update(cx, |page, cx| {
-                        page.scope_upstream_mode = mode;
-                        cx.notify();
-                    });
-                    let mut config = this.state.tap_status.config.normalized();
-                    config.upstream_mode = mode;
-                    dispatch_scope_config(this, config, false, window, cx);
-                }))
-        }))
+            if this.state.tap_status.config.upstream_mode == mode
+                && this.mitm_page.read(cx).scope_upstream_mode == mode
+            {
+                return;
+            }
+            this.mitm_page.update(cx, |page, cx| {
+                page.scope_upstream_mode = mode;
+                cx.notify();
+            });
+            let mut config = this.state.tap_status.config.normalized();
+            config.upstream_mode = mode;
+            dispatch_scope_config(this, config, false, window, cx);
+        })),
+    )
 }
 
 fn dispatch_scope_config(
@@ -718,8 +706,7 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
 
     let owner = cx.entity();
     window.open_dialog(cx, move |dialog, _, cx| {
-        let mono = cx.theme().mono_font_family.clone();
-        let fg = cx.theme().foreground;
+        let fg = ink(c::FOREGROUND, cx);
         let secondary = secondary_text_color(cx);
         let busy = owner.read(cx).state.tap_busy;
 
@@ -731,32 +718,24 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
             v_flex()
                 .debug_selector(move || debug_id.into())
                 .w_full()
-                .gap(px(6.))
+                .gap_n(space::_6)
                 .child(
                     v_flex()
-                        .gap(px(2.))
+                        .gap_n(space::_2)
                         .child(
                             div()
-                                .text_sm()
-                                .line_height(px(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_style(ts::BASE_MEDIUM)
                                 .text_color(fg)
                                 .child(tr(lang, label_key)),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .line_height(px(17.))
+                                .type_style(ts::NOTE)
                                 .text_color(secondary)
                                 .child(tr(lang, desc_key)),
                         ),
                 )
-                .child(
-                    Textarea::new(textarea)
-                        .font_family(mono.clone())
-                        .disabled(busy)
-                        .h(height),
-                )
+                .child(Textarea::new(textarea).mono().disabled(busy).h(height))
         };
 
         let body = div()
@@ -769,7 +748,7 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
             .child(
                 v_flex()
                     .w_full()
-                    .gap_4()
+                    .gap_n(space::_16)
                     .px(px(2.))
                     .py(px(2.))
                     .child(rule_field(
@@ -814,13 +793,13 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .child(
+                    .gap_n(space::_8)
+                    .child(cell_button_box(
+                        "mitm-scope-reset",
                         Button::new("mitm-scope-reset")
-                            .debug_selector(|| "mitm-scope-reset".into())
-                            .outline()
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
                             .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
                             .label(tr(lang, "mitm.scope.reset"))
                             .on_click(move |_, window, cx| {
                                 let saved =
@@ -835,28 +814,27 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                                 reset_bypass
                                     .update(cx, |input, cx| input.set_value(bypass, window, cx));
                             }),
-                    )
+                    ))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_2()
+                            .gap_n(space::_8)
                             .child(
                                 Button::new("mitm-scope-rules-cancel")
-                                    .outline()
-                                    .cursor_pointer()
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
                                     .label(tr(lang, "common.cancel"))
                                     .on_click(|_, window, cx| {
                                         window.close_dialog(cx);
                                     }),
                             )
-                            .child(
+                            .child(cell_button_box(
+                                "mitm-scope-save",
                                 Button::new("mitm-scope-save")
-                                    .debug_selector(|| "mitm-scope-save".into())
-                                    .primary()
-                                    .loading(busy)
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ControlSize::Small)
                                     .disabled(busy)
-                                    .when(!busy, |b| b.cursor_pointer())
-                                    .icon(IconName::Check)
+                                    .leading(Icon::Check)
                                     .label(tr(lang, "mitm.scope.save_apply"))
                                     .on_click(move |_, window, cx| {
                                         let domains =
@@ -897,7 +875,7 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                                         );
                                         window.close_dialog(cx);
                                     }),
-                            ),
+                            )),
                     ),
             )
     });
@@ -940,48 +918,44 @@ fn open_cert_qr_dialog(
 ) {
     let encoded_qr = QrCode::encode_str(&cert_url);
     window.open_dialog(cx, move |dialog, _, cx| {
-        let mono = cx.theme().mono_font_family.clone();
         let copy_url = cert_url.clone();
         let url_display = cert_url.clone();
         let secondary = secondary_text_color(cx);
 
-        let mut body = v_flex().w_full().items_center().gap_3();
+        let mut body = v_flex().w_full().items_center().gap_n(space::_12);
         if let Some(qr) = encoded_qr.clone() {
             body = body.child(
                 div()
                     .debug_selector(|| "mitm-cert-qr-canvas".into())
-                    .p(px(8.))
-                    .rounded(px(12.))
-                    .bg(rgb(0xffffff))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(render_qr_canvas(qr, px(216.))),
+                    .p_n(space::_8)
+                    .child(render_qr_canvas(qr, px(216.)))
+                    .squircle_look(
+                        radius::CARD,
+                        Look::new()
+                            .fill(rgb(0xffffff))
+                            .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                            .clip(),
+                    ),
             );
         }
         body = body.child(
             div()
                 .w_full()
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(8.))
-                .bg(cx.theme().muted)
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.8))
                 .flex()
                 .justify_center()
-                .child(
-                    selectable_text("mitm-qr-dialog-url", url_display)
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(cx.theme().foreground),
-                ),
+                .child(cell_mono_chip(
+                    None,
+                    "mitm-qr-dialog-url",
+                    url_display,
+                    false,
+                    cx,
+                )),
         );
         if let Some(addr) = proxy_addr.as_deref() {
             body = body.child(
                 div()
-                    .font_family(mono)
-                    .font_features(appearance::tabular_nums())
-                    .text_xs()
+                    .type_style(ts::LABEL.tabular())
+                    .mono()
                     .text_color(secondary)
                     .child(i18n::fmt(
                         lang,
@@ -992,8 +966,7 @@ fn open_cert_qr_dialog(
         }
         body = body.child(
             div()
-                .text_xs()
-                .line_height(px(17.))
+                .type_style(ts::NOTE)
                 .text_color(secondary)
                 .text_center()
                 .child(tr(lang, "mitm.cert.qr_dialog.hint")),
@@ -1006,13 +979,13 @@ fn open_cert_qr_dialog(
             .footer(
                 h_flex()
                     .justify_end()
-                    .gap_2()
-                    .child(
+                    .gap_n(space::_8)
+                    .child(cell_button_box(
+                        "mitm-qr-dialog-copy",
                         Button::new("mitm-qr-dialog-copy")
-                            .debug_selector(|| "mitm-qr-dialog-copy".into())
-                            .outline()
-                            .cursor_pointer()
-                            .icon(IconName::Copy)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
+                            .leading(Icon::Copy)
                             .label(tr(lang, "mitm.action.copy"))
                             .on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
@@ -1021,17 +994,17 @@ fn open_cert_qr_dialog(
                                     cx,
                                 );
                             }),
-                    )
-                    .child(
+                    ))
+                    .child(cell_button_box(
+                        "mitm-qr-dialog-close",
                         Button::new("mitm-qr-dialog-close")
-                            .debug_selector(|| "mitm-qr-dialog-close".into())
-                            .primary()
-                            .cursor_pointer()
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Small)
                             .label(tr(lang, "mitm.cert.qr_dialog.close"))
                             .on_click(|_, window, cx| {
                                 window.close_dialog(cx);
                             }),
-                    ),
+                    )),
             )
     });
 }

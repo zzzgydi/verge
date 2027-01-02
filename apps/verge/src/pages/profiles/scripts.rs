@@ -1,19 +1,26 @@
 use crate::{
     domain::{AppCommand, AppCommandOutput, ProfileId},
     i18n::tr,
-    pages::{EmptyState, components::status_pill},
+    pages::components::status_pill,
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{TwExt as _, ink};
+use cell_ui::tokens::{space, style};
+use cell_ui::{
+    Button as CellButton, ButtonVariant as CellButtonVariant, Empty as CellEmpty,
+    EmptySize as CellEmptySize, Icon as CellIcon, Switch as CellSwitch,
+    SwitchSize as CellSwitchSize,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
-    switch::Switch,
     tooltip::Tooltip,
     v_flex,
 };
@@ -306,42 +313,40 @@ impl MainView {
                             div()
                                 .flex_1()
                                 .min_h_0()
-                                .font_family(cx.theme().mono_font_family.clone())
+                                .mono()
                                 .child(Editor::new(&source).readonly(!loaded || busy).h_full()),
                         ),
                 )
                 .footer(
                     h_flex()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .flex_wrap()
                         .items_center()
                         .justify_end()
                         .child(
                             h_flex()
                                 .debug_selector(|| "script-enable-switch".into())
+                                .gap_n(space::_8)
                                 .items_center()
                                 .child(
-                                    Switch::new("script-sheet-enable-switch")
-                                        .small()
-                                        .label_side(Side::Left)
-                                        .label(tr(lang, "script.enable_toggle"))
-                                        .checked(enabled)
+                                    div()
+                                        .type_style(style::LABEL)
+                                        .fg(cx)
+                                        .child(tr(lang, "script.enable_toggle")),
+                                )
+                                .child(
+                                    CellSwitch::new("script-sheet-enable-switch", enabled)
+                                        .size(CellSwitchSize::Small)
                                         .disabled(
                                             !loaded
                                                 || busy
                                                 || (!enabled && (!has_profile || !has_published)),
                                         )
-                                        .when(
-                                            loaded
-                                                && !busy
-                                                && (enabled || (has_profile && has_published)),
-                                            |s| s.cursor_pointer(),
-                                        )
-                                        .on_click({
+                                        .on_change({
                                             let view = view.clone();
-                                            move |checked: &bool, window, cx| {
+                                            move |checked, window, cx| {
                                                 let op =
-                                                    if *checked { "enable" } else { "disable" };
+                                                    if checked { "enable" } else { "disable" };
                                                 view.update(cx, |view, cx| {
                                                     view.submit_script(op, window, cx)
                                                 });
@@ -350,36 +355,42 @@ impl MainView {
                                 ),
                         )
                         .child(
-                            Button::new("preview-script")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "preview-script".into())
-                                .label(tr(lang, "script.preview"))
-                                .outline()
-                                .disabled(!loaded || busy || !has_profile)
-                                .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |view, cx| {
-                                            view.submit_script("preview", window, cx)
-                                        });
-                                    }
-                                }),
+                                .child(
+                                    CellButton::new("preview-script")
+                                        .variant(CellButtonVariant::Secondary)
+                                        .label(tr(lang, "script.preview"))
+                                        .disabled(!loaded || busy || !has_profile)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                view.update(cx, |view, cx| {
+                                                    view.submit_script("preview", window, cx)
+                                                });
+                                            }
+                                        }),
+                                ),
                         )
                         .child(
-                            Button::new("save-script-draft")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "save-script-draft".into())
-                                .label(tr(lang, "script.save"))
-                                .primary()
-                                .disabled(!loaded || busy)
-                                .when(loaded && !busy, |b| b.cursor_pointer())
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |view, cx| {
-                                            view.submit_script("save", window, cx)
-                                        });
-                                    }
-                                }),
+                                .child(
+                                    CellButton::new("save-script-draft")
+                                        .variant(CellButtonVariant::Primary)
+                                        .label(tr(lang, "script.save"))
+                                        .disabled(!loaded || busy)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                view.update(cx, |view, cx| {
+                                                    view.submit_script("save", window, cx)
+                                                });
+                                            }
+                                        }),
+                                ),
                         ),
                 )
         });
@@ -867,16 +878,18 @@ pub(super) fn render_inline_script(
             })
     });
 
+    let switch_entity = cx.entity().downgrade();
     let action_group = h_flex()
         .flex_shrink_0()
         .items_center()
-        .gap_1p5()
+        .gap_n(space::_6)
         .child(
             h_flex()
                 .id("script-enable-switch-wrap")
                 .debug_selector(|| "script-enable-switch".into())
                 .flex_shrink_0()
                 .h(control_h)
+                .gap_n(space::_8)
                 .items_center()
                 .when(loaded && !enabled && !has_published, |row| {
                     row.tooltip(move |window, cx| {
@@ -884,102 +897,113 @@ pub(super) fn render_inline_script(
                     })
                 })
                 .child(
-                    Switch::new("script-enabled-switch")
-                        .small()
-                        .label(tr(lang, "script.enable_toggle"))
-                        .checked(enabled)
+                    CellSwitch::new("script-enabled-switch", enabled)
+                        .size(CellSwitchSize::Small)
                         .disabled(!loaded || busy || (!enabled && (!has_profile || !has_published)))
-                        .when(
-                            loaded && !busy && (enabled || (has_profile && has_published)),
-                            |s| s.cursor_pointer(),
-                        )
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.submit_script(
-                                if *checked { "enable" } else { "disable" },
-                                window,
-                                cx,
-                            );
-                        })),
+                        .on_change(move |checked, window, cx| {
+                            let _ = switch_entity.update(cx, |this, cx| {
+                                this.submit_script(
+                                    if checked { "enable" } else { "disable" },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .type_style(style::LABEL)
+                        .text_color(if loaded {
+                            ink(c::FOREGROUND, cx)
+                        } else {
+                            ink(c::MUTED_FOREGROUND, cx)
+                        })
+                        .child(tr(lang, "script.enable_toggle")),
                 ),
         )
         .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
         .when(dirty, |group| {
             group.child(
-                Button::new("profiles-discard-draft")
+                div()
+                    .flex_none()
                     .debug_selector(|| "profiles-discard-draft".into())
-                    .label(tr(lang, "profiles.discard_draft"))
-                    .small()
-                    .h(control_h)
-                    .ghost()
-                    .disabled(busy)
-                    .when(!busy, |b| b.cursor_pointer())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.discard_inline_draft(
-                            super::ProfileDraftKey::Script(discard_scope.clone()),
-                            window,
-                            cx,
-                        );
-                    })),
+                    .child(
+                        CellButton::new("profiles-discard-draft")
+                            .variant(CellButtonVariant::Ghost)
+                            .label(tr(lang, "profiles.discard_draft"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.discard_inline_draft(
+                                    super::ProfileDraftKey::Script(discard_scope.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
         })
         .child(
-            Button::new("preview-script")
+            div()
+                .flex_none()
                 .debug_selector(|| "preview-script".into())
-                .label(tr(lang, "script.preview"))
-                .small()
-                .h(control_h)
-                .outline()
-                .disabled(!loaded || busy || !has_profile)
-                .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.submit_script("preview", window, cx);
-                })),
+                .child(
+                    CellButton::new("preview-script")
+                        .variant(CellButtonVariant::Secondary)
+                        .label(tr(lang, "script.preview"))
+                        .disabled(!loaded || busy || !has_profile)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_script("preview", window, cx);
+                        })),
+                ),
         )
         .when(enabled && dirty, |group| {
             group.child(
-                Button::new("save-script-draft-only")
+                div()
+                    .flex_none()
                     .debug_selector(|| "save-script-draft-only".into())
-                    .label(tr(lang, "script.save_draft"))
-                    .small()
-                    .h(control_h)
-                    .outline()
-                    .disabled(!loaded || busy)
-                    .when(loaded && !busy, |b| b.cursor_pointer())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.submit_script("save_draft", window, cx);
-                    })),
+                    .child(
+                        CellButton::new("save-script-draft-only")
+                            .variant(CellButtonVariant::Secondary)
+                            .label(tr(lang, "script.save_draft"))
+                            .disabled(!loaded || busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_script("save_draft", window, cx);
+                            })),
+                    ),
             )
         })
         .when(
             !enabled && has_profile && (dirty || has_draft || !has_published),
             |group| {
                 group.child(
-                    Button::new("publish-script-draft")
+                    div()
+                        .flex_none()
                         .debug_selector(|| "publish-script-draft".into())
-                        .label(tr(lang, "script.publish"))
-                        .small()
-                        .h(control_h)
-                        .outline()
-                        .disabled(!loaded || busy)
-                        .when(loaded && !busy, |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.submit_script("publish", window, cx);
-                        })),
+                        .child(
+                            CellButton::new("publish-script-draft")
+                                .variant(CellButtonVariant::Secondary)
+                                .label(tr(lang, "script.publish"))
+                                .disabled(!loaded || busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_script("publish", window, cx);
+                                })),
+                        ),
                 )
             },
         )
         .child(
-            Button::new("save-script-draft")
+            div()
+                .flex_none()
                 .debug_selector(|| "save-script-draft".into())
-                .label(tr(lang, "script.save"))
-                .small()
-                .h(control_h)
-                .primary()
-                .disabled(!loaded || busy)
-                .when(loaded && !busy, |b| b.cursor_pointer())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.submit_script("save", window, cx);
-                })),
+                .child(
+                    CellButton::new("save-script-draft")
+                        .variant(CellButtonVariant::Primary)
+                        .label(tr(lang, "script.save"))
+                        .disabled(!loaded || busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_script("save", window, cx);
+                        })),
+                ),
         );
 
     let toolbar = if detail_width >= single_row_min_width {
@@ -992,7 +1016,7 @@ pub(super) fn render_inline_script(
             .gap_2()
             .items_center()
             .justify_between()
-            .bg(cx.theme().group_box)
+            .bg_card(cx)
             .border_b_1()
             .border_color(hairline)
             .child(identity_group)
@@ -1013,7 +1037,7 @@ pub(super) fn render_inline_script(
             .px(px(crate::appearance::metrics::PAGE_INSET))
             .py(px(10.))
             .gap(px(8.))
-            .bg(cx.theme().group_box)
+            .bg_card(cx)
             .border_b_1()
             .border_color(hairline)
             .child(
@@ -1045,7 +1069,7 @@ pub(super) fn render_inline_script(
             .px(px(crate::appearance::metrics::PAGE_INSET))
             .py(px(10.))
             .gap(px(8.))
-            .bg(cx.theme().group_box)
+            .bg_card(cx)
             .border_b_1()
             .border_color(hairline)
             .child(
@@ -1114,20 +1138,27 @@ pub(super) fn render_inline_script(
                 .min_h_0()
                 .w_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .px_6()
+                .gap_n(space::_12)
+                .px_n(space::_24)
                 .child(
-                    EmptyState::new(IconName::TriangleAlert, tr(lang, "alert.op_failed"), err)
-                        .action(
-                            Button::new("retry-inline-script")
-                                .debug_selector(|| "retry-inline-script".into())
-                                .outline()
-                                .small()
-                                .disabled(busy)
-                                .when(!busy, |b| b.cursor_pointer())
-                                .icon(IconName::RefreshCw)
+                    CellEmpty::new(tr(lang, "alert.op_failed"))
+                        .size(CellEmptySize::Small)
+                        .icon(CellIcon::TriangleAlert)
+                        .description(err),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "retry-inline-script".into())
+                        .child(
+                            CellButton::new("retry-inline-script")
+                                .variant(CellButtonVariant::Secondary)
+                                .leading(CellIcon::RotateCw)
                                 .label(tr(lang, "common.refresh"))
+                                .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.reload_inline_script(retry_scope.clone(), window, cx);
                                 })),
@@ -1140,8 +1171,8 @@ pub(super) fn render_inline_script(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
+                .mono()
+                .type_style(style::LABEL)
                 .child(
                     Editor::new(&source)
                         .bordered(false)

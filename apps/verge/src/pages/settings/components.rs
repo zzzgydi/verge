@@ -1,6 +1,14 @@
 use std::ops::Range;
 
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use cell_ui::palette as c;
+use cell_ui::theme::{ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style as ts};
+use cell_ui::{
+    Badge, BadgeVariant, Button as CellButton, Icon as CellIcon, Look, Segmented,
+    SettingsDivider, Surface, Switch as CellSwitch, Tone, TwExt as _, TwSurfaceExt as _, center_sq,
+    col_full, hstack, tip, vstack_full,
+};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 #[derive(Clone, Default)]
@@ -132,13 +140,9 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
         return text.clone().into_any_element();
     }
     let style = HighlightStyle {
-        color: Some(cx.theme().primary),
-        background_color: Some(cx.theme().primary.opacity(if cx.theme().is_dark() {
-            0.24
-        } else {
-            0.14
-        })),
-        font_weight: Some(FontWeight::SEMIBOLD),
+        color: Some(ink(c::NEON_TYPE, cx)),
+        background_color: Some(ink(c::SELECTION, cx)),
+        font_weight: Some(FontWeight::MEDIUM),
         ..Default::default()
     };
     div()
@@ -150,19 +154,132 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
         .into_any_element()
 }
 
-/// Softer secondary gray for row descriptions and section subtitles so titles
-/// separate cleanly from supporting copy in both Light and Dark themes.
+/// Cell secondary ink for row descriptions and section subtitles in both Light and Dark themes.
 pub(super) fn secondary_text_color(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    cx.theme()
-        .muted_foreground
-        .opacity(if dark { 0.72 } else { 0.74 })
+    ink(c::MUTED_FOREGROUND, cx)
+}
+
+/// Wraps a Cell `Button` with a `debug_selector` while preserving tight bounds.
+pub(super) fn cell_button_box(debug_id: impl Into<SharedString>, btn: CellButton) -> Div {
+    let debug_id = debug_id.into();
+    div()
+        .fixed_box()
+        .debug_selector(move || debug_id.to_string())
+        .child(btn)
+}
+
+/// Wraps a Cell `Button` with a Cell `tip(...)` tooltip and optional `debug_selector`.
+pub(super) fn cell_button_tip(
+    id: impl Into<ElementId>,
+    debug_id: Option<&'static str>,
+    tooltip: impl Into<SharedString>,
+    btn: CellButton,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .fixed_box()
+        .when_some(debug_id, |d, dbg| d.debug_selector(move || dbg.into()))
+        .tooltip(tip(tooltip))
+        .child(btn)
+}
+
+/// Wraps a Cell 3D CNC `Switch` with a `debug_selector`.
+pub(super) fn cell_switch_box(debug_id: impl Into<SharedString>, switch: CellSwitch) -> Div {
+    let debug_id = debug_id.into();
+    div()
+        .fixed_box()
+        .debug_selector(move || debug_id.to_string())
+        .child(switch)
+}
+
+/// Wraps a Cell `Segmented` control with a `debug_selector`.
+pub(super) fn cell_segmented_box(debug_id: impl Into<SharedString>, seg: Segmented) -> Div {
+    let debug_id = debug_id.into();
+    div()
+        .fixed_box()
+        .debug_selector(move || debug_id.to_string())
+        .child(seg)
+}
+
+/// Cell squircle monospace value chip (`c::CARD` fill + `c::HAIRLINE` border + tabular `Google Sans Code`).
+pub(super) fn cell_mono_chip(
+    debug_id: Option<&'static str>,
+    text_id: impl Into<ElementId>,
+    text: String,
+    muted: bool,
+    cx: &App,
+) -> Surface<Div> {
+    let fg = if muted {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
+    div()
+        .when_some(debug_id, |d, dbg| d.debug_selector(move || dbg.into()))
+        .min_w_0()
+        .pxy(space::_10, space::_4)
+        .child(
+            crate::pages::selectable_text(text_id, text)
+                .type_style(ts::LABEL.tabular())
+                .mono()
+                .text_color(fg),
+        )
+        .squircle_look(
+            radius::CONTROL,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
+        )
+}
+
+/// Cell tonal status/error/warning notice surface (`radius::CARD` squircle + soft semantic wash).
+pub(super) fn cell_notice_banner(
+    debug_id: &'static str,
+    tone: Tone,
+    icon: Option<CellIcon>,
+    text: impl Into<SharedString>,
+    cx: &App,
+) -> Surface<Div> {
+    let tone_color = ink(tone, cx);
+    let bg_alpha = if cell_ui::theme::is_dark(cx) {
+        0.14
+    } else {
+        0.09
+    };
+    let border_alpha = if cell_ui::theme::is_dark(cx) {
+        0.34
+    } else {
+        0.26
+    };
+    hstack(space::_8)
+        .debug_selector(move || debug_id.into())
+        .w_full()
+        .pxy(space::_12, space::_10)
+        .when_some(icon, |row, glyph| {
+            row.child(glyph.el(I::SM, tone_color))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .type_style(ts::NOTE)
+                .fg(cx)
+                .whitespace_normal()
+                .child(text.into()),
+        )
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink_alpha(tone, bg_alpha, cx))
+                .border(line::HAIRLINE, ink_alpha(tone, border_alpha, cx)),
+        )
 }
 
 /// A settings row owns presentation only; input state stays in retained entities.
 #[derive(IntoElement, Default)]
 pub(super) struct SettingRow {
     debug_id: Option<SharedString>,
+    icon: Option<CellIcon>,
     label: SharedString,
     description: Option<SharedString>,
     description_mono: bool,
@@ -183,6 +300,10 @@ pub(super) fn field() -> SettingRow {
 impl SettingRow {
     pub fn debug_id(mut self, id: impl Into<SharedString>) -> Self {
         self.debug_id = Some(id.into());
+        self
+    }
+    pub fn icon(mut self, icon: CellIcon) -> Self {
+        self.icon = Some(icon);
         self
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -226,24 +347,25 @@ impl SettingRow {
         self
     }
 }
+
 impl ParentElement for SettingRow {
     fn extend(&mut self, children: impl IntoIterator<Item = AnyElement>) {
         self.children.extend(children);
     }
 }
+
 impl RenderOnce for SettingRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let description_color = secondary_text_color(cx);
+        let icon_color = ink(c::FOREGROUND, cx);
         let label_column = v_flex()
             .flex_1()
             .min_w_0()
-            .gap(px(3.))
+            .gap_n(space::_4)
             .child(
                 div()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .font_semibold()
-                    .text_color(cx.theme().foreground)
+                    .type_style(ts::BASE_MEDIUM)
+                    .fg(cx)
                     .child(render_highlighted_text(
                         &self.label,
                         &self.highlight_terms,
@@ -252,13 +374,9 @@ impl RenderOnce for SettingRow {
             )
             .children(self.description.map(|text| {
                 div()
-                    .text_xs()
-                    .line_height(px(17.))
-                    .font_weight(FontWeight::NORMAL)
+                    .type_style(ts::NOTE)
                     .text_color(description_color)
-                    .when(self.description_mono, |desc| {
-                        desc.font_family(cx.theme().mono_font_family.clone())
-                    })
+                    .when(self.description_mono, |desc| desc.mono())
                     .child(render_highlighted_text(&text, &self.highlight_terms, cx))
             }));
 
@@ -268,20 +386,24 @@ impl RenderOnce for SettingRow {
                     row.debug_selector(move || id.to_string())
                 })
                 .w_full()
-                .gap_4()
-                .py_3()
+                .min_h_n(space::_48)
+                .gap_n(space::_16)
+                .py_n(space::_10)
                 .items_center()
                 .border_b_1()
-                .border_color(cx.theme().border.opacity(0.5))
+                .border_color(ink(c::HAIRLINE, cx))
+                .when_some(self.icon, |row, glyph| {
+                    row.child(center_sq(space::_20).child(glyph.el(I::XL, icon_color)))
+                })
                 .child(label_column)
                 .child(
                     h_flex()
-                        .min_w(px(220.))
-                        .max_w(px(310.))
+                        .min_w(px(200.))
+                        .max_w(px(320.))
                         .flex_shrink_0()
                         .items_center()
                         .justify_end()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .children(self.children),
                 );
         }
@@ -291,23 +413,20 @@ impl RenderOnce for SettingRow {
                 row.debug_selector(move || id.to_string())
             })
             .w_full()
-            .pl(px(24.))
-            .pr(px(38.))
-            .py(px(12.))
-            .gap_4()
+            .min_h_n(space::_48)
+            .pxy(space::_20, space::_14)
+            .gap_n(space::_16)
             .items_center()
-            .bg(cx.theme().background)
-            .border_b_1()
-            .border_color(cx.theme().border.opacity(0.65))
+            .when_some(self.icon, |row, glyph| {
+                row.child(center_sq(space::_20).child(glyph.el(I::XL, icon_color)))
+            })
             .child(label_column)
             .child(
                 h_flex()
-                    .min_w(px(220.))
-                    .max_w(px(360.))
                     .flex_shrink_0()
                     .items_center()
                     .justify_end()
-                    .gap_2()
+                    .gap_n(space::_8)
                     .children(self.children),
             )
     }
@@ -317,15 +436,19 @@ pub(super) fn v_form() -> Div {
     v_flex().w_full()
 }
 
-pub(super) fn segmented_group(cx: &App) -> Div {
+/// Cell-styled segmented container (used where individual options need per-option debug selectors,
+/// e.g. accent color picker tabs). General settings controls prefer `cell_ui::Segmented` directly.
+pub(super) fn segmented_group(cx: &App) -> Surface<Div> {
     h_flex()
-        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(7.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
+        .h_n(space::_32)
+        .p_n(space::_2)
+        .gap_n(space::_2)
+        .squircle_look(
+            radius::CONTROL,
+            Look::new()
+                .fill(ink(c::MUTED, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
+        )
 }
 
 pub(super) fn segmented_option(
@@ -342,22 +465,21 @@ pub(super) fn segmented_option(
         .ghost()
         .xsmall()
         .h_full()
-        .px_2p5()
-        .rounded(px(5.))
+        .px_n(space::_10)
+        .rounded(px(radius::MD))
         .border_1()
         .border_color(gpui_kit::transparent_black())
+        .type_style(if active { ts::LABEL_MEDIUM } else { ts::LABEL })
         .label(label)
         .selected(active)
         .when(!active, |button| {
-            button.text_color(cx.theme().muted_foreground)
+            button.text_color(ink(c::MUTED_FOREGROUND, cx))
         })
         .when(active, |button| {
             button
-                .bg(cx.theme().group_box)
-                .text_color(cx.theme().accent_foreground)
-                .border_color(cx.theme().list_active_border.opacity(0.75))
-                .shadow(crate::appearance::elevated_pill_shadows(cx))
-                .font_medium()
+                .bg(ink(c::CARD, cx))
+                .text_color(ink(c::FOREGROUND, cx))
+                .border_color(ink(c::HAIRLINE_STRONG, cx))
         })
 }
 
@@ -379,6 +501,7 @@ pub(super) struct SettingsSection {
     show_category_badge: bool,
     highlight_terms: Vec<String>,
 }
+
 impl SettingsSection {
     pub fn new() -> Self {
         Self::default()
@@ -495,89 +618,90 @@ impl SettingsSection {
         Some(self.into_any_element())
     }
 }
+
 impl RenderOnce for SettingsSection {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let border = cx.theme().border;
-        let row_border = border.opacity(0.65);
         let section_id = self.id.unwrap_or_else(|| "settings-section".into());
         let section_debug_id = section_id.clone();
         let badge_debug_id: SharedString = format!("{section_id}-category-badge").into();
-        v_flex()
+
+        // Editorial Cell SettingsSection header (style::TITLE + optional Badge + style::NOTE subtitle)
+        let header = v_flex()
             .w_full()
-            .id(section_id)
-            .debug_selector(move || section_debug_id.to_string())
+            .px_n(space::_4)
+            .gap_n(space::_4)
             .child(
-                v_flex()
-                    .w_full()
-                    .pl(px(24.))
-                    .pr(px(38.))
-                    .py(px(14.))
-                    .gap(px(3.))
-                    .bg(cx.theme().table_head)
-                    .border_b_1()
-                    .border_color(border)
+                h_flex()
+                    .items_center()
+                    .gap_n(space::_8)
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .line_height(px(22.))
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(render_highlighted_text(
-                                        &self.title,
-                                        &self.highlight_terms,
-                                        cx,
-                                    )),
-                            )
-                            .when(self.show_category_badge, |header| {
-                                header.when_some(self.category_label.clone(), |header, label| {
-                                    let badge_debug_id = badge_debug_id.clone();
-                                    header.child(
-                                        crate::pages::components::tag_pill(label, false, cx)
-                                            .bg(cx.theme().background)
-                                            .border_color(border)
-                                            .debug_selector(move || badge_debug_id.to_string()),
-                                    )
-                                })
-                            }),
+                        div()
+                            .type_style(ts::TITLE)
+                            .fg(cx)
+                            .child(render_highlighted_text(
+                                &self.title,
+                                &self.highlight_terms,
+                                cx,
+                            )),
                     )
-                    .when_some(self.subtitle, |header, subtitle| {
-                        let subtitle_color = secondary_text_color(cx);
-                        header.child(
-                            div()
-                                .text_xs()
-                                .line_height(px(17.))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(subtitle_color)
-                                .child(render_highlighted_text(
-                                    &subtitle,
-                                    &self.highlight_terms,
-                                    cx,
-                                )),
-                        )
+                    .when(self.show_category_badge, |header| {
+                        header.when_some(self.category_label.clone(), |header, label| {
+                            let badge_debug_id = badge_debug_id.clone();
+                            header.child(
+                                div()
+                                    .fixed_box()
+                                    .debug_selector(move || badge_debug_id.to_string())
+                                    .child(Badge::new(label).variant(BadgeVariant::Secondary)),
+                            )
+                        })
                     }),
             )
-            .child(
-                v_flex()
-                    .w_full()
-                    .children(self.entries.into_iter().map(|entry| {
-                        match entry {
-                            SectionEntry::Row(row) => row.into_any_element(),
-                            SectionEntry::Notice { element, .. } => div()
-                                .w_full()
-                                .pl(px(24.))
-                                .pr(px(38.))
-                                .py(px(12.))
-                                .border_b_1()
-                                .border_color(row_border)
-                                .child(element)
-                                .into_any_element(),
-                        }
-                    })),
-            )
+            .when_some(self.subtitle, |header, subtitle| {
+                header.child(
+                    div()
+                        .type_style(ts::NOTE)
+                        .muted_fg(cx)
+                        .child(render_highlighted_text(
+                            &subtitle,
+                            &self.highlight_terms,
+                            cx,
+                        )),
+                )
+            });
+
+        // Cell tonal squircle card (c::MUTED + radius::SURFACE + SettingsDivider::inset between entries)
+        let mut card_body = col_full();
+        for (idx, entry) in self.entries.into_iter().enumerate() {
+            if idx > 0 {
+                card_body = card_body.child(SettingsDivider::inset(cx));
+            }
+            match entry {
+                SectionEntry::Row(row) => {
+                    card_body = card_body.child(row);
+                }
+                SectionEntry::Notice { element, .. } => {
+                    card_body = card_body.child(
+                        div()
+                            .w_full()
+                            .pxy(space::_20, space::_12)
+                            .child(element),
+                    );
+                }
+            }
+        }
+        let card = card_body.squircle_look(
+            radius::SURFACE,
+            Look::new()
+                .fill(ink(c::MUTED, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                .clip(),
+        );
+
+        vstack_full(space::_12)
+            .id(section_id)
+            .debug_selector(move || section_debug_id.to_string())
+            .child(header)
+            .child(card)
     }
 }
 

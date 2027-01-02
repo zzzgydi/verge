@@ -1,10 +1,8 @@
 //! Bounded realtime telemetry entities updated without directly notifying `MainView`.
 pub(crate) mod chart;
 use super::number_flow::{NumberFlowState, render_number_flow};
-use crate::appearance::{self, metrics};
-use crate::kubai_icons::{
-    KubaiIconSlot, KubaiIcons, KubaiLineIcon, ToolbarIconSlot, kubai_line_icon,
-};
+use crate::appearance::metrics;
+use crate::cell_bridge;
 use crate::ui::{CoreStatus, Page, UiState};
 use crate::view::MainView;
 use crate::{
@@ -12,8 +10,13 @@ use crate::{
     format,
     i18n::{self, Lang, tr},
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::*;
+use cell_ui::theme::is_dark;
+use cell_ui::tokens::{icon as I, space};
+use cell_ui::{Icon, style};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -163,17 +166,17 @@ pub fn format_primary_latency(
         } => (
             format!("{delay_ms} ms"),
             node_name.clone(),
-            appearance::delay_color(*delay_ms, cx),
+            ink(cell_bridge::delay_tone(*delay_ms), cx),
         ),
         PrimaryLatencyState::Timeout { node_name } => (
             tr(lang, "proxies.timeout").into(),
             node_name.clone(),
-            cx.theme().danger,
+            ink(c::DESTRUCTIVE, cx),
         ),
         PrimaryLatencyState::Untested { node_name } => (
             "—".into(),
             format!("{} · {node_name}", tr(lang, "home.nodes_untested")),
-            cx.theme().muted_foreground,
+            ink(c::MUTED_FOREGROUND, cx),
         ),
         PrimaryLatencyState::TailnetOnly { node_name } => (
             "—".into(),
@@ -181,19 +184,19 @@ pub fn format_primary_latency(
                 "{} · {node_name}",
                 tr(lang, "proxies.tailscale_tailnet_only")
             ),
-            cx.theme().muted_foreground,
+            ink(c::MUTED_FOREGROUND, cx),
         ),
         PrimaryLatencyState::Direct => (
             tr(lang, "home.mode.direct").into(),
             tr(lang, "home.direct_bypass").into(),
-            cx.theme().chart_2,
+            ink(c::AZURE, cx),
         ),
         PrimaryLatencyState::Offline => (
             "—".into(),
             tr(lang, "home.core.offline").into(),
-            cx.theme().muted_foreground,
+            ink(c::MUTED_FOREGROUND, cx),
         ),
-        PrimaryLatencyState::Unavailable => ("—".into(), "—".into(), cx.theme().muted_foreground),
+        PrimaryLatencyState::Unavailable => ("—".into(), "—".into(), ink(c::MUTED_FOREGROUND, cx)),
     }
 }
 
@@ -834,10 +837,11 @@ impl Render for TrafficChartView {
                 )
             });
         let maximum = displayed_maximum;
-        let colors = [cx.theme().chart_1, cx.theme().chart_2];
-        let dark = cx.theme().is_dark();
-        let grid_color = cx.theme().border.opacity(if dark { 0.5 } else { 0.75 });
-        let dot_ring_bg = cx.theme().background;
+        // Cell palette: Azure for download/network (series[0]), Neon for upload/brand (series[1]).
+        let colors = [ink(c::AZURE, cx), ink(c::NEON, cx)];
+        let dark = is_dark(cx);
+        let grid_color = ink_alpha(c::HAIRLINE, if dark { 0.85 } else { 0.95 }, cx);
+        let dot_ring_bg = ink(c::CARD, cx);
         let chart = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -942,9 +946,8 @@ impl Render for TrafficChartView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .text_xs()
-                    .line_height(px(16.))
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::LABEL)
+                    .muted_fg(cx)
                     .child(
                         div()
                             .id("traffic-scale")
@@ -953,11 +956,9 @@ impl Render for TrafficChartView {
                             .flex_shrink_0()
                             .text_right()
                             .whitespace_nowrap()
-                            .font_features(appearance::tabular_nums())
+                            .type_style(style::LABEL.tabular())
                             .child(axis.unit)
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tr(lang, "home.chart_scale")).build(window, cx)
-                            }),
+                            .tooltip(tip(tr(lang, "home.chart_scale"))),
                     )
                     .child(h_flex().gap_3().children([true, false].map(|upload| {
                         let color = colors[usize::from(upload)];
@@ -1004,11 +1005,9 @@ impl Render for TrafficChartView {
                             .w(tick_width)
                             .flex_shrink_0()
                             .justify_between()
-                            .text_xs()
-                            .line_height(px(12.))
+                            .type_style(style::LABEL.tabular().in_line(12.))
                             .text_right()
-                            .font_features(appearance::tabular_nums())
-                            .text_color(cx.theme().muted_foreground)
+                            .muted_fg(cx)
                             .children(ticks.into_iter().enumerate().map(|(index, label)| {
                                 div()
                                     .debug_selector(move || format!("home-traffic-tick-{index}"))
@@ -1031,8 +1030,8 @@ impl Render for TrafficChartView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .type_style(style::BASE)
+                                        .muted_fg(cx)
                                         .child(tr(lang, "home.traffic_waiting")),
                                 )
                             }),
@@ -1043,9 +1042,8 @@ impl Render for TrafficChartView {
                 h_flex()
                     .pl(tick_width + px(8.))
                     .justify_between()
-                    .text_xs()
-                    .line_height(px(16.))
-                    .text_color(cx.theme().muted_foreground)
+                    .type_style(style::LABEL)
+                    .muted_fg(cx)
                     .child(tr(lang, "home.recent"))
                     .child(tr(lang, "home.now")),
             )
@@ -1056,7 +1054,6 @@ pub struct TelemetryKpiStrip {
     telemetry: Entity<Telemetry>,
     last_kpi_revision: u64,
     view: WeakEntity<MainView>,
-    kubai_icons: Entity<KubaiIcons>,
     lang: Lang,
     primary_latency: PrimaryLatencyState,
     compact: bool,
@@ -1080,7 +1077,6 @@ impl TelemetryKpiStrip {
     pub fn new(
         telemetry: Entity<Telemetry>,
         view: WeakEntity<MainView>,
-        kubai_icons: Entity<KubaiIcons>,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_kpi_revision = telemetry.read(cx).kpi_revision();
@@ -1100,7 +1096,6 @@ impl TelemetryKpiStrip {
             telemetry,
             last_kpi_revision: initial_kpi_revision,
             view,
-            kubai_icons,
             lang: Lang::En,
             primary_latency: PrimaryLatencyState::Unavailable,
             compact: false,
@@ -1321,24 +1316,14 @@ impl Render for TelemetryKpiStrip {
             window.request_animation_frame();
         }
 
-        let hairline = cx
-            .theme()
-            .border
-            .opacity(if cx.theme().is_dark() { 0.85 } else { 0.9 });
-        let chart_1 = cx.theme().chart_1;
-        let chart_2 = cx.theme().chart_2;
-        let mono_font = cx.theme().mono_font_family.clone();
+        let hairline = ink(c::HAIRLINE, cx);
+        let download_color = ink(c::AZURE, cx);
+        let upload_color = ink(c::NEON, cx);
+        let mono_font = SharedString::new_static(cell_ui::typeface::MONO);
 
-        let dl_slot = KubaiIconSlot::Toolbar(ToolbarIconSlot::HomeKpiDownload);
-        let dl_icon = kubai_line_icon(
-            self.kubai_icons.clone(),
-            dl_slot,
-            KubaiLineIcon::ArrowDown,
-            px(13.),
-            chart_1,
-        )
-        .stroke_width(1.5)
-        .into_any_element();
+        let dl_icon = Icon::ArrowDown
+            .el(I::XS, download_color)
+            .into_any_element();
         let download_cell = kpi_cell(
             "home-kpi-download",
             Some(dl_icon),
@@ -1349,29 +1334,13 @@ impl Render for TelemetryKpiStrip {
                 mono_font.clone(),
                 px(28.),
                 px(36.),
-                chart_1,
+                download_color,
                 window,
             ),
             down_sub,
             cx,
-        )
-        .on_hover(cx.listener(move |this, hovered, window, cx| {
-            let active = window.is_window_active();
-            this.kubai_icons.update(cx, |icons, cx| {
-                icons.set_hovered(dl_slot, KubaiLineIcon::ArrowDown, *hovered, active, cx);
-            });
-            cx.notify();
-        }));
-        let ul_slot = KubaiIconSlot::Toolbar(ToolbarIconSlot::HomeKpiUpload);
-        let ul_icon = kubai_line_icon(
-            self.kubai_icons.clone(),
-            ul_slot,
-            KubaiLineIcon::ArrowUp,
-            px(13.),
-            chart_2,
-        )
-        .stroke_width(1.5)
-        .into_any_element();
+        );
+        let ul_icon = Icon::ArrowUp.el(I::XS, upload_color).into_any_element();
         let upload_cell = kpi_cell(
             "home-kpi-upload",
             Some(ul_icon),
@@ -1382,19 +1351,12 @@ impl Render for TelemetryKpiStrip {
                 mono_font.clone(),
                 px(28.),
                 px(36.),
-                chart_2,
+                upload_color,
                 window,
             ),
             up_sub,
             cx,
-        )
-        .on_hover(cx.listener(move |this, hovered, window, cx| {
-            let active = window.is_window_active();
-            this.kubai_icons.update(cx, |icons, cx| {
-                icons.set_hovered(ul_slot, KubaiLineIcon::ArrowUp, *hovered, active, cx);
-            });
-            cx.notify();
-        }));
+        );
         let latency_cell = kpi_cell(
             "home-kpi-latency",
             None,
@@ -1414,6 +1376,7 @@ impl Render for TelemetryKpiStrip {
 
         let view_for_click = self.view.clone();
         let connections_tooltip = tr(lang, "connections.title");
+        let hover_bg = ink(c::ACCENT, cx);
         let connections_cell = kpi_cell(
             "home-kpi-connections",
             None,
@@ -1424,7 +1387,7 @@ impl Render for TelemetryKpiStrip {
                 mono_font,
                 px(28.),
                 px(36.),
-                cx.theme().foreground,
+                ink(c::FOREGROUND, cx),
                 window,
             ),
             memory_sub,
@@ -1433,8 +1396,8 @@ impl Render for TelemetryKpiStrip {
         .cursor_pointer()
         .role(Role::Button)
         .aria_label(connections_tooltip)
-        .hover(|style| style.bg(cx.theme().list_hover))
-        .tooltip(move |window, cx| Tooltip::new(connections_tooltip).build(window, cx))
+        .hover(move |style| style.bg(hover_bg))
+        .tooltip(tip(connections_tooltip))
         .on_click(move |_, _, cx| {
             if let Some(view) = view_for_click.upgrade() {
                 view.update(cx, |main, cx| main.navigate(Page::Connections, cx));
@@ -1520,17 +1483,16 @@ fn kpi_cell(
         .min_w_0()
         .min_h(px(metrics::OVERVIEW_KPI_MIN_HEIGHT))
         .justify_center()
-        .px(px(20.))
-        .py(px(20.))
-        .gap(px(6.))
+        .px_n(space::_20)
+        .py_n(space::_20)
+        .gap_n(space::_6)
         .child(
             h_flex()
                 .h(px(16.))
-                .gap_1()
+                .gap_n(space::_4)
                 .items_center()
-                .text_size(px(11.))
-                .font_medium()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::CAPTION_MEDIUM)
+                .muted_fg(cx)
                 .when_some(icon, |row, element| row.child(element))
                 .child(label),
         )
@@ -1538,15 +1500,11 @@ fn kpi_cell(
         .child(
             div()
                 .id((id, 1usize))
-                .text_size(px(11.))
-                .line_height(px(16.))
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::CAPTION.tabular())
+                .muted_fg(cx)
                 .truncate()
                 .child(subtitle)
-                .tooltip(move |window, cx| {
-                    Tooltip::new(tooltip_subtitle.clone()).build(window, cx)
-                }),
+                .tooltip(tip(tooltip_subtitle.clone())),
         )
 }
 

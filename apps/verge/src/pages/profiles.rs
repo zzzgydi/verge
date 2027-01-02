@@ -24,9 +24,18 @@ use crate::{
     ui::{CoreStatus, Page, UiAction},
     view::{MainView, SheetState},
 };
+use cell_ui::palette as c;
+use cell_ui::prelude::{
+    Look, Rounding, SurfaceExt as _, TwExt as _, TwSurfaceExt as _, ink, ink_alpha,
+};
+use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::{
+    Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
+    Icon as CellIcon, SegmentItem as CellSegmentItem, Segmented as CellSegmented,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{EditorState, InputEvent},
@@ -568,194 +577,176 @@ fn format_profile_last_error(lang: Lang, error: &str) -> &str {
 
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
-    let hairline = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
+    let hairline = ink(c::HAIRLINE, cx);
     let sub_tab = view.profiles_page.sub_tab;
 
-    let subtab_switcher = h_flex()
-        .id("profiles-subtab-group")
+    let seg_entity = cx.entity().downgrade();
+    let subtab_value = match sub_tab {
+        ProfilesSubTab::Config => "config",
+        ProfilesSubTab::NodePool => "nodepool",
+    };
+    let subtab_switcher = div()
+        .relative()
+        .flex_none()
+        .w(px(176.))
         .debug_selector(|| "profiles-subtab-group".into())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(
-            [ProfilesSubTab::Config, ProfilesSubTab::NodePool].map(|tab| {
-                let active = sub_tab == tab;
-                let (id, label) = match tab {
-                    ProfilesSubTab::Config => {
-                        ("profiles-subtab-config", tr(lang, "profiles.subtab.config"))
-                    }
-                    ProfilesSubTab::NodePool => (
-                        "profiles-subtab-nodepool",
-                        tr(lang, "profiles.subtab.nodepool"),
-                    ),
+        .child(
+            CellSegmented::new(
+                "profiles-subtab-group",
+                vec![
+                    CellSegmentItem::new("config", tr(lang, "profiles.subtab.config")),
+                    CellSegmentItem::new("nodepool", tr(lang, "profiles.subtab.nodepool")),
+                ],
+                subtab_value,
+            )
+            .full_width()
+            .glass(true)
+            .on_change(move |value, _, cx| {
+                let target = if value.as_ref() == "nodepool" {
+                    ProfilesSubTab::NodePool
+                } else {
+                    ProfilesSubTab::Config
                 };
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .ghost()
-                    .xsmall()
-                    .label(label)
-                    .h_full()
-                    .px_2p5()
-                    .text_size(px(12.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(transparent_black())
-                    .selected(active)
-                    .cursor_pointer()
-                    .when(!active, |button| {
-                        button.text_color(cx.theme().muted_foreground)
-                    })
-                    .when(active, |button| {
-                        button
-                            .bg(cx.theme().group_box)
-                            .text_color(cx.theme().accent_foreground)
-                            .border_color(cx.theme().list_active_border.opacity(0.75))
-                            .shadow(appearance::elevated_pill_shadows(cx))
-                            .font_medium()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_profiles_sub_tab(tab, cx);
-                    }))
+                let _ = seg_entity.update(cx, |this, cx| {
+                    this.set_profiles_sub_tab(target, cx);
+                });
             }),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "profiles-subtab-config".into()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "profiles-subtab-nodepool".into()),
+                ),
         );
 
     let header = PageHeader::new(tr(lang, "profiles.title")).title_suffix(subtab_switcher);
     let topbar = match sub_tab {
         ProfilesSubTab::Config => {
             let refreshing = view.is_pending(&["profiles"]);
+            let refresh_tip = tr(lang, "common.refresh");
+            let refresh_btn = CellButton::new("refresh-profiles")
+                .variant(CellButtonVariant::Icon)
+                .disabled(refreshing)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dispatch(UiAction::RefreshProfiles, cx)
+                }));
+            let refresh_btn = if refreshing {
+                refresh_btn.icon_slot(cell_ui::motion::spinner(
+                    "refresh-profiles-spin",
+                    I::LG,
+                    ink(c::GLYPH, cx),
+                ))
+            } else {
+                refresh_btn.icon(CellIcon::RotateCw)
+            };
             full_bleed_topbar("profiles-topbar", hairline).child(
                 header
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("refresh-profiles")
+                    .child(
+                        div()
+                            .id("refresh-profiles-wrap")
+                            .flex_none()
                             .debug_selector(|| "refresh-profiles".into())
-                            .accessibility_label(tr(lang, "common.refresh"))
-                            .tooltip(tr(lang, "common.refresh"))
-                            .small()
-                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .ghost()
-                            .when(!refreshing, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::RefreshProfiles, cx)
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::RotateCw,
-                        px(14.),
-                        None,
-                        false,
-                        refreshing,
-                    ))
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("open-import-dialog")
+                            .tooltip(move |window, cx| Tooltip::new(refresh_tip).build(window, cx))
+                            .child(refresh_btn),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .debug_selector(|| "open-import-dialog".into())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .px(px(10.))
-                            .text_size(px(12.))
-                            .primary()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_import_dialog(window, cx)
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::Plus,
-                        px(14.),
-                        Some(tr(lang, "profiles.import").into()),
-                        false,
-                        false,
-                    )),
+                            .child(
+                                CellButton::new("open-import-dialog")
+                                    .variant(CellButtonVariant::Primary)
+                                    .leading(CellIcon::Plus)
+                                    .label(tr(lang, "profiles.import"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_import_dialog(window, cx)
+                                    })),
+                            ),
+                    ),
             )
         }
         ProfilesSubTab::NodePool => {
             let loading = view.state.nodes_loading;
             let progress = view.profiles_page.node_pool.delay_progress();
+            let refresh_tip = tr(lang, "common.refresh");
+            let refresh_btn = CellButton::new("refresh-nodepool")
+                .variant(CellButtonVariant::Icon)
+                .disabled(loading)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let include_hidden = this.state.nodes_include_hidden;
+                    this.dispatch(
+                        UiAction::ListNodes {
+                            source: "all".into(),
+                            include_hidden,
+                            profile_id: None,
+                        },
+                        cx,
+                    );
+                }));
+            let refresh_btn = if loading {
+                refresh_btn.icon_slot(cell_ui::motion::spinner(
+                    "refresh-nodepool-spin",
+                    I::LG,
+                    ink(c::GLYPH, cx),
+                ))
+            } else {
+                refresh_btn.icon(CellIcon::RotateCw)
+            };
             full_bleed_topbar("profiles-topbar", hairline).child(
                 header
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("refresh-nodepool")
-                            .debug_selector(|| "refresh-nodepool".into())
-                            .accessibility_label(tr(lang, "common.refresh"))
-                            .tooltip(tr(lang, "common.refresh"))
-                            .small()
-                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .ghost()
-                            .when(!loading, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let include_hidden = this.state.nodes_include_hidden;
-                                this.dispatch(
-                                    UiAction::ListNodes {
-                                        source: "all".into(),
-                                        include_hidden,
-                                        profile_id: None,
-                                    },
-                                    cx,
-                                );
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::RotateCw,
-                        px(14.),
-                        None,
-                        false,
-                        loading,
-                    ))
                     .child(
-                        Button::new("nodepool-batch-delay")
-                            .debug_selector(|| "nodepool-batch-delay".into())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .px(px(10.))
-                            .text_size(px(12.))
-                            .outline()
-                            .disabled(progress.is_some())
-                            .when(progress.is_none(), |b| b.cursor_pointer())
-                            .font_features(appearance::tabular_nums())
-                            .label(match progress {
-                                Some((done, total)) => {
-                                    format!("{} {done}/{total}", tr(lang, "proxies.testing"))
-                                }
-                                None => tr(lang, "profiles.nodepool.batch_delay").to_owned(),
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                nodepool::trigger_batch_delay_test(this, window, cx);
-                            })),
+                        div()
+                            .id("refresh-nodepool-wrap")
+                            .flex_none()
+                            .debug_selector(|| "refresh-nodepool".into())
+                            .tooltip(move |window, cx| Tooltip::new(refresh_tip).build(window, cx))
+                            .child(refresh_btn),
                     )
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("nodepool-toggle-import")
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "nodepool-batch-delay".into())
+                            .child(
+                                CellButton::new("nodepool-batch-delay")
+                                    .variant(CellButtonVariant::Secondary)
+                                    .leading(CellIcon::Gauge)
+                                    .disabled(progress.is_some())
+                                    .label(match progress {
+                                        Some((done, total)) => {
+                                            format!("{} {done}/{total}", tr(lang, "proxies.testing"))
+                                        }
+                                        None => tr(lang, "profiles.nodepool.batch_delay").to_owned(),
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        nodepool::trigger_batch_delay_test(this, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .debug_selector(|| "nodepool-toggle-import".into())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .px(px(10.))
-                            .text_size(px(12.))
-                            .primary()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                nodepool::open_import_node_dialog(this, window, cx);
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::Plus,
-                        px(14.),
-                        Some(tr(lang, "profiles.nodepool.import.button").into()),
-                        false,
-                        false,
-                    )),
+                            .child(
+                                CellButton::new("nodepool-toggle-import")
+                                    .variant(CellButtonVariant::Primary)
+                                    .leading(CellIcon::Plus)
+                                    .label(tr(lang, "profiles.nodepool.import.button"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        nodepool::open_import_node_dialog(this, window, cx);
+                                    })),
+                            ),
+                    ),
             )
         }
     };
@@ -896,53 +887,37 @@ fn render_master_pane(
                     .debug_selector(move || selector)
                     .relative()
                     .w_full()
-                    .px(px(metrics::PAGE_INSET))
-                    .py(px(10.))
-                    .border_b_1()
-                    .border_color(hairline.opacity(0.55))
+                    .pxy(space::_12, space::_10)
                     .cursor_pointer()
-                    .when(is_inspected, |row| row.bg(cx.theme().list_active))
-                    .when(!is_inspected, |row| {
-                        row.hover(|style| style.bg(cx.theme().list_hover))
-                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_profile_inspect(id.clone(), cx);
                     }))
-                    .when(is_inspected, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(3.))
-                                .bg(cx.theme().primary),
-                        )
-                    })
                     .child(
                         v_flex()
                             .w_full()
                             .min_w_0()
-                            .gap_1()
+                            .gap_n(space::_4)
                             .child(
                                 h_flex()
                                     .w_full()
                                     .min_w_0()
                                     .items_center()
                                     .justify_between()
-                                    .gap_2()
+                                    .gap_n(space::_8)
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_sm()
-                                            .when(is_inspected, |title| title.font_semibold())
-                                            .when(!is_inspected, |title| title.font_medium())
-                                            .truncate()
-                                            .text_color(if is_inspected {
-                                                cx.theme().accent_foreground
+                                            .type_style(if is_inspected {
+                                                style::BASE_MEDIUM
                                             } else {
-                                                cx.theme().foreground.opacity(0.9)
+                                                style::BASE
+                                            })
+                                            .truncate_line()
+                                            .text_color(if is_inspected {
+                                                ink(c::FOREGROUND, cx)
+                                            } else {
+                                                ink_alpha(c::FOREGROUND, 0.9, cx)
                                             })
                                             .child(profile.name.clone()),
                                     )
@@ -958,24 +933,38 @@ fn render_master_pane(
                                     .w_full()
                                     .min_w_0()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_n(space::_6)
                                     .flex_wrap()
-                                    .text_size(px(11.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .font_features(appearance::tabular_nums())
+                                    .type_style(style::CAPTION.tabular())
+                                    .muted_fg(cx)
                                     .child(source_label)
                                     .child("·")
                                     .child(updated_text)
-                                    .when(script_on, |meta| meta.child(tag_pill("JS", true, cx)))
+                                    .when(script_on, |meta| {
+                                        meta.child(
+                                            CellBadge::new("JS")
+                                                .variant(CellBadgeVariant::Secondary),
+                                        )
+                                    })
                                     .when(profile.consecutive_failures > 0, |meta| {
                                         meta.child(
-                                            div().text_color(cx.theme().warning).child(format!(
+                                            div().tone_fg(c::WARNING, cx).child(format!(
                                                 "!{}",
                                                 profile.consecutive_failures
                                             )),
                                         )
                                     }),
                             ),
+                    )
+                    .squircle_look(
+                        radius::CONTROL,
+                        if is_inspected {
+                            Look::new().fill(ink(c::SIDEBAR_SELECTED, cx))
+                        } else {
+                            Look::new()
+                                .hover(ink(c::ACCENT, cx))
+                                .press(ink(c::ACCENT_PRESSED, cx))
+                        },
                     ),
             );
         }
@@ -1038,6 +1027,8 @@ fn render_master_pane(
                 .id("profiles-list")
                 .flex_1()
                 .min_h_0()
+                .p_n(space::_8)
+                .gap_n(space::_2)
                 .overflow_y_scrollbar()
                 .child(rows),
         )
@@ -1046,6 +1037,8 @@ fn render_master_pane(
                 .debug_selector(|| "profiles-global-section".into())
                 .w_full()
                 .flex_shrink_0()
+                .p_n(space::_8)
+                .gap_n(space::_2)
                 .border_t_1()
                 .border_color(hairline)
                 .child(master_section_header(
@@ -1055,7 +1048,7 @@ fn render_master_pane(
                 ))
                 .child(global_nav_row(
                     "profiles-nav-merge",
-                    IconName::Settings2,
+                    CellIcon::Sliders,
                     tr(lang, "profiles.global_merge"),
                     merge_status.0,
                     merge_status.1,
@@ -1066,7 +1059,7 @@ fn render_master_pane(
                 ))
                 .child(global_nav_row(
                     "profiles-nav-global-script",
-                    IconName::SquareTerminal,
+                    CellIcon::SquareTerminal,
                     tr(lang, "profiles.global_script"),
                     global_script_status.0,
                     global_script_status.1,
@@ -1077,7 +1070,7 @@ fn render_master_pane(
                 ))
                 .child(global_nav_row(
                     "profiles-nav-system-inject",
-                    IconName::Network,
+                    CellIcon::Network,
                     tr(lang, "profiles.system_inject.node"),
                     system_inject_status_text,
                     system_inject_status_color,
@@ -1088,10 +1081,10 @@ fn render_master_pane(
                 ))
                 .child(global_nav_row(
                     "profiles-nav-runtime",
-                    IconName::FileText,
+                    CellIcon::FileText,
                     tr(lang, "profiles.runtime_config"),
                     tr(lang, "profiles.readonly"),
-                    cx.theme().muted_foreground,
+                    ink(c::MUTED_FOREGROUND, cx),
                     runtime_selected,
                     hairline,
                     on_open_runtime,
@@ -1118,12 +1111,12 @@ fn master_section_header(selector: &'static str, label: &'static str, cx: &App) 
 #[allow(clippy::too_many_arguments)]
 fn global_nav_row(
     id: &'static str,
-    icon: IconName,
+    icon: CellIcon,
     label: &'static str,
     status_text: impl Into<SharedString>,
     status_color: Hsla,
     selected: bool,
-    hairline: Hsla,
+    _hairline: Hsla,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
@@ -1133,67 +1126,62 @@ fn global_nav_row(
         .debug_selector(move || id.into())
         .relative()
         .w_full()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(9.))
-        .border_t_1()
-        .border_color(hairline.opacity(0.45))
+        .pxy(space::_12, space::_8)
         .cursor_pointer()
-        .when(selected, |row| row.bg(cx.theme().list_active))
-        .when(!selected, |row| {
-            row.hover(|style| style.bg(cx.theme().list_hover))
-        })
         .on_click(on_click)
-        .when(selected, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(3.))
-                    .bg(cx.theme().primary),
-            )
-        })
         .child(
             h_flex()
                 .w_full()
                 .min_w_0()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_2()
-                        .child(Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(
+                        .gap_n(space::_8)
+                        .child(icon.el(
+                            I::SM,
                             if selected {
-                                cx.theme().primary
+                                ink(c::FOREGROUND, cx)
                             } else {
-                                cx.theme().muted_foreground
+                                ink(c::GLYPH, cx)
                             },
                         ))
                         .child(
                             div()
-                                .text_sm()
-                                .when(selected, |title| title.font_semibold())
-                                .when(!selected, |title| title.font_medium())
-                                .text_color(if selected {
-                                    cx.theme().accent_foreground
+                                .type_style(if selected {
+                                    style::CHAT_MEDIUM
                                 } else {
-                                    cx.theme().foreground.opacity(0.9)
+                                    style::CHAT
                                 })
-                                .truncate()
+                                .text_color(if selected {
+                                    ink(c::FOREGROUND, cx)
+                                } else {
+                                    ink_alpha(c::FOREGROUND, 0.9, cx)
+                                })
+                                .truncate_line()
                                 .child(label),
                         ),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .type_style(style::CAPTION)
                         .text_color(status_color)
                         .child(status_text),
                 ),
+        )
+        .squircle_look(
+            radius::CONTROL,
+            if selected {
+                Look::new().fill(ink(c::SIDEBAR_SELECTED, cx))
+            } else {
+                Look::new()
+                    .hover(ink(c::ACCENT, cx))
+                    .press(ink(c::ACCENT_PRESSED, cx))
+            },
         )
 }
 
@@ -1307,31 +1295,39 @@ fn narrow_chip(
         .id(SharedString::from(id))
         .debug_selector(move || selector)
         .flex_shrink_0()
-        .h(px(28.))
-        .px_2p5()
-        .gap_1p5()
+        .h_n(space::_28)
+        .px_n(space::_10)
+        .gap_n(space::_6)
         .items_center()
-        .rounded(px(6.))
-        .border_1()
         .cursor_pointer()
-        .text_xs()
-        .when(selected, |chip| {
-            chip.bg(cx.theme().list_active)
-                .border_color(cx.theme().list_active_border)
-                .text_color(cx.theme().accent_foreground)
-                .font_medium()
+        .type_style(if selected {
+            style::LABEL_MEDIUM
+        } else {
+            style::LABEL
         })
-        .when(!selected, |chip| {
-            chip.bg(cx.theme().background)
-                .border_color(cx.theme().border)
-                .text_color(cx.theme().foreground)
-                .hover(|style| style.bg(cx.theme().list_hover))
+        .text_color(if selected {
+            ink(c::FOREGROUND, cx)
+        } else {
+            ink(c::MUTED_FOREGROUND, cx)
         })
         .on_click(on_click)
         .when(active_dot, |chip| {
-            chip.child(div().size(px(6.)).rounded_full().bg(cx.theme().success))
+            chip.child(div().size(px(6.)).rounded_full().bg(ink(c::SUCCESS, cx)))
         })
         .child(label)
+        .squircle_look(
+            radius::MD,
+            if selected {
+                Look::new()
+                    .fill(ink(c::SIDEBAR_SELECTED, cx))
+                    .border(1., ink(c::HAIRLINE_STRONG, cx))
+            } else {
+                Look::new()
+                    .fill(ink(c::CARD, cx))
+                    .border(1., ink(c::HAIRLINE, cx))
+                    .hover(ink(c::ACCENT, cx))
+            },
+        )
 }
 
 fn render_detail_pane(
@@ -1408,29 +1404,35 @@ fn render_empty_detail(lang: Lang, refreshing: bool, cx: &mut Context<MainView>)
         .min_h_0()
         .items_center()
         .justify_center()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(16.))
+        .gap_n(space::_12)
+        .pxy(space::_20, space::_16)
         .child(if refreshing {
             super::skeleton_rows(3).into_any_element()
         } else {
-            super::EmptyState::new(
-                IconName::File,
-                tr(lang, "profiles.empty.title"),
-                tr(lang, "profiles.empty.desc"),
-            )
-            .action(
-                Button::new("empty-import")
-                    .debug_selector(|| "empty-import".into())
-                    .label(tr(lang, "profiles.import"))
-                    .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .primary()
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_import_dialog(window, cx)),
-                    ),
-            )
-            .into_any_element()
+            v_flex()
+                .items_center()
+                .gap_n(space::_12)
+                .child(
+                    CellEmpty::new(tr(lang, "profiles.empty.title"))
+                        .size(CellEmptySize::Small)
+                        .icon(CellIcon::File)
+                        .description(tr(lang, "profiles.empty.desc")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "empty-import".into())
+                        .child(
+                            CellButton::new("empty-import")
+                                .variant(CellButtonVariant::Primary)
+                                .leading(CellIcon::Plus)
+                                .label(tr(lang, "profiles.import"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_import_dialog(window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element()
         })
         .into_any_element()
 }
@@ -1448,7 +1450,7 @@ fn render_profile_overview(
     let is_active = view.state.selected_profile.as_ref() == Some(&id);
     let remote = matches!(profile.source, ProfileSource::Remote { .. });
     let is_composed = profile.is_composed();
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(cell_ui::typeface::MONO);
     let can_up = profile_index > 0;
     let can_down = profile_index + 1 < view.state.profiles.len();
     let write_pending = view.is_pending(&["profile_write"]);
@@ -1457,39 +1459,57 @@ fn render_profile_overview(
     let select_id = id.clone();
     let apply = tr(lang, "profiles.action.apply_changes");
     let select = if is_active {
-        Button::new("apply-profile-changes")
+        let apply_btn = CellButton::new("apply-profile-changes")
+            .variant(CellButtonVariant::Icon)
+            .disabled(write_pending)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.dispatch(UiAction::SelectProfile(select_id.clone()), cx);
+            }));
+        let apply_btn = if write_pending {
+            apply_btn.icon_slot(cell_ui::motion::spinner(
+                "apply-profile-spin",
+                I::LG,
+                ink(c::GLYPH, cx),
+            ))
+        } else {
+            apply_btn.icon(CellIcon::Play)
+        };
+        div()
+            .id("apply-profile-changes-wrap")
+            .flex_none()
             .debug_selector(|| "apply-profile-changes".into())
-            .icon(IconName::Play)
-            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .ghost()
-            .accessibility_label(apply)
-            .tooltip(apply)
+            .tooltip(move |window, cx| Tooltip::new(apply).build(window, cx))
+            .child(apply_btn)
+            .into_any_element()
     } else {
-        Button::new(format!("select-profile-{}", id.as_str()))
+        div()
+            .flex_none()
             .debug_selector(|| "select-profile-current".into())
-            .label(tr(lang, "profiles.set_current"))
-            .primary()
-    }
-    .small()
-    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-    .loading(write_pending)
-    .when(!write_pending, |b| b.cursor_pointer())
-    .on_click(cx.listener(move |this, _, _, cx| {
-        this.dispatch(UiAction::SelectProfile(select_id.clone()), cx);
-    }));
+            .child(
+                CellButton::new(format!("select-profile-{}", id.as_str()))
+                    .variant(CellButtonVariant::Primary)
+                    .label(tr(lang, "profiles.set_current"))
+                    .disabled(write_pending)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dispatch(UiAction::SelectProfile(select_id.clone()), cx);
+                    })),
+            )
+            .into_any_element()
+    };
 
     let entity = cx.entity().downgrade();
     let menu_id = id.clone();
     let more = Button::new(format!("profile-order-{}", id.as_str()))
         .debug_selector(|| "profile-order-menu".into())
-        .icon(IconName::Ellipsis)
         .small()
-        .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .w(px(36.))
+        .h(px(36.))
+        .rounded_full()
         .ghost()
         .cursor_pointer()
         .accessibility_label(tr(lang, "common.more"))
         .tooltip(tr(lang, "common.more"))
+        .child(CellIcon::More.el(I::LG, ink(c::GLYPH, cx)))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
             let edit_entity = entity.clone();
             let edit_id = menu_id.clone();
@@ -1532,10 +1552,9 @@ fn render_profile_overview(
         .debug_selector(|| "profiles-overview-nameplate".into())
         .w_full()
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(14.))
-        .gap_3()
-        .bg(cx.theme().group_box)
+        .pxy(space::_20, space::_14)
+        .gap_n(space::_12)
+        .bg_card(cx)
         .border_b_1()
         .border_color(hairline)
         .child(
@@ -1636,17 +1655,17 @@ fn render_profile_overview(
     });
     let yaml_tile = action_cell(
         "profile-action-yaml",
-        IconName::FileText,
+        CellIcon::FileText,
         tr(lang, "profiles.action.yaml_title"),
         tr(lang, "profiles.action.yaml_desc").to_owned(),
-        cx.theme().muted_foreground,
+        ink(c::MUTED_FOREGROUND, cx),
         on_open_yaml,
         cx,
     )
     .pl(px(metrics::PAGE_INSET));
     let merge_tile = action_cell(
         "profile-action-merge",
-        IconName::Settings2,
+        CellIcon::Sliders,
         tr(lang, "profiles.action.merge_title"),
         profile_merge_desc,
         profile_merge_desc_color,
@@ -1655,7 +1674,7 @@ fn render_profile_overview(
     );
     let script_tile = action_cell(
         "profile-action-script",
-        IconName::SquareTerminal,
+        CellIcon::SquareTerminal,
         tr(lang, "profiles.action.script_title"),
         script_desc,
         script_desc_color,
@@ -1664,10 +1683,10 @@ fn render_profile_overview(
     );
     let merged_tile = action_cell(
         "profile-action-merged",
-        IconName::Eye,
+        CellIcon::Eye,
         tr(lang, "profiles.action.merged_title"),
         tr(lang, "profiles.action.merged_desc").to_owned(),
-        cx.theme().muted_foreground,
+        ink(c::MUTED_FOREGROUND, cx),
         on_open_merged,
         cx,
     )
@@ -1716,18 +1735,25 @@ fn render_profile_overview(
             .into_any_element()
     };
 
-    let source_button = |key: &'static str, icon: IconName, label: &'static str| {
-        Button::new(key)
-            .debug_selector(move || key.into())
-            .icon(icon)
-            .small()
-            .w(px(metrics::COMPACT_CONTROL))
-            .h(px(metrics::COMPACT_CONTROL))
-            .ghost()
-            .cursor_pointer()
-            .accessibility_label(label)
-            .tooltip(label)
-    };
+    let source_button =
+        |key: &'static str,
+         icon: CellIcon,
+         label: &'static str,
+         disabled: bool,
+         on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>| {
+            div()
+                .id(SharedString::from(format!("{key}-wrap")))
+                .flex_none()
+                .debug_selector(move || key.into())
+                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                .child(
+                    CellButton::new(key)
+                        .variant(CellButtonVariant::Icon)
+                        .icon(icon)
+                        .disabled(disabled)
+                        .on_click(on_click),
+                )
+        };
     let (source_element, source_action) = match &profile.source {
         ProfileSource::Remote { url } => {
             let source_display = match &profile.user_agent {
@@ -1744,39 +1770,44 @@ fn render_profile_overview(
                 .debug_selector(|| "profile-source-value".into())
                 .min_w_0()
                 .max_w(px(210.))
-                .text_sm()
-                .truncate()
+                .type_style(style::BASE)
+                .truncate_line()
                 .text_right()
-                .text_color(cx.theme().muted_foreground)
+                .muted_fg(cx)
                 .tooltip(move |window, cx| Tooltip::new(source_tip.clone()).build(window, cx))
                 .child(source_display)
                 .into_any_element();
             let copy_button = source_button(
                 "copy-profile-source",
-                IconName::Copy,
+                CellIcon::Copy,
                 tr(lang, "common.copy"),
+                false,
+                Box::new(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                    window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
+                }),
             )
-            .on_click(move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
-            })
             .into_any_element();
             let update_id = id.clone();
             let update = source_button(
                 "update-profile-now",
-                IconName::RefreshCw,
+                if write_pending {
+                    CellIcon::Spinner
+                } else {
+                    CellIcon::RotateCw
+                },
                 tr(lang, "common.update_now"),
-            )
-            .loading(write_pending)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.dispatch(UiAction::UpdateRemoteProfile(update_id.clone()), cx);
-            }));
+                write_pending,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.dispatch(UiAction::UpdateRemoteProfile(update_id.clone()), cx);
+                })),
+            );
             (
                 value,
                 Some(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_1()
+                        .gap_n(space::_4)
                         .child(copy_button)
                         .child(update)
                         .into_any_element(),
@@ -1787,10 +1818,10 @@ fn render_profile_overview(
             div()
                 .debug_selector(|| "profile-source-value".into())
                 .min_w_0()
-                .truncate()
+                .truncate_line()
                 .text_right()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
+                .type_style(style::BASE)
+                .muted_fg(cx)
                 .child(tr(
                     lang,
                     if is_composed {
@@ -1805,25 +1836,26 @@ fn render_profile_overview(
                 let regen_id = id.clone();
                 h_flex()
                     .flex_shrink_0()
-                    .gap_1()
-                    .child(
-                        source_button(
-                            "edit-composition",
-                            IconName::Settings2,
-                            tr(lang, "profiles.action.edit_composition"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    .gap_n(space::_4)
+                    .child(source_button(
+                        "edit-composition",
+                        CellIcon::Sliders,
+                        tr(lang, "profiles.action.edit_composition"),
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
                             this.dispatch(UiAction::EditComposition(edit_id.clone()), cx);
                         })),
-                    )
-                    .child(
-                        source_button(
-                            "regenerate-profile-now",
-                            IconName::RefreshCw,
-                            tr(lang, "profiles.action.regenerate"),
-                        )
-                        .loading(write_pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    ))
+                    .child(source_button(
+                        "regenerate-profile-now",
+                        if write_pending {
+                            CellIcon::Spinner
+                        } else {
+                            CellIcon::RotateCw
+                        },
+                        tr(lang, "profiles.action.regenerate"),
+                        write_pending,
+                        Box::new(cx.listener(move |this, _, _, cx| {
                             this.dispatch(
                                 UiAction::RegenerateComposedProfile {
                                     id: regen_id.clone(),
@@ -1831,7 +1863,7 @@ fn render_profile_overview(
                                 cx,
                             );
                         })),
-                    )
+                    ))
                     .into_any_element()
             }),
         ),
@@ -1956,20 +1988,22 @@ fn render_profile_overview(
                 .child(interval_value)
                 .into_any_element(),
             remote.then(|| {
-                Button::new("profile-set-interval")
+                div()
+                    .flex_none()
                     .debug_selector(|| "profile-set-interval".into())
-                    .label(tr(lang, "profiles.prop.change_interval"))
-                    .xsmall()
-                    .outline()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_interval_dialog(
-                            interval_id.clone(),
-                            interval_name.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
+                    .child(
+                        CellButton::new("profile-set-interval")
+                            .variant(CellButtonVariant::Secondary)
+                            .label(tr(lang, "profiles.prop.change_interval"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_interval_dialog(
+                                    interval_id.clone(),
+                                    interval_name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
                     .into_any_element()
             }),
             hairline,
@@ -2026,22 +2060,23 @@ fn render_profile_overview(
                         ),
                 )
                 .child(
-                    Button::new(format!("delete-profile-{}", id.as_str()))
+                    div()
+                        .flex_none()
                         .debug_selector(|| "delete-profile-button".into())
-                        .label(tr(lang, "common.delete"))
-                        .small()
-                        .h(px(metrics::COMPACT_CONTROL))
-                        .danger()
-                        .disabled(is_active)
-                        .when(!is_active, |b| b.cursor_pointer())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_delete_profile(
-                                delete_id.clone(),
-                                delete_name.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
+                        .child(
+                            CellButton::new(format!("delete-profile-{}", id.as_str()))
+                                .variant(CellButtonVariant::Danger)
+                                .label(tr(lang, "common.delete"))
+                                .disabled(is_active)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_delete_profile(
+                                        delete_id.clone(),
+                                        delete_name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
                 ),
         );
 
@@ -2060,7 +2095,7 @@ fn render_profile_overview(
 
 fn action_cell(
     id: &'static str,
-    icon: IconName,
+    icon: CellIcon,
     title: &'static str,
     subtitle: String,
     subtitle_color: Hsla,
@@ -2072,58 +2107,45 @@ fn action_cell(
         .debug_selector(move || id.into())
         .flex_1()
         .min_w_0()
-        .px(px(14.))
-        .py(px(12.))
+        .pxy(space::_14, space::_12)
         .cursor_pointer()
-        .hover(|style| style.bg(cx.theme().list_hover))
+        .hover(|style| style.bg(ink(c::ACCENT, cx)))
         .on_click(on_click)
         .child(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(px(3.))
+                .gap_n(space::_4)
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
                         .items_center()
                         .justify_between()
-                        .gap_1()
+                        .gap_n(space::_4)
                         .child(
                             h_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap_1p5()
-                                .child(
-                                    Icon::new(icon)
-                                        .size(px(13.))
-                                        .flex_shrink_0()
-                                        .text_color(cx.theme().primary),
-                                )
+                                .gap_n(space::_6)
+                                .child(icon.el(I::SM, ink(c::FOREGROUND, cx)))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(12.5))
-                                        .line_height(px(17.))
-                                        .font_medium()
-                                        .truncate()
+                                        .type_style(style::CHAT_MEDIUM)
+                                        .fg(cx)
+                                        .truncate_line()
                                         .child(title),
                                 ),
                         )
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size(px(12.))
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground),
-                        ),
+                        .child(CellIcon::ChevronRight.el(I::XS, ink(c::FAINT_FOREGROUND, cx))),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .truncate()
+                        .type_style(style::CAPTION)
+                        .truncate_line()
                         .text_color(subtitle_color)
                         .child(subtitle),
                 ),
@@ -2367,10 +2389,7 @@ fn render_active_chain_footer(
 }
 
 fn chain_arrow(cx: &App) -> impl IntoElement {
-    Icon::new(IconName::ArrowRight)
-        .size(px(9.))
-        .flex_shrink_0()
-        .text_color(cx.theme().muted_foreground.opacity(0.75))
+    CellIcon::ArrowRight.el(10., ink_alpha(c::FAINT_FOREGROUND, 0.75, cx))
 }
 
 pub(crate) const ACTIVE_CHAIN_PROFILE_MAX_WIDTH: f32 = 120.;
@@ -2447,35 +2466,21 @@ fn chain_node_with_bounds(
                 .overflow_hidden()
         })
         .when(max_width.is_none(), |node| node.flex_shrink_0())
-        .h(px(24.))
-        .px(px(5.))
-        .gap(px(3.))
+        .h_n(space::_24)
+        .px_n(space::_6)
+        .gap_n(space::_4)
         .items_center()
-        .rounded(px(5.))
-        .border_1()
-        .text_size(px(11.))
-        .when(highlighted, |node| {
-            node.bg(cx.theme().accent)
-                .border_color(cx.theme().list_active_border)
-                .text_color(cx.theme().accent_foreground)
-                .font_medium()
+        .type_style(if highlighted {
+            style::CAPTION_MEDIUM
+        } else {
+            style::CAPTION
         })
-        .when(!highlighted, |node| {
-            node.bg(cx.theme().background)
-                .border_color(cx.theme().border)
-                .text_color(if enabled && !muted {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
-                })
+        .text_color(if highlighted || (enabled && !muted) {
+            ink(c::FOREGROUND, cx)
+        } else {
+            ink(c::MUTED_FOREGROUND, cx)
         })
-        .when(enabled, |node| {
-            node.cursor_pointer()
-                .when(!highlighted, |node| {
-                    node.hover(|style| style.bg(cx.theme().list_hover))
-                })
-                .on_click(on_click)
-        })
+        .when(enabled, |node| node.cursor_pointer().on_click(on_click))
         .when_some(tooltip, |node, tip| {
             node.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
@@ -2486,7 +2491,7 @@ fn chain_node_with_bounds(
                     .flex_shrink_0()
                     .size(px(6.))
                     .rounded_full()
-                    .bg(cx.theme().success),
+                    .bg(ink(c::SUCCESS, cx)),
             )
         })
         .child(if max_width.is_some() {
@@ -2494,26 +2499,27 @@ fn chain_node_with_bounds(
         } else {
             div().whitespace_nowrap().child(label)
         })
+        .squircle_look(
+            radius::SM,
+            if highlighted {
+                Look::new()
+                    .fill(ink(c::SIDEBAR_SELECTED, cx))
+                    .border(1., ink(c::HAIRLINE_STRONG, cx))
+            } else {
+                let look = Look::new()
+                    .fill(ink(c::CARD, cx))
+                    .border(1., ink(c::HAIRLINE, cx));
+                if enabled {
+                    look.hover(ink(c::ACCENT, cx))
+                } else {
+                    look
+                }
+            },
+        )
 }
 
-fn compact_active_badge(label: &'static str, cx: &App) -> impl IntoElement {
-    let dark = cx.theme().is_dark();
-    let color = cx.theme().success;
-    h_flex()
-        .flex_shrink_0()
-        .gap_1()
-        .px(px(6.))
-        .h(px(18.))
-        .items_center()
-        .rounded_full()
-        .bg(color.opacity(if dark { 0.14 } else { 0.09 }))
-        .border_1()
-        .border_color(color.opacity(if dark { 0.32 } else { 0.24 }))
-        .text_size(px(10.))
-        .font_medium()
-        .text_color(color)
-        .child(div().size(px(5.)).rounded_full().bg(color))
-        .child(label)
+fn compact_active_badge(label: &'static str, _cx: &App) -> impl IntoElement {
+    CellBadge::new(label).variant(CellBadgeVariant::Secondary)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2645,7 +2651,7 @@ fn render_inline_system_inject(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
-    let mono = cx.theme().mono_font_family.clone();
+    let mono = SharedString::new_static(cell_ui::typeface::MONO);
     let ts_settings = view.state.tailscale_settings().cloned().unwrap_or_default();
     let ts_enabled = ts_settings.enabled;
     let ts_lines = format_tailscale_inject_dsl(&ts_settings);
@@ -2721,12 +2727,15 @@ fn render_inline_system_inject(
                         .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .font_semibold()
-                                .truncate()
+                                .type_style(style::BASE_MEDIUM)
+                                .fg(cx)
+                                .truncate_line()
                                 .child(tr(lang, "profiles.system_inject.title")),
                         )
-                        .child(tag_pill(tr(lang, "profiles.readonly"), false, cx))
+                        .child(
+                            CellBadge::new(tr(lang, "profiles.readonly"))
+                                .variant(CellBadgeVariant::Outline),
+                        )
                         .child(
                             h_flex()
                                 .id("system-inject-info-trigger")
@@ -2743,7 +2752,7 @@ fn render_inline_system_inject(
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(readonly_notice.clone()).build(window, cx)
                                 })
-                                .child(Icon::new(IconName::Info).size(px(13.))),
+                                .child(CellIcon::Info.el(I::SM, ink(c::GLYPH, cx))),
                         ),
                 ),
         )
@@ -2765,19 +2774,21 @@ fn render_inline_system_inject(
                             None,
                             &ts_lines,
                             tr(lang, "profiles.system_inject.tailscale_inactive_desc"),
-                            Button::new("system-inject-open-tailscale")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "system-inject-open-tailscale".into())
-                                .outline()
-                                .xsmall()
-                                .cursor_pointer()
-                                .icon(IconName::Settings2)
-                                .label(tr(lang, "profiles.system_inject.open_tailscale"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.navigate_to_settings_category(
-                                        crate::pages::settings::SettingsCategory::Network,
-                                        cx,
-                                    );
-                                }))
+                                .child(
+                                    CellButton::new("system-inject-open-tailscale")
+                                        .variant(CellButtonVariant::Secondary)
+                                        .leading(CellIcon::Sliders)
+                                        .label(tr(lang, "profiles.system_inject.open_tailscale"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_to_settings_category(
+                                                crate::pages::settings::SettingsCategory::Network,
+                                                cx,
+                                            );
+                                        })),
+                                )
                                 .into_any_element(),
                             &mono,
                             cx,
@@ -2791,20 +2802,22 @@ fn render_inline_system_inject(
                                 .then(|| tr(lang, "profiles.system_inject.tap_standby_note")),
                             &tap_lines,
                             tr(lang, "profiles.system_inject.tap_inactive_desc"),
-                            Button::new("system-inject-open-mitm")
+                            div()
+                                .flex_none()
                                 .debug_selector(|| "system-inject-open-mitm".into())
-                                .outline()
-                                .xsmall()
-                                .cursor_pointer()
-                                .icon(IconName::Inspector)
-                                .label(tr(lang, "profiles.system_inject.open_mitm"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mitm_page.update(cx, |page, cx| {
-                                        page.active_tab = MitmTab::Routing;
-                                        cx.notify();
-                                    });
-                                    this.navigate(Page::Mitm, cx);
-                                }))
+                                .child(
+                                    CellButton::new("system-inject-open-mitm")
+                                        .variant(CellButtonVariant::Secondary)
+                                        .leading(CellIcon::Inspect)
+                                        .label(tr(lang, "profiles.system_inject.open_mitm"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mitm_page.update(cx, |page, cx| {
+                                                page.active_tab = MitmTab::Routing;
+                                                cx.notify();
+                                            });
+                                            this.navigate(Page::Mitm, cx);
+                                        })),
+                                )
                                 .into_any_element(),
                             &mono,
                             cx,
