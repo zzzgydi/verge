@@ -7635,3 +7635,81 @@ fn composer_wizard_collapsible_verge_merge_validates_hydrates_and_persists(
     );
     assert_eq!(saved_merge.get("mode"), Some(&serde_json::json!("global")));
 }
+
+#[gpui_kit::test]
+fn batch_refresh_updates_remote_profiles_once_active_last_and_reports_each_result(
+    cx: &mut TestAppContext,
+) {
+    use crate::i18n::Lang;
+    let (view, rx, cx) = setup(cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    let remote = || ProfileSource::Remote {
+        url: "https://example.invalid/profile".into(),
+    };
+    let profile = |name: &str, source| {
+        Profile::new(
+            ProfileId::parse(name).unwrap(),
+            name,
+            source,
+            UpdatePolicy::Manual,
+            1,
+            None,
+        )
+        .unwrap()
+    };
+    cx.update(|_, cx| {
+        cx.set_reduce_motion(true);
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(ProfileId::parse("active").unwrap());
+            v.state.profiles = vec![
+                profile("local", ProfileSource::Local),
+                profile("active", remote()),
+                profile("first", remote()),
+                profile("derived", ProfileSource::Composed),
+                profile("busy", remote()),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    let bounds = cx.debug_bounds("update-all-subscriptions").unwrap();
+    assert!(bounds.right() <= cx.debug_bounds("refresh-profiles").unwrap().left());
+    cx.simulate_click(bounds.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.update_all_subscriptions(window, cx);
+            for (name, result, expected) in [
+                ("first", Err(AppError::new(ErrorCode::Conflict, "validation conflict")), "Failed"),
+                ("busy", Err(AppError::new(ErrorCode::Conflict, crate::config::PROFILE_UPDATE_IN_PROGRESS)), "Skipped"),
+                ("active", Ok(AppCommandOutput::None), "Updated"),
+            ] {
+                let request = rx.try_recv().unwrap();
+                let id = ProfileId::parse(name).unwrap();
+                assert!(matches!(&request.request, UiRequest::Profile(AppCommand::UpdateRemoteProfile { id: current }) if current == &id));
+                assert_eq!(request.operation_len, 1);
+                assert!(rx.try_recv().is_err());
+                let reply = response(&request, result);
+                let unsolicited = UiResponseEnvelope::realtime(reply.response.clone());
+                assert!(!v.profiles_page.batch.record(&unsolicited));
+                assert!(v.profiles_page.batch.record(&reply));
+                v.state.apply_response_envelope(reply);
+                v.advance_subscription_batch(window, cx);
+                assert_eq!(v.profiles_page.batch.label(&id, Lang::En), Some(expected));
+            }
+            assert!(!v.profiles_page.batch.running());
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert!(matches!(rx.try_recv().unwrap().request, UiRequest::Profile(AppCommand::ListProfiles)));
+            assert!(matches!(rx.try_recv().unwrap().request, UiRequest::Profile(AppCommand::GetMergeConfig)));
+            assert!(rx.try_recv().is_err());
+            v.update_all_subscriptions(window, cx);
+            let stale = rx.try_recv().unwrap();
+            v.daemon_disconnected(window, cx);
+            assert!(!v.profiles_page.batch.running());
+            assert!(!v.profiles_page.batch.record(&response(&stale, Ok(AppCommandOutput::None))));
+            assert!(rx.try_recv().is_err());
+        });
+    });
+}

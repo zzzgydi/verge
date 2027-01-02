@@ -744,7 +744,8 @@ pub fn run() {
                                 let os_notification_slot = &mut os_notification;
                                 let _ = weak_view.update_in(cx, move |view, window, cx| {
                                     let lang = view.lang();
-                                    *os_notification_slot = if window.is_window_active() {
+                                    let batch_item = view.profiles_page.batch.record(&envelope);
+                                    *os_notification_slot = if batch_item || window.is_window_active() {
                                         None
                                     } else {
                                         notification_for(lang, &envelope.response)
@@ -764,7 +765,7 @@ pub fn run() {
                                         }
                                         _ => None,
                                     };
-                                    let toast = if matches!(check, Some((_, true, _))) {
+                                    let toast = if batch_item || matches!(check, Some((_, true, _))) {
                                         None
                                     } else {
                                         toast_for(lang, &envelope.response)
@@ -880,6 +881,9 @@ pub fn run() {
                                     };
                                     let response_request_id = envelope.request_id;
                                     let redraw = view.state.apply_response_for_view(*envelope);
+                                    if batch_item {
+                                        view.advance_subscription_batch(window, cx);
+                                    }
                                     if let Some((title_key, path)) = settings_exported_toast {
                                         crate::pages::settings::push_settings_exported_notification(
                                             view.lang(),

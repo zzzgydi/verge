@@ -1045,6 +1045,7 @@ impl MainView {
         });
         self.clear_pending_close_connections();
         self.clear_pending_provider_updates();
+        self.profiles_page.batch = Default::default();
         self.sync_proxies(cx);
         let lang = self.lang();
         self.optimization_panel.update(cx, |panel, cx| {

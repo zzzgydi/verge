@@ -4393,6 +4393,8 @@ pub struct ProfileUpdateJob {
     pub user_agent: Option<String>,
 }
 
+pub(crate) const PROFILE_UPDATE_IN_PROGRESS: &str = "profile update is already running";
+
 #[derive(Default)]
 pub struct UpdateScheduler {
     in_flight: HashSet<ProfileId>,
@@ -4475,7 +4477,7 @@ impl UpdateScheduler {
         if !self.in_flight.insert(profile.id.clone()) {
             return Err(AppError::new(
                 ErrorCode::Conflict,
-                "profile update is already running",
+                PROFILE_UPDATE_IN_PROGRESS,
             ));
         }
         Ok(ProfileUpdateJob {

@@ -424,6 +424,8 @@ pub enum UiAction {
     },
     DeleteProfile(ProfileId),
     UpdateRemoteProfile(ProfileId),
+    // A batch refreshes the list once after all independent writes finish.
+    UpdateSubscriptionInBatch(ProfileId),
     SetProfileUpdatePolicy {
         id: ProfileId,
         update_policy: UpdatePolicy,
@@ -838,6 +840,9 @@ impl UiAction {
                 UiRequest::Profile(AppCommand::DeleteProfile { id }),
                 UiRequest::Profile(AppCommand::ListProfiles),
             ],
+            Self::UpdateSubscriptionInBatch(id) => {
+                vec![UiRequest::Profile(AppCommand::UpdateRemoteProfile { id })]
+            }
             Self::UpdateRemoteProfile(id) => vec![
                 UiRequest::Profile(AppCommand::UpdateRemoteProfile { id }),
                 UiRequest::Profile(AppCommand::ListProfiles),

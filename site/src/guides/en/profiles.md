@@ -11,6 +11,8 @@ Under **Profiles → List → My Profiles**, select a profile and click **Set as
 - **Local** profiles can be edited in **Full YAML**. Remote profiles also allow source edits, but the next refresh overwrites them.
 - **Composed** profiles use the nodes, proxy groups and routing rules you choose. Verge saves the recipe so you can edit it or generate the profile again.
 
+Click **Update all subscriptions** to download remote profiles one at a time, with the active subscription last. Verge skips subscriptions already updating and continues after individual failures. Check the results in the list and click **Update Now** on a failed subscription to retry. The adjacent refresh button reloads the local list and overrides only.
+
 ## Compose a profile from the Node Pool
 
 1. Open **Profiles → Node Pool**. Click **Import Node** and paste a proxy URI or Mihomo proxy YAML. The pool also lists static nodes from subscriptions and local profiles. Live provider entries are read-only.

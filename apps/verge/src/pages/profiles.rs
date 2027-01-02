@@ -1,4 +1,5 @@
 mod actions;
+mod batch;
 pub(crate) mod composer;
 mod details;
 pub(crate) mod nodepool;
@@ -162,6 +163,7 @@ fn editor_differs_from_baseline(editor: &EditorState, baseline: &str) -> bool {
 #[derive(Default)]
 pub struct ProfilesPageState {
     pub sub_tab: ProfilesSubTab,
+    pub(crate) batch: batch::SubscriptionBatch,
     pub node_pool: nodepool::NodePoolState,
     node_yaml_dialog: Option<WeakEntity<sheets::NodeYamlDialogState>>,
     pub target: Option<ProfileInspectTarget>,
@@ -628,8 +630,32 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let topbar = match sub_tab {
         ProfilesSubTab::Config => {
             let refreshing = view.is_pending(&["profiles"]);
+            let batch = &view.profiles_page.batch;
+            let enabled = !batch.running()
+                && !view.is_pending(&["profile_write"])
+                && view.state.connection_notice.is_none()
+                && view
+                    .state
+                    .profiles
+                    .iter()
+                    .any(|p| matches!(p.source, ProfileSource::Remote { .. }));
             full_bleed_topbar("profiles-topbar", hairline).child(
                 header
+                    .child(
+                        Button::new("update-all-subscriptions")
+                            .debug_selector(|| "update-all-subscriptions".into())
+                            .small()
+                            .outline()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .px(px(10.))
+                            .text_size(px(12.))
+                            .label(batch.button_label(lang))
+                            .disabled(!enabled)
+                            .when(enabled, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.update_all_subscriptions(window, cx);
+                            })),
+                    )
                     .child(crate::kubai_icons::attach_kubai_button_icon(
                         Button::new("refresh-profiles")
                             .debug_selector(|| "refresh-profiles".into())
@@ -1086,6 +1112,10 @@ fn render_master_pane(
                                     .child(source_label)
                                     .child("·")
                                     .child(updated_text)
+                                    .when_some(
+                                        view.profiles_page.batch.label(&profile.id, lang),
+                                        |meta, status| meta.child(tag_pill(status, false, cx)),
+                                    )
                                     .when(script_on, |meta| meta.child(tag_pill("JS", true, cx)))
                                     .when(profile.consecutive_failures > 0, |meta| {
                                         meta.child(
@@ -1363,7 +1393,10 @@ fn render_narrow_selector(
             cx.listener(move |this, _, _, cx| this.select_profile_inspect(id.clone(), cx));
         strip = strip.child(narrow_chip(
             selector,
-            profile.name.clone(),
+            match view.profiles_page.batch.label(&profile.id, lang) {
+                Some(status) => format!("{} ({status})", profile.name),
+                None => profile.name.clone(),
+            },
             is_active,
             is_inspected,
             on_select,
@@ -1895,7 +1928,8 @@ fn render_profile_overview(
                 IconName::RefreshCw,
                 tr(lang, "common.update_now"),
             )
-            .loading(write_pending)
+            .loading(write_pending && !view.profiles_page.batch.running())
+            .disabled(write_pending || view.profiles_page.batch.running())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dispatch(UiAction::UpdateRemoteProfile(update_id.clone()), cx);
             }));
