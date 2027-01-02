@@ -1869,6 +1869,7 @@
   "tun.alert.action.open_settings": "网络设置",
   "tun.alert.action.dismiss": "关闭提示",
   "tun.alert.diagnostics_copied": "已复制脱敏后的 TUN 诊断信息",
+  "tun.alert.startup_notification": "启动时未能恢复 TUN，流量可能直连。请打开 Verge 查看详情。",
   "tun.alert.notification_body": "{reason}。自动重试 {attempts} 次后仍未恢复，部分流量可能直连。打开 Verge 可查看原因并复制诊断信息。",
   "pipeline.action.apply_step": "应用",
   "pipeline.action.collapse": "收起",

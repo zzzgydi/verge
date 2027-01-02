@@ -226,7 +226,11 @@ pub(super) fn format_tun_failure_notification(
     ));
     let body = sanitize_single_line(&crate::i18n::fmt(
         lang,
-        "tun.alert.notification_body",
+        if alert.attempts == 0 {
+            "tun.alert.startup_notification"
+        } else {
+            "tun.alert.notification_body"
+        },
         &[("reason", reason), ("attempts", &attempts)],
     ));
     (truncate_chars(&title, 63), truncate_chars(&body, 240))
@@ -2591,6 +2595,12 @@ mod tests {
                 &alert,
             )
             .unwrap();
+            let mut startup = alert.clone();
+            startup.attempts = 0;
+            let (_, startup_body) = format_tun_failure_notification(lang, &startup);
+            assert!(startup_body.contains(expected_direct));
+            assert!(startup_body.contains(if lang == "en" { "startup" } else { "启动" }));
+            assert!(!startup_body.contains('0'));
             let (_title, body) = captured.unwrap();
             assert!(
                 body.contains(expected_reason),

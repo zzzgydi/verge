@@ -214,6 +214,11 @@ impl Backend {
                     &format!("TUN startup restore failed: {error}"),
                     fallback_error,
                 );
+                // A Windows login can start only the tray, with no GUI to show the alert.
+                #[cfg(windows)]
+                if let Some(alert) = &self.tun_failure_alert {
+                    self.notify_tun_recovery_failed(alert);
+                }
             }
             return;
         }

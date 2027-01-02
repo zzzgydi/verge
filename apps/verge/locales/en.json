@@ -1869,6 +1869,7 @@
   "tun.alert.action.open_settings": "Network Settings",
   "tun.alert.action.dismiss": "Dismiss",
   "tun.alert.diagnostics_copied": "Redacted TUN diagnostics copied to clipboard",
+  "tun.alert.startup_notification": "Verge could not restore TUN at startup. Traffic may go direct. Open Verge for details.",
   "tun.alert.notification_body": "TUN auto-recovery failed ({reason}) after {attempts} attempts. Traffic may now go direct. Open Verge for suggestions and diagnostics.",
   "pipeline.action.apply_step": "Apply",
   "pipeline.action.collapse": "Collapse",
