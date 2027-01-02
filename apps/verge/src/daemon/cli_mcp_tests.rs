@@ -1876,7 +1876,7 @@ nameserver:
 #[test]
 #[cfg(unix)]
 fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::unix::net::UnixListener;
 
     let dir = PathBuf::from(format!("/tmp/vmcp-v3-auto-{}", std::process::id()));
@@ -1955,19 +1955,29 @@ fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
         while !mock_stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.starts_with("PUT /proxies/PROXY") {
-                        if let Some(idx) = req.find("\r\n\r\n") {
-                            let body = &req[idx + 4..];
-                            if let Ok(v) = serde_json::from_str::<Value>(body)
-                                && let Some(name) = v["name"].as_str()
-                            {
-                                *mock_selected.lock().unwrap() = name.to_owned();
-                            }
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    // The controller can send the request line, headers and body in separate writes.
+                    let mut reader = BufReader::new(&stream);
+                    let mut req = String::new();
+                    reader.read_line(&mut req).unwrap();
+                    let mut length = 0;
+                    for line in reader.by_ref().lines() {
+                        let line = line.unwrap();
+                        if line.is_empty() {
+                            break;
                         }
+                        if let Some(value) = line.strip_prefix("Content-Length:") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    if req.starts_with("PUT /proxies/PROXY") {
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        let value: Value = serde_json::from_slice(&body).unwrap();
+                        *mock_selected.lock().unwrap() = value["name"].as_str().unwrap().to_owned();
                         let _ = stream.write_all(
                             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         );
