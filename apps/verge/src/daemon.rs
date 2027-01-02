@@ -43,7 +43,7 @@ use crate::mihomo::{
 use crate::platform::{
     HELPER_SOCKET_PATH, HelperInstallLayout, MacHelperInstaller,
     bundled_resources_directory as platform_bundled_resources, current_app_bundle, current_uid,
-    discover_bundled_helper,
+    discover_bundled_helper, helper_managed_by_nixos,
 };
 use crate::platform::{
     LoginItemService, LoginMode, MacHelperClient, MacSystemProxy, ProcessRunner, SingleInstance,
@@ -274,6 +274,13 @@ fn bundled_resources_directory() -> Option<PathBuf> {
         return Some(contents.join("Resources"));
     }
     Some(parent.to_path_buf())
+}
+
+fn nixos_helper_error() -> AppError {
+    AppError::new(
+        ErrorCode::PlatformFailed,
+        "NixOS manages the Verge helper. Set programs.verge.tun.enable and programs.verge.tun.user in your configuration, then rebuild.",
+    )
 }
 
 /// Report the running build even when the bundle on disk has been replaced.
@@ -3843,6 +3850,9 @@ impl Backend {
                 },
             )
         })?;
+        if helper_managed_by_nixos() {
+            return Err(nixos_helper_error());
+        }
         let bundle = discover_bundled_helper(&resources)?;
         let mut installer =
             MacHelperInstaller::new(ProcessRunner, HelperInstallLayout::system(), current_uid())?;
@@ -3900,6 +3910,10 @@ impl Backend {
 
     /// 卸载前安全停用 TUN，提权取消或卸载失败时按原会话恢复。
     fn uninstall_helper(&mut self) -> Result<crate::domain::HelperStatus, AppError> {
+        // Refuse before TUN is stopped for a change that cannot happen.
+        if helper_managed_by_nixos() {
+            return Err(nixos_helper_error());
+        }
         let mut installer =
             MacHelperInstaller::new(ProcessRunner, HelperInstallLayout::system(), current_uid())?;
         let session = self.tun_context_for_helper_change();

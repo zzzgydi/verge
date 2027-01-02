@@ -62,6 +62,7 @@
 
 - **Windows** — 运行对应的 `-setup.exe` 安装到当前用户，或完整解压 ZIP，运行 `verge-gpui.exe`。
 - **Linux** — 完整解压 `.tar.gz`，运行 `./verge-gpui`。0.2.x 的官方归档包以 Ubuntu 24.04（glibc 2.39）为构建基线。也可选择发布页提供的发行版安装包或 AppImage。
+- **NixOS 与 Home Manager** — 运行 `nix run github:zzzgydi/verge`，或使用 flake 模块。参见 [NixOS 使用说明](docs/nixos.zh-CN.md)。
 
 便携版请保留解压后的完整目录。更多信息见[桌面端打包说明](packaging/README.md)。
 

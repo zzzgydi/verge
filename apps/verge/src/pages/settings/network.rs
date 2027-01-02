@@ -273,6 +273,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
         let helper_busy = view.is_pending(&["helper_write"]);
         let tun_busy = busy || view.is_pending(&["network_settings_write"]);
         let system_proxy_enabled = view.state.system_proxy_enabled();
+        let nixos = crate::platform::helper_managed_by_nixos();
         let (description, helper_action, blocks_tun): (
             String,
             Option<(&'static str, &'static str)>,
@@ -282,7 +283,12 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
         } else {
             match helper_status {
                 Some(HelperStatus::NotInstalled) => (
-                    tr(lang, "settings.network.tun.helper_not_installed").to_owned(),
+                    if nixos {
+                        i18n::helper_platform_desc(lang)
+                    } else {
+                        tr(lang, "settings.network.tun.helper_not_installed")
+                    }
+                    .to_owned(),
                     Some((
                         "network-install-helper",
                         "settings.network.tun.install_helper",
@@ -332,6 +338,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 ),
             }
         };
+        let helper_action = helper_action.filter(|_| !nixos);
         let mut control = h_flex().justify_end().items_center().gap_3().child(
             Button::new("settings-tun-configure")
                 .debug_selector(|| "settings-tun-configure".into())
@@ -819,6 +826,7 @@ mod tun_dialog {
                     helper_status,
                     Some(HelperStatus::Ready { .. } | HelperStatus::Incompatible { .. })
                 );
+                let nixos = crate::platform::helper_managed_by_nixos();
                 let helper_primary_action = match &helper_status {
                     Some(HelperStatus::NotInstalled) => Some("settings.network.tun.install_helper"),
                     Some(HelperStatus::Incompatible { .. }) => {
@@ -833,7 +841,8 @@ mod tun_dialog {
                         upgrade_available: false,
                         ..
                     }) => None,
-                };
+                }
+                .filter(|_| !nixos);
                 let (badge_color, badge_label) =
                     helper_status_badge(helper_status.as_ref(), lang, cx);
                 let helper_note = if dev {
@@ -946,7 +955,7 @@ mod tun_dialog {
                                                     }),
                                             )
                                         })
-                                        .when(!dev && helper_installed, |actions| {
+                                        .when(!dev && !nixos && helper_installed, |actions| {
                                             actions.child(
                                                 Button::new("tun-dialog-uninstall-helper")
                                                     .debug_selector(|| {

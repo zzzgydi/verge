@@ -1228,17 +1228,12 @@ impl Drop for CoreSupervisor {
 
 #[cfg(unix)]
 fn request_termination(pid: u32) -> Result<(), AppError> {
-    let status = Command::new("/bin/kill")
-        .args(["-TERM", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(core_io_error)?;
-    if status.success() {
+    // A syscall rather than `/bin/kill`, which NixOS does not provide.
+    // SAFETY: `kill` takes no pointers, and `pid` is our own child, not yet reaped.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
         Ok(())
     } else {
-        Err(core_error("failed to send SIGTERM to Mihomo"))
+        Err(core_io_error(io::Error::last_os_error()))
     }
 }
 

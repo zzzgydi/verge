@@ -58,9 +58,14 @@ def select_scope(event, payload):
             return "full"
 
     names = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", base, head])
+    # Nix files are built and tested by .github/workflows/nix.yml.
     paths = [
         path for path in os.fsdecode(names).split("\0")
-        if path and not path.startswith(("docs/", "site/", "skills/")) and not path.endswith(".md")
+        if path and not path.startswith(("docs/", "site/", "skills/", "nix/")) and not path.endswith(".md")
+        and path not in {
+            ".envrc", "flake.nix", "flake.lock",
+            ".github/workflows/nix.yml", ".github/workflows/flake-lock.yml",
+        }
     ]
     if not paths:
         return "docs"

@@ -1302,10 +1302,11 @@ impl LinuxDnsLease {
     fn activate(device: &str) -> Result<Self, HelperFailure> {
         // Skip systemd-resolved DNS routing only when resolvectl is not installed
         // or systemd-resolved.service is explicitly inactive on this host.
-        if !std::path::Path::new("/usr/bin/resolvectl").exists()
-            && !std::path::Path::new("/bin/resolvectl").exists()
-            && !std::path::Path::new("/usr/sbin/resolvectl").exists()
-        {
+        // Search PATH like the Command below does; NixOS has no /usr/bin/resolvectl.
+        let installed = std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("resolvectl").is_file())
+        });
+        if !installed {
             return Ok(Self {
                 device: device.to_owned(),
                 configured: false,

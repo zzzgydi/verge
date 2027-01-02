@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsStr;
 use std::os::unix::{
     fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     net::UnixDatagram,
@@ -65,16 +66,40 @@ pub(super) fn locate(entry: PathBuf) -> io::Result<Location> {
         if checked(&marker, false)?.len() > 32 {
             return Err(invalid("invalid package marker"));
         }
-        Format::System(match fs::read_to_string(marker)?.trim() {
-            "deb" => "deb",
-            "rpm" => "rpm",
-            "arch" => "pkg.tar.zst",
+        match fs::read_to_string(marker)?.trim() {
+            "deb" => Format::System("deb"),
+            "rpm" => Format::System("rpm"),
+            "arch" => Format::System("pkg.tar.zst"),
+            "nix" => Format::Nix,
             _ => return Err(invalid("unsupported native package")),
-        })
+        }
     } else {
         Format::Bundle
     };
     Ok(Location { entry, format })
+}
+
+/// Finds `verge` in a Nix profile on `paths`. The result stays unresolved so
+/// that it follows the profile to the next generation.
+pub(super) fn profile_launcher(paths: &OsStr, store: &Path) -> io::Result<PathBuf> {
+    env::split_paths(paths)
+        .filter(|dir| dir.is_absolute() && !dir.starts_with(store))
+        .map(|dir| dir.join("verge"))
+        .find(|launcher| {
+            launcher.canonicalize().is_ok_and(|target| {
+                target.starts_with(store)
+                    && target
+                        .parent()
+                        .and_then(Path::parent)
+                        .is_some_and(|package| package.join("lib/verge").join(MAIN).is_file())
+            })
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "add Verge to your NixOS or Home Manager configuration before enabling launch at login",
+            )
+        })
 }
 
 // Only the signed-download path may invoke this function. PackageKit handles
@@ -691,5 +716,43 @@ mod tests {
             assert_eq!(loc.format, Format::System(ext));
             assert!(loc.asset().unwrap().ends_with(ext));
         }
+    }
+
+    #[test]
+    fn nix_installs_are_recognized_and_never_download_a_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".verge-package"), "nix\n").unwrap();
+        let loc = locate(tmp.path().join(MAIN)).unwrap();
+        assert_eq!(loc.format, Format::Nix);
+        assert!(loc.asset().unwrap_err().to_string().contains("Nix manages"));
+    }
+
+    #[test]
+    fn nix_login_entry_uses_the_profile_link_not_the_store_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = root.join("store");
+        let package = store.join("hash-verge");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::create_dir_all(package.join("lib/verge")).unwrap();
+        fs::write(package.join("bin/verge"), "wrapper").unwrap();
+        fs::write(package.join("lib/verge").join(MAIN), "program").unwrap();
+        let foreign = root.join("usr/bin");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("verge"), "another program").unwrap();
+        let profile = root.join("profile/bin");
+        fs::create_dir_all(&profile).unwrap();
+        symlink(package.join("bin/verge"), profile.join("verge")).unwrap();
+
+        let paths = env::join_paths([&package.join("bin"), &foreign, &profile]).unwrap();
+        assert_eq!(
+            profile_launcher(&paths, &store).unwrap(),
+            profile.join("verge")
+        );
+        let paths = env::join_paths([&package.join("bin"), &foreign]).unwrap();
+        assert_eq!(
+            profile_launcher(&paths, &store).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

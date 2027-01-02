@@ -62,6 +62,7 @@ On [GitHub Releases](https://github.com/zzzgydi/verge/releases), choose `x86_64`
 
 - **Windows** — Run the matching `-setup.exe` for a per-user installation, or extract the ZIP and launch `verge-gpui.exe`.
 - **Linux** — Extract the `.tar.gz` and run `./verge-gpui`. Official 0.2.x archives target Ubuntu 24.04 (glibc 2.39). Distribution packages and AppImage may also be available on the release page.
+- **NixOS and Home Manager** — Run `nix run github:zzzgydi/verge`, or use the flake modules. See [Verge on NixOS](docs/nixos.md).
 
 Keep the full directory together when using a portable archive. See [desktop packaging](packaging/README.md) for details.
 

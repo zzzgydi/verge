@@ -10,6 +10,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -85,6 +86,16 @@ impl HelperInstallLayout {
     pub fn daemon_plist(&self) -> PathBuf {
         self.daemons_dir.join(format!("{HELPER_LABEL}.plist"))
     }
+}
+
+/// NixOS generates `/etc/systemd/system` from its configuration, so the app
+/// cannot install or remove a unit there.
+pub fn helper_managed_by_nixos() -> bool {
+    // Interface tests must read the same on a NixOS development machine.
+    static NIXOS: LazyLock<bool> = LazyLock::new(|| {
+        cfg!(target_os = "linux") && !cfg!(test) && Path::new("/etc/NIXOS").exists()
+    });
+    *NIXOS
 }
 
 /// 随包 helper 二进制 + 构建时记录的预期 SHA-256。

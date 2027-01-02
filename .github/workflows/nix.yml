@@ -1,0 +1,50 @@
+name: Nix
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - .github/workflows/nix.yml
+      - Cargo.toml
+      - Cargo.lock
+      - '**/Cargo.toml'
+      - '**/build.rs'
+      - rust-toolchain.toml
+      - assets/mihomo/manifest.json
+      - assets/tap/manifest.json
+      - packaging/linux/verge.desktop
+      - apps/verge-helper/**
+      - crates/verge-helper-protocol/**
+      - apps/verge/src/application/portable_update/**
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Flake check (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # The module test runs on x86_64 only; arm64 builds the package.
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@v32
+
+      - run: nix flake check -L
