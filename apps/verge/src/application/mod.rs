@@ -1275,6 +1275,28 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         let profile_id = candidate.id().clone();
         let id = &profile_id;
         let previous_runtime = self.snapshot_runtime().map_err(no_recovery)?;
+        // Compare the compiled output, not the subscription body. A script or
+        // network override can change the runtime even when the source is identical.
+        if previous_selected.as_ref() == Some(id)
+            && let (Some(active), Some(next)) = (&previous_runtime, &runtime_candidate)
+            && self.profiles.list().iter().any(|profile| {
+                profile.id == *id
+                    && matches!(profile.source, crate::domain::ProfileSource::Remote { .. })
+            })
+            && fs::read(next.path())
+                .map_err(|e| no_recovery(AppError::new(ErrorCode::StorageFailed, e.to_string())))?
+                == *active
+            && self.core.health().is_ok()
+        {
+            // Still rotate the source, update the lock and advance the schedule.
+            self.profiles
+                .commit_candidate(candidate, now)
+                .map_err(no_recovery)?;
+            return Ok(ApplyProfileResult {
+                selected: profile_id,
+                recovery: RecoveryStatus::NotNeeded,
+            });
+        }
         let previous_source = self
             .profiles
             .commit_candidate_with_snapshot(candidate, now)
@@ -5000,6 +5022,50 @@ mod tests {
         ));
         drop(handler);
         assert!(core.applied_yaml[0].contains("mode: global"));
+    }
+
+    #[test]
+    fn subscription_refresh_skips_only_healthy_identical_runtime() {
+        let directory = TestDir::new("unchanged-subscription");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("example").unwrap();
+        let profile = Profile::new(
+            id.clone(),
+            "Example",
+            ProfileSource::Remote {
+                url: "https://example.invalid/feed".into(),
+            },
+            UpdatePolicy::Interval { seconds: 3600 },
+            100,
+            None,
+        )
+        .unwrap();
+        store.import(profile, "mode: rule\n").unwrap();
+        store.select(&id).unwrap();
+        let creds = credentials();
+        store
+            .materialize_runtime(&id, creds.controller, &creds.secret)
+            .unwrap();
+        let mut core = FakeCore::default();
+        let refresh = |store: &mut FileProfileStore, core: &mut FakeCore, yaml, now| {
+            ConfigCommandHandler::with_runtime_credentials(store, core, credentials())
+                .update_profile_yaml(&id, yaml, now)
+                .unwrap();
+        };
+        let edited = "# changed subscription comment\nmode: rule\n";
+        refresh(&mut store, &mut core, edited, 200);
+        assert_eq!(store.yaml(&id).unwrap(), edited);
+        assert_eq!(store.list()[0].updated_at, 200);
+        assert_eq!(store.list()[0].next_update_at, Some(3800));
+        assert!(core.applied_yaml.is_empty());
+        core.health.push_back(Err(failure("offline")));
+        refresh(&mut store, &mut core, edited, 300);
+        assert_eq!(core.applied_yaml.len(), 1);
+        store.set_merge_yaml("mode: global\n").unwrap();
+        refresh(&mut store, &mut core, edited, 400);
+        assert_eq!(core.applied_yaml.len(), 2);
+        assert!(core.applied_yaml[1].contains("mode: global"));
+        assert_eq!(core.validated_yaml.len(), 3);
     }
 
     #[test]
