@@ -2457,6 +2457,27 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 79);
+    for tool in tools {
+        for schema in ["inputSchema", "outputSchema"] {
+            if let Some(properties) = tool[schema]["properties"].as_object() {
+                for (field, value) in properties {
+                    assert!(
+                        value.is_object(),
+                        "{} {schema}.{field} must be an object, got {value}",
+                        tool["name"]
+                    );
+                }
+            }
+        }
+    }
+    for (name, field) in [
+        ("verge_pipeline_get", "pipeline"),
+        ("verge_node_upsert", "node"),
+        ("verge_get_composition", "recipe"),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(tool["outputSchema"]["properties"][field], json!({}));
+    }
     for name in ["verge_merge_preview", "verge_merge_apply"] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         for description in [

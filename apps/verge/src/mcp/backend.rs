@@ -16,6 +16,12 @@ pub struct McpActiveProfileSummary {
     pub name: String,
 }
 
+// The TypeScript MCP SDK expects an object for each top-level property.
+// An empty schema accepts the same JSON values as the boolean schema true.
+fn any_json_value(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({})
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -489,6 +495,7 @@ pub struct McpPipelineGetOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled_override: Option<bool>,
     pub step_count: usize,
+    #[schemars(schema_with = "any_json_value")]
     pub pipeline: serde_json::Value,
     pub pipeline_yaml: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -507,6 +514,7 @@ pub struct McpPipelineMutationOutput {
     pub revision: String,
     pub enabled: bool,
     pub step_count: usize,
+    #[schemars(schema_with = "any_json_value")]
     pub pipeline: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_snapshot_id: Option<String>,
@@ -525,6 +533,7 @@ pub struct McpPipelinePreviewOutput {
     pub changed_keys: Vec<String>,
     pub changes: Vec<McpMergeKeyChange>,
     pub warnings: Vec<McpPipelineWarning>,
+    #[schemars(schema_with = "any_json_value")]
     pub pipeline: serde_json::Value,
     pub note: String,
 }
@@ -680,6 +689,7 @@ pub struct McpNodeUpsertOutput {
     pub reloaded_core: bool,
     #[serde(default)]
     pub count: usize,
+    #[schemars(schema_with = "any_json_value")]
     pub node: serde_json::Value,
     #[serde(default)]
     pub nodes: Vec<serde_json::Value>,
@@ -978,6 +988,7 @@ pub struct McpComposeProfileOutput {
 pub struct McpCompositionOutput {
     pub profile_id: String,
     pub profile_name: String,
+    #[schemars(schema_with = "any_json_value")]
     pub recipe: serde_json::Value,
     pub has_previous_snapshot: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
