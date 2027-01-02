@@ -655,7 +655,7 @@ fn render_log_row(
     };
 
     div()
-        .id(SharedString::from(format!("log-row-{}", source_index)))
+        .id(SharedString::from(format!("log-row-{source_index}")))
         .debug_selector(move || format!("log-row-{source_index}"))
         .relative()
         .h(dimensions.height)

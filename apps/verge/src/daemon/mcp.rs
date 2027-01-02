@@ -6205,13 +6205,12 @@ fn handle_update_network_settings(
     }
     if next_system_proxy != current_system_proxy {
         changes_summary.push(format!(
-            "system_proxy_enabled: {} -> {}",
-            current_system_proxy, next_system_proxy
+            "system_proxy_enabled: {current_system_proxy} -> {next_system_proxy}"
         ));
         high_impact_reasons.push("开关系统代理可能导致当前网络连接及本 AI 会话短暂中断");
     }
     if next_tun != current_tun {
-        changes_summary.push(format!("tun_enabled: {} -> {}", current_tun, next_tun));
+        changes_summary.push(format!("tun_enabled: {current_tun} -> {next_tun}"));
         high_impact_reasons
             .push("开关 TUN 虚拟网卡会重建系统路由表，可能导致当前网络连接及本 AI 会话短暂中断");
     }
@@ -8345,7 +8344,7 @@ fn handle_update_system_proxy_task(
     let mut high_impact_reasons = Vec::new();
 
     if next_enabled != current_enabled {
-        changes_summary.push(format!("enabled: {} -> {}", current_enabled, next_enabled));
+        changes_summary.push(format!("enabled: {current_enabled} -> {next_enabled}"));
         high_impact_reasons.push("开关系统代理可能导致当前网络连接及本 AI 会话短暂中断");
     }
     if next_settings.host != current_settings.host {
@@ -8869,14 +8868,12 @@ fn handle_update_automation(
     let mut changes_summary = Vec::new();
     if next_observe != before_observe {
         changes_summary.push(format!(
-            "observe_enabled: {} -> {}",
-            before_observe, next_observe
+            "observe_enabled: {before_observe} -> {next_observe}"
         ));
     }
     if next_probes != before_probes {
         changes_summary.push(format!(
-            "active_probes_enabled: {} -> {}",
-            before_probes, next_probes
+            "active_probes_enabled: {before_probes} -> {next_probes}"
         ));
     }
     if next_policy != before_policy {

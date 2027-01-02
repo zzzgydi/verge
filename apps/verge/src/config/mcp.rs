@@ -453,10 +453,7 @@ impl FileMcpStore {
         if bytes.len() > MCP_STATE_WRITE_LIMIT {
             return Err(AppError::new(
                 ErrorCode::StorageFailed,
-                format!(
-                    "MCP state exceeds maximum allowed size of {} bytes",
-                    MCP_STATE_WRITE_LIMIT
-                ),
+                format!("MCP state exceeds maximum allowed size of {MCP_STATE_WRITE_LIMIT} bytes"),
             ));
         }
         super::DataPaths::ensure_private_dir(&self.dir).map_err(storage_error)?;

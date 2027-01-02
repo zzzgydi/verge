@@ -2552,9 +2552,7 @@ fn delay_button_fits_text_and_spinner_and_keeps_right_edge_in_both_languages(
         let testing_bounds = cx.debug_bounds("delay-0-1").unwrap();
         assert!(
             (testing_bounds.right() - idle_bounds.right()).abs() < px(0.5),
-            "{language}: right edge moved from {:?} to {:?}",
-            idle_bounds,
-            testing_bounds
+            "{language}: right edge moved from {idle_bounds:?} to {testing_bounds:?}"
         );
     }
 }

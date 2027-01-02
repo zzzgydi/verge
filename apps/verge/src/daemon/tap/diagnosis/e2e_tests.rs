@@ -916,7 +916,7 @@ fn live_tap_mcp_temporary_session_wait_inspect_redaction_and_audit() {
             && matches!(entry.target.as_str(), "tap_get_flow" | "tap_inspect_flow")
         {
             let locator = parse_tap_flow_audit(entry)
-                .unwrap_or_else(|| panic!("audit entry not locatable: {:?}", entry));
+                .unwrap_or_else(|| panic!("audit entry not locatable: {entry:?}"));
             assert_eq!(locator.instance_id, instance_id);
             assert_eq!(locator.flow_id, flow_id);
             assert!(matches_current_tap_instance(

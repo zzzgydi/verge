@@ -948,19 +948,14 @@ mod tests {
                 kubai_monochrome_svg_key(icon, KubaiLineVariant::Outline, DEFAULT_STROKE_WIDTH);
             assert!(
                 keys.insert(key),
-                "duplicate monochrome SVG key for {:?}",
-                icon
+                "duplicate monochrome SVG key for {icon:?}"
             );
             let svg = super::super::render::build_static_svg(
                 icon.def(),
                 KubaiLineVariant::Outline,
                 DEFAULT_STROKE_WIDTH,
             );
-            assert!(
-                svg.contains("<svg"),
-                "static svg missing root for {:?}",
-                icon
-            );
+            assert!(svg.contains("<svg"), "static svg missing root for {icon:?}");
         }
     }
     use std::cell::RefCell;
