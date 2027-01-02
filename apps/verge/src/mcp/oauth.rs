@@ -745,9 +745,8 @@ fn redirect_with_error(
     description: &str,
     state: Option<&str>,
 ) -> HttpBoxResponse {
-    let mut location = match Url::parse(redirect_uri) {
-        Ok(url) => url,
-        Err(_) => return html_error_page(StatusCode::BAD_REQUEST, description),
+    let Ok(mut location) = Url::parse(redirect_uri) else {
+        return html_error_page(StatusCode::BAD_REQUEST, description);
     };
     {
         let mut pairs = location.query_pairs_mut();

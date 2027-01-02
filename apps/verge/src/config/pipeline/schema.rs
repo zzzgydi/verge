@@ -44,9 +44,7 @@ pub fn ensure_pipeline_schema_file(dir: &Path) -> Result<PathBuf, AppError> {
     let path = dir.join(PIPELINE_SCHEMA_FILENAME);
     static SCHEMA: LazyLock<String> = LazyLock::new(pipeline_json_schema_pretty);
     let bytes = SCHEMA.as_bytes();
-    let up_to_date = fs::symlink_metadata(&path)
-        .ok()
-        .is_some_and(|meta| meta.file_type().is_file())
+    let up_to_date = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
         && fs::read(&path).is_ok_and(|existing| existing == bytes);
     if up_to_date {
         return Ok(path);

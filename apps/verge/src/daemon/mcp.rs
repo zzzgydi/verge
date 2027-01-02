@@ -3520,24 +3520,19 @@ pub(super) fn handle_task(
                 let _ = reply.send(Err(err));
                 return;
             }
-            let entry = match backend
+            let Some(entry) = backend
                 .mcp
                 .shared_state()
                 .get_undo_snapshot(snapshot_id.as_deref())
-            {
-                Some(entry) => entry,
-                None => {
-                    let _ = reply.send(Err(AppError::new(
-                        ErrorCode::NotFound,
-                        match snapshot_id {
-                            Some(id) => {
-                                format!("Undo snapshot '{id}' not found or already evicted")
-                            }
-                            None => "No AI change snapshots available to revert".into(),
-                        },
-                    )));
-                    return;
-                }
+            else {
+                let _ = reply.send(Err(AppError::new(
+                    ErrorCode::NotFound,
+                    match snapshot_id {
+                        Some(id) => format!("Undo snapshot '{id}' not found or already evicted"),
+                        None => "No AI change snapshots available to revert".into(),
+                    },
+                )));
+                return;
             };
             if let McpUndoPayload::SystemProxy {
                 previous_settings,
@@ -8323,7 +8318,7 @@ fn handle_update_system_proxy_task(
                 }
             }
         }
-    };
+    }
     if let Err(err) = next_settings.validate() {
         let _ = reply.send(Err(err));
         return;
