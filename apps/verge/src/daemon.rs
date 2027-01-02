@@ -311,6 +311,12 @@ struct PinnedRuleUndo {
     rule: String,
 }
 
+#[derive(Default)]
+struct SubscriptionSelections {
+    generation: Option<u64>,
+    groups: std::collections::BTreeMap<String, String>,
+}
+
 struct Backend {
     probes: crate::mihomo::probe::ProbeSupervisor,
     active_node_delay_jobs: Arc<std::sync::atomic::AtomicUsize>,
@@ -874,7 +880,7 @@ impl Backend {
         let previous_selections = if changes_runtime {
             self.snapshot_select_group_selections()
         } else {
-            std::collections::BTreeMap::new()
+            Default::default()
         };
         let update_result: Result<(), AppError> = match fetched {
             Ok(yaml) => {
@@ -3434,7 +3440,7 @@ impl Backend {
                 let previous_selections = if changes_runtime {
                     self.snapshot_select_group_selections()
                 } else {
-                    std::collections::BTreeMap::new()
+                    Default::default()
                 };
                 {
                     let engine = self.engine.as_mut().expect("engine was checked above");
@@ -4420,22 +4426,25 @@ impl Backend {
     }
 
     /// Snapshot manual selections before applying a refreshed subscription.
-    pub(crate) fn snapshot_select_group_selections(
-        &mut self,
-    ) -> std::collections::BTreeMap<String, String> {
-        self.subscription_selectors()
-            .into_iter()
-            .filter_map(|group| group.selected.map(|selected| (group.name, selected)))
-            .collect()
+    fn snapshot_select_group_selections(&mut self) -> SubscriptionSelections {
+        SubscriptionSelections {
+            generation: self.engine.as_ref().map(|e| e.supervisor.generation()),
+            groups: self
+                .subscription_selectors()
+                .into_iter()
+                .filter_map(|group| group.selected.map(|selected| (group.name, selected)))
+                .collect(),
+        }
     }
 
-    /// Restore selectors reset to their first member on reload. Only use a
-    /// unique 1-to-1 rename when the original member is no longer available.
-    pub(crate) fn apply_subscription_refresh_reselections(
+    fn apply_subscription_refresh_reselections(
         &mut self,
         id: &ProfileId,
-        previous_selections: &std::collections::BTreeMap<String, String>,
+        before: &SubscriptionSelections,
     ) -> Vec<crate::config::SelectorReselection> {
+        let previous_selections = &before.groups;
+        let restarted =
+            before.generation != self.engine.as_ref().map(|e| e.supervisor.generation());
         let diff = match self.profiles.profile_subscription_diff(id) {
             Ok(Some(diff)) => diff,
             Ok(None) => return Vec::new(),
@@ -4464,7 +4473,7 @@ impl Backend {
             );
         }
 
-        if previous_selections.is_empty() {
+        if previous_selections.is_empty() || (!restarted && diff.renamed.is_empty()) {
             return Vec::new();
         }
 
@@ -4481,9 +4490,8 @@ impl Backend {
                 rename_candidates.insert(group.name, group.members);
                 continue;
             }
-            // Even a byte-identical refresh can restart Mihomo. Avoid overwriting
-            // a different non-default selection made since the snapshot.
-            if group.selected.as_ref() == group.members.first() {
+            // With no restart a switch to the first member can be intentional.
+            if restarted && group.selected.as_ref() == group.members.first() {
                 reselections.push(crate::config::SelectorReselection {
                     group: group.name,
                     previous_selected: previous.clone(),

@@ -7068,11 +7068,11 @@ rules:
     // 1. Snapshot pre-refresh selections.
     let pre_selections = backend.snapshot_select_group_selections();
     assert_eq!(
-        pre_selections.get("Proxy").map(String::as_str),
+        pre_selections.groups.get("Proxy").map(String::as_str),
         Some("JP-Old")
     );
     assert_eq!(
-        pre_selections.get("Ambiguous").map(String::as_str),
+        pre_selections.groups.get("Ambiguous").map(String::as_str),
         Some("Dup-A")
     );
 
@@ -7536,7 +7536,7 @@ rules:
                     } else {
                         // Each restart falls back to DIRECT. The second refresh
                         // starts with the selection restored by the first PUT.
-                        let now = if call_no == 3 {
+                        let now = if call_no == 3 || call_no == 4 {
                             "JP-Remote-Refreshed"
                         } else {
                             "DIRECT"
@@ -7606,8 +7606,23 @@ rules:
     rx.blocking_recv().unwrap().unwrap();
     assert_eq!(recorded_proxy_puts.lock().unwrap().len(), 1);
 
-    // 3. Refresh the identical YAML through the scheduler's commit path (#36).
-    // Only the reset manual selector should be written, even without a rename.
+    // No restart means no post-refresh write, even if a user switches nodes.
+    let job = backend
+        .update_scheduler
+        .claim_manual(&backend.profiles, &profile_id)
+        .unwrap();
+    backend
+        .commit_remote_profile_update(&job, Ok(yaml_remote_refresh.clone()))
+        .unwrap();
+    backend.update_scheduler.finish(&job.id);
+    assert_eq!(recorded_proxy_puts.lock().unwrap().len(), 1);
+    assert_eq!(
+        get_proxies_calls.load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+
+    // A changed runtime restarts Mihomo without renaming any nodes.
+    let yaml_remote_refresh = format!("log-level: debug\n{yaml_remote_refresh}");
     let job = backend
         .update_scheduler
         .claim_manual(&backend.profiles, &profile_id)

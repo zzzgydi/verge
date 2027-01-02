@@ -4911,7 +4911,7 @@ pub(super) fn handle_commit(
                 let previous_selections = if changes_runtime {
                     backend.snapshot_select_group_selections()
                 } else {
-                    std::collections::BTreeMap::new()
+                    Default::default()
                 };
                 let res = execute_profile_write_via_pipeline(
                     backend,
