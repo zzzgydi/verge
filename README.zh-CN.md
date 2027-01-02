@@ -10,7 +10,7 @@
 
 基于 Rust、GPUI 与 Mihomo 构建，支持浅色 / 深色主题与中英双语。
 
-[官网](https://useverge.app/) · [使用文档](https://useverge.app/docs/) · [下载发布版](https://github.com/zzzgydi/verge/releases) · [安全策略](SECURITY.md) · [English](README.md)
+[官网](https://useverge.app/) · [使用文档](https://useverge.app/docs/) · [下载发布版](https://github.com/zzzgydi/verge/releases) · [安全策略](SECURITY.md) · [English](README.md) · [日本語](README.ja.md)
 
 [![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-black?logo=apple)](https://github.com/zzzgydi/verge/releases)
 [![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-x64%20%7C%20ARM64-4b5563)](https://github.com/zzzgydi/verge/releases)
