@@ -702,7 +702,7 @@ mod tests {
     fn temp_data_paths(tag: &str) -> DataPaths {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).unwrap();
-        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let suffix = hex::encode(nonce);
         let root = std::env::temp_dir().join(format!(
             "verge-node-metrics-{tag}-{}-{suffix}",
             std::process::id()

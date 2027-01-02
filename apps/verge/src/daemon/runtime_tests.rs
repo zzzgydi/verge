@@ -13,14 +13,12 @@ impl Drop for TestDirectory {
 }
 
 pub(super) fn fixture() -> (TestDirectory, BackendConfig) {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).unwrap();
     let dir = TestDirectory(super::tests::temp_socket_dir().join(format!(
         "verge-worker-{}-{}",
         std::process::id(),
-        {
-            let mut nonce = [0u8; 16];
-            getrandom::fill(&mut nonce).unwrap();
-            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        }
+        hex::encode(nonce)
     )));
     let config = BackendConfig {
         channel: crate::identity::AppChannel::Stable,
