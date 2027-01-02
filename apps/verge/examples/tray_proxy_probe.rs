@@ -451,7 +451,6 @@ mod native {
             menu: tray.state.borrow().as_ref().unwrap().clone(),
             indicator: TrayIndicator::SystemProxy,
             completed_system_proxy_request: 2,
-            ..Default::default()
         };
         tray.update(&failed_disable).unwrap();
         assert!(!proxy.isEnabled());
@@ -488,7 +487,6 @@ mod native {
             menu: tray.state.borrow().as_ref().unwrap().clone(),
             indicator: TrayIndicator::Tun,
             completed_system_proxy_request: 4,
-            ..Default::default()
         };
         Arc::make_mut(&mut disabled.menu).system_proxy_enabled = false;
         std::thread::spawn(move || updates.send(disabled))
@@ -522,7 +520,6 @@ mod native {
             menu: tray.state.borrow().as_ref().unwrap().clone(),
             indicator: TrayIndicator::Tun,
             completed_system_proxy_request: 4,
-            ..Default::default()
         };
         Arc::make_mut(&mut localized.menu).language = "zh-CN".into();
         tray.update(&localized).unwrap();
