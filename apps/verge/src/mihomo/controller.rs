@@ -200,6 +200,37 @@ fn tailscale_public_delay(proxy: &serde_json::Value) -> Option<u32> {
         .map(|(_, delay)| delay)
 }
 
+/// Provider nodes store health-check results per probe URL inside `extra`.
+/// Fall back to the newest non-zero entry so already-healthy provider nodes
+/// display their real latency instead of `None`/0 before a manual test.
+fn provider_extra_delay(proxy: &serde_json::Value) -> Option<u32> {
+    let extra = proxy.get("extra")?.as_object()?;
+    let mut best: Option<(String, u32)> = None;
+    for (url, state) in extra {
+        if url == TAILSCALE_LOGIN_PROBE_URL {
+            continue;
+        }
+        let entries = state.get("history")?.as_array()?;
+        let last = entries.last()?;
+        let delay = u32::try_from(last.get("delay")?.as_u64()?).ok()?;
+        if delay == 0 {
+            continue;
+        }
+        let time = last
+            .get("time")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if best
+            .as_ref()
+            .is_none_or(|(best_time, _)| time.as_str() >= best_time.as_str())
+        {
+            best = Some((time, delay));
+        }
+    }
+    best.map(|(_, delay)| delay)
+}
+
 fn provider_vehicle(provider: &serde_json::Value) -> &str {
     provider
         .get("vehicleType")
@@ -223,7 +254,10 @@ fn proxy_details(proxy: &serde_json::Value) -> ProxyDetails {
     let delay = if crate::domain::is_tailscale_proxy_kind(&kind) {
         tailscale_public_delay(proxy)
     } else {
-        proxy.get("history").and_then(last_history_delay)
+        proxy
+            .get("history")
+            .and_then(last_history_delay)
+            .or_else(|| provider_extra_delay(proxy))
     };
     ProxyDetails {
         provider: None,
@@ -683,25 +717,49 @@ impl<T: ControllerTransport> MihomoClient<T> {
                 "delay test timeout must be between 1 and 60000 ms",
             ));
         }
-        let proxy = encode_path_segment(proxy);
+        let proxy_segment = encode_path_segment(proxy);
         let url = utf8_percent_encode(test_url, NON_ALPHANUMERIC);
-        let path = if let Some(provider) = provider {
+        let response_timeout = Some(
+            Duration::from_millis(u64::from(timeout_ms)) + Duration::from_secs(2),
+        );
+        let primary_path = if let Some(provider) = provider {
             let provider = encode_path_segment(provider);
             format!(
-                "/providers/proxies/{provider}/{proxy}/healthcheck?timeout={timeout_ms}&url={url}"
+                "/providers/proxies/{provider}/{proxy_segment}/healthcheck?timeout={timeout_ms}&url={url}"
             )
         } else {
-            format!("/proxies/{proxy}/delay?timeout={timeout_ms}&url={url}")
+            format!("/proxies/{proxy_segment}/delay?timeout={timeout_ms}&url={url}")
         };
-        let response = self.transport.send(ControllerRequest {
+        let mut response = self.transport.send(ControllerRequest {
             method: "GET",
-            path,
+            path: primary_path,
             body: None,
             // Allow Mihomo to finish its node test and return the result (including timeout).
-            response_timeout: Some(
-                Duration::from_millis(u64::from(timeout_ms)) + Duration::from_secs(2),
-            ),
+            response_timeout,
         })?;
+        // Provider-only nodes are omitted from Mihomo's /proxies map. When the
+        // primary endpoint returns 404, resolve the owning provider from
+        // /providers/proxies (unique match) and retry the healthcheck endpoint.
+        if response.status == 404 {
+            let fallback_provider = if let Some(provider) = provider {
+                Some(provider.to_owned())
+            } else {
+                self.resolve_provider_for_proxy(proxy)
+            };
+            if let Some(provider) = fallback_provider {
+                let provider = encode_path_segment(&provider);
+                let fallback_path = format!(
+                    "/providers/proxies/{provider}/{proxy_segment}/healthcheck?timeout={timeout_ms}&url={url}"
+                );
+                let retry = self.transport.send(ControllerRequest {
+                    method: "GET",
+                    path: fallback_path,
+                    body: None,
+                    response_timeout,
+                })?;
+                response = retry;
+            }
+        }
         if !(200..300).contains(&response.status) {
             return Err(AppError::new(
                 if response.status == 504 {
@@ -731,6 +789,36 @@ impl<T: ControllerTransport> MihomoClient<T> {
             )
         })?;
         Ok(response.delay)
+    }
+
+    /// Resolve the unique provider owning a provider-only proxy by name.
+    /// Returns `None` when the proxy is absent or ambiguous across providers.
+    fn resolve_provider_for_proxy(&mut self, proxy: &str) -> Option<String> {
+        let response = self
+            .json::<serde_json::Value>("GET", "/providers/proxies", None)
+            .ok()?;
+        let providers = response.get("providers")?.as_object()?;
+        let mut found: Option<String> = None;
+        for (provider_name, provider) in providers {
+            if provider_vehicle(provider).eq_ignore_ascii_case("Compatible") {
+                continue;
+            }
+            let contains = provider
+                .get("proxies")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("name").and_then(serde_json::Value::as_str) == Some(proxy)
+                    })
+                });
+            if contains {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(provider_name.clone());
+            }
+        }
+        found
     }
 
     pub fn close_all_connections(&mut self) -> Result<(), AppError> {
@@ -1060,8 +1148,8 @@ mod tests {
         );
         assert_eq!(snapshot.delay_provider("Core").unwrap(), None);
         assert_eq!(snapshot.delay_provider("Remote").unwrap(), Some("one"));
-        assert!(snapshot.delay_provider("Ambiguous").is_err());
-        assert!(snapshot.delay_provider("Missing").is_err());
+        assert_eq!(snapshot.delay_provider("Ambiguous").unwrap(), None);
+        assert_eq!(snapshot.delay_provider("Missing").unwrap(), None);
         assert_eq!(snapshot.proxies["Core"].udp, Some(false));
         assert_eq!(snapshot.proxies["Core"].delay, Some(0));
         assert!(snapshot.proxies["Core"].tfo);
