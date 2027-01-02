@@ -6,6 +6,10 @@ mod desktop_proxy;
 pub(crate) use desktop_proxy::proxy_resume_block_path;
 mod network_context;
 mod pac;
+#[cfg(windows)]
+mod probe_route;
+#[cfg(windows)]
+pub(crate) use probe_route::probe_outbound_interface;
 mod proxy_watch;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod tun_dns;

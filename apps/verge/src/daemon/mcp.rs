@@ -2242,7 +2242,7 @@ pub(super) fn handle_task(
             }
             let probed_at = current_unix_timestamp();
             let profiles = backend.profiles.clone();
-            let worker = backend.probes.worker.clone();
+            let worker = backend.probe_worker();
             let binary = backend.config.binary.clone();
             let compiled_dir = backend.config.paths().compiled_dir();
             let provider_settings = backend.ip_provider_settings.clone();
@@ -2371,7 +2371,9 @@ pub(super) fn handle_task(
                     return;
                 }
             };
-            let worker = backend.probes.worker.clone();
+            let worker = backend.probe_worker();
+            let unified_delay =
+                !prepared.ephemeral_targets.is_empty() && backend.unified_probe_delay();
             let binary = backend.config.binary.clone();
             let compiled_dir = backend.config.paths().compiled_dir();
             let config = backend.config.clone();
@@ -2419,10 +2421,11 @@ pub(super) fn handle_task(
                         &specs,
                         crate::mihomo::probe::MAX_CONCURRENT_DELAY_REQUESTS,
                         |endpoint| {
-                            crate::network_test::probe_delay_via_proxy(
-                                &endpoint.proxy_url,
+                            crate::network_test::probe_node_delay_via_proxy(
+                                &endpoint.delay_proxy_url(&test_url, unified_delay),
                                 &test_url,
                                 test_timeout,
+                                unified_delay,
                             )
                         },
                     ) {
@@ -2563,7 +2566,8 @@ pub(super) fn handle_task(
                     return;
                 }
             };
-            let worker = backend.probes.worker.clone();
+            let worker = backend.probe_worker();
+            let unified_delay = backend.unified_probe_delay();
             let binary = backend.config.binary.clone();
             let compiled_dir = backend.config.paths().compiled_dir();
             let provider_settings = backend.ip_provider_settings.clone();
@@ -2581,6 +2585,7 @@ pub(super) fn handle_task(
                         crate::network_test::probe_route_delay_and_ip_via_proxy(
                             &endpoint.proxy_url,
                             &provider_settings,
+                            unified_delay,
                         )
                     },
                 ) {

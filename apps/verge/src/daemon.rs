@@ -405,6 +405,26 @@ struct Backend {
 }
 
 impl Backend {
+    fn unified_probe_delay(&self) -> bool {
+        // A broken selected profile must not prevent offline probes of other nodes.
+        self.profiles
+            .network_settings()
+            .is_ok_and(|settings| settings.unified_delay)
+    }
+
+    fn probe_worker(&self) -> probe::ProbeWorker {
+        #[cfg(windows)]
+        if let Some(lease) = &self.tun_lease
+            && self
+                .profiles
+                .network_override_ref()
+                .is_none_or(|settings| settings.tun.auto_detect_interface)
+        {
+            return self.probes.worker.with_tun_device(&lease.device);
+        }
+        self.probes.worker.clone()
+    }
+
     #[cfg(test)]
     fn new(config: BackendConfig) -> Result<Self, AppError> {
         Self::init(
@@ -1534,7 +1554,8 @@ impl Backend {
                 delay_ms: None,
             });
         }
-        let worker = self.probes.worker.clone();
+        let worker = self.probe_worker();
+        let unified_delay = self.unified_probe_delay();
         let binary = self.config.binary.clone();
         let compiled_dir = self.config.paths().compiled_dir();
         let provider = self.ip_provider_settings.clone();
@@ -1551,6 +1572,7 @@ impl Backend {
                     crate::network_test::probe_route_delay_and_ip_via_proxy(
                         &endpoint.proxy_url,
                         &provider,
+                        unified_delay,
                     )
                 },
             )
@@ -1603,7 +1625,7 @@ impl Backend {
         let summary =
             format!("Started exit IP probe for {requested} node(s) (timeout {timeout_secs}s)");
         if let Some(event_tx) = self.event_tx.clone() {
-            let worker = self.probes.worker.clone();
+            let worker = self.probe_worker();
             let binary = self.config.binary.clone();
             let compiled_dir = self.config.paths().compiled_dir();
             let provider_settings = self.ip_provider_settings.clone();
@@ -1753,7 +1775,9 @@ impl Backend {
             format!("Started delay test for {requested} node(s) (timeout {timeout_ms}ms)");
         if let Some(event_tx) = self.event_tx.clone() {
             let job_guard = try_acquire_node_delay_slot(&self.active_node_delay_jobs)?;
-            let worker = self.probes.worker.clone();
+            let worker = self.probe_worker();
+            let unified_delay =
+                !prepared.ephemeral_targets.is_empty() && self.unified_probe_delay();
             let binary = self.config.binary.clone();
             let compiled_dir = self.config.paths().compiled_dir();
             let config = self.config.clone();
@@ -1803,10 +1827,11 @@ impl Backend {
                     &ephemeral_targets,
                     probe::MAX_CONCURRENT_DELAY_REQUESTS,
                     |endpoint| {
-                        crate::network_test::probe_delay_via_proxy(
-                            &endpoint.proxy_url,
+                        crate::network_test::probe_node_delay_via_proxy(
+                            &endpoint.delay_proxy_url(&test_url, unified_delay),
                             &test_url,
                             timeout_ms,
+                            unified_delay,
                         )
                     },
                     |batch, _| {

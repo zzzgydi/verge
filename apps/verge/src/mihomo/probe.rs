@@ -293,6 +293,23 @@ pub struct ProbeEndpoint {
     pub listen_port: u16,
 }
 
+impl ProbeEndpoint {
+    /// HTTPS already tunnels through CONNECT. With plain HTTP the mixed
+    /// listener can dial upstream again for every request. Use its authenticated
+    /// SOCKS endpoint so both HEADs share a tunnel and DNS stays on the proxy.
+    pub(crate) fn delay_proxy_url(
+        &self,
+        test_url: &str,
+        unified_delay: bool,
+    ) -> std::borrow::Cow<'_, str> {
+        if unified_delay && test_url.trim_start().starts_with("http://") {
+            self.proxy_url.replacen("http://", "socks5h://", 1).into()
+        } else {
+            self.proxy_url.as_str().into()
+        }
+    }
+}
+
 /// Rendered minimal isolated YAML and matching endpoint metadata for a probe batch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EphemeralProbePlan {
@@ -474,7 +491,7 @@ pub fn build_ephemeral_probe_yaml(
     let (listeners, ports) = reserve_ephemeral_ports(targets.len())?;
     drop(listeners);
     let (session_user, session_pass) = generate_session_credentials()?;
-    build_ephemeral_probe_yaml_with(targets, &ports, session_user, session_pass)
+    build_ephemeral_probe_yaml_with(targets, &ports, session_user, session_pass, None)
 }
 
 fn build_ephemeral_probe_yaml_with(
@@ -482,6 +499,7 @@ fn build_ephemeral_probe_yaml_with(
     ports: &[u16],
     session_user: String,
     session_pass: String,
+    interface: Option<&str>,
 ) -> Result<EphemeralProbePlan, AppError> {
     validate_target_batch_size(targets)?;
     if ports.len() != targets.len() {
@@ -705,6 +723,12 @@ fn build_ephemeral_probe_yaml_with(
         yaml_key("mode"),
         serde_yaml::Value::String("rule".to_owned()),
     );
+    if let Some(name) = interface {
+        root.insert(
+            yaml_key("interface-name"),
+            serde_yaml::Value::String(name.to_owned()),
+        );
+    }
     root.insert(yaml_key("allow-lan"), serde_yaml::Value::Bool(false));
     root.insert(
         yaml_key("log-level"),
@@ -783,6 +807,16 @@ impl EphemeralProbeCore {
         targets: &[ProbeTargetSpec],
         startup_timeout: Duration,
     ) -> Result<Self, AppError> {
+        Self::spawn_on_interface(binary, compiled_dir, targets, startup_timeout, None)
+    }
+
+    fn spawn_on_interface(
+        binary: &Path,
+        compiled_dir: &Path,
+        targets: &[ProbeTargetSpec],
+        startup_timeout: Duration,
+        interface: Option<&str>,
+    ) -> Result<Self, AppError> {
         validate_target_batch_size(targets)?;
         if !binary.is_file() {
             return Err(core_error(format!(
@@ -795,7 +829,13 @@ impl EphemeralProbeCore {
         // strictly unique, and release them immediately before spawning.
         let (reserved_listeners, ports) = reserve_ephemeral_ports(targets.len())?;
         let (session_user, session_pass) = generate_session_credentials()?;
-        let plan = build_ephemeral_probe_yaml_with(targets, &ports, session_user, session_pass)?;
+        let plan = build_ephemeral_probe_yaml_with(
+            targets,
+            &ports,
+            session_user,
+            session_pass,
+            interface,
+        )?;
         let proxy_secrets = collect_proxy_secrets(targets);
 
         let tmp_dir = create_private_probe_dir(compiled_dir).map_err(storage_io_error)?;
@@ -1138,7 +1178,11 @@ struct ProbePool {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ProbeWorker(Arc<ProbePool>);
+pub(crate) struct ProbeWorker {
+    pool: Arc<ProbePool>,
+    #[cfg(windows)]
+    tun_device: Option<String>,
+}
 
 #[derive(Default)]
 pub(crate) struct ProbeSupervisor {
@@ -1151,14 +1195,47 @@ impl Drop for ProbeSupervisor {
         active.closed = true;
         let cores = std::mem::take(&mut active.cores);
         drop(active);
-        self.worker.0.available.notify_all();
+        self.worker.pool.available.notify_all();
         drop(cores);
     }
 }
 
 impl ProbeWorker {
+    #[cfg(windows)]
+    pub(crate) fn with_tun_device(&self, device: &str) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            tun_device: Some(device.to_owned()),
+        }
+    }
+
+    fn start_chunk(
+        &self,
+        binary: &Path,
+        compiled_dir: &Path,
+        chunk: &[ProbeTargetSpec],
+    ) -> Result<(ProbeLease<'_>, Vec<ProbeEndpoint>), AppError> {
+        self.start(|| {
+            // A separate Mihomo process has no TUN listener to discover the
+            // uplink. Resolve it after waiting for a slot, off the daemon thread.
+            #[cfg(windows)]
+            if let Some(device) = &self.tun_device
+                && let Some(interface) = crate::platform::probe_outbound_interface(device)
+            {
+                return EphemeralProbeCore::spawn_on_interface(
+                    binary,
+                    compiled_dir,
+                    chunk,
+                    CORE_STARTUP_TIMEOUT,
+                    Some(&interface),
+                );
+            }
+            EphemeralProbeCore::spawn(binary, compiled_dir, chunk)
+        })
+    }
+
     fn active(&self) -> std::sync::MutexGuard<'_, ActiveProbes> {
-        self.0
+        self.pool
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1166,7 +1243,7 @@ impl ProbeWorker {
 
     fn reserve(&self) -> Result<ProbeLease<'_>, AppError> {
         let mut active = self
-            .0
+            .pool
             .available
             .wait_while(self.active(), |active| {
                 !active.closed && active.active_slots >= MAX_CONCURRENT_EPHEMERAL_CORES
@@ -1216,9 +1293,9 @@ impl Drop for ProbeLease<'_> {
         let mut active = self.worker.active();
         active.active_slots -= 1;
         if active.closed {
-            self.worker.0.available.notify_all();
+            self.worker.pool.available.notify_all();
         } else {
-            self.worker.0.available.notify_one();
+            self.worker.pool.available.notify_one();
         }
     }
 }
@@ -1247,7 +1324,7 @@ where
         targets,
         MAX_TARGETS_PER_EPHEMERAL_CORE,
         max_concurrency,
-        |chunk| worker.start(|| EphemeralProbeCore::spawn(binary, compiled_dir, chunk)),
+        |chunk| worker.start_chunk(binary, compiled_dir, chunk),
         probe_fn,
     )
 }
@@ -1263,8 +1340,7 @@ pub(crate) fn run_probe_chunk_streaming<T: Send>(
     probe_fn: impl Fn(&ProbeEndpoint) -> T + Sync,
     on_batch: impl FnMut(Vec<(usize, T)>),
 ) -> Result<(), AppError> {
-    let (_lease, endpoints) =
-        worker.start(|| EphemeralProbeCore::spawn(binary, compiled_dir, chunk))?;
+    let (_lease, endpoints) = worker.start_chunk(binary, compiled_dir, chunk)?;
     run_endpoints_streaming(&endpoints, max_concurrency, probe_fn, on_batch);
     Ok(())
 }
@@ -2691,6 +2767,54 @@ fn storage_io_error(error: io::Error) -> AppError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_unified_plain_http_needs_a_socks_tunnel() {
+        let endpoint = ProbeEndpoint {
+            target_id: "test".into(),
+            proxy_url: "http://user:pw@127.0.0.1:12345".into(),
+            listen_port: 12345,
+        };
+        assert_eq!(
+            endpoint.delay_proxy_url("http://example.org", true),
+            "socks5h://user:pw@127.0.0.1:12345"
+        );
+        assert_eq!(
+            endpoint.delay_proxy_url("https://example.org", true),
+            endpoint.proxy_url
+        );
+        assert_eq!(
+            endpoint.delay_proxy_url("http://example.org", false),
+            endpoint.proxy_url
+        );
+    }
+
+    #[test]
+    fn probe_interface_is_a_default_and_preserves_node_overrides() {
+        let mut proxy = socks5_proxy("server", "203.0.113.1", 1080, "pw", None);
+        proxy.insert(yaml_key("interface-name"), yaml_key("explicit"));
+        let targets = [ProbeTargetSpec {
+            id: "id".to_owned(),
+            target_proxy_name: "server".to_owned(),
+            proxies: vec![proxy],
+            dns: None,
+        }];
+        for interface in [None, Some("Wi-Fi")] {
+            let plan = build_ephemeral_probe_yaml_with(
+                &targets,
+                &[12345],
+                "user".into(),
+                "pass".into(),
+                interface,
+            )
+            .unwrap();
+            let doc: serde_yaml::Value = serde_yaml::from_str(&plan.yaml).unwrap();
+            assert_eq!(doc["interface-name"].as_str(), interface);
+            assert_eq!(doc["proxies"][0]["interface-name"], "explicit");
+            assert_eq!(doc["listeners"][0]["listen"], "127.0.0.1");
+            assert_eq!(doc["rules"][0], "MATCH,REJECT");
+        }
+    }
+
     struct TestDir(PathBuf);
 
     impl TestDir {
@@ -3463,7 +3587,7 @@ mod tests {
     fn reservation_releases_on_failure_and_does_not_lock_during_spawn() {
         let worker = ProbeWorker::default();
         let result = worker.start(|| {
-            assert_eq!(worker.0.active.try_lock().unwrap().active_slots, 1);
+            assert_eq!(worker.pool.active.try_lock().unwrap().active_slots, 1);
             Err(core_error("startup failed"))
         });
         assert!(result.is_err());

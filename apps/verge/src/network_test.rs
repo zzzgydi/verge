@@ -997,6 +997,15 @@ pub fn probe_delay_via_proxy(
     test_url: &str,
     timeout_ms: u32,
 ) -> Result<u32, AppError> {
+    probe_node_delay_via_proxy(proxy_url, test_url, timeout_ms, false)
+}
+
+pub(crate) fn probe_node_delay_via_proxy(
+    proxy_url: &str,
+    test_url: &str,
+    timeout_ms: u32,
+    unified_delay: bool,
+) -> Result<u32, AppError> {
     let trimmed_url = test_url.trim();
     if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://"))
         || trimmed_url.chars().any(char::is_control)
@@ -1016,7 +1025,7 @@ pub fn probe_delay_via_proxy(
 
     let timeout = Duration::from_millis(u64::from(timeout_ms));
     let (client, redactor) = explicit_proxy_session(proxy_url, timeout)?;
-    probe_delay_with_client(&client, &redactor, trimmed_url, timeout)
+    probe_delay_with_client(&client, &redactor, trimmed_url, timeout, unified_delay)
 }
 
 /// A single route owns a single authenticated listener. Keep the client local
@@ -1024,6 +1033,7 @@ pub fn probe_delay_via_proxy(
 pub(crate) fn probe_route_delay_and_ip_via_proxy(
     proxy_url: &str,
     provider_settings: &IpProviderSettings,
+    unified_delay: bool,
 ) -> (Result<u32, AppError>, Result<NodeIpProbeResult, AppError>) {
     let timeout = crate::mihomo::probe::DEFAULT_PROBE_TIMEOUT;
     let (client, redactor) = match explicit_proxy_session(proxy_url, timeout) {
@@ -1035,6 +1045,7 @@ pub(crate) fn probe_route_delay_and_ip_via_proxy(
         &redactor,
         "https://www.gstatic.com/generate_204",
         PROBE_TIMEOUT,
+        unified_delay,
     );
     let ip = normalize_ip_provider_settings(provider_settings)
         .map(|provider| probe_exit_ip_with_client(&client, &redactor, &provider, timeout));
@@ -1046,21 +1057,53 @@ fn probe_delay_with_client(
     redactor: &ProxyCredentialRedactor,
     trimmed_url: &str,
     timeout: Duration,
+    unified_delay: bool,
 ) -> Result<u32, AppError> {
     let started = Instant::now();
-    let response = client
-        .get(trimmed_url)
-        .timeout(timeout)
-        .send()
-        .map_err(|error| {
-            let code = if error.is_timeout() {
-                ErrorCode::RequestTimeout
-            } else {
-                ErrorCode::ProxyDelayFailed
-            };
-            AppError::new(code, redactor.redact(&sanitize_reqwest_error(error)))
-        })?;
-    let status = response.status().as_u16();
+    let deadline = started + timeout;
+    let send = |request: reqwest::blocking::RequestBuilder| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::new(ErrorCode::RequestTimeout, ERROR_TIMEOUT));
+        }
+        request
+            .timeout(remaining)
+            .send()
+            .map(|response| response.status().as_u16())
+            .map_err(|error| {
+                let code = if error.is_timeout() {
+                    ErrorCode::RequestTimeout
+                } else {
+                    ErrorCode::ProxyDelayFailed
+                };
+                AppError::new(code, redactor.redact(&sanitize_reqwest_error(error)))
+            })
+    };
+
+    let mut measured_from = started;
+    let status = if unified_delay {
+        // Mirror Mihomo URLTest without exposing a controller on the probe core.
+        // Both HEADs use the same per-node client, proxy and timeout budget.
+        match send(client.head(trimmed_url))? {
+            200..=399 => {
+                let second = Instant::now();
+                match send(client.head(trimmed_url)) {
+                    Ok(status) => {
+                        measured_from = second;
+                        status
+                    }
+                    // The first exchange succeeded. If the connection cannot be
+                    // reused, keep the original clock as Mihomo does.
+                    Err(_) => return Ok(elapsed_ms(started)),
+                }
+            }
+            // Some custom test URLs only support the original GET probe.
+            405 | 501 => send(client.get(trimmed_url))?,
+            status => status,
+        }
+    } else {
+        send(client.get(trimmed_url))?
+    };
     if !(200..400).contains(&status) {
         let code = if status == 504 {
             ErrorCode::RequestTimeout
@@ -1072,7 +1115,7 @@ fn probe_delay_with_client(
             format!("Proxy delay test returned HTTP {status}"),
         ));
     }
-    Ok(elapsed_ms(started))
+    Ok(elapsed_ms(measured_from))
 }
 
 fn current_unix_timestamp() -> i64 {
@@ -4283,6 +4326,66 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
             .expect("expected ipv4_error when explicit proxy is unreachable");
         assert!(!err_msg.contains("proxy_user"));
         assert!(!err_msg.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn unified_node_delay_reuses_the_proxy_connection_and_excludes_warmup() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for responses in [
+                &[("HEAD", 204), ("HEAD", 204)][..],
+                &[("HEAD", 405), ("GET", 204)],
+                &[("HEAD", 502)],
+                &[("HEAD", 204), ("HEAD", 504)],
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut conn = BufReader::new(stream);
+                for (index, (method, status)) in responses.iter().enumerate() {
+                    let mut line = String::new();
+                    conn.read_line(&mut line).unwrap();
+                    assert_eq!(
+                        line,
+                        format!("{method} http://probe.invalid/ping HTTP/1.1\r\n")
+                    );
+                    let mut auth = false;
+                    loop {
+                        line.clear();
+                        assert_ne!(conn.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        auth |= line
+                            .to_ascii_lowercase()
+                            .starts_with("proxy-authorization:");
+                    }
+                    assert!(auth);
+                    if index == 0 && *status == 204 {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    write!(
+                        conn.get_mut(),
+                        "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let proxy = format!("http://user:pw@{addr}");
+        let probe = || probe_node_delay_via_proxy(&proxy, "http://probe.invalid/ping", 5000, true);
+        let started = Instant::now();
+        let measured = probe().unwrap();
+        assert!(started.elapsed().as_millis() >= u128::from(measured) + 60);
+        assert!(probe().is_ok());
+        assert_eq!(probe().unwrap_err().code, ErrorCode::ProxyDelayFailed);
+        assert_eq!(probe().unwrap_err().code, ErrorCode::RequestTimeout);
+        server.join().unwrap();
     }
 
     #[test]
