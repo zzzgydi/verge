@@ -2975,6 +2975,13 @@ impl Backend {
                     summary: "Runtime configuration YAML loaded".into(),
                 });
             }
+            AppCommand::InspectEffectiveDns => {
+                let snapshot = self.profiles.inspect_effective_dns(None)?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::EffectiveDns(Box::new(snapshot)),
+                    summary: "Effective DNS configuration inspected".into(),
+                });
+            }
             AppCommand::RevealRuntimeConfig => {
                 let path = self.profiles.runtime_config_path();
                 if !path.is_file() {
@@ -4920,6 +4927,7 @@ impl Backend {
                 crate::ipc::protocol::TAP_MITM_V1.into(),
                 crate::ipc::protocol::TUN_RECOVERY_V1.into(),
                 crate::ipc::protocol::TUN_STARTUP.into(),
+                crate::ipc::protocol::DNS_INSPECT_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],
@@ -10217,6 +10225,55 @@ mod tests {
         assert!(!snapshot.yaml.contains("my-top-secret"));
         let parsed: serde_yaml::Value = serde_yaml::from_str(&snapshot.yaml).unwrap();
         assert_eq!(parsed["secret"].as_str(), Some("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn inspect_effective_dns_advertises_capability_and_tracks_provenance() {
+        let (mut backend, data_dir) = test_backend("inspect-effective-dns");
+        let snapshot = backend.initial_snapshot();
+        assert!(
+            snapshot
+                .capabilities
+                .iter()
+                .any(|cap| cap == crate::ipc::protocol::DNS_INSPECT_V1)
+        );
+
+        let id = ProfileId::parse("dns-sub").unwrap();
+        let profile = Profile::new(
+            id.clone(),
+            "DNS Sub",
+            ProfileSource::Local,
+            UpdatePolicy::Manual,
+            1,
+            None,
+        )
+        .unwrap();
+        backend
+            .profiles
+            .import(
+                profile,
+                "mixed-port: 7897\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\n  fake-ip-filter:\n    - '*.lan'\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        backend.profiles.select(&id).unwrap();
+
+        let result = backend
+            .execute_profile(AppCommand::InspectEffectiveDns)
+            .unwrap();
+        let AppCommandOutput::EffectiveDns(dns) = result.output else {
+            panic!("expected EffectiveDns output");
+        };
+        assert_eq!(dns.profile_id, Some(id));
+        assert!(dns.dns_enabled);
+        assert_eq!(
+            dns.dns_enabled_source,
+            crate::domain::DnsSourceLayer::Profile
+        );
+        assert_eq!(dns.nameserver.len(), 1);
+        assert_eq!(dns.nameserver[0].value, "223.5.5.5");
+        assert_eq!(dns.fake_ip_filter[0].value, "*.lan");
 
         let _ = fs::remove_dir_all(data_dir);
     }

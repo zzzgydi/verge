@@ -476,7 +476,7 @@ fn strip_unparsed_url_auth_and_query(raw: &str) -> String {
     }
 }
 
-fn sanitize_dns_string_scalar(text: &str) -> Option<String> {
+pub(super) fn sanitize_dns_string_scalar(text: &str) -> Option<String> {
     if !text.contains("://") {
         return None;
     }
@@ -490,7 +490,7 @@ fn sanitize_dns_string_scalar(text: &str) -> Option<String> {
     (sanitized != text).then_some(sanitized)
 }
 
-fn sanitize_dns_yaml_value(value: &mut serde_yaml::Value) -> bool {
+pub(super) fn sanitize_dns_yaml_value(value: &mut serde_yaml::Value) -> bool {
     match value {
         serde_yaml::Value::String(text) => {
             if let Some(clean) = sanitize_dns_string_scalar(text) {

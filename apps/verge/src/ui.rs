@@ -413,6 +413,7 @@ pub enum UiAction {
     UndoLastPinnedRule,
     LoadMergedYaml(ProfileId),
     LoadRuntimeConfigYaml,
+    LoadEffectiveDns,
     LoadNodeYaml {
         node_ref: String,
         name: String,
@@ -833,6 +834,9 @@ impl UiAction {
             Self::LoadRuntimeConfigYaml => {
                 vec![UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)]
             }
+            Self::LoadEffectiveDns => {
+                vec![UiRequest::Profile(AppCommand::InspectEffectiveDns)]
+            }
             Self::RevealRuntimeConfig => {
                 vec![UiRequest::Profile(AppCommand::RevealRuntimeConfig)]
             }
@@ -1222,6 +1226,9 @@ pub struct UiState {
     pub tailscale_status: crate::domain::TailscaleStatus,
     pub core_network_settings: Option<crate::domain::CoreNetworkSettings>,
     pub core_network_revision: u64,
+    /// 最近一次检查得到的有效 DNS 配置与逐项来源（设置 → 网络 → DNS 弹窗展示）。
+    pub effective_dns: Option<crate::domain::EffectiveDnsSnapshot>,
+    pub effective_dns_error: Option<String>,
     pub helper_status: Option<HelperStatus>,
     pub mihomo_version: Option<String>,
     /// 最近一次应用更新检查结果（当前/最新版本与是否有更新）。
@@ -2009,6 +2016,10 @@ impl UiState {
                 self.merged_yaml = Some((id, yaml));
             }
             AppCommandOutput::RuntimeConfigYaml(_) | AppCommandOutput::NodeYaml(_) => {}
+            AppCommandOutput::EffectiveDns(snapshot) => {
+                self.effective_dns = Some(*snapshot);
+                self.effective_dns_error = None;
+            }
             AppCommandOutput::PinnedRule {
                 rule,
                 profile_id,
@@ -2478,6 +2489,9 @@ impl UiState {
             UiResponse::Profile { request, result } => match result {
                 Ok(result) => self.apply_profile(&request, result),
                 Err(error) => {
+                    if matches!(request, AppCommand::InspectEffectiveDns) {
+                        self.effective_dns_error = Some(error.message.clone());
+                    }
                     self.fail_with_origin(&UiRequest::Profile(request), error, is_connect_refresh)
                 }
             },
@@ -2779,6 +2793,7 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::PreviewMergeDiff { .. },
         ) => "merged_yaml",
         UiRequest::Profile(AppCommand::GetRuntimeConfigYaml) => "runtime_config_yaml",
+        UiRequest::Profile(AppCommand::InspectEffectiveDns) => "effective_dns",
         UiRequest::Profile(AppCommand::RevealRuntimeConfig) => "reveal_runtime_config",
         UiRequest::Profile(AppCommand::PreviewPinConnectionRule { .. }) => "pin_rule_preview",
         UiRequest::Profile(AppCommand::AuditRuntimeConfig) => "runtime_config_audit",

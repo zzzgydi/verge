@@ -31,6 +31,8 @@ verge-gpui cli logs --level warning --limit 50
 verge-gpui cli doctor --json
 verge-gpui cli delay-test "HK-01" --timeout-ms 4000
 verge-gpui cli explain-rule https://api.github.com/repos
+verge-gpui cli explain-dns www.gstatic.com
+verge-gpui cli explain-dns --json
 
 # Controlled writes (validated with rollback)
 verge-gpui cli mode rule

@@ -2992,6 +2992,7 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::GetNetworkTestCache
             | AppCommand::SaveNetworkTestCache { .. }
             | AppCommand::GetRuntimeConfigYaml
+            | AppCommand::InspectEffectiveDns
             | AppCommand::RevealRuntimeConfig
             | AppCommand::GetMcpSnapshot
             | AppCommand::UpdateMcpSettings { .. }
