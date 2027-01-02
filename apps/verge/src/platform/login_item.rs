@@ -36,7 +36,10 @@ mod macos {
 
     impl LoginItemService for AutoLaunchLoginItem {
         fn status(&mut self) -> Result<bool, AppError> {
-            enabled_from_status(self.backend.status())
+            enabled_from_status(
+                self.backend.status(),
+                super::super::current_app_bundle().is_some(),
+            )
         }
 
         fn set_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
@@ -71,10 +74,13 @@ mod macos {
         }
     }
 
-    fn enabled_from_status(status: ServiceStatus) -> Result<bool, AppError> {
+    fn enabled_from_status(status: ServiceStatus, bundled: bool) -> Result<bool, AppError> {
         match status {
             ServiceStatus::Enabled => Ok(true),
             ServiceStatus::RequiresApproval | ServiceStatus::NotRegistered => Ok(false),
+            // A newly installed bundle may have no login item until register()
+            // succeeds for the first time. Never register from a status read.
+            ServiceStatus::NotFound if bundled => Ok(false),
             ServiceStatus::NotFound => Err(login_item_error(
                 "read status",
                 "the main app service was not found (not running from a bundled .app?)",
@@ -94,9 +100,12 @@ mod macos {
             ));
         }
         let status = backend.status();
-        enabled_from_status(status)?;
         if (enabled && status == ServiceStatus::Enabled)
-            || (!enabled && status == ServiceStatus::NotRegistered)
+            || (!enabled
+                && matches!(
+                    status,
+                    ServiceStatus::NotRegistered | ServiceStatus::NotFound
+                ))
         {
             return Ok(());
         }
@@ -184,7 +193,7 @@ mod macos {
         }
 
         #[test]
-        fn registration_checks_bundle_and_missing_service_before_writes() {
+        fn first_registration_accepts_not_found_only_for_a_bundle() {
             let mut backend =
                 FakeRegistration::new(ServiceStatus::NotRegistered, ServiceStatus::Enabled);
             assert!(
@@ -194,8 +203,19 @@ mod macos {
                     .contains("bundled .app")
             );
             backend.status = ServiceStatus::NotFound;
-            assert!(set_registration(&mut backend, true, true).is_err());
+            assert!(enabled_from_status(backend.status, false).is_err());
+            assert!(!enabled_from_status(backend.status, true).unwrap());
+            assert!(set_registration(&mut backend, true, false).is_err());
+            set_registration(&mut backend, false, true).unwrap();
             assert!(backend.calls.is_empty());
+            set_registration(&mut backend, true, true).unwrap();
+            assert_eq!(backend.calls, [true]);
+            assert_eq!(backend.status, ServiceStatus::Enabled);
+
+            let mut missing =
+                FakeRegistration::new(ServiceStatus::NotFound, ServiceStatus::NotFound);
+            assert!(set_registration(&mut missing, true, true).is_err());
+            assert_eq!(missing.calls, [true]);
         }
 
         #[test]
@@ -227,7 +247,7 @@ mod macos {
                     .message
                     .contains("System Settings")
             );
-            assert!(!enabled_from_status(backend.status).unwrap());
+            assert!(!enabled_from_status(backend.status, true).unwrap());
             assert!(
                 set_registration(&mut backend, true, true)
                     .unwrap_err()
