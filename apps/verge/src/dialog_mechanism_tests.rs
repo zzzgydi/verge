@@ -9445,6 +9445,98 @@ fn manual_update_feedback_never_inserts_settings_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn clicking_update_notification_opens_dialog_without_reentrant_panic(cx: &mut TestAppContext) {
+    use crate::{domain::*, pages::settings::SettingsCategory, ui::Page};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{Modifiers, point, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::Core;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    auto_update_checks: crate::domain::AutomaticChecks {
+                        tap: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                data_directory: "/tmp/verge-test".into(),
+                app_version: Some("0.2.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.apply_profile(
+                &AppCommand::CheckUpdate {
+                    target: UpdateTarget::Tap,
+                },
+                AppCommandResult {
+                    output: AppCommandOutput::UpdateChecked(Some(AppUpdateStatus {
+                        current_version: Some("0.1.0".into()),
+                        latest_version: "0.1.1".into(),
+                        update_available: true,
+                        asset_url: String::new(),
+                        release_notes: Some("## Fixes\n\n- SNI handling".into()),
+                    })),
+                    summary: String::new(),
+                },
+            );
+            v.update_check_finished(UpdateTarget::Tap, true, window, cx);
+            cx.notify();
+        });
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|window, cx| window.notifications(cx).len()), 1);
+    assert!(cx.debug_bounds("update-release-notes").is_none());
+
+    let click_pos = cx.update(|window, cx| {
+        let settings = &cx.theme().notification;
+        point(
+            window.viewport_size().width - settings.margins.right - settings.width / 2.,
+            settings.margins.top + px(24.),
+        )
+    });
+    cx.simulate_click(click_pos, Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("update-release-notes").is_some(),
+        "clicking an update notification must open the update review dialog"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, cx| window.notifications(cx).is_empty()),
+        "clicking an update notification must dismiss the toast"
+    );
+
+    let cancel = cx.debug_bounds("cancel-update").unwrap();
+    cx.simulate_click(cancel.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-release-notes").is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[gpui_kit::test]
 fn settings_network_log_limit_and_tun_helper_regressions(cx: &mut TestAppContext) {
     use crate::domain::{
         AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,

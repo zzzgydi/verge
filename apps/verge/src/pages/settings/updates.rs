@@ -231,7 +231,12 @@ impl MainView {
                 .id1::<UpdateTarget>(target.name())
                 .autohide(false)
                 .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| this.show_update(target, window, cx));
+                    let view = view.clone();
+                    // `Notification`'s click listener keeps its entity leased while
+                    // invoking this callback, and `show_update` removes the same toast.
+                    window.defer(cx, move |window, cx| {
+                        let _ = view.update(cx, |this, cx| this.show_update(target, window, cx));
+                    });
                 }),
             cx,
         );
