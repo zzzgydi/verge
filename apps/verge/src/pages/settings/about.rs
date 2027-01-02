@@ -155,32 +155,36 @@ fn build_app_update_section(
 
     let app_write_loading = view.is_pending(&["app_update_write"]);
 
+    let version_row = field()
+        .debug_id("settings-app-version")
+        .label(tr(lang, "settings.about.version"))
+        .keywords(&[
+            "about", "verge", "version", "release", "update", "check", "关于", "版本", "更新",
+        ])
+        .child(
+            h_flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(version_label)
+                .child(check_button(
+                    "check-app-update",
+                    UpdateTarget::App,
+                    view,
+                    cx,
+                )),
+        );
+    #[cfg(target_os = "linux")]
+    let version_row = if crate::application::portable_update::is_nix_managed() {
+        version_row.description(tr(lang, "updates.nix"))
+    } else {
+        version_row
+    };
     let section = SettingsSection::new()
         .id("settings-app-update")
         .category(tr(lang, "settings.nav.about"))
         .title(tr(lang, "settings.group.app_update"))
-        .row(
-            field()
-                .debug_id("settings-app-version")
-                .label(tr(lang, "settings.about.version"))
-                .keywords(&[
-                    "about", "verge", "version", "release", "update", "check", "关于", "版本",
-                    "更新",
-                ])
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .child(version_label)
-                        .child(check_button(
-                            "check-app-update",
-                            UpdateTarget::App,
-                            view,
-                            cx,
-                        )),
-                ),
-        );
+        .row(version_row);
     #[cfg(target_os = "linux")]
     let section = if !crate::identity::AppChannel::current().is_dev()
         && crate::application::portable_update::can_install_for_user()

@@ -294,7 +294,9 @@ pub fn fmt_helper_repair_before_tun(
 }
 
 pub fn helper_platform_desc(lang: Lang) -> &'static str {
-    if cfg!(target_os = "macos") {
+    if crate::platform::helper_managed_by_nixos() {
+        tr(lang, "settings.system.helper.desc_nixos")
+    } else if cfg!(target_os = "macos") {
         tr(lang, "settings.system.helper.desc_macos")
     } else if cfg!(target_os = "windows") {
         tr(lang, "settings.system.helper.desc_windows")

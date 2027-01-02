@@ -59,7 +59,7 @@ mod helper_install;
 pub use helper_install::{
     BUNDLED_HELPER_VERSION, HELPER_LABEL, HELPER_SOCKET_PATH, HelperBundle, HelperInstallLayout,
     MacHelperInstaller, bundled_resources_directory, current_uid, discover_bundled_helper,
-    run_privileged_script, shell_quote,
+    helper_managed_by_nixos, run_privileged_script, shell_quote,
 };
 
 mod tray_types;

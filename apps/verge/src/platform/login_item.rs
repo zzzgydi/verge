@@ -762,8 +762,9 @@ mod desktop {
 
     #[cfg(target_os = "linux")]
     impl NativeDesktopAutoLaunch {
-        fn build() -> Result<auto_launch::AutoLaunch, AppError> {
-            let exe = crate::application::portable_update::restart_path()?;
+        /// Reading and removing an entry only look at its file, so they pass the
+        /// running executable. Only a new entry needs a path that survives upgrades.
+        fn build(exe: std::path::PathBuf) -> Result<auto_launch::AutoLaunch, AppError> {
             let raw_path = exe.to_str().ok_or_else(|| {
                 login_item_error("resolve executable", "executable path is not valid UTF-8")
             })?;
@@ -781,20 +782,20 @@ mod desktop {
     #[cfg(target_os = "linux")]
     impl DesktopAutoLaunchBackend for NativeDesktopAutoLaunch {
         fn mode(&self) -> Result<LoginMode, AppError> {
-            Self::build()?
+            Self::build(crate::application::portable_update::restart_path()?)?
                 .is_enabled()
                 .map(LoginMode::from_enabled)
                 .map_err(|error| login_item_error("read status", &error.to_string()))
         }
 
         fn enable(&mut self, _mode: LoginMode, _already_enabled: bool) -> Result<(), AppError> {
-            Self::build()?
+            Self::build(crate::application::portable_update::login_path()?)?
                 .enable()
                 .map_err(|error| login_item_error("enable", &error.to_string()))
         }
 
         fn disable(&mut self) -> Result<(), AppError> {
-            Self::build()?
+            Self::build(crate::application::portable_update::restart_path()?)?
                 .disable()
                 .map_err(|error| login_item_error("disable", &error.to_string()))
         }

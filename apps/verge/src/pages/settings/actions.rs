@@ -8,6 +8,7 @@ use gpui_kit::component::{
     WindowExt as _,
     dialog::DialogButtonProps,
     form::{field, v_form},
+    notification::Notification,
     v_flex,
 };
 use gpui_kit::*;
@@ -41,6 +42,11 @@ impl MainView {
     /// 开启 TUN 前的 Helper 安装/修复引导弹窗（保留普通代理作为取消选项）。
     pub fn confirm_helper_before_tun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
+        if crate::platform::helper_managed_by_nixos() {
+            let notice = Notification::info(i18n::helper_platform_desc(lang));
+            window.push_notification(notice, cx);
+            return;
+        }
         let (title, description, ok_label) = match self.state.helper_status.as_ref() {
             Some(HelperStatus::Incompatible {
                 reason, message, ..

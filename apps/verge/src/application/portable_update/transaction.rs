@@ -94,7 +94,7 @@ fn stage(loc: &Location, archive: &Path, sha: &str, version: &str) -> io::Result
             fs::rename(download, dir.join("new-0"))?;
         }
         #[cfg(unix)]
-        Format::System(_) => return Err(invalid("use the native package manager")),
+        Format::System(_) | Format::Nix => return Err(invalid("use the native package manager")),
     }
     let mut plan = Plan {
         entry_hash: entry_hash(loc)?,

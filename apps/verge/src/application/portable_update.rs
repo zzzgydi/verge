@@ -49,6 +49,9 @@ enum Format {
     Image,
     #[cfg(unix)]
     System(&'static str),
+    /// Installed in the Nix store, which only a rebuild may change.
+    #[cfg(unix)]
+    Nix,
 }
 
 struct Location {
@@ -209,6 +212,11 @@ impl Location {
                 Format::Bundle => "tar.gz",
                 Format::Image => "AppImage",
                 Format::System(ext) => ext,
+                Format::Nix => {
+                    return Err(invalid(
+                        "Nix manages this installation. Update the flake input and rebuild.",
+                    ));
+                }
             },
         );
         Ok(format!("Verge-{os}-{arch}.{ext}"))
@@ -231,15 +239,34 @@ pub fn asset_name() -> Result<String, AppError> {
     location().and_then(Location::asset).map_err(app_error)
 }
 
+/// Installed by a package manager: the program directory is read-only to this
+/// user, so there is no portable update to recover and no file lock to hold.
 pub fn is_system_package() -> bool {
     #[cfg(unix)]
-    return location().is_ok_and(|loc| matches!(loc.format, Format::System(_)));
+    return location().is_ok_and(|loc| matches!(loc.format, Format::System(_) | Format::Nix));
     #[cfg(windows)]
     false
 }
 
+#[cfg(unix)]
+pub fn is_nix_managed() -> bool {
+    location().is_ok_and(|loc| loc.format == Format::Nix)
+}
+
 pub fn restart_path() -> Result<PathBuf, AppError> {
     location().map(|loc| loc.entry.clone()).map_err(app_error)
+}
+
+/// The executable a login entry may keep referring to across upgrades. A Nix
+/// store path goes away after an upgrade and garbage collection.
+#[cfg(unix)]
+pub fn login_path() -> Result<PathBuf, AppError> {
+    if !is_nix_managed() {
+        return restart_path();
+    }
+    let paths = env::var_os("PATH").unwrap_or_default();
+    linux::profile_launcher(&paths, Path::new("/nix/store"))
+        .map_err(|error| AppError::new(ErrorCode::PlatformFailed, error.to_string()))
 }
 
 /// The original daemon must release its IPC endpoint and instance lock first.

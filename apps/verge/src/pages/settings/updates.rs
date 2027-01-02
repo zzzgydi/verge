@@ -36,11 +36,19 @@ impl UpdateTarget {
     }
 }
 
+/// Development builds and Nix installs cannot replace their own program.
+fn app_updates_disabled() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::application::portable_update::is_nix_managed() {
+        return true;
+    }
+    crate::identity::AppChannel::current().is_dev()
+}
+
 fn unavailable(view: &MainView, target: UpdateTarget) -> bool {
     view.state.connection_notice.is_some()
         || (target == UpdateTarget::App
-            && (crate::identity::AppChannel::current().is_dev()
-                || view.state.app_update_installed.is_some()))
+            && (app_updates_disabled() || view.state.app_update_installed.is_some()))
         || view.is_pending(&["app_update_write", "mihomo_write", "tap_core_update_write"])
 }
 
@@ -93,7 +101,7 @@ pub(super) fn controls(
     let checked = view.check_enabled(target);
     let disabled = view.state.connection_notice.is_some()
         || view.is_pending(&["application_settings_write"])
-        || (target == UpdateTarget::App && crate::identity::AppChannel::current().is_dev());
+        || (target == UpdateTarget::App && app_updates_disabled());
     let section = if target == UpdateTarget::App {
         let beta = view.state.application_settings.as_ref().is_some_and(|snapshot| {
             snapshot.settings.update_channel == crate::application::signed_update::Channel::Beta

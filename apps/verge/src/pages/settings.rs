@@ -1046,6 +1046,7 @@ fn build_system_section(
     let helper_busy = view.is_pending(&["helper_write"]);
     let settings_writing = view.is_pending(&["application_settings_write"]);
     let import_preview_loading = view.is_pending(&["settings_import_preview"]);
+    let nixos = crate::platform::helper_managed_by_nixos();
     let helper_action_label_key = match &view.state.helper_status {
         Some(HelperStatus::NotInstalled) => Some("settings.system.helper.install"),
         Some(HelperStatus::Incompatible { .. }) => Some("settings.system.helper.repair"),
@@ -1054,7 +1055,8 @@ fn build_system_section(
             ..
         }) => Some("settings.system.helper.upgrade"),
         _ => None,
-    };
+    }
+    .filter(|_| !nixos);
     let helper_description = match &view.state.helper_status {
         Some(HelperStatus::Ready {
             upgrade_available: true,
@@ -1067,6 +1069,7 @@ fn build_system_section(
         _ => i18n::helper_platform_desc(lang).to_owned(),
     };
     let helper_uninstallable = !dev
+        && !nixos
         && matches!(
             view.state.helper_status,
             Some(HelperStatus::Ready { .. } | HelperStatus::Incompatible { .. })
