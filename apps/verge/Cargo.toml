@@ -76,7 +76,7 @@ sysproxy = { git = "https://github.com/zzzgydi/sysproxy-rs", branch = "main", de
 system-configuration = "0.7.0"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "socks"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "socks", "system-proxy"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
