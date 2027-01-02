@@ -791,7 +791,7 @@ impl MainView {
                                             .items_center()
                                             .gap_n(space::_8)
                                             .child(Badge::new(scope_label).variant(if has_write {
-                                                BadgeVariant::Primary
+                                                BadgeVariant::Tinted
                                             } else {
                                                 BadgeVariant::Secondary
                                             }))
@@ -869,17 +869,17 @@ impl MainView {
                 let (tone, badge_variant, badge_label) = match diagnosis {
                     Some(d) if !d.taken_over => (
                         c::WARNING,
-                        BadgeVariant::Outline,
+                        BadgeVariant::Warning,
                         tr(lang, "mitm.diagnosis.badge"),
                     ),
                     Some(_) => (
                         c::INFO,
-                        BadgeVariant::Secondary,
+                        BadgeVariant::Info,
                         tr(lang, "mitm.diagnosis.taken_over_badge"),
                     ),
                     None => (
                         c::SUCCESS,
-                        BadgeVariant::Primary,
+                        BadgeVariant::Success,
                         tr(lang, "mcp.audit.active_session_regular"),
                     ),
                 };
@@ -1196,7 +1196,7 @@ impl MainView {
                                                     .when(entry.write_action, |row| {
                                                         row.child(
                                                             Badge::new(tr(lang, "mcp.audit.write"))
-                                                                .variant(BadgeVariant::Primary),
+                                                                .variant(BadgeVariant::Tinted),
                                                         )
                                                     })
                                                     .child(
@@ -1298,16 +1298,16 @@ pub(super) fn render(
 
     let status_badge = if snapshot.running {
         Badge::new(tr(lang, "mcp.status.running"))
-            .variant(BadgeVariant::Primary)
-            .icon(Icon::CheckOk)
+            .variant(BadgeVariant::Success)
+            .dot(true)
     } else if snapshot.settings.enabled && snapshot.last_error.is_some() {
         Badge::new(tr(lang, "mcp.status.error"))
             .variant(BadgeVariant::Danger)
-            .icon(Icon::Alert)
+            .dot(true)
     } else {
         Badge::new(tr(lang, "mcp.status.stopped"))
             .variant(BadgeVariant::Secondary)
-            .icon(Icon::CircleDashed)
+            .dot(true)
     };
 
     let access_desc = match snapshot.settings.access_mode {

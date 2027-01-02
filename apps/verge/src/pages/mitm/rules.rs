@@ -1,23 +1,19 @@
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
-use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::tokens::{icon as I, space, style};
 use cell_ui::typeface;
 use cell_ui::{
     Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
-    Icon as CellIcon, SegmentItem, Segmented, TwExt, TwSurfaceExt,
+    Icon as CellIcon, Input as CellInput, SegmentItem, Segmented, Switch as CellSwitch, SwitchSize,
+    TwExt, TwSurfaceExt,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _, h_flex,
-    input::{Input, Textarea},
-    notification::Notification,
-    scroll::ScrollableElement as _,
-    switch::Switch,
-    v_flex,
+    Disableable as _, WindowExt as _, h_flex, input::Textarea, notification::Notification,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::{section_bar, semantic_pill};
-use crate::appearance::metrics;
+use super::section_bar;
 use crate::i18n::{Lang, tr};
 use crate::tap::{TapBreakpointRule, TapRuleGroup};
 use crate::view::MainView;
@@ -33,7 +29,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     let selected_group_id = state.selected_group_id.clone();
     let busy = state.rules_busy;
     let rules_loaded = state.rules_loaded;
-    let _ = running;
     let save_disabled = busy || !rules_loaded;
     let error = state.rules_error.clone();
     let rule_editor = state.rule_editor.clone();
@@ -307,10 +302,12 @@ fn render_left_rail(
                         .items_center()
                         .border_b_1()
                         .border_color(hairline)
-                        .child(div().flex_1().min_w_0().child(gpui_kit::Styled::h(
-                            Input::new(&new_group_name).small(),
-                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(CellInput::new(&new_group_name).disabled(busy)),
+                        )
                         .child({
                             let entity = cx.entity();
                             div()
@@ -392,16 +389,14 @@ fn render_left_rail(
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
-                                .child(
-                                    Switch::new(switch_id)
-                                        .accessibility_label(tr(lang, "mitm.rules.toggle_group"))
-                                        .checked(group_enabled)
+                                .child({
+                                    let sw_entity = cx.entity();
+                                    CellSwitch::new(switch_id, group_enabled)
+                                        .size(SwitchSize::Small)
                                         .disabled(busy)
-                                        .when(!busy, |sw| sw.cursor_pointer())
-                                        .on_click(cx.listener(
-                                            move |this, checked: &bool, _, cx| {
-                                                let id = toggle_id.clone();
-                                                let checked = *checked;
+                                        .on_change(move |checked, _, cx| {
+                                            let id = toggle_id.clone();
+                                            sw_entity.update(cx, |this, cx| {
                                                 this.mitm_page.update(cx, |page, cx| {
                                                     if let Some(group) = page
                                                         .ruleset
@@ -413,9 +408,9 @@ fn render_left_rail(
                                                         cx.notify();
                                                     }
                                                 });
-                                            },
-                                        )),
-                                )
+                                            });
+                                        })
+                                })
                                 .child({
                                     let entity = cx.entity();
                                     CellButton::new(del_btn_id)
@@ -493,7 +488,7 @@ fn render_left_rail(
                         .gap_n(space::_6)
                         .border_b_1()
                         .border_color(hairline)
-                        .child(Input::new(&new_bp_pattern).small())
+                        .child(CellInput::new(&new_bp_pattern).disabled(busy))
                         .child(
                             h_flex()
                                 .w_full()
@@ -591,10 +586,10 @@ fn render_left_rail(
                     let delete_id = rule.id.clone();
                     let is_res = rule.stage == "response";
                     let stage_label = if is_res { "RES" } else { "REQ" };
-                    let stage_color = if is_res {
-                        ink(c::INFO, cx)
+                    let stage_variant = if is_res {
+                        BadgeVariant::Info
                     } else {
-                        ink(c::WARNING, cx)
+                        BadgeVariant::Warning
                     };
                     let switch_id = SharedString::from(format!("mitm-bp-rule-sw-{}", rule.id));
                     let del_id = SharedString::from(format!("mitm-bp-rule-del-{}", rule.id));
@@ -615,7 +610,7 @@ fn render_left_rail(
                                 .min_w_0()
                                 .items_center()
                                 .gap_1p5()
-                                .child(semantic_pill(stage_label, stage_color, cx))
+                                .child(Badge::new(stage_label).variant(stage_variant))
                                 .child(
                                     div()
                                         .flex_1()
@@ -631,16 +626,14 @@ fn render_left_rail(
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
-                                .child(
-                                    Switch::new(switch_id)
-                                        .accessibility_label(tr(lang, "mitm.rules.toggle_bp"))
-                                        .checked(rule.enabled)
+                                .child({
+                                    let sw_entity = cx.entity();
+                                    CellSwitch::new(switch_id, rule.enabled)
+                                        .size(SwitchSize::Small)
                                         .disabled(busy)
-                                        .when(!busy, |sw| sw.cursor_pointer())
-                                        .on_click(cx.listener(
-                                            move |this, checked: &bool, _, cx| {
-                                                let id = toggle_id.clone();
-                                                let checked = *checked;
+                                        .on_change(move |checked, _, cx| {
+                                            let id = toggle_id.clone();
+                                            sw_entity.update(cx, |this, cx| {
                                                 this.mitm_page.update(cx, |page, cx| {
                                                     if let Some(bp) = page
                                                         .ruleset
@@ -652,9 +645,9 @@ fn render_left_rail(
                                                         cx.notify();
                                                     }
                                                 });
-                                            },
-                                        )),
-                                )
+                                            });
+                                        })
+                                })
                                 .child({
                                     let entity = cx.entity();
                                     CellButton::new(del_id)

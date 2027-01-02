@@ -6,7 +6,6 @@ use crate::{
     format,
     i18n::{self, Lang, tr},
     mcp::backend::McpNodePoolEntry,
-    pages::components::{status_pill, tag_pill},
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::{MainView, RuntimeSheetMeta, SheetState},
 };
@@ -15,16 +14,16 @@ use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink};
 use cell_ui::tokens::{radius, space, style};
 use cell_ui::{
     Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
-    ButtonVariant as CellButtonVariant, Icon as CellIcon,
+    ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
-    input::{Editor, EditorState, Input, InputState},
+    input::{Editor, EditorState, InputState},
     notification::Notification,
     tooltip::Tooltip,
     v_flex,
@@ -244,9 +243,7 @@ impl MainView {
                                             div()
                                                 .debug_selector(|| "nodepool-yaml-name".into())
                                                 .child(
-                                                    Input::new(&name_input)
-                                                        .small()
-                                                        .readonly(locked),
+                                                    CellInput::new(&name_input).disabled(locked),
                                                 ),
                                         ),
                                 )
@@ -257,9 +254,7 @@ impl MainView {
                                             div()
                                                 .debug_selector(|| "nodepool-yaml-tags".into())
                                                 .child(
-                                                    Input::new(&tags_input)
-                                                        .small()
-                                                        .readonly(locked),
+                                                    CellInput::new(&tags_input).disabled(locked),
                                                 ),
                                         ),
                                 ),
@@ -2259,10 +2254,10 @@ pub(super) fn render_inline_runtime(
                                 .variant(CellBadgeVariant::Outline),
                         )
                         .when_some(meta.as_ref(), |row, meta| {
-                            let status_color = if meta.core_running {
-                                ink(c::SUCCESS, cx)
+                            let status_variant = if meta.core_running {
+                                CellBadgeVariant::Success
                             } else {
-                                ink(c::MUTED_FOREGROUND, cx)
+                                CellBadgeVariant::Secondary
                             };
                             let status_label = tr(
                                 lang,
@@ -2272,7 +2267,11 @@ pub(super) fn render_inline_runtime(
                                     "sheet.runtime.stopped"
                                 },
                             );
-                            row.child(status_pill(status_color, status_label, cx))
+                            row.child(
+                                CellBadge::new(status_label)
+                                    .variant(status_variant)
+                                    .dot(true),
+                            )
                         }),
                 )
                 .child(

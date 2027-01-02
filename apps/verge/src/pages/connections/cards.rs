@@ -3,9 +3,9 @@ use std::rc::Rc;
 use cell_ui::{
     Badge, BadgeVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _,
     palette as c,
-    theme::{ink, ink_alpha, is_dark},
+    theme::{ink, is_dark},
     tip,
-    tokens::{icon as I, radius, role::line, space, style},
+    tokens::{icon as I, role::line, space, style},
 };
 use gpui_kit::component::{
     h_flex,
@@ -70,17 +70,17 @@ pub fn outbound_kind(
 
 pub fn outbound_color(kind: ConnectionOutboundKind, cx: &App) -> Hsla {
     match kind {
-        ConnectionOutboundKind::Proxy => ink(c::AZURE, cx),
+        ConnectionOutboundKind::Proxy => ink(c::PRIMARY, cx),
         ConnectionOutboundKind::Direct => ink(c::SUCCESS, cx),
         ConnectionOutboundKind::Tailscale => ink(c::WARNING, cx),
     }
 }
 
-fn outbound_tone(kind: ConnectionOutboundKind) -> cell_ui::Tone {
+pub fn outbound_badge_variant(kind: ConnectionOutboundKind) -> BadgeVariant {
     match kind {
-        ConnectionOutboundKind::Proxy => c::AZURE,
-        ConnectionOutboundKind::Direct => c::SUCCESS,
-        ConnectionOutboundKind::Tailscale => c::WARNING,
+        ConnectionOutboundKind::Proxy => BadgeVariant::Tinted,
+        ConnectionOutboundKind::Direct => BadgeVariant::Success,
+        ConnectionOutboundKind::Tailscale => BadgeVariant::Warning,
     }
 }
 
@@ -92,26 +92,8 @@ pub fn outbound_label(lang: Lang, kind: ConnectionOutboundKind) -> &'static str 
     }
 }
 
-pub fn outbound_badge(kind: ConnectionOutboundKind, lang: Lang, cx: &App) -> impl IntoElement {
-    let dark = is_dark(cx);
-    let tone = outbound_tone(kind);
-    let fg = ink(tone, cx);
-    div()
-        .fixed_box()
-        .whitespace_nowrap()
-        .px_n(space::_6)
-        .py(px(1.))
-        .type_style(style::CAPTION_MEDIUM)
-        .text_color(fg)
-        .child(outbound_label(lang, kind))
-        .capsule_look(
-            Look::new()
-                .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
-                .border(
-                    line::HAIRLINE,
-                    ink_alpha(tone, if dark { 0.34 } else { 0.24 }, cx),
-                ),
-        )
+pub fn outbound_badge(kind: ConnectionOutboundKind, lang: Lang, _cx: &App) -> impl IntoElement {
+    Badge::new(outbound_label(lang, kind)).variant(outbound_badge_variant(kind))
 }
 
 pub fn bandwidth_share_bar(
@@ -974,66 +956,29 @@ fn render_group_header(
         .into_any_element()
 }
 
-pub fn protocol_badge(label: &str, is_udp: bool, cx: &App) -> impl IntoElement {
-    let dark = is_dark(cx);
-    let (fg, look) = if is_udp {
-        (
-            ink(c::NEON_TYPE, cx),
-            Look::new()
-                .fill(ink_alpha(c::NEON, if dark { 0.16 } else { 0.10 }, cx))
-                .border(
-                    line::HAIRLINE,
-                    ink_alpha(c::NEON, if dark { 0.36 } else { 0.26 }, cx),
-                ),
-        )
+pub fn protocol_badge(label: &str, is_udp: bool, _cx: &App) -> impl IntoElement {
+    let variant = if is_udp {
+        BadgeVariant::Tinted
     } else {
-        (
-            ink(c::MUTED_FOREGROUND, cx),
-            Look::new()
-                .fill(ink(c::MUTED, cx))
-                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-        )
+        BadgeVariant::Secondary
     };
-    div()
-        .fixed_box()
-        .px(px(5.))
-        .py(px(1.))
-        .type_style(style::CAPTION_MEDIUM)
-        .mono()
-        .text_color(fg)
-        .child(label.to_owned())
-        .squircle_look(radius::SM, look)
+    Badge::new(label.to_owned()).variant(variant)
 }
 
 pub fn chain_pill(
     id: SharedString,
     label: String,
     outbound: ConnectionOutboundKind,
-    cx: &App,
+    _cx: &App,
 ) -> impl IntoElement {
-    let dark = is_dark(cx);
-    let tone = outbound_tone(outbound);
     let tip_text = label.clone();
     div()
         .id(id)
-        .fixed_box()
+        .flex_none()
         .max_w_n(220.)
-        .truncate_line()
-        .px_n(space::_6)
-        .py(px(1.))
-        .type_style(style::CAPTION_MEDIUM)
-        .tone_fg(tone, cx)
-        .child(label)
+        .overflow_hidden()
         .tooltip(tip(tip_text))
-        .squircle_look(
-            radius::SM,
-            Look::new()
-                .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
-                .border(
-                    line::HAIRLINE,
-                    ink_alpha(tone, if dark { 0.34 } else { 0.24 }, cx),
-                ),
-        )
+        .child(Badge::new(label).variant(outbound_badge_variant(outbound)))
 }
 
 pub fn live_rate_group(up_rate: u64, down_rate: u64, cx: &App) -> Div {
@@ -1045,14 +990,14 @@ pub fn live_rate_group(up_rate: u64, down_rate: u64, cx: &App) -> Div {
         .when(up_rate > 0, |el| {
             el.child(
                 div()
-                    .tone_fg(c::NEON_TYPE, cx)
+                    .tone_fg(c::INFO, cx)
                     .child(format!("↑ {}", format::rate(up_rate))),
             )
         })
         .when(down_rate > 0, |el| {
             el.child(
                 div()
-                    .tone_fg(c::AZURE, cx)
+                    .tone_fg(c::PRIMARY, cx)
                     .child(format!("↓ {}", format::rate(down_rate))),
             )
         })

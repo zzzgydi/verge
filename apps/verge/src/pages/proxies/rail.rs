@@ -11,7 +11,7 @@ use cell_ui::prelude::{
 use cell_ui::skin;
 use cell_ui::theme::is_dark;
 use cell_ui::tokens::{radius, role::{control, line}, space, style};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -82,7 +82,7 @@ fn cell_tier_color(label_key: &str, cx: &App) -> Hsla {
     match label_key {
         "home.nodes_low" => ink(c::SUCCESS, cx),
         "home.nodes_slow" => ink(c::WARNING, cx),
-        "home.nodes_high" => ink(c::NEON_STRONG, cx),
+        "home.nodes_high" => cx.theme().primary,
         "home.nodes_failed" => ink(c::DESTRUCTIVE, cx),
         "home.nodes_untested" => ink(c::WHISPER_FOREGROUND, cx),
         _ => subgroup_tier_color(cx),

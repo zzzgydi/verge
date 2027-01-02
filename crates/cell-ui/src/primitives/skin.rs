@@ -5,6 +5,7 @@
 
 //! 皮：web theme.css 共用皮的同形，每副是一份 Look。
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 use crate::foundation::{
@@ -254,16 +255,18 @@ pub fn field(cx: &App) -> Look {
 
 // ━━━ 3D 拟物硬件开关（web switch.css 同构）：CNC 铣槽凹轨 + 凸面陶瓷拨钮 + --neon 霓虹光晕 ━━━
 
-/// 3D 开关轨道皮：关闭态 CNC 铣槽凹轨，开启态切换为 --neon 垂直受光渐变 + 柔和霓虹光晕
+/// 3D 开关轨道皮：关闭态 CNC 铣槽凹轨，开启态切换为品牌主色（Verge Violet / 自定义主色）垂直受光渐变 + 柔和光晕
 pub fn switch_track(checked: bool, cx: &App) -> Look {
     let dark = is_dark(cx);
     let scrim = ink(c::SCRIM, cx);
     let inverse = ink(c::INVERSE, cx);
     if checked {
-        let neon = ink(c::NEON, cx);
-        let top = mix(neon, scrim, 0.20);
-        let bottom = mix(neon, inverse, 0.16);
-        let border = mix(neon, scrim, 0.24);
+        let brand = cx.theme().primary;
+        let top = mix(brand, scrim, if dark { 0.18 } else { 0.16 });
+        let bottom = mix(brand, inverse, if dark { 0.10 } else { 0.14 });
+        let border = mix(brand, scrim, 0.24);
+        let mut glow = brand;
+        glow.a *= if dark { 0.28 } else { 0.24 };
         Look::new()
             .fill(linear_gradient(
                 180.,
@@ -272,9 +275,9 @@ pub fn switch_track(checked: bool, cx: &App) -> Look {
             ))
             .border(1., border)
             .shadows([
-                shadow(0., 1.5, 3.5, 0., ink_alpha(c::SCRIM, 0.34, cx), true),
-                shadow(0., -1., 2., 0., ink_alpha(c::INVERSE, 0.32, cx), true),
-                shadow(0., 0., 10., 0., ink_alpha(c::NEON, 0.38, cx), false),
+                shadow(0., 1.5, 3.5, 0., ink_alpha(c::SCRIM, 0.30, cx), true),
+                shadow(0., -1., 2., 0., ink_alpha(c::INVERSE, 0.28, cx), true),
+                shadow(0., 0., 8., 0., glow, false),
                 shadow(0., 1., 0., 0., ink_alpha(c::INVERSE, 0.12, cx), false),
             ])
     } else {
@@ -391,16 +394,18 @@ fn pick(cx: &App, light: f32, dark: f32) -> f32 {
     if is_dark(cx) { dark } else { light }
 }
 
-/// 墨色主钮的皮（CellCode Kind::Primary）：primary 受光渐变底、深一线环、Cell 四层影；悬停换提亮的渐变，按下平底 primary-pressed。角归调用方。
+/// 主钮的皮（CellCode Kind::Primary）：跟随品牌主色（Verge Violet / 自定义主色）受光渐变底、深一线环、Cell 四层影；悬停换提亮的渐变，按下平底 primary_active。
 pub fn primary_button(cx: &App) -> Look {
     use tokens::role::bevel::primary as C;
-    let (fill, hover) = (ink(c::PRIMARY, cx), ink(c::PRIMARY_HOVER, cx));
+    let fill = cx.theme().primary;
+    let hover = cx.theme().primary_hover;
+    let active = cx.theme().primary_active;
     Look::new()
         .fill(cell_fill(fill, pick(cx, C::LIFT_LIGHT, C::LIFT_DARK), pick(cx, C::SHADE_LIGHT, C::SHADE_DARK), cx))
         .border(1., cell_ring(fill, pick(cx, C::RING_LIFT_LIGHT, C::RING_LIFT_DARK), pick(cx, C::RING_SHADE_LIGHT, C::RING_SHADE_DARK), cx))
         .shadows(depth(D::CELL_PRIMARY, cx))
         .hover(cell_fill(hover, pick(cx, C::HOVER_LIFT_LIGHT, C::HOVER_LIFT_DARK), pick(cx, C::HOVER_SHADE_LIGHT, C::HOVER_SHADE_DARK), cx))
-        .press(ink(c::PRIMARY_PRESSED, cx))
+        .press(active)
 }
 
 /// 危险钮的皮（CellCode Kind::Destructive）：destructive 受光渐变底、压黑一线的环、Cell 四层影；悬停渐变提亮，按下平底 destructive-pressed（82%）。角归调用方。

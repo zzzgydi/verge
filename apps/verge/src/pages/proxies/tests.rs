@@ -77,7 +77,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
     let (tx, _rx) = mpsc::sync_channel(32);
     let (view, cx) = cx.add_window_view(|window, cx| MainView::new(tx, window, cx));
     let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.state.page = Page::Proxies;
             view.state.mode = Some(RunMode::Rule);
@@ -99,7 +99,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
             // The former hard index panicked at this exact point.
             let hairline = cx.theme().border;
             page.filters_expanded = true;
-            let _ = super::tools::render(0, page, hairline, cx);
+            let _ = super::tools::render(0, page, hairline, window, cx);
         });
     });
     cx.run_until_parked();

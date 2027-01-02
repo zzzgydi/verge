@@ -1,5 +1,4 @@
 use crate::{
-    appearance,
     domain::{AppError, ErrorCode, Profile, ProfileId, ProfileSource, UpdatePolicy},
     i18n::{self, Lang, tr},
     ui::{UiAction, UiResponseEnvelope},
@@ -8,15 +7,15 @@ use crate::{
 use cell_ui::prelude::TwExt as _;
 use cell_ui::tokens::{space, style};
 use cell_ui::{
-    Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon,
+    Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    Disableable as _, WindowExt as _,
     alert::Alert,
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
-    input::{Editor, Input, InputState},
+    input::{Editor, InputState},
     notification::Notification,
     tab::{Tab, TabBar},
     v_flex,
@@ -431,7 +430,7 @@ impl MainView {
                                 .child(
                                     div()
                                         .debug_selector(|| "import-profile-id".into())
-                                        .child(Input::new(&id_input).readonly(busy)),
+                                        .child(CellInput::new(&id_input).disabled(busy)),
                                 ),
                         )
                         .child(
@@ -441,7 +440,7 @@ impl MainView {
                                 .child(
                                     div()
                                         .debug_selector(|| "import-profile-name".into())
-                                        .child(Input::new(&name_input).readonly(busy)),
+                                        .child(CellInput::new(&name_input).disabled(busy)),
                                 ),
                         )
                         .when(!local, |form| {
@@ -453,14 +452,14 @@ impl MainView {
                                     .child(
                                         div()
                                             .debug_selector(|| "import-profile-url".into())
-                                            .child(Input::new(&url_input).readonly(busy)),
+                                            .child(CellInput::new(&url_input).disabled(busy)),
                                     ),
                             )
                             .child(
                                 field().label(tr(lang, "dialog.import.interval")).child(
                                     div()
                                         .debug_selector(|| "import-profile-interval".into())
-                                        .child(Input::new(&interval_input).readonly(busy)),
+                                        .child(CellInput::new(&interval_input).disabled(busy)),
                                 ),
                             )
                             .child(
@@ -470,7 +469,7 @@ impl MainView {
                                     .child(
                                         div()
                                             .debug_selector(|| "import-profile-ua".into())
-                                            .child(Input::new(&ua_input).readonly(busy)),
+                                            .child(CellInput::new(&ua_input).disabled(busy)),
                                     ),
                             )
                         })
@@ -637,7 +636,7 @@ impl MainView {
                         field()
                             .label(tr(lang, "dialog.import.interval"))
                             .description(tr(lang, "dialog.interval.desc"))
-                            .child(Input::new(&interval_input)),
+                            .child(CellInput::new(&interval_input)),
                     ),
                 )
                 .button_props(

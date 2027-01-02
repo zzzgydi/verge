@@ -74,7 +74,7 @@ fn tap_capability_hint_key(capability: TapDiagnosticsCapability) -> &'static str
 fn tap_capability_pill(lang: Lang, capability: TapDiagnosticsCapability) -> Div {
     let (variant, icon) = match capability {
         TapDiagnosticsCapability::Unknown => (BadgeVariant::Secondary, Icon::Info),
-        TapDiagnosticsCapability::Supported => (BadgeVariant::Primary, Icon::CheckOk),
+        TapDiagnosticsCapability::Supported => (BadgeVariant::Success, Icon::CheckOk),
         TapDiagnosticsCapability::Legacy => (BadgeVariant::Danger, Icon::Alert),
     };
     div()

@@ -21,7 +21,7 @@ use gpui_kit::component::{
     input::{InputState, NumberInput},
     notification::Notification,
 };
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::*;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 pub(crate) struct NetworkForm {
@@ -681,9 +681,9 @@ mod tun_dialog {
                 upgrade_available,
             }) => (
                 if *upgrade_available {
-                    BadgeVariant::Outline
+                    BadgeVariant::Warning
                 } else {
-                    BadgeVariant::Primary
+                    BadgeVariant::Success
                 },
                 i18n::fmt_helper_ready_status(
                     lang,

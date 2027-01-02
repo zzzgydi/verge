@@ -1,7 +1,6 @@
 use crate::{
     domain::{AppCommand, AppCommandOutput, ProfileId},
     i18n::tr,
-    pages::components::status_pill,
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
@@ -9,17 +8,15 @@ use cell_ui::palette as c;
 use cell_ui::prelude::{TwExt as _, ink};
 use cell_ui::tokens::{space, style};
 use cell_ui::{
-    Button as CellButton, ButtonVariant as CellButtonVariant, Empty as CellEmpty,
-    EmptySize as CellEmptySize, Icon as CellIcon, Switch as CellSwitch,
-    SwitchSize as CellSwitchSize,
+    Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
+    Icon as CellIcon, Menu as CellMenu, MenuItem as CellMenuItem, Placement as CellPlacement,
+    Side as CellSide, Switch as CellSwitch, SwitchSize as CellSwitchSize,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, StyledExt as _, WindowExt as _,
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     tooltip::Tooltip,
     v_flex,
@@ -234,7 +231,7 @@ impl MainView {
             Some(profile) => format!("{} · {}", tr(lang, "profiles.script"), profile.name),
             None => tr(lang, "profiles.global_script").to_owned(),
         };
-        window.open_sheet(cx, move |sheet, _, cx| {
+        window.open_sheet(cx, move |sheet, window, cx| {
             let editor = editor.clone();
             let state = editor.read(cx);
             let source = state.source.clone();
@@ -243,12 +240,67 @@ impl MainView {
             let enabled = state.enabled;
             let has_published = state.has_published;
             let has_profile = state.profile.is_some();
-            let name = state
-                .profile
+            let selected_profile = state.profile.clone();
+            let name = selected_profile
                 .as_ref()
                 .and_then(|id| profiles.iter().find(|p| &p.id == id))
                 .map(|p| p.name.as_str())
                 .unwrap_or("—");
+            let preview_disabled = busy || scope.is_some();
+            let preview_label: SharedString =
+                format!("{}{name}", tr(lang, "script.preview_target")).into();
+            let preview_selector = if preview_disabled {
+                CellButton::new("script-preview-profile")
+                    .variant(CellButtonVariant::Secondary)
+                    .label(preview_label)
+                    .disabled(true)
+                    .into_any_element()
+            } else {
+                let profiles = profiles.clone();
+                let editor = editor.clone();
+                crate::cell_bridge::cell_dropdown(
+                    "script-preview-profile",
+                    CellPlacement::new(CellSide::Below, CellAlign::Start).gap(space::_6),
+                    window,
+                    cx,
+                    move |is_open, toggle| {
+                        super::CellPillTrigger::new(
+                            "script-preview-profile-trigger",
+                            preview_label,
+                            has_profile,
+                            is_open,
+                            toggle,
+                        )
+                        .into_any_element()
+                    },
+                    move |dismiss| {
+                        let mut menu = CellMenu::new("script-preview-profile-menu").width(220.);
+                        for (ix, profile) in profiles.iter().enumerate() {
+                            let id = profile.id.clone();
+                            let is_selected = selected_profile.as_ref() == Some(&id);
+                            let editor = editor.clone();
+                            let dismiss = dismiss.clone();
+                            menu = menu.item(
+                                CellMenuItem::new(
+                                    ("script-preview-profile-item", ix),
+                                    profile.name.clone(),
+                                )
+                                .icon(CellIcon::FileText)
+                                .active(is_selected)
+                                .trailing(is_selected.then_some(CellIcon::Check))
+                                .on_click(move |_, window, cx| {
+                                    dismiss(window, cx);
+                                    editor.update(cx, |state, cx| {
+                                        state.profile = Some(id.clone());
+                                        cx.notify();
+                                    });
+                                }),
+                            );
+                        }
+                        menu
+                    },
+                )
+            };
             sheet
                 .title(title.clone())
                 .size(rems(38.))
@@ -277,35 +329,7 @@ impl MainView {
                                 "script.disabled"
                             },
                         )))
-                        .child(
-                            Button::new("script-preview-profile")
-                                .small()
-                                .outline()
-                                .disabled(busy || scope.is_some())
-                                .when(!(busy || scope.is_some()), |b| b.cursor_pointer())
-                                .label(format!("{}{name}", tr(lang, "script.preview_target")))
-                                .dropdown_menu({
-                                    let profiles = profiles.clone();
-                                    let editor = editor.clone();
-                                    move |mut menu, _, _| {
-                                        for profile in &profiles {
-                                            let id = profile.id.clone();
-                                            let editor = editor.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(profile.name.clone()).on_click(
-                                                    move |_, _, cx| {
-                                                        editor.update(cx, |state, cx| {
-                                                            state.profile = Some(id.clone());
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                ),
-                                            );
-                                        }
-                                        menu
-                                    }
-                                }),
-                        )
+                        .child(preview_selector)
                         .when(!has_profile, |col| {
                             col.child(div().text_xs().child(tr(lang, "script.no_profile")))
                         })
@@ -630,6 +654,7 @@ pub(super) fn render_inline_script(
     scope: Option<&ProfileId>,
     detail_width: f32,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -665,11 +690,10 @@ pub(super) fn render_inline_script(
                     )),
             )
             .child(
-                Button::new("reload-inline-script")
+                CellButton::new("reload-inline-script")
+                    .variant(CellButtonVariant::Secondary)
+                    .leading(CellIcon::RotateCw)
                     .label(tr(lang, "common.refresh"))
-                    .small()
-                    .outline()
-                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_inline_script(scope_owned.clone(), window, cx);
                     })),
@@ -713,8 +737,8 @@ pub(super) fn render_inline_script(
     let control_h = px(crate::appearance::metrics::COMPACT_CONTROL);
     let show_notice = dirty || !has_profile;
     let is_zh = matches!(lang, crate::i18n::Lang::ZhCn);
-    let status_pill_extra = if is_zh { 58. } else { 76. };
-    let draft_pill_extra = if show_unpublished_draft {
+    let status_badge_extra = if is_zh { 58. } else { 76. };
+    let draft_badge_extra = if show_unpublished_draft {
         if is_zh { 78. } else { 124. }
     } else {
         0.
@@ -730,16 +754,16 @@ pub(super) fn render_inline_script(
         420.
     } else {
         650.
-    } + status_pill_extra
-        + draft_pill_extra
+    } + status_badge_extra
+        + draft_badge_extra
         + dirty_extra;
     let two_row_head_min_width =
-        (if is_zh { 340. } else { 420. }) + status_pill_extra + draft_pill_extra + dirty_extra;
+        (if is_zh { 340. } else { 420. }) + status_badge_extra + draft_badge_extra + dirty_extra;
 
-    let status_color = if enabled {
-        cx.theme().success
+    let status_variant = if enabled {
+        CellBadgeVariant::Success
     } else {
-        cx.theme().muted_foreground
+        CellBadgeVariant::Secondary
     };
     let status_label = tr(
         lang,
@@ -750,9 +774,9 @@ pub(super) fn render_inline_script(
         },
     );
 
-    let narrow_global_separate_pills =
+    let narrow_global_separate_badges =
         is_global && detail_width < single_row_min_width && detail_width < two_row_head_min_width;
-    let status_pills = loaded.then(|| {
+    let status_badges = loaded.then(|| {
         h_flex()
             .flex_shrink_0()
             .items_center()
@@ -760,24 +784,24 @@ pub(super) fn render_inline_script(
             .child(
                 div()
                     .debug_selector(|| "script-status-pill".into())
-                    .child(status_pill(status_color, status_label, cx)),
+                    .child(CellBadge::new(status_label).variant(status_variant).dot(true)),
             )
             .when(show_unpublished_draft, |row| {
                 row.child(
                     div()
                         .debug_selector(|| "script-draft-unpublished-pill".into())
-                        .child(status_pill(
-                            cx.theme().warning,
-                            tr(lang, "script.draft_unpublished"),
-                            cx,
-                        )),
+                        .child(
+                            CellBadge::new(tr(lang, "script.draft_unpublished"))
+                                .variant(CellBadgeVariant::Warning)
+                                .dot(true),
+                        ),
                 )
             })
     });
-    let (mut inline_status_pills, separated_status_pills) = if narrow_global_separate_pills {
-        (None, status_pills)
+    let (mut inline_status_badges, separated_status_badges) = if narrow_global_separate_badges {
+        (None, status_badges)
     } else {
-        (status_pills, None)
+        (status_badges, None)
     };
 
     let identity_group = h_flex()
@@ -796,7 +820,7 @@ pub(super) fn render_inline_script(
                 .truncate()
                 .child(title),
         )
-        .when_some(inline_status_pills.take(), |row, pills| row.child(pills))
+        .when_some(inline_status_badges.take(), |row, badges| row.child(badges))
         .child(
             div()
                 .id("script-help-tip")
@@ -835,47 +859,79 @@ pub(super) fn render_inline_script(
         );
 
     let preview_target = is_global.then(|| {
-        Button::new("script-preview-profile")
-            .debug_selector(|| "script-preview-profile".into())
-            .flex_shrink_0()
-            .small()
-            .max_w(px(196.))
-            .h(control_h)
-            .outline()
-            .dropdown_caret(true)
-            .disabled(busy || profiles.is_empty())
-            .when(!(busy || profiles.is_empty()), |b| b.cursor_pointer())
-            .label(format!(
-                "{}{}",
-                tr(lang, "script.preview_target"),
-                target_name
-            ))
-            .dropdown_menu({
-                let profiles = profiles.clone();
-                let selected_profile = selected_profile.clone();
-                let editor = editor.clone();
-                let view_entity = view_entity.clone();
-                move |mut menu, _, _| {
-                    for profile in &profiles {
-                        let id = profile.id.clone();
-                        let is_selected = selected_profile.as_ref() == Some(&id);
-                        let editor = editor.clone();
-                        let view_entity = view_entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(profile.name.clone())
-                                .checked(is_selected)
-                                .on_click(move |_, _, cx| {
+        let disabled = busy || profiles.is_empty();
+        let label_text: SharedString = format!(
+            "{}{}",
+            tr(lang, "script.preview_target"),
+            target_name
+        )
+        .into();
+        if disabled {
+            div()
+                .flex_none()
+                .debug_selector(|| "script-preview-profile".into())
+                .child(
+                    CellButton::new("script-preview-profile")
+                        .variant(CellButtonVariant::Secondary)
+                        .label(label_text)
+                        .disabled(true),
+                )
+                .into_any_element()
+        } else {
+            let profiles = profiles.clone();
+            let selected_profile = selected_profile.clone();
+            let editor = editor.clone();
+            let view_entity = view_entity.clone();
+            div()
+                .flex_none()
+                .debug_selector(|| "script-preview-profile".into())
+                .child(crate::cell_bridge::cell_dropdown(
+                    "script-preview-profile",
+                    CellPlacement::new(CellSide::Below, CellAlign::End).gap(space::_6),
+                    window,
+                    cx,
+                    move |is_open, toggle| {
+                        super::CellPillTrigger::new(
+                            "script-preview-profile-trigger",
+                            label_text,
+                            has_profile,
+                            is_open,
+                            toggle,
+                        )
+                        .max_w(px(196.))
+                        .into_any_element()
+                    },
+                    move |dismiss| {
+                        let mut menu = CellMenu::new("script-preview-profile-menu").width(220.);
+                        for (ix, profile) in profiles.iter().enumerate() {
+                            let id = profile.id.clone();
+                            let is_selected = selected_profile.as_ref() == Some(&id);
+                            let editor = editor.clone();
+                            let view_entity = view_entity.clone();
+                            let dismiss = dismiss.clone();
+                            menu = menu.item(
+                                CellMenuItem::new(
+                                    ("script-preview-profile-item", ix),
+                                    profile.name.clone(),
+                                )
+                                .icon(CellIcon::FileText)
+                                .active(is_selected)
+                                .trailing(is_selected.then_some(CellIcon::Check))
+                                .on_click(move |_, window, cx| {
+                                    dismiss(window, cx);
                                     editor.update(cx, |state, cx| {
                                         state.profile = Some(id.clone());
                                         cx.notify();
                                     });
                                     view_entity.update(cx, |_, cx| cx.notify());
                                 }),
-                        );
-                    }
-                    menu
-                }
-            })
+                            );
+                        }
+                        menu
+                    },
+                ))
+                .into_any_element()
+        }
     });
 
     let switch_entity = cx.entity().downgrade();
@@ -1082,7 +1138,7 @@ pub(super) fn render_inline_script(
                     .child(identity_group)
                     .when_some(preview_target, |row, target| row.child(target)),
             )
-            .when_some(separated_status_pills, |col, pills| col.child(pills))
+            .when_some(separated_status_badges, |col, badges| col.child(badges))
             .child(
                 h_flex()
                     .w_full()

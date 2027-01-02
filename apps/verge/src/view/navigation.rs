@@ -221,8 +221,8 @@ impl Render for SidebarTrafficStrip {
         let tooltip_text = self.rendered.tooltip_text.clone();
         let down_text = self.rendered.down_text.clone();
         let up_text = self.rendered.up_text.clone();
-        let down_accent = ink(c::AZURE, cx);
-        let up_accent = ink(c::NEON, cx);
+        let down_accent = cx.theme().primary;
+        let up_accent = ink(c::INFO, cx);
         let down_color = if self.rendered.has_down {
             ink(c::FOREGROUND, cx)
         } else {
@@ -619,7 +619,7 @@ impl MainView {
 
         if collapsed {
             let icon_color = if active {
-                ink(c::FOREGROUND, cx)
+                cx.theme().primary
             } else {
                 ink_alpha(c::FOREGROUND, 0.75, cx)
             };
@@ -653,19 +653,22 @@ impl MainView {
         }
 
         let display_label = sidebar_nav_label(lang, label_raw);
+        let nav_button = SidebarButton::new(SharedString::from(format!("nav-btn-{page:?}")))
+            .label(display_label)
+            .active(active)
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)));
+        let nav_button = if active {
+            nav_button.leading(icon.el(cell_icon::MD, cx.theme().primary))
+        } else {
+            nav_button.icon(icon)
+        };
         div()
             .id(SharedString::from(format!("nav-row-{page:?}")))
             .debug_selector(move || format!("nav-{page:?}"))
             .relative()
             .w_full()
             .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
-            .child(
-                SidebarButton::new(SharedString::from(format!("nav-btn-{page:?}")))
-                    .icon(icon)
-                    .label(display_label)
-                    .active(active)
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx))),
-            )
+            .child(nav_button)
             .when_some(mitm_live_dot, |el, dot| el.child(dot))
             .into_any_element()
     }

@@ -4,9 +4,7 @@ pub mod optimization;
 pub mod pipeline_beam;
 pub mod telemetry;
 
-use super::components::{
-    PageHeader, full_bleed_topbar, mode_selector_full_width, status_pill, tag_pill,
-};
+use super::components::{PageHeader, full_bleed_topbar, mode_selector_full_width};
 use crate::appearance::metrics;
 use crate::cell_bridge;
 use crate::domain::{ProfileSource, ProxyGroup, RunMode};
@@ -743,17 +741,17 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
         );
     });
 
-    let (core_status, status_color) = match view.state.core_status {
-        CoreStatus::Running => (tr(lang, "home.core.running"), ink(c::SUCCESS, cx)),
-        CoreStatus::Offline => (tr(lang, "home.core.offline"), ink(c::MUTED_FOREGROUND, cx)),
-        CoreStatus::Unknown => (tr(lang, "common.unknown"), ink(c::MUTED_FOREGROUND, cx)),
+    let (core_status, core_variant) = match view.state.core_status {
+        CoreStatus::Running => (tr(lang, "home.core.running"), BadgeVariant::Success),
+        CoreStatus::Offline => (tr(lang, "home.core.offline"), BadgeVariant::Secondary),
+        CoreStatus::Unknown => (tr(lang, "common.unknown"), BadgeVariant::Secondary),
     };
     let is_offline = view.state.core_status == CoreStatus::Offline;
     let core_badge = div()
         .id("home-core-status")
         .debug_selector(|| "home-core-status".into())
         .flex_shrink_0()
-        .child(status_pill(status_color, core_status, cx))
+        .child(Badge::new(core_status).variant(core_variant).dot(true))
         .when(is_offline, |badge| {
             badge.tooltip(tip(tr(lang, "home.core_offline_hint")))
         });
@@ -761,7 +759,12 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
     let title_suffix = h_flex()
         .gap_1p5()
         .when(crate::identity::AppChannel::current().is_dev(), |row| {
-            row.child(tag_pill("Dev", true, cx).debug_selector(|| "home-dev-tag".into()))
+            row.child(
+                div()
+                    .debug_selector(|| "home-dev-tag".into())
+                    .flex_shrink_0()
+                    .child(Badge::new("Dev").variant(BadgeVariant::Tinted)),
+            )
         })
         .child(core_badge);
 
@@ -1194,7 +1197,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                         desktop_proxy_supported
                                             && view.state.system_proxy_enabled(),
                                     )
-                                    .size(SwitchSize::Small)
+                                    .size(SwitchSize::Medium)
                                     .disabled(system_proxy_disabled)
                                     .on_change(move |checked, _, cx| {
                                         if let Some(view) = proxy_view.upgrade() {
@@ -1347,7 +1350,6 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
     let dark = is_dark(cx);
     let network = view.state.network_settings.as_ref();
     let hint = tr(lang, "home.network_settings_hint");
-    let neutral_border = skin::hairline(cx);
     let hover_bg = ink(c::ACCENT, cx);
     let press_bg = ink(c::ACCENT_PRESSED, cx);
 
@@ -1364,7 +1366,7 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
     let interface_pill = click_row("home-net-interface", 0.)
         .debug_selector(|| "home-net-interface".into())
         .flex_shrink_0()
-        .h_n(24.)
+        .h_n(22.)
         .px_n(space::_8)
         .aria_label(interface_tooltip.clone())
         .tooltip(tip(interface_tooltip))
@@ -1384,11 +1386,9 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
         .on_click(cx.listener(|this, _, _, cx| {
             this.navigate(Page::Test, cx);
         }))
-        .squircle_look(
-            radius::MD,
+        .capsule_look(
             Look::new()
                 .fill(ink(c::MUTED, cx))
-                .border(line::HAIRLINE, neutral_border)
                 .hover(hover_bg)
                 .press(press_bg),
         );
@@ -1433,20 +1433,15 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                 .unwrap_or_else(|| format!("{label}: {state_long} · {hint}"));
             let highlighted = warning.is_some() || active == Some(true);
             let pill_bg = if highlighted {
-                ink_alpha(tone, if dark { 0.14 } else { 0.10 }, cx)
+                ink_alpha(tone, if dark { 0.16 } else { 0.11 }, cx)
             } else {
                 ink(c::MUTED, cx)
-            };
-            let pill_border = if highlighted {
-                ink_alpha(tone, if dark { 0.34 } else { 0.28 }, cx)
-            } else {
-                neutral_border
             };
 
             click_row(id, space::_4)
                 .debug_selector(move || id.into())
                 .flex_shrink_0()
-                .h_n(24.)
+                .h_n(22.)
                 .px_n(space::_8)
                 .aria_label(tooltip_text.clone())
                 .tooltip(tip(tooltip_text))
@@ -1473,14 +1468,7 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.navigate_to_settings_category(SettingsCategory::Network, cx);
                 }))
-                .squircle_look(
-                    radius::MD,
-                    Look::new()
-                        .fill(pill_bg)
-                        .border(line::HAIRLINE, pill_border)
-                        .hover(hover_bg)
-                        .press(press_bg),
-                )
+                .capsule_look(Look::new().fill(pill_bg).hover(hover_bg).press(press_bg))
         }))
 }
 
@@ -1526,18 +1514,17 @@ fn profile_column(view: &MainView, group_count: usize, cx: &mut Context<MainView
                             .min_w_0()
                             .items_center()
                             .gap_n(space::_6)
-                            .child(tag_pill(
-                                tr(
+                            .child(
+                                Badge::new(tr(
                                     lang,
                                     match item.source {
                                         ProfileSource::Local => "profiles.source.local",
                                         ProfileSource::Composed => "profiles.composed_badge",
                                         ProfileSource::Remote { .. } => "profiles.source.remote",
                                     },
-                                ),
-                                false,
-                                cx,
-                            ))
+                                ))
+                                .variant(BadgeVariant::Secondary),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -1674,7 +1661,6 @@ fn routes_column_dimmed(state: &crate::ui::UiState) -> bool {
 
 fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainView>) -> Div {
     let lang = view.lang();
-    let dark = is_dark(cx);
     let dimmed = routes_column_dimmed(&view.state);
     let card_border = skin::hairline(cx);
 
@@ -1739,7 +1725,12 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
             let dot_color = if dimmed {
                 ink_alpha(c::MUTED_FOREGROUND, 0.45, cx)
             } else if let Some(ms) = delay {
-                ink(cell_bridge::delay_tone(ms), cx)
+                match cell_bridge::delay_badge_variant(ms) {
+                    BadgeVariant::Danger => ink(c::DESTRUCTIVE, cx),
+                    BadgeVariant::Success => ink(c::SUCCESS, cx),
+                    BadgeVariant::Warning => ink(c::WARNING, cx),
+                    _ => ink(c::PRIMARY, cx),
+                }
             } else {
                 ink_alpha(c::MUTED_FOREGROUND, 0.6, cx)
             };
@@ -1819,22 +1810,15 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                                 )
                             })
                             .when_some(delay, |row, ms| {
-                                let tone = cell_bridge::delay_tone(ms);
-                                let color = ink(tone, cx);
                                 row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_n(space::_6)
-                                        .py(px(1.))
-                                        .rounded(px(radius::SM))
-                                        .bg(ink_alpha(tone, if dark { 0.14 } else { 0.09 }, cx))
-                                        .type_style(style::CAPTION_MEDIUM.tabular().in_line(14.))
-                                        .text_color(color)
-                                        .child(if ms == 0 {
+                                    div().flex_shrink_0().child(
+                                        Badge::new(if ms == 0 {
                                             tr(lang, "proxies.timeout").into()
                                         } else {
                                             format!("{ms} ms")
-                                        }),
+                                        })
+                                        .variant(cell_bridge::delay_badge_variant(ms)),
+                                    ),
                                 )
                             }),
                     )

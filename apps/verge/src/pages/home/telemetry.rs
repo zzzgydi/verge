@@ -14,9 +14,9 @@ use cell_ui::palette as c;
 use cell_ui::prelude::*;
 use cell_ui::theme::is_dark;
 use cell_ui::tokens::{icon as I, space};
-use cell_ui::{Icon, style};
+use cell_ui::{BadgeVariant, Icon, style};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -166,7 +166,12 @@ pub fn format_primary_latency(
         } => (
             format!("{delay_ms} ms"),
             node_name.clone(),
-            ink(cell_bridge::delay_tone(*delay_ms), cx),
+            match cell_bridge::delay_badge_variant(*delay_ms) {
+                BadgeVariant::Danger => ink(c::DESTRUCTIVE, cx),
+                BadgeVariant::Success => ink(c::SUCCESS, cx),
+                BadgeVariant::Warning => ink(c::WARNING, cx),
+                _ => cx.theme().primary,
+            },
         ),
         PrimaryLatencyState::Timeout { node_name } => (
             tr(lang, "proxies.timeout").into(),
@@ -189,7 +194,7 @@ pub fn format_primary_latency(
         PrimaryLatencyState::Direct => (
             tr(lang, "home.mode.direct").into(),
             tr(lang, "home.direct_bypass").into(),
-            ink(c::AZURE, cx),
+            ink(c::INFO, cx),
         ),
         PrimaryLatencyState::Offline => (
             "—".into(),
@@ -837,8 +842,8 @@ impl Render for TrafficChartView {
                 )
             });
         let maximum = displayed_maximum;
-        // Cell palette: Azure for download/network (series[0]), Neon for upload/brand (series[1]).
-        let colors = [ink(c::AZURE, cx), ink(c::NEON, cx)];
+        // Verge palette: Primary Violet for download (series[0]), restrained slate blue for upload (series[1]).
+        let colors = [cx.theme().primary, ink(c::INFO, cx)];
         let dark = is_dark(cx);
         let grid_color = ink_alpha(c::HAIRLINE, if dark { 0.85 } else { 0.95 }, cx);
         let dot_ring_bg = ink(c::CARD, cx);
@@ -1317,8 +1322,8 @@ impl Render for TelemetryKpiStrip {
         }
 
         let hairline = ink(c::HAIRLINE, cx);
-        let download_color = ink(c::AZURE, cx);
-        let upload_color = ink(c::NEON, cx);
+        let download_color = cx.theme().primary;
+        let upload_color = ink(c::INFO, cx);
         let mono_font = SharedString::new_static(cell_ui::typeface::MONO);
 
         let dl_icon = Icon::ArrowDown

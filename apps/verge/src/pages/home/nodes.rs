@@ -244,7 +244,7 @@ impl NodeSummary {
         [
             ("home.nodes_low", self.low, ink(c::SUCCESS, cx)),
             ("home.nodes_slow", self.slow, ink(c::WARNING, cx)),
-            ("home.nodes_high", self.high, ink(c::NEON_STRONG, cx)),
+            ("home.nodes_high", self.high, ink(c::PRIMARY, cx)),
             ("home.nodes_failed", self.failed, ink(c::DESTRUCTIVE, cx)),
             ("home.nodes_untested", self.untested, ink(c::GLYPH_OFF, cx)),
         ]
@@ -345,7 +345,7 @@ pub(super) fn render_pillar(
         .collect();
     let seg_count = active_segments.len();
     let idle_border = ink(c::HAIRLINE, cx);
-    let active_border = ink(c::NEON_LINE, cx);
+    let active_border = ink_alpha(c::PRIMARY, if is_dark(cx) { 0.46 } else { 0.44 }, cx);
 
     let bounds_cell = view.home_overlay.trigger_bounds(HomePopoverKind::Latency);
     let bounds_tracker = canvas(

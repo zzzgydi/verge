@@ -90,4 +90,40 @@ if [[ "$MARKER_OK" -eq 1 ]]; then
   pass "GEB protocol markers valid in all L2 GEMINI.md maps"
 fi
 
+# Gate 5: Zero raw gpui_kit::component::input::Input in apps/verge/src/pages/.
+RAW_INPUT_HITS="$(grep -rnE "input::\{[^}]*\bInput\b|input::Input\b" apps/verge/src/pages/ 2>/dev/null || true)"
+if [[ -z "$RAW_INPUT_HITS" ]]; then
+  pass "Zero raw gpui_kit::component::input::Input in apps/verge/src/pages/"
+else
+  fail "Found raw gpui_kit::component::input::Input in apps/verge/src/pages/ (use cell_ui::SearchField / cell_ui::Input):"
+  printf '%s\n' "$RAW_INPUT_HITS" | head -n 40 >&2
+fi
+
+# Gate 6: Zero PopupMenuItem / dropdown_menu / context_menu in apps/verge/src/pages/.
+RAW_MENU_HITS="$(grep -rnE "\bPopupMenuItem\b|\bdropdown_menu(_with_anchor)?\b|\bcontext_menu\b" apps/verge/src/pages/ 2>/dev/null || true)"
+if [[ -z "$RAW_MENU_HITS" ]]; then
+  pass "Zero PopupMenuItem / dropdown_menu / context_menu in apps/verge/src/pages/"
+else
+  fail "Found legacy menu APIs in apps/verge/src/pages/ (use cell_ui::Menu / Select / cell_dropdown / cell_context_menu):"
+  printf '%s\n' "$RAW_MENU_HITS" | head -n 40 >&2
+fi
+
+# Gate 7: Zero gpui_kit::component::switch in apps/verge/src/.
+RAW_SWITCH_HITS="$(grep -rn "gpui_kit::component::switch" apps/verge/src/ 2>/dev/null || true)"
+if [[ -z "$RAW_SWITCH_HITS" ]]; then
+  pass "Zero gpui_kit::component::switch in apps/verge/src/"
+else
+  fail "Found gpui_kit::component::switch in apps/verge/src/ (use 3D cell_ui::Switch):"
+  printf '%s\n' "$RAW_SWITCH_HITS" | head -n 40 >&2
+fi
+
+# Gate 8: Zero c::NEON / c::AZURE / tag_pill( in apps/verge/src/pages/ and apps/verge/src/view/.
+LEGACY_COLOR_HITS="$(grep -rnE "c::NEON|c::AZURE|tag_pill\(" apps/verge/src/pages/ apps/verge/src/view/ 2>/dev/null || true)"
+if [[ -z "$LEGACY_COLOR_HITS" ]]; then
+  pass "Zero c::NEON / c::AZURE / tag_pill( in apps/verge/src/pages/ and apps/verge/src/view/"
+else
+  fail "Found c::NEON / c::AZURE / tag_pill( leaks in apps/verge/src/pages/ or apps/verge/src/view/:"
+  printf '%s\n' "$LEGACY_COLOR_HITS" | head -n 40 >&2
+fi
+
 exit "$FAILED"

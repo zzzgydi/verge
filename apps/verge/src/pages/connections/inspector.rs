@@ -1,9 +1,9 @@
 use cell_ui::{
-    Button as CellButton, ButtonVariant, Empty, EmptySize, Icon as CellIcon, Look, TwExt as _,
-    TwSurfaceExt as _, palette as c,
-    theme::{ink, ink_alpha, is_dark},
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, EmptySize, Icon as CellIcon,
+    Look, TwExt as _, TwSurfaceExt as _, palette as c,
+    theme::ink,
     tip,
-    tokens::{icon as I, radius, role::line, space, style},
+    tokens::{icon as I, radius, space, style},
 };
 use gpui_kit::component::{h_flex, scroll::ScrollableElement as _, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -21,10 +21,10 @@ use crate::{
 };
 
 use super::{
-    ConnectionGroup, ConnectionOutboundKind, ConnectionSelection, ConnectionTab,
+    ConnectionGroup, ConnectionSelection, ConnectionTab,
     cards::{
         bandwidth_share_bar, connection_host_port, connection_rule, connection_target,
-        outbound_badge, outbound_color, outbound_kind, protocol_badge,
+        outbound_badge, outbound_badge_variant, outbound_color, outbound_kind, protocol_badge,
     },
 };
 
@@ -393,12 +393,12 @@ fn render_group_inspector(
         } else {
             first_hop.eq_ignore_ascii_case(crate::domain::TAILSCALE_PROXY)
         };
-        let pill_tone = if direct {
-            c::SUCCESS
+        let pill_variant = if direct {
+            BadgeVariant::Success
         } else if is_ts {
-            c::WARNING
+            BadgeVariant::Warning
         } else {
-            c::AZURE
+            BadgeVariant::Tinted
         };
         let all_chains_tip = SharedString::from(group.chains.join("\n"));
         let extra = group.chains.len().saturating_sub(1);
@@ -412,15 +412,13 @@ fn render_group_inspector(
                 "insp-group-chain-0".into(),
                 primary_chain.clone(),
                 all_chains_tip.clone(),
-                Some(pill_tone),
-                cx,
+                pill_variant,
             ))
             .when(extra > 0, |row| {
                 row.child(inspector_overflow_pill(
                     "insp-group-chain-more".into(),
                     extra,
                     all_chains_tip,
-                    cx,
                 ))
             })
             .into_any_element()
@@ -445,15 +443,13 @@ fn render_group_inspector(
                 "insp-group-proc-0".into(),
                 primary_proc.clone(),
                 all_procs_tip.clone(),
-                None,
-                cx,
+                BadgeVariant::Secondary,
             ))
             .when(extra > 0, |row| {
                 row.child(inspector_overflow_pill(
                     "insp-group-proc-more".into(),
                     extra,
                     all_procs_tip,
-                    cx,
                 ))
             })
             .into_any_element()
@@ -713,11 +709,7 @@ fn render_connection_inspector(
     let close_id = connection.id.clone();
     let (up_rate, down_rate) = rate;
 
-    let outbound_tone = match outbound {
-        ConnectionOutboundKind::Proxy => c::AZURE,
-        ConnectionOutboundKind::Direct => c::SUCCESS,
-        ConnectionOutboundKind::Tailscale => c::WARNING,
-    };
+    let outbound_variant = outbound_badge_variant(outbound);
 
     let process_value = if connection.process.is_empty() {
         div()
@@ -730,8 +722,7 @@ fn render_connection_inspector(
             "insp-conn-process".into(),
             connection.process.clone(),
             connection.process.clone(),
-            None,
-            cx,
+            BadgeVariant::Secondary,
         )
         .into_any_element()
     };
@@ -873,8 +864,7 @@ fn render_connection_inspector(
                         "insp-conn-route".into(),
                         route_text.clone(),
                         route_text,
-                        Some(outbound_tone),
-                        cx,
+                        outbound_variant,
                     )
                     .into_any_element(),
                     cx,
@@ -1023,7 +1013,7 @@ fn live_speed_value(is_active: bool, up_rate: u64, down_rate: u64, cx: &App) -> 
             div()
                 .whitespace_nowrap()
                 .text_color(if up_rate > 0 {
-                    ink(c::NEON_TYPE, cx)
+                    ink(c::INFO, cx)
                 } else {
                     ink(c::MUTED_FOREGROUND, cx)
                 })
@@ -1034,7 +1024,7 @@ fn live_speed_value(is_active: bool, up_rate: u64, down_rate: u64, cx: &App) -> 
             div()
                 .whitespace_nowrap()
                 .text_color(if down_rate > 0 {
-                    ink(c::AZURE, cx)
+                    ink(c::PRIMARY, cx)
                 } else {
                     ink(c::MUTED_FOREGROUND, cx)
                 })
@@ -1110,63 +1100,27 @@ fn inspector_value_pill(
     id: SharedString,
     label: impl Into<SharedString>,
     tooltip_text: impl Into<SharedString>,
-    accent: Option<cell_ui::Tone>,
-    cx: &App,
+    variant: BadgeVariant,
 ) -> impl IntoElement {
     let tooltip_text = tooltip_text.into();
-    let dark = is_dark(cx);
-    let (fg, look) = match accent {
-        Some(tone) => (
-            ink(tone, cx),
-            Look::new()
-                .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
-                .border(
-                    line::HAIRLINE,
-                    ink_alpha(tone, if dark { 0.34 } else { 0.24 }, cx),
-                ),
-        ),
-        None => (
-            ink(c::MUTED_FOREGROUND, cx),
-            Look::new()
-                .fill(ink(c::MUTED, cx))
-                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-        ),
-    };
     div()
         .id(id)
         .max_w_full()
-        .truncate_line()
-        .px_n(space::_6)
-        .py(px(1.))
-        .type_style(style::CAPTION_MEDIUM)
-        .text_color(fg)
-        .child(label.into())
+        .overflow_hidden()
         .tooltip(tip(tooltip_text))
-        .squircle_look(radius::SM, look)
+        .child(Badge::new(label).variant(variant))
 }
 
 fn inspector_overflow_pill(
     id: SharedString,
     extra_count: usize,
     tooltip_text: SharedString,
-    cx: &App,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .fixed_box()
-        .whitespace_nowrap()
-        .px(px(5.))
-        .py(px(1.))
-        .type_style(style::CAPTION_MEDIUM.tabular())
-        .muted_fg(cx)
-        .child(format!("+{extra_count}"))
+        .flex_none()
         .tooltip(tip(tooltip_text))
-        .squircle_look(
-            radius::SM,
-            Look::new()
-                .fill(ink(c::MUTED, cx))
-                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-        )
+        .child(Badge::new(format!("+{extra_count}")).variant(BadgeVariant::Secondary))
 }
 
 fn inspector_action_button(

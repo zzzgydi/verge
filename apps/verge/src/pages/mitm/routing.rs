@@ -3,21 +3,18 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, Instant};
 
-use cell_ui::palette as c;
-use cell_ui::theme::{ink, ink_alpha, is_dark};
-use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::tokens::icon as I;
 use cell_ui::typeface;
 use cell_ui::{
-    Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon, Look, SegmentItem,
-    Segmented, TwExt, TwSurfaceExt,
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon,
+    Input as CellInput, SegmentItem, Segmented,
 };
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::InputState,
     notification::Notification,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -25,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::{section_bar, semantic_pill};
+use super::section_bar;
 use crate::appearance::{self, metrics};
 #[cfg(test)]
 use crate::domain::RuleEntry;
@@ -914,47 +911,50 @@ fn render_flow_stage_section(
         STAGE_HEIGHT_DIRECT
     };
 
-    let (entry_title, entry_sub, entry_badge, entry_badge_color, entry_mono_sub) =
-        entry_card_meta(entry_mode, mixed_port, lang, cx);
+    let (entry_title, entry_sub, entry_badge, entry_badge_variant, entry_mono_sub) =
+        entry_card_meta(entry_mode, mixed_port, lang);
     let entry_border = if entry_mode == TrafficEntryMode::None {
         cx.theme().danger.opacity(0.75)
     } else {
         cx.theme().border
     };
 
-    let (mihomo_badge, mihomo_badge_color, mihomo_border) = match run_mode {
+    let (mihomo_badge, mihomo_badge_variant, mihomo_border) = match run_mode {
         Some(RunMode::Global) => (
             tr(lang, "mitm.routing.mihomo_badge_global_conflict"),
-            cx.theme().danger,
+            BadgeVariant::Danger,
             cx.theme().danger.opacity(0.75),
         ),
         Some(RunMode::Direct) => (
             tr(lang, "mitm.routing.mihomo_badge_direct_conflict"),
-            cx.theme().danger,
+            BadgeVariant::Danger,
             cx.theme().danger.opacity(0.75),
         ),
         Some(RunMode::Rule) | None => (
             tr(lang, "mitm.routing.mihomo_badge_rule"),
-            cx.theme().primary,
+            BadgeVariant::Tinted,
             cx.theme().primary.opacity(0.36),
         ),
     };
 
     let teal = teal_color(cx);
-    let (tap_badge, tap_badge_color, tap_border) = match visual_state {
+    let (tap_badge, tap_badge_variant, tap_badge_dot, tap_border) = match visual_state {
         RoutingVisualState::Stopped => (
             tr(lang, "mitm.routing.tap_badge_stopped"),
-            cx.theme().muted_foreground,
+            BadgeVariant::Secondary,
+            false,
             cx.theme().border,
         ),
         RoutingVisualState::Live => (
             tr(lang, "mitm.routing.tap_badge_live"),
-            teal,
+            BadgeVariant::Success,
+            true,
             teal.opacity(0.45),
         ),
         RoutingVisualState::Idle | RoutingVisualState::Broken(_) => (
             tr(lang, "mitm.routing.tap_badge_idle"),
-            teal,
+            BadgeVariant::Info,
+            false,
             cx.theme().border,
         ),
     };
@@ -1029,7 +1029,7 @@ fn render_flow_stage_section(
                         .child(div().w(relative(N1_W)).h_full().min_w_0().child(node_card(
                             entry_title,
                             entry_sub,
-                            Some((entry_badge, entry_badge_color)),
+                            Some((entry_badge, entry_badge_variant, false)),
                             entry_border,
                             entry_mono_sub.then_some(mono),
                             cx,
@@ -1038,7 +1038,7 @@ fn render_flow_stage_section(
                         .child(div().w(relative(N2_W)).h_full().min_w_0().child(node_card(
                             "Verge Mihomo".to_owned(),
                             tr(lang, "mitm.routing.mihomo_sub").to_owned(),
-                            Some((mihomo_badge, mihomo_badge_color)),
+                            Some((mihomo_badge, mihomo_badge_variant, false)),
                             mihomo_border,
                             None,
                             cx,
@@ -1047,7 +1047,7 @@ fn render_flow_stage_section(
                         .child(div().w(relative(N3_W)).h_full().min_w_0().child(node_card(
                             CLEAN_TAP_DISPLAY_NAME.to_owned(),
                             tr(lang, "mitm.routing.tap_sub").to_owned(),
-                            Some((tap_badge, tap_badge_color)),
+                            Some((tap_badge, tap_badge_variant, tap_badge_dot)),
                             tap_border,
                             None,
                             cx,
@@ -1148,14 +1148,13 @@ fn entry_card_meta(
     entry_mode: TrafficEntryMode,
     mixed_port: Option<u16>,
     lang: Lang,
-    cx: &App,
-) -> (String, String, &'static str, Hsla, bool) {
+) -> (String, String, &'static str, BadgeVariant, bool) {
     match entry_mode {
         TrafficEntryMode::None => (
             tr(lang, "mitm.routing.entry_none_title").to_owned(),
             tr(lang, "mitm.routing.entry_none_sub").to_owned(),
             tr(lang, "mitm.routing.entry_broken_badge"),
-            cx.theme().danger,
+            BadgeVariant::Danger,
             false,
         ),
         TrafficEntryMode::SystemProxy => {
@@ -1166,7 +1165,7 @@ fn entry_card_meta(
                 tr(lang, "mitm.routing.entry_sysproxy_title").to_owned(),
                 sub,
                 tr(lang, "mitm.routing.entry_active_badge"),
-                cx.theme().success,
+                BadgeVariant::Success,
                 true,
             )
         }
@@ -1174,7 +1173,7 @@ fn entry_card_meta(
             tr(lang, "mitm.routing.entry_tun_title").to_owned(),
             tr(lang, "mitm.routing.entry_tun_sub").to_owned(),
             tr(lang, "mitm.routing.entry_active_badge"),
-            cx.theme().success,
+            BadgeVariant::Success,
             false,
         ),
         TrafficEntryMode::Both => {
@@ -1190,7 +1189,7 @@ fn entry_card_meta(
                 tr(lang, "mitm.routing.entry_both_title").to_owned(),
                 sub,
                 tr(lang, "mitm.routing.entry_active_badge"),
-                cx.theme().success,
+                BadgeVariant::Success,
                 false,
             )
         }
@@ -1200,7 +1199,7 @@ fn entry_card_meta(
 fn node_card(
     title: String,
     subtitle: String,
-    badge: Option<(&'static str, Hsla)>,
+    badge: Option<(&'static str, BadgeVariant, bool)>,
     border_color: Hsla,
     mono_subtitle: Option<&SharedString>,
     cx: &App,
@@ -1244,8 +1243,8 @@ fn node_card(
                         .text_color(cx.theme().foreground)
                         .child(title),
                 )
-                .when_some(badge, |row, (label, color)| {
-                    row.child(semantic_pill(label, color, cx))
+                .when_some(badge, |row, (label, variant, dot)| {
+                    row.child(Badge::new(label).variant(variant).dot(dot))
                 }),
         )
         .child(sub_el)
@@ -2180,7 +2179,7 @@ fn render_capture_rules_section(
         .child(
             h_flex()
                 .w_full()
-                .h(px(QUICK_ADD_CONTROL_HEIGHT))
+                .min_h(px(QUICK_ADD_CONTROL_HEIGHT))
                 .items_center()
                 .gap_2()
                 .child(
@@ -2190,11 +2189,7 @@ fn render_capture_rules_section(
                         .items_center()
                         .flex_1()
                         .min_w_0()
-                        .h(px(QUICK_ADD_CONTROL_HEIGHT))
-                        .child(gpui_kit::Styled::h(
-                            Input::new(&quick_input).small().disabled(busy),
-                            px(QUICK_ADD_CONTROL_HEIGHT),
-                        )),
+                        .child(CellInput::new(&quick_input).disabled(busy)),
                 )
                 .child({
                     let entity = cx.entity();
@@ -2294,9 +2289,9 @@ fn render_clean_rules_table(
         .overflow_hidden();
 
     for (idx, rule) in clean_rules.iter().enumerate() {
-        let tag_pill = match rule.kind {
-            TapDslRuleKind::QuicReject => semantic_pill("QUIC", cx.theme().warning, cx),
-            _ => semantic_pill(tr(lang, "mitm.routing.tag_capture"), cx.theme().primary, cx),
+        let rule_badge = match rule.kind {
+            TapDslRuleKind::QuicReject => Badge::new("QUIC").variant(BadgeVariant::Warning),
+            _ => Badge::new(tr(lang, "mitm.routing.tag_capture")).variant(BadgeVariant::Tinted),
         };
         let target_color = if rule.target == "REJECT" {
             cx.theme().danger
@@ -2347,7 +2342,7 @@ fn render_clean_rules_table(
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(tag_pill)
+                    .child(rule_badge)
                     .child(
                         h_flex()
                             .flex_1()
@@ -2429,30 +2424,17 @@ fn render_clean_rules_table(
                                 ),
                             ),
                         };
-                        let warning = ink(c::WARNING, cx);
-                        let dark = is_dark(cx);
                         h_flex()
                             .id(SharedString::from(format!(
                                 "mitm-routing-rule-conflict-{idx}-{c_idx}"
                             )))
                             .flex_shrink_0()
-                            .items_center()
-                            .gap_n(space::_4)
-                            .px_n(space::_8)
-                            .py_n(space::_2)
-                            .type_style(style::CAPTION_MEDIUM)
-                            .text_color(warning)
                             .cursor_default()
-                            .capsule_look(
-                                Look::new()
-                                    .fill(ink_alpha(c::WARNING, if dark { 0.18 } else { 0.12 }, cx))
-                                    .border(
-                                        line::HAIRLINE,
-                                        ink_alpha(c::WARNING, if dark { 0.40 } else { 0.32 }, cx),
-                                    ),
+                            .child(
+                                Badge::new(badge_label)
+                                    .variant(BadgeVariant::Warning)
+                                    .icon(CellIcon::TriangleAlert),
                             )
-                            .child(CellIcon::TriangleAlert.el(I::XS, warning))
-                            .child(badge_label)
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tooltip_text.clone()).build(window, cx)
                             })

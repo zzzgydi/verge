@@ -10,7 +10,7 @@ mod tests;
 
 use std::collections::HashMap;
 
-use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
+use super::components::{PageHeader, full_bleed_topbar};
 use crate::appearance::{self, metrics};
 use crate::pages::mitm::{MitmTab, routing::format_tap_dsl_rules};
 use crate::tap::{TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapUpstreamMode};
@@ -30,16 +30,15 @@ use cell_ui::prelude::{
 };
 use cell_ui::tokens::{icon as I, radius, space, style};
 use cell_ui::{
-    Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
     ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
-    Icon as CellIcon, SegmentItem as CellSegmentItem, Segmented as CellSegmented,
+    Icon as CellIcon, Menu as CellMenu, MenuItem as CellMenuItem, Placement as CellPlacement,
+    SegmentItem as CellSegmentItem, Segmented as CellSegmented, Side as CellSide,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, StyledExt as _, WindowExt as _,
     h_flex,
     input::{EditorState, InputEvent},
-    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -50,6 +49,68 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 const MASTER_PANE_WIDTH: f32 = 256.;
 const NARROW_BREAKPOINT: f32 = 760.;
 const ACTION_BAND_SINGLE_ROW_MIN_WIDTH: f32 = 480.;
+
+/// RenderOnce wrapper around `crate::cell_bridge::cell_menu_pill_trigger` so `cell_dropdown`
+/// trigger closures never need to borrow `cx` while `cell_dropdown` holds `&mut App`.
+#[derive(IntoElement)]
+pub(super) struct CellPillTrigger {
+    id: ElementId,
+    label: SharedString,
+    icon: Option<CellIcon>,
+    active: bool,
+    is_open: bool,
+    max_w: Option<Pixels>,
+    on_click: std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+}
+
+impl CellPillTrigger {
+    pub(super) fn new(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        is_open: bool,
+        on_click: std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            active,
+            is_open,
+            max_w: None,
+            on_click,
+        }
+    }
+
+    pub(super) fn icon(mut self, icon: CellIcon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub(super) fn max_w(mut self, w: Pixels) -> Self {
+        self.max_w = Some(w);
+        self
+    }
+}
+
+impl RenderOnce for CellPillTrigger {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let trigger = crate::cell_bridge::cell_menu_pill_trigger(
+            self.id,
+            self.label,
+            self.icon,
+            self.active,
+            self.is_open,
+            self.on_click,
+            cx,
+        );
+        if let Some(max_w) = self.max_w {
+            div().max_w(max_w).child(trigger).into_any_element()
+        } else {
+            trigger
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ImportDialogState {
@@ -783,6 +844,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         subview,
         detail_width,
         hairline,
+        window,
         cx,
     );
 
@@ -1015,9 +1077,13 @@ fn render_master_pane(
             )
             .gap_1p5()
             .child(
-                tag_pill(view.state.profiles.len().to_string(), false, cx)
+                div()
                     .debug_selector(|| "profiles-list-count".into())
-                    .font_features(appearance::tabular_nums()),
+                    .font_features(appearance::tabular_nums())
+                    .child(
+                        CellBadge::new(view.state.profiles.len().to_string())
+                            .variant(CellBadgeVariant::Secondary),
+                    ),
             )
             .border_b_1()
             .border_color(cx.theme().border),
@@ -1336,6 +1402,7 @@ fn render_detail_pane(
     subview: ProfileDetailSubview,
     detail_width: f32,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -1344,7 +1411,7 @@ fn render_detail_pane(
     let inner = match resolved_target {
         Some(ProfileInspectTarget::GlobalMerge) => sheets::render_inline_merge(view, hairline, cx),
         Some(ProfileInspectTarget::GlobalScript) => {
-            scripts::render_inline_script(view, None, detail_width, hairline, cx)
+            scripts::render_inline_script(view, None, detail_width, hairline, window, cx)
         }
         Some(ProfileInspectTarget::SystemInject) => render_inline_system_inject(view, hairline, cx),
         Some(ProfileInspectTarget::RuntimeConfig) => {
@@ -1365,6 +1432,7 @@ fn render_detail_pane(
                         profile,
                         detail_width,
                         hairline,
+                        window,
                         cx,
                     ),
                     ProfileDetailSubview::Yaml => {
@@ -1374,7 +1442,7 @@ fn render_detail_pane(
                         sheets::render_inline_profile_merge(view, id, hairline, cx)
                     }
                     ProfileDetailSubview::Script => {
-                        scripts::render_inline_script(view, Some(id), detail_width, hairline, cx)
+                        scripts::render_inline_script(view, Some(id), detail_width, hairline, window, cx)
                     }
                     ProfileDetailSubview::Merged => {
                         sheets::render_inline_merged(view, id, hairline, cx)
@@ -1443,6 +1511,7 @@ fn render_profile_overview(
     profile: &Profile,
     detail_width: f32,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -1499,23 +1568,39 @@ fn render_profile_overview(
 
     let entity = cx.entity().downgrade();
     let menu_id = id.clone();
-    let more = Button::new(format!("profile-order-{}", id.as_str()))
-        .debug_selector(|| "profile-order-menu".into())
-        .small()
-        .w(px(36.))
-        .h(px(36.))
-        .rounded_full()
-        .ghost()
-        .cursor_pointer()
-        .accessibility_label(tr(lang, "common.more"))
-        .tooltip(tr(lang, "common.more"))
-        .child(CellIcon::More.el(I::LG, ink(c::GLYPH, cx)))
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+    let more_tip = tr(lang, "common.more");
+    let more_trigger_id = SharedString::from(format!("profile-order-{}", id.as_str()));
+    let more_menu_id = SharedString::from(format!("profile-order-menu-{}", id.as_str()));
+    let more_wrap_id = SharedString::from(format!("profile-order-wrap-{}", id.as_str()));
+    let more = crate::cell_bridge::cell_dropdown(
+        SharedString::from(format!("profile-order-dd-{}", id.as_str())),
+        CellPlacement::new(CellSide::Below, CellAlign::End).gap(space::_6),
+        window,
+        cx,
+        move |is_open, toggle| {
+            div()
+                .id(more_wrap_id)
+                .flex_none()
+                .debug_selector(|| "profile-order-menu".into())
+                .tooltip(move |window, cx| Tooltip::new(more_tip).build(window, cx))
+                .child(
+                    CellButton::new(more_trigger_id)
+                        .variant(CellButtonVariant::Icon)
+                        .icon(CellIcon::More)
+                        .pressed(is_open)
+                        .on_click(move |ev, window, cx| toggle(ev, window, cx)),
+                )
+                .into_any_element()
+        },
+        move |dismiss| {
             let edit_entity = entity.clone();
             let edit_id = menu_id.clone();
-            let mut menu = menu.item(
-                PopupMenuItem::new(tr(lang, "profiles.edit_details")).on_click(
-                    move |_, window, cx| {
+            let edit_dismiss = dismiss.clone();
+            let mut menu = CellMenu::new(more_menu_id).width(196.).item(
+                CellMenuItem::new("profile-menu-edit", tr(lang, "profiles.edit_details"))
+                    .icon(CellIcon::Pen)
+                    .on_click(move |_, window, cx| {
+                        edit_dismiss(window, cx);
                         let _ = edit_entity.update(cx, |this, cx| {
                             if let Some(profile) =
                                 this.state.profiles.iter().find(|p| p.id == edit_id)
@@ -1523,30 +1608,43 @@ fn render_profile_overview(
                                 this.open_profile_details(profile.clone(), window, cx);
                             }
                         });
-                    },
-                ),
+                    }),
             );
-            if can_up || can_down {
-                menu = menu.separator();
-            }
-            for (enabled, up, label) in [
-                (can_up, true, "profiles.move_up"),
-                (can_down, false, "profiles.move_down"),
+            for (enabled, up, item_id, icon, label) in [
+                (
+                    can_up,
+                    true,
+                    "profile-menu-up",
+                    CellIcon::ArrowUp,
+                    "profiles.move_up",
+                ),
+                (
+                    can_down,
+                    false,
+                    "profile-menu-down",
+                    CellIcon::ArrowDown,
+                    "profiles.move_down",
+                ),
             ] {
                 if enabled {
                     let entity = entity.clone();
                     let id = menu_id.clone();
-                    menu = menu.item(PopupMenuItem::new(tr(lang, label)).on_click(
-                        move |_, _, cx| {
-                            let _ = entity.update(cx, |this, cx| {
-                                this.dispatch(UiAction::MoveProfile { id: id.clone(), up }, cx);
-                            });
-                        },
-                    ));
+                    let item_dismiss = dismiss.clone();
+                    menu = menu.item(
+                        CellMenuItem::new(item_id, tr(lang, label))
+                            .icon(icon)
+                            .on_click(move |_, window, cx| {
+                                item_dismiss(window, cx);
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.dispatch(UiAction::MoveProfile { id: id.clone(), up }, cx);
+                                });
+                            }),
+                    );
                 }
             }
             menu
-        });
+        },
+    );
 
     let nameplate = v_flex()
         .debug_selector(|| "profiles-overview-nameplate".into())
@@ -2244,15 +2342,18 @@ fn render_active_chain_footer(
     let tap_running = view.state.tap_status.running;
     let system_inject_active = ts_enabled || tap_running;
 
-    let (core_label, core_color) = match view.state.core_status {
-        CoreStatus::Running => (tr(lang, "profiles.chain.core_loaded"), cx.theme().success),
+    let (core_label, core_variant) = match view.state.core_status {
+        CoreStatus::Running => (
+            tr(lang, "profiles.chain.core_loaded"),
+            CellBadgeVariant::Success,
+        ),
         CoreStatus::Offline => (
             tr(lang, "profiles.chain.core_offline"),
-            cx.theme().muted_foreground,
+            CellBadgeVariant::Secondary,
         ),
         CoreStatus::Unknown => (
             tr(lang, "profiles.chain.core_unknown"),
-            cx.theme().muted_foreground,
+            CellBadgeVariant::Secondary,
         ),
     };
 
@@ -2380,10 +2481,10 @@ fn render_active_chain_footer(
                 )),
         )
         .child(
-            status_pill(core_color, core_label, cx)
+            div()
+                .flex_none()
                 .debug_selector(|| "chain-core-status".into())
-                .px_2()
-                .whitespace_nowrap(),
+                .child(CellBadge::new(core_label).variant(core_variant).dot(true)),
         )
         .into_any_element()
 }
@@ -2678,26 +2779,26 @@ fn render_inline_system_inject(
             "profiles.system_inject.status_inactive"
         },
     );
-    let ts_status_color = if ts_enabled {
-        cx.theme().success
+    let ts_status_variant = if ts_enabled {
+        CellBadgeVariant::Success
     } else {
-        cx.theme().muted_foreground
+        CellBadgeVariant::Secondary
     };
 
-    let (tap_status_label, tap_status_color) = if tap_running {
+    let (tap_status_label, tap_status_variant) = if tap_running {
         (
             tr(lang, "profiles.system_inject.status_active"),
-            cx.theme().success,
+            CellBadgeVariant::Success,
         )
     } else if tap_configured {
         (
             tr(lang, "profiles.system_inject.status_standby"),
-            cx.theme().chart_2,
+            CellBadgeVariant::Info,
         )
     } else {
         (
             tr(lang, "profiles.system_inject.status_inactive"),
-            cx.theme().muted_foreground,
+            CellBadgeVariant::Secondary,
         )
     };
 
@@ -2770,7 +2871,7 @@ fn render_inline_system_inject(
                             "system-inject-card-tailscale",
                             tr(lang, "profiles.system_inject.tailscale_title"),
                             ts_status_label,
-                            ts_status_color,
+                            ts_status_variant,
                             None,
                             &ts_lines,
                             tr(lang, "profiles.system_inject.tailscale_inactive_desc"),
@@ -2797,7 +2898,7 @@ fn render_inline_system_inject(
                             "system-inject-card-tap",
                             tr(lang, "profiles.system_inject.tap_title"),
                             tap_status_label,
-                            tap_status_color,
+                            tap_status_variant,
                             (!tap_running && tap_configured)
                                 .then(|| tr(lang, "profiles.system_inject.tap_standby_note")),
                             &tap_lines,
@@ -2832,7 +2933,7 @@ fn render_system_inject_section(
     selector: &'static str,
     title: &'static str,
     status_label: &'static str,
-    status_color: Hsla,
+    status_variant: CellBadgeVariant,
     standby_note: Option<&'static str>,
     lines: &[SystemInjectDslLine],
     empty_desc: &'static str,
@@ -2870,7 +2971,11 @@ fn render_system_inject_section(
                                 .text_color(cx.theme().foreground)
                                 .child(title),
                         )
-                        .child(status_pill(status_color, status_label, cx)),
+                        .child(
+                            CellBadge::new(status_label)
+                                .variant(status_variant)
+                                .dot(true),
+                        ),
                 )
                 .child(action),
         )

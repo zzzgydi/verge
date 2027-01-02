@@ -6,13 +6,15 @@ use crate::{
 };
 use cell_ui::prelude::{TwExt as _, ink};
 use cell_ui::tokens::space;
-use cell_ui::{Button as CellButton, ButtonVariant as CellButtonVariant, palette as c};
+use cell_ui::{
+    Button as CellButton, ButtonVariant as CellButtonVariant, Input as CellInput, palette as c,
+};
 use gpui_kit::component::{
-    Disableable as _, WindowExt as _,
+    WindowExt as _,
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
-    input::{Input, InputState},
+    input::InputState,
     notification::Notification,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -152,7 +154,7 @@ impl MainView {
                                 .child(
                                     div()
                                         .debug_selector(|| "profile-details-name".into())
-                                        .child(Input::new(&name).readonly(busy)),
+                                        .child(CellInput::new(&name).disabled(busy)),
                                 ),
                         )
                         .when(remote, |form| {
@@ -160,18 +162,18 @@ impl MainView {
                                 field()
                                     .label(tr(lang, "dialog.import.url"))
                                     .required(true)
-                                    .child(Input::new(&url).readonly(busy)),
+                                    .child(CellInput::new(&url).disabled(busy)),
                             )
                             .child(
                                 field()
                                     .label(tr(lang, "dialog.import.interval"))
                                     .description(tr(lang, "profile.interval_optional"))
-                                    .child(Input::new(&interval).readonly(busy)),
+                                    .child(CellInput::new(&interval).disabled(busy)),
                             )
                             .child(
                                 field()
                                     .label("User-Agent")
-                                    .child(Input::new(&ua).readonly(busy)),
+                                    .child(CellInput::new(&ua).disabled(busy)),
                             )
                         }),
                 )

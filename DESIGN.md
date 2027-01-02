@@ -59,18 +59,20 @@ render time by `cell_ui::theme::ink(tone, cx)`. Never hard-code RGB literals in 
 | Recessed Well | `MUTED` | `#EAEAEA` | `#2B2B2B` | Inset tonal wells & inactive tracks |
 | Hairline | `HAIRLINE` | `#1A1A1A · 8%` | `#ECECEC · 7%` | 1px dividers & card strokes |
 | Strong Hairline | `HAIRLINE_STRONG` | `#1A1A1A · 14%` | `#ECECEC · 12%` | Active edges & control rings |
-| Primary Ink | `PRIMARY` / `FOREGROUND` | `#1A1A1A` | `#ECECEC` | Headlines & primary cream button |
-| Signature Accent | `NEON` | `#FF3782` | `#FF3782` | Restrained brand highlight & Photon CTA |
-| Secondary Accent | `AZURE` | `#007CFF` | `#007CFF` | Upload telemetry, info accent, update pill |
-| Success | `SUCCESS` | `#2A9B4F` | `#2A9B4F` | Connected state & `< 200 ms` latency |
-| Warning | `WARNING` | `#DB9A0D` | `#DB9A0D` | Degraded state & `200–799 ms` latency |
+| Primary Brand | `PRIMARY` / `RING` | `#796295` | `#C9ABE6` | Verge Muted Violet — primary buttons, focus rings, active 3D switches |
+| Primary Ink | `PRIMARY_FOREGROUND` | `#FAFAFA` | `#16121D` | Text & glyphs on `PRIMARY` fills |
+| Primary Wash | `EXCITE_WASH` / `SELECTION` | `#F1EBF8` / `#ECE5F4` | `#322742` / `#3D3050` | Subtle tinted violet washes & selection fills |
+| Foreground Ink | `FOREGROUND` | `#1A1A1A` | `#ECECEC` | Headlines, body text, and neutral icons |
+| Info (Slate Blue) | `INFO` | `#4C74B8` | `#7BA7EB` | Restrained slate-blue info badges & downlink telemetry |
+| Success | `SUCCESS` | `#2D8A56` | `#5CC088` | Connected state, trusted CA & `< 200 ms` latency |
+| Warning | `WARNING` | `#B87D14` | `#E2AE52` | Upgrade available, paused state & `200–799 ms` latency |
 | Destructive | `DESTRUCTIVE` | `#DC2627` | `#DC2627` | Errors, destructive actions & timeout |
 
-**Verge Delay Tiers** (`crate::cell_bridge::delay_tone`):
-- `1..200 ms` → `palette::SUCCESS`
-- `200..800 ms` → `palette::WARNING`
-- `>= 800 ms` → `palette::NEON_STRONG`
-- `0` (failed/timeout) → `palette::DESTRUCTIVE`
+**Verge Delay Tiers** (`crate::cell_bridge::delay_tone` / `delay_badge_variant`):
+- `1..200 ms` → `palette::SUCCESS` / `BadgeVariant::Success`
+- `200..800 ms` → `palette::WARNING` / `BadgeVariant::Warning`
+- `>= 800 ms` → `palette::PRIMARY` (`NEON_STRONG` alias, muted violet) / `BadgeVariant::Tinted`
+- `0` (failed/timeout) → `palette::DESTRUCTIVE` / `BadgeVariant::Danger`
 
 ## 4. Surfaces, Geometry & Materials
 
@@ -86,12 +88,18 @@ render time by `cell_ui::theme::ink(tone, cx)`. Never hard-code RGB literals in 
 - **Core Controls**:
   - **Buttons**: Cream capsule `Button` (`Primary`, `Secondary`, `Danger`, `Photon`,
     `Glass`, `Muted`, `Ghost`, `Selected`, `Dashed`, `Icon` 36×36 circle).
-  - **3D Switches**: CNC-milled track + ceramic thumb + `--neon` active dimple
-    (`Small` 36×20, `Medium` 44×24, `Large` 52×28).
-  - **Segmented**: Liquid Glass capsule track (`Segmented::new(...).glass(true)`) with
-    spring-driven 4-axis thumb.
-  - **Badges**: Monochrome capsule `Badge` (`Primary`, `Secondary`, `Danger`, `Outline`,
-    `Beta`) for static status labels only.
+  - **Inputs & Search**: `cell_ui::SearchField` (hairline capsule search bar with clear
+    button and shortcut hint) and `cell_ui::Input` (single-line capsule form field with
+    restrained `RING` focus border).
+  - **Select & Menus**: `cell_ui::Select` (`Field` / `Pill`) and `cell_ui::Menu` via
+    `cell_bridge::cell_dropdown` / `cell_context_menu` / `cell_menu_pill_trigger`.
+  - **3D Switches**: CNC-milled track + ceramic thumb + Verge Muted Violet (`cx.theme().primary`)
+    active dimple (`Small` 36×20 in dialogs, `Medium` 44×24 on primary rows, `Large` 52×28).
+  - **Segmented**: Liquid Glass capsule track (`Segmented::new(...).glass(true)`) or
+    transparent pill bar with spring-driven 4-axis thumb.
+  - **Badges**: Unified capsule `Badge` (`Primary`, `Tinted`, `Secondary`, `Outline`,
+    `Success`, `Warning`, `Danger`, `Info`, `Beta`) with optional `.dot(true)` 6px live
+    status indicator.
   - **HUD Toasts**: Single-slot 148×148 frosted square HUD via `push_toast` +
     `toast_layer`.
 
@@ -110,15 +118,22 @@ Verge ships an interactive, in-app Design System page at
 1. **Cell UI Showcase (12 Sections)**: mounts `cell_ui::showcase::ShowcaseView` with
    live section switching, scroll reset, interactive state updates, and click-to-copy
    token toasts via `cell_ui::push_toast`.
-2. **Verge × Cell System**: interactive Light/Dark polarity switcher previewing Cell
-   tokens, Verge latency tiers, 11-tier Cell Sans + `Google Sans Code` telemetry
-   metrics, 3D Switches, Cream & Glass Buttons, Liquid Glass Segmented, squircle radii,
-   and a 64-icon click-to-copy Hugeicons Stroke Rounded matrix.
+2. **Verge × Cell System**: interactive Light/Dark polarity switcher previewing Verge
+   Muted Violet (`#796295` / `#C9ABE6`) alongside Cell's neutral ramp, slate-blue `INFO`,
+   Verge latency tiers, 11-tier Cell Sans + `Google Sans Code` telemetry metrics,
+   interactive `SearchField`, `Input`, `Select (Pill)`, `cell_dropdown` (`Menu`), 3D
+   Switches, Cream & Glass Buttons, Liquid Glass Segmented, unified `BadgeVariant`s
+   with live `.dot(true)` indicators, squircle radii, and a 64-icon click-to-copy
+   Hugeicons Stroke Rounded matrix.
 
 ## 7. Verification & Mechanical Gates
 
-Run `scripts/check-design-system.sh` to enforce:
+Run `scripts/check-design-system.sh` to enforce all **8 Shackles Constitution Gates**:
 1. Zero external `/BARNBURNS/cell` path references in Cargo manifests or source files.
-2. Zero `kubai_icons` imports in `apps/verge/src/pages/` and `apps/verge/src/view/`.
+2. Zero `kubai_icons` imports anywhere in `apps/verge/src/`.
 3. Embedded Cell Sans, Cell Sans Latin, Google Sans Code fonts and Hugeicons SVGs exist.
 4. Valid GEB protocol markers exist across `GEMINI.md` maps.
+5. Zero raw `gpui_kit::component::input::Input` in `apps/verge/src/pages/`.
+6. Zero `PopupMenuItem` / `dropdown_menu` / `context_menu` in `apps/verge/src/pages/`.
+7. Zero `gpui_kit::component::switch` in `apps/verge/src/`.
+8. Zero `c::NEON` / `c::AZURE` / `tag_pill(` in `apps/verge/src/pages/` and `apps/verge/src/view/`.

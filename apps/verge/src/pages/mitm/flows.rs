@@ -3,21 +3,20 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use cell_ui::palette as c;
-use cell_ui::theme::{ink, ink_alpha, is_dark};
-use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::theme::ink;
+use cell_ui::tokens::{icon as I, role::line, space, style};
 use cell_ui::typeface;
 use cell_ui::{
-    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
-    Icon as CellIcon, Look, SegmentItem, Segmented, TwExt, TwSurfaceExt,
+    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
+    Icon as CellIcon, Input as CellInput, Menu, MenuItem, Placement, SearchField, SegmentItem,
+    Segmented, Side, TwExt, TwSurfaceExt,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, Textarea},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    input::Textarea,
     notification::Notification,
     scroll::{ScrollableElement as _, Scrollbar},
     v_flex,
@@ -26,10 +25,11 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{
     FlowKindFilter, InspectorTab, MitmPageState, flow_matches_kind, flow_matches_query,
-    format_duration_ms, format_headers_for_edit, method_color, parse_header_lines, section_bar,
-    semantic_pill, status_color,
+    format_duration_ms, format_headers_for_edit, method_badge_variant, parse_header_lines,
+    section_bar, status_color,
 };
 use crate::appearance::{self, metrics};
+use crate::cell_bridge::cell_dropdown;
 use crate::i18n::{self, Lang, tr};
 use crate::pages::selectable_text;
 use crate::tap::{
@@ -1402,7 +1402,11 @@ fn header_content_type<'a>(
         .unwrap_or(fallback)
 }
 
-pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+pub(super) fn render(
+    view: &MainView,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
     view.mitm_page.update(cx, |page, cx| {
         let query = page.flow_search.read(cx).value();
         let revision = FlowsRevision::from_state(page);
@@ -1530,7 +1534,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                     }
                 }),
             )
-            .child(render_flow_list(view, hairline, split_ratio, cx))
+            .child(render_flow_list(view, hairline, split_ratio, window, cx))
             .child(render_split_divider(hairline, cx))
             .child(render_inspector(view, hairline, false, cx))
             .into_any_element()
@@ -1543,7 +1547,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         .min_h_0()
         .w_full()
         .overflow_hidden()
-        .child(render_filter_strip(view, hairline, cx))
+        .child(render_filter_strip(view, hairline, window, cx))
         .when_some(stream_error, |col, error| {
             col.child(
                 div()
@@ -1611,40 +1615,29 @@ fn render_split_divider(hairline: Hsla, cx: &mut Context<MainView>) -> AnyElemen
 }
 
 fn build_columns_menu(
-    mut menu: PopupMenu,
+    id: &'static str,
     columns: FlowColumnVisibility,
     lang: Lang,
     entity: WeakEntity<MainView>,
-) -> PopupMenu {
+    dismiss: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> Menu {
+    let mut menu = Menu::new(id).width(220.).label(tr(lang, "mitm.flows.columns_tooltip"));
     for col in FlowColumn::TOGGLEABLE {
         let item_entity = entity.clone();
+        let on_pick_dismiss = dismiss.clone();
+        let visible = columns.is_visible(col);
         menu = menu.item(
-            PopupMenuItem::new(tr(lang, col.label_key()))
-                .checked(columns.is_visible(col))
-                .on_click(move |_, _, cx| {
-                    let _ = item_entity.update(cx, |this, cx| {
-                        let pending = this.mitm_page.update(cx, |page, cx| {
-                            page.flows_ui.toggle_column(col);
-                            let prefs = page.flows_ui.commit_ui_prefs();
-                            cx.notify();
-                            prefs
-                        });
-                        if let Some(prefs) = pending {
-                            this.persist_mitm_ui_prefs(prefs, cx);
-                        }
-                        cx.notify();
-                    });
-                }),
-        );
-    }
-    let reset_entity = entity;
-    menu.separator().item(
-        PopupMenuItem::new(tr(lang, "mitm.flows.columns_reset"))
-            .disabled(columns.is_default())
-            .on_click(move |_, _, cx| {
-                let _ = reset_entity.update(cx, |this, cx| {
+            MenuItem::new(
+                SharedString::from(format!("{id}-col-{}", col.label_key())),
+                tr(lang, col.label_key()),
+            )
+            .active(visible)
+            .trailing(visible.then_some(CellIcon::Check))
+            .on_click(move |_, window, cx| {
+                on_pick_dismiss(window, cx);
+                let _ = item_entity.update(cx, |this, cx| {
                     let pending = this.mitm_page.update(cx, |page, cx| {
-                        page.flows_ui.reset_columns();
+                        page.flows_ui.toggle_column(col);
                         let prefs = page.flows_ui.commit_ui_prefs();
                         cx.notify();
                         prefs
@@ -1655,15 +1648,81 @@ fn build_columns_menu(
                     cx.notify();
                 });
             }),
+        );
+    }
+    let reset_entity = entity;
+    let reset_dismiss = dismiss;
+    menu.item(
+        MenuItem::new(
+            SharedString::from(format!("{id}-reset")),
+            tr(lang, "mitm.flows.columns_reset"),
+        )
+        .icon(CellIcon::Undo)
+        .disabled(columns.is_default())
+        .on_click(move |_, window, cx| {
+            reset_dismiss(window, cx);
+            let _ = reset_entity.update(cx, |this, cx| {
+                let pending = this.mitm_page.update(cx, |page, cx| {
+                    page.flows_ui.reset_columns();
+                    let prefs = page.flows_ui.commit_ui_prefs();
+                    cx.notify();
+                    prefs
+                });
+                if let Some(prefs) = pending {
+                    this.persist_mitm_ui_prefs(prefs, cx);
+                }
+                cx.notify();
+            });
+        }),
     )
 }
 
-fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn render_filter_pill_trigger(
+    id: &'static str,
+    label_text: String,
+    active: bool,
+    is_open: bool,
+    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    fg: Hsla,
+    chevron_fg: Hsla,
+    base_look: cell_ui::Look,
+    ring_color: Hsla,
+) -> AnyElement {
+    let look = if is_open || active {
+        base_look.border(1., ring_color)
+    } else {
+        base_look
+    };
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .h_n(cell_ui::tokens::role::control::SMALL)
+        .px_n(space::_12)
+        .gap_n(space::_6)
+        .items_center()
+        .cursor_pointer()
+        .type_style(if active {
+            style::LABEL_MEDIUM
+        } else {
+            style::LABEL
+        })
+        .text_color(fg)
+        .child(div().min_w_0().truncate().child(label_text))
+        .child(CellIcon::ChevronDown.el(I::XS, chevron_fg))
+        .on_click(move |ev, window, cx| on_click(ev, window, cx))
+        .capsule_look(look)
+        .into_any_element()
+}
+
+fn render_filter_strip(
+    view: &MainView,
+    hairline: Hsla,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
     let lang = view.lang();
-    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
     let entity = cx.entity().downgrade();
-    let mono = SharedString::new_static(typeface::MONO);
-    let dark = cx.theme().is_dark();
 
     let (
         current_kind,
@@ -1702,7 +1761,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
     let kind_btn_label = if kind_active {
         kind_value.to_owned()
     } else {
-        kind_full_label.clone()
+        kind_full_label
     };
 
     let method_value = method_filter.short_label(lang);
@@ -1710,7 +1769,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
     let method_btn_label = if method_active {
         method_value.to_owned()
     } else {
-        method_full_label.clone()
+        method_full_label
     };
 
     let status_value = status_filter.short_label(lang);
@@ -1718,37 +1777,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
     let status_btn_label = if status_active {
         status_value.to_owned()
     } else {
-        status_full_label.clone()
-    };
-
-    let kind_tint = match current_kind {
-        FlowKindFilter::All => cx.theme().muted_foreground,
-        FlowKindFilter::Api | FlowKindFilter::Sse => cx.theme().primary,
-        FlowKindFilter::Ws => cx.theme().chart_2,
-        FlowKindFilter::Error => cx.theme().danger,
-        FlowKindFilter::Matched => cx.theme().warning,
-    };
-    let method_tint = match method_filter {
-        FlowMethodFilter::All => cx.theme().muted_foreground,
-        FlowMethodFilter::Ws => cx.theme().chart_2,
-        other => method_color(other.short_label(lang), cx),
-    };
-    let status_tint = match status_filter {
-        FlowStatusFilter::All => cx.theme().muted_foreground,
-        FlowStatusFilter::S2xx => cx.theme().success,
-        FlowStatusFilter::S3xx => cx.theme().chart_2,
-        FlowStatusFilter::S4xx | FlowStatusFilter::S5xx => cx.theme().danger,
-        FlowStatusFilter::Pending => cx.theme().warning,
-    };
-
-    let bp_tooltip = if pending_bp_count > 0 {
-        i18n::fmt(
-            lang,
-            "mitm.flows.breakpoints_count",
-            &[("count", &pending_bp_count.to_string())],
-        )
-    } else {
-        tr(lang, "mitm.flows.breakpoints").to_owned()
+        status_full_label
     };
 
     let kind_entity = entity.clone();
@@ -1756,151 +1785,210 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
     let status_entity = entity.clone();
     let columns_entity = entity;
 
+    let base_look = cell_ui::skin::secondary(cx);
+    let ring_color = ink(c::RING, cx);
+    let fg_active = ink(c::FOREGROUND, cx);
+    let fg_muted = ink(c::MUTED_FOREGROUND, cx);
+
+    let kind_look = base_look.clone();
+    let kind_fg = if kind_active { fg_active } else { fg_muted };
+    let kind_dropdown = cell_dropdown(
+        "mitm-kind-filter-dd",
+        Placement::new(Side::Below, Align::Start).gap(space::_6),
+        window,
+        cx,
+        move |is_open, toggle| {
+            render_filter_pill_trigger(
+                "mitm-kind-filter-btn",
+                kind_btn_label,
+                kind_active,
+                is_open,
+                toggle,
+                kind_fg,
+                fg_muted,
+                kind_look,
+                ring_color,
+            )
+        },
+        move |dismiss| {
+            let mut menu = Menu::new("mitm-kind-filter-menu").width(180.);
+            for (i, kind) in FLOW_KINDS.into_iter().enumerate() {
+                let item_entity = kind_entity.clone();
+                let on_pick_dismiss = dismiss.clone();
+                let active = current_kind == kind;
+                menu = menu.item(
+                    MenuItem::new(("mitm-kind-item", i), tr(lang, flow_kind_label_key(kind)))
+                        .active(active)
+                        .trailing(active.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            on_pick_dismiss(window, cx);
+                            let _ = item_entity.update(cx, |this, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.flow_kind = kind;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        },
+    );
+
+    let method_look = base_look.clone();
+    let method_fg = if method_active { fg_active } else { fg_muted };
+    let method_dropdown = cell_dropdown(
+        "mitm-method-filter-dd",
+        Placement::new(Side::Below, Align::Start).gap(space::_6),
+        window,
+        cx,
+        move |is_open, toggle| {
+            render_filter_pill_trigger(
+                "mitm-method-filter-btn",
+                method_btn_label,
+                method_active,
+                is_open,
+                toggle,
+                method_fg,
+                fg_muted,
+                method_look,
+                ring_color,
+            )
+        },
+        move |dismiss| {
+            let mut menu = Menu::new("mitm-method-filter-menu").width(160.);
+            for (i, option) in FlowMethodFilter::ALL.into_iter().enumerate() {
+                let item_entity = method_entity.clone();
+                let on_pick_dismiss = dismiss.clone();
+                let active = method_filter == option;
+                menu = menu.item(
+                    MenuItem::new(("mitm-method-item", i), option.short_label(lang))
+                        .active(active)
+                        .trailing(active.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            on_pick_dismiss(window, cx);
+                            let _ = item_entity.update(cx, |this, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.flows_ui.set_method_filter(option);
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        },
+    );
+
+    let status_look = base_look;
+    let status_fg = if status_active { fg_active } else { fg_muted };
+    let status_dropdown = cell_dropdown(
+        "mitm-status-filter-dd",
+        Placement::new(Side::Below, Align::Start).gap(space::_6),
+        window,
+        cx,
+        move |is_open, toggle| {
+            render_filter_pill_trigger(
+                "mitm-status-filter-btn",
+                status_btn_label,
+                status_active,
+                is_open,
+                toggle,
+                status_fg,
+                fg_muted,
+                status_look,
+                ring_color,
+            )
+        },
+        move |dismiss| {
+            let mut menu = Menu::new("mitm-status-filter-menu").width(160.);
+            for (i, option) in FlowStatusFilter::ALL.into_iter().enumerate() {
+                let item_entity = status_entity.clone();
+                let on_pick_dismiss = dismiss.clone();
+                let active = status_filter == option;
+                menu = menu.item(
+                    MenuItem::new(("mitm-status-item", i), option.short_label(lang))
+                        .active(active)
+                        .trailing(active.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            on_pick_dismiss(window, cx);
+                            let _ = item_entity.update(cx, |this, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.flows_ui.set_status_filter(option);
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        },
+    );
+
+    let columns_dropdown = cell_dropdown(
+        "mitm-columns-dd",
+        Placement::new(Side::Below, Align::End).gap(space::_6),
+        window,
+        cx,
+        move |is_open, toggle| {
+            div()
+                .debug_selector(|| "mitm-columns-btn".into())
+                .flex_shrink_0()
+                .child(
+                    CellButton::new("mitm-columns-btn")
+                        .variant(ButtonVariant::Icon)
+                        .pressed(is_open || !columns.is_default())
+                        .icon(CellIcon::Table)
+                        .icon_size(I::SM)
+                        .on_click(move |ev, window, cx| toggle(ev, window, cx)),
+                )
+                .into_any_element()
+        },
+        move |dismiss| {
+            build_columns_menu(
+                "mitm-columns-menu",
+                columns,
+                lang,
+                columns_entity.clone(),
+                dismiss,
+            )
+        },
+    );
+
     h_flex()
         .id("mitm-filter-bar")
         .debug_selector(|| "mitm-filter-bar".into())
         .w_full()
-        .h(px(44.))
+        .min_h(px(48.))
         .flex_shrink_0()
         .px(px(16.))
+        .py(px(6.))
         .gap_2()
         .items_center()
         .flex_nowrap()
         .border_b_1()
         .border_color(hairline)
         .bg(cx.theme().background)
-        // Left: flexible search input with inline clear button
+        // Left: flexible Cell SearchField capsule with inline clear button
         .child(
             div()
                 .debug_selector(|| "mitm-flows-search".into())
                 .flex_1()
                 .min_w(px(160.))
-                .h(control_height)
-                .child(gpui_kit::Styled::h(
-                    Input::new(&search)
-                        .small()
-                        .cleanable(true)
-                        .prefix(CellIcon::Search.el(I::SM, ink(c::GLYPH, cx))),
-                    control_height,
-                )),
+                .child(SearchField::new(&search)),
         )
-        // Middle: 3 real dropdown selectors + conditional tiny reset icon button
+        // Middle: 3 Cell dropdown selectors + conditional tiny reset icon button
         .child(
             h_flex()
                 .flex_shrink_0()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    Button::new("mitm-kind-filter-btn")
-                        .debug_selector(|| "mitm-kind-filter-btn".into())
-                        .small()
-                        .cursor_pointer()
-                        .h(control_height)
-                        .flex_shrink_0()
-                        .outline()
-                        .dropdown_caret(true)
-                        .tooltip(kind_full_label)
-                        .label(kind_btn_label)
-                        .when(kind_active, |btn| {
-                            btn.bg(kind_tint.opacity(if dark { 0.18 } else { 0.10 }))
-                                .border_color(kind_tint.opacity(0.5))
-                                .text_color(kind_tint)
-                                .font_medium()
-                        })
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for kind in FLOW_KINDS {
-                                let item_entity = kind_entity.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(tr(lang, flow_kind_label_key(kind)))
-                                        .checked(current_kind == kind)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = item_entity.update(cx, |this, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    page.flow_kind = kind;
-                                                    cx.notify();
-                                                });
-                                                cx.notify();
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-                .child(
-                    Button::new("mitm-method-filter-btn")
-                        .debug_selector(|| "mitm-method-filter-btn".into())
-                        .small()
-                        .cursor_pointer()
-                        .h(control_height)
-                        .flex_shrink_0()
-                        .outline()
-                        .dropdown_caret(true)
-                        .tooltip(method_full_label)
-                        .label(method_btn_label)
-                        .when(method_active, |btn| {
-                            btn.bg(method_tint.opacity(if dark { 0.18 } else { 0.10 }))
-                                .border_color(method_tint.opacity(0.5))
-                                .text_color(method_tint)
-                                .font_medium()
-                        })
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for option in FlowMethodFilter::ALL {
-                                let item_entity = method_entity.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(option.short_label(lang))
-                                        .checked(method_filter == option)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = item_entity.update(cx, |this, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    page.flows_ui.set_method_filter(option);
-                                                    cx.notify();
-                                                });
-                                                cx.notify();
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-                .child(
-                    Button::new("mitm-status-filter-btn")
-                        .debug_selector(|| "mitm-status-filter-btn".into())
-                        .small()
-                        .cursor_pointer()
-                        .h(control_height)
-                        .flex_shrink_0()
-                        .outline()
-                        .dropdown_caret(true)
-                        .tooltip(status_full_label)
-                        .label(status_btn_label)
-                        .when(status_active, |btn| {
-                            btn.bg(status_tint.opacity(if dark { 0.18 } else { 0.10 }))
-                                .border_color(status_tint.opacity(0.5))
-                                .text_color(status_tint)
-                                .font_medium()
-                        })
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for option in FlowStatusFilter::ALL {
-                                let item_entity = status_entity.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(option.short_label(lang))
-                                        .checked(status_filter == option)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = item_entity.update(cx, |this, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    page.flows_ui.set_status_filter(option);
-                                                    cx.notify();
-                                                });
-                                                cx.notify();
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
+                .child(kind_dropdown)
+                .child(method_dropdown)
+                .child(status_dropdown)
                 .when(has_active_filter_or_sort, |row| {
                     let reset_entity = cx.entity();
                     row.child(
@@ -1932,27 +2020,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                 .flex_shrink_0()
                 .items_center()
                 .gap_n(space::_4)
-                .child({
-                    let col_color = if !columns.is_default() {
-                        ink(c::PRIMARY, cx)
-                    } else {
-                        ink(c::GLYPH, cx)
-                    };
-                    Button::new("mitm-columns-btn")
-                        .debug_selector(|| "mitm-columns-btn".into())
-                        .small()
-                        .cursor_pointer()
-                        .w(control_height)
-                        .h(control_height)
-                        .flex_shrink_0()
-                        .ghost()
-                        .child(CellIcon::Table.el(I::SM, col_color))
-                        .tooltip(tr(lang, "mitm.flows.columns_tooltip"))
-                        .accessibility_label(tr(lang, "mitm.flows.columns_tooltip"))
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                            build_columns_menu(menu, columns, lang, columns_entity.clone())
-                        })
-                })
+                .child(columns_dropdown)
                 .child({
                     let bp_entity = cx.entity();
                     let bp_active = pending_bp_count > 0 || show_bp;
@@ -2149,10 +2217,10 @@ fn render_breakpoints_panel(
                                 .as_ref()
                                 .is_some_and(|current| current.id == bp.id);
                             let bp_for_click = bp.clone();
-                            let stage_color = if bp.stage == "response" {
-                                cx.theme().chart_2
+                            let stage_variant = if bp.stage == "response" {
+                                BadgeVariant::Info
                             } else {
-                                cx.theme().warning
+                                BadgeVariant::Warning
                             };
                             div()
                                 .id(SharedString::from(format!("mitm-bp-item-{}", bp.id)))
@@ -2195,11 +2263,10 @@ fn render_breakpoints_panel(
                                     h_flex()
                                         .items_center()
                                         .gap_1p5()
-                                        .child(semantic_pill(
-                                            bp.stage.to_ascii_uppercase(),
-                                            stage_color,
-                                            cx,
-                                        ))
+                                        .child(
+                                            Badge::new(bp.stage.to_ascii_uppercase())
+                                                .variant(stage_variant),
+                                        )
                                         .child(
                                             div()
                                                 .font_family(mono.clone())
@@ -2234,20 +2301,13 @@ fn render_breakpoints_panel(
                                 h_flex()
                                     .gap_2()
                                     .items_center()
+                                    .child(div().w(px(96.)).child(CellInput::new(&method_input)))
                                     .child(
-                                        div().w(px(86.)).child(Input::new(&method_input).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&url_input).small()),
+                                        div().flex_1().min_w_0().child(CellInput::new(&url_input)),
                                     )
                                     .when(is_response, |el| {
                                         el.child(
-                                            div()
-                                                .w(px(74.))
-                                                .child(Input::new(&status_input).small()),
+                                            div().w(px(80.)).child(CellInput::new(&status_input)),
                                         )
                                     }),
                             )
@@ -2373,13 +2433,8 @@ fn render_compose_panel(view: &MainView, hairline: Hsla, cx: &mut Context<MainVi
                     h_flex()
                         .gap_n(space::_8)
                         .items_center()
-                        .child(div().w(px(90.)).child(Input::new(&method_input).small()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&url_input).small()),
-                        )
+                        .child(div().w(px(96.)).child(CellInput::new(&method_input)))
+                        .child(div().flex_1().min_w_0().child(CellInput::new(&url_input)))
                         .child({
                             let entity = cx.entity();
                             CellButton::new("mitm-compose-send")
@@ -2503,6 +2558,7 @@ fn render_flow_list(
     view: &MainView,
     hairline: Hsla,
     split_ratio: f32,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -2643,31 +2699,34 @@ fn render_flow_list(
                         .bottom_0()
                         .flex()
                         .items_center()
-                        .child({
-                            let col_color = if !columns.is_default() {
-                                ink(c::PRIMARY, cx)
-                            } else {
-                                ink(c::GLYPH, cx)
-                            };
-                            Button::new("mitm-header-columns-btn")
-                                .debug_selector(|| "mitm-header-columns-btn".into())
-                                .ghost()
-                                .cursor_pointer()
-                                .xsmall()
-                                .w(px(20.))
-                                .h(px(20.))
-                                .child(CellIcon::Table.el(I::XS, col_color))
-                                .tooltip(tr(lang, "mitm.flows.columns_tooltip"))
-                                .accessibility_label(tr(lang, "mitm.flows.columns_tooltip"))
-                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                                    build_columns_menu(
-                                        menu,
-                                        columns,
-                                        lang,
-                                        header_cols_entity.clone(),
+                        .child(cell_dropdown(
+                            "mitm-header-columns-dd",
+                            Placement::new(Side::Below, Align::End).gap(space::_6),
+                            window,
+                            cx,
+                            move |is_open, toggle| {
+                                div()
+                                    .debug_selector(|| "mitm-header-columns-btn".into())
+                                    .child(
+                                        CellButton::new("mitm-header-columns-btn")
+                                            .variant(ButtonVariant::Icon)
+                                            .pressed(is_open || !columns.is_default())
+                                            .icon(CellIcon::Table)
+                                            .icon_size(I::XS)
+                                            .on_click(move |ev, window, cx| toggle(ev, window, cx)),
                                     )
-                                })
-                        }),
+                                    .into_any_element()
+                            },
+                            move |dismiss| {
+                                build_columns_menu(
+                                    "mitm-header-columns-menu",
+                                    columns,
+                                    lang,
+                                    header_cols_entity.clone(),
+                                    dismiss,
+                                )
+                            },
+                        )),
                 ),
         )
         .child(if item_count == 0 {
@@ -2693,13 +2752,9 @@ fn render_flow_list(
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
                     let lang = this.lang();
                     let mono = SharedString::new_static(typeface::MONO);
-                    let dark = cx.theme().is_dark();
                     let list_active = cx.theme().list_active;
                     let list_hover = cx.theme().list_hover;
                     let primary = cx.theme().primary;
-                    let chart_2 = cx.theme().chart_2;
-                    let warning = cx.theme().warning;
-                    let danger = cx.theme().danger;
                     let muted_fg = cx.theme().muted_foreground;
 
                     let visible_rows: Vec<VisibleFlowRow> = {
@@ -2797,29 +2852,17 @@ fn render_flow_list(
                                         .items_center()
                                         .gap_2()
                                         .when(columns.method, |r| {
-                                            let m_color = method_color(&row.method, cx);
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::Method))
                                                     .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
                                                     .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .px(px(5.))
-                                                            .py(px(1.))
-                                                            .rounded(px(4.))
-                                                            .bg(m_color.opacity(if dark {
-                                                                0.18
-                                                            } else {
-                                                                0.10
-                                                            }))
-                                                            .font_family(mono.clone())
-                                                            .text_size(px(10.5))
-                                                            .font_semibold()
-                                                            .text_color(m_color)
-                                                            .child(row.method),
+                                                        Badge::new(row.method.clone())
+                                                            .variant(method_badge_variant(
+                                                                &row.method,
+                                                            )),
                                                     ),
                                             )
                                         })
@@ -2861,40 +2904,45 @@ fn render_flow_list(
                                                                 .child(row.host),
                                                         )
                                                         .when(row.is_sse, |r| {
-                                                            r.child(semantic_pill(
-                                                                format!("SSE · {}", row.sse_count),
-                                                                primary,
-                                                                cx,
-                                                            ))
+                                                            r.child(
+                                                                Badge::new(format!(
+                                                                    "SSE · {}",
+                                                                    row.sse_count
+                                                                ))
+                                                                .variant(BadgeVariant::Tinted),
+                                                            )
                                                         })
                                                         .when(row.is_ws, |r| {
-                                                            r.child(semantic_pill(
-                                                                format!("WS · {}", row.ws_count),
-                                                                chart_2,
-                                                                cx,
-                                                            ))
+                                                            r.child(
+                                                                Badge::new(format!(
+                                                                    "WS · {}",
+                                                                    row.ws_count
+                                                                ))
+                                                                .variant(BadgeVariant::Info),
+                                                            )
                                                         })
                                                         .when(
                                                             row.is_matched && !columns.rules,
                                                             |r| {
-                                                                r.child(semantic_pill(
-                                                                    tr(
+                                                                r.child(
+                                                                    Badge::new(tr(
                                                                         lang,
                                                                         "mitm.badge.rewritten",
-                                                                    ),
-                                                                    warning,
-                                                                    cx,
-                                                                ))
+                                                                    ))
+                                                                    .variant(BadgeVariant::Warning),
+                                                                )
                                                             },
                                                         )
                                                         .when(
                                                             is_error && !row.is_sse && !row.is_ws,
                                                             |r| {
-                                                                r.child(semantic_pill(
-                                                                    tr(lang, "mitm.badge.error"),
-                                                                    danger,
-                                                                    cx,
-                                                                ))
+                                                                r.child(
+                                                                    Badge::new(tr(
+                                                                        lang,
+                                                                        "mitm.badge.error",
+                                                                    ))
+                                                                    .variant(BadgeVariant::Danger),
+                                                                )
                                                             },
                                                         ),
                                                 )
@@ -2915,7 +2963,7 @@ fn render_flow_list(
                                                 row.is_sse,
                                             );
                                             let proto_color = if row.is_ws {
-                                                chart_2
+                                                ink(c::INFO, cx)
                                             } else if row.is_sse {
                                                 primary
                                             } else {
@@ -2963,19 +3011,11 @@ fn render_flow_list(
                                                     .child(match badge {
                                                         Some(text) => div()
                                                             .max_w_full()
-                                                            .truncate()
-                                                            .px(px(5.))
-                                                            .py(px(1.))
-                                                            .rounded(px(4.))
-                                                            .bg(warning.opacity(if dark {
-                                                                0.18
-                                                            } else {
-                                                                0.12
-                                                            }))
-                                                            .text_size(px(10.5))
-                                                            .font_medium()
-                                                            .text_color(warning)
-                                                            .child(text)
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                Badge::new(text)
+                                                                    .variant(BadgeVariant::Warning),
+                                                            )
                                                             .into_any_element(),
                                                         None => div()
                                                             .text_size(px(11.))
@@ -3261,11 +3301,10 @@ fn render_inspector(
                         .w_full()
                         .items_start()
                         .gap_2()
-                        .child(semantic_pill(
-                            summary.method.clone(),
-                            method_color(&summary.method, cx),
-                            cx,
-                        ))
+                        .child(
+                            Badge::new(summary.method.clone())
+                                .variant(method_badge_variant(&summary.method)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -3660,7 +3699,7 @@ fn render_overview_tab(
                             .border_color(hairline.opacity(0.7))
                             .gap_2()
                             .items_center()
-                            .child(semantic_pill(hit.group.clone(), cx.theme().warning, cx))
+                            .child(Badge::new(hit.group.clone()).variant(BadgeVariant::Warning))
                             .child(
                                 div()
                                     .flex_1()
@@ -3849,11 +3888,10 @@ fn render_body_tab(
                                         )
                                     })
                                     .when(is_preview_truncated, |row| {
-                                        row.child(semantic_pill(
-                                            tr(lang, "mitm.inspector.truncated"),
-                                            cx.theme().warning,
-                                            cx,
-                                        ))
+                                        row.child(
+                                            Badge::new(tr(lang, "mitm.inspector.truncated"))
+                                                .variant(BadgeVariant::Warning),
+                                        )
                                     })
                                     .when(snapshot.pretty_print_skipped, |row| {
                                         row.child(
@@ -4293,7 +4331,9 @@ fn render_sse_tab(
                                         .font_family(mono.clone())
                                         .child(format!("+{} ms", ev.offset_ms)),
                                 )
-                                .child(semantic_pill(event_name.to_owned(), cx.theme().primary, cx))
+                                .child(
+                                    Badge::new(event_name.to_owned()).variant(BadgeVariant::Tinted),
+                                )
                                 .when_some(ev.id.clone(), |row, id| {
                                     row.child(
                                         div().font_family(mono.clone()).child(format!("id: {id}")),
@@ -4301,11 +4341,10 @@ fn render_sse_tab(
                                 }),
                         )
                         .when(ev.truncated || formatted.truncated, |row| {
-                            row.child(semantic_pill(
-                                tr(lang, "mitm.inspector.truncated"),
-                                cx.theme().warning,
-                                cx,
-                            ))
+                            row.child(
+                                Badge::new(tr(lang, "mitm.inspector.truncated"))
+                                    .variant(BadgeVariant::Warning),
+                            )
                         }),
                 )
                 .child(
@@ -4360,10 +4399,10 @@ fn render_ws_tab(
             } else {
                 tr(lang, "mitm.ws.dir_recv")
             };
-            let dir_color = if is_send {
-                cx.theme().chart_2
+            let dir_variant = if is_send {
+                BadgeVariant::Info
             } else {
-                cx.theme().primary
+                BadgeVariant::Tinted
             };
             v_flex()
                 .w_full()
@@ -4390,7 +4429,7 @@ fn render_ws_tab(
                                         .font_family(mono.clone())
                                         .child(format!("#{}", frame.seq)),
                                 )
-                                .child(semantic_pill(dir_label, dir_color, cx))
+                                .child(Badge::new(dir_label).variant(dir_variant))
                                 .child(div().font_family(mono.clone()).child(frame.opcode.clone())),
                         )
                         .child(

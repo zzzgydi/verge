@@ -13,11 +13,11 @@ use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::typeface;
 use cell_ui::{
     Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
-    Icon as CellIcon, Look, Rounding, SegmentItem, Segmented, SurfaceExt, TwExt, TwSurfaceExt,
+    Icon as CellIcon, Look, Rounding, SearchField, SegmentItem, Segmented, SurfaceExt, TwExt,
+    TwSurfaceExt,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _, h_flex,
-    input::Input,
+    WindowExt as _, h_flex,
     notification::Notification,
     scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
     v_flex, v_virtual_list,
@@ -581,18 +581,13 @@ fn append_normalized(out: &mut String, text: &str) {
     }
 }
 
-fn level_tone(level: &str) -> cell_ui::Tone {
+fn level_badge_variant(level: &str) -> BadgeVariant {
     match normalized_level(level).as_ref() {
-        "error" | "fatal" | "panic" => c::DESTRUCTIVE,
-        "warning" => c::WARNING,
-        "info" => c::INFO,
-        "debug" | "trace" => c::MUTED_FOREGROUND,
-        _ => c::MUTED_FOREGROUND,
+        "error" | "fatal" | "panic" => BadgeVariant::Danger,
+        "warning" => BadgeVariant::Warning,
+        "info" => BadgeVariant::Info,
+        _ => BadgeVariant::Secondary,
     }
-}
-
-fn level_color(level: &str, cx: &App) -> Hsla {
-    ink(level_tone(level), cx)
 }
 
 fn level_badge_label(level: &str) -> String {
@@ -605,30 +600,8 @@ fn level_badge_label(level: &str) -> String {
     }
 }
 
-fn render_level_badge(level: &str, cx: &App) -> impl IntoElement {
-    let dark = is_dark(cx);
-    let tone = level_tone(level);
-    let fg = ink(tone, cx);
-    div()
-        .flex_shrink_0()
-        .h(px(17.))
-        .px(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .type_style(style::CAPTION_MEDIUM)
-        .text_size(px(10.))
-        .line_height(px(12.))
-        .text_color(fg)
-        .capsule_look(
-            Look::new()
-                .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
-                .border(
-                    line::HAIRLINE,
-                    ink_alpha(tone, if dark { 0.32 } else { 0.24 }, cx),
-                ),
-        )
-        .child(level_badge_label(level))
+fn render_level_badge(level: &str) -> impl IntoElement {
+    Badge::new(level_badge_label(level)).variant(level_badge_variant(level))
 }
 
 fn render_log_row(
@@ -747,7 +720,7 @@ fn render_log_row(
                         .pr(px(8.))
                         .flex()
                         .items_center()
-                        .child(render_level_badge(&row.level, cx)),
+                        .child(render_level_badge(&row.level)),
                 )
                 .child(
                     div()
@@ -803,9 +776,8 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
         .as_ref()
         .is_some_and(|item| view.log_drawer.is_copied(item.seq_id, item.epoch));
 
-    let search_width = if narrow { 124. } else { 188. };
-    let exclude_width = if narrow { 120. } else { 184. };
-    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
+    let search_width = if narrow { 140. } else { 200. };
+    let exclude_width = if narrow { 136. } else { 196. };
 
     const SOURCES: [LogSource; 3] = [LogSource::App, LogSource::Mihomo, LogSource::Tap];
     let source_key = |item: LogSource| -> &'static str {
@@ -908,25 +880,15 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
                 div()
                     .debug_selector(|| "logs-search".into())
                     .w(px(search_width))
-                    .h(control_height)
                     .flex_shrink_0()
-                    .child(gpui_kit::Styled::h(
-                        Input::new(&view.filters.log_search).small().cleanable(true),
-                        control_height,
-                    )),
+                    .child(SearchField::new(&view.filters.log_search)),
             )
             .child(
                 div()
                     .debug_selector(|| "logs-exclude".into())
                     .w(px(exclude_width))
-                    .h(control_height)
                     .flex_shrink_0()
-                    .child(gpui_kit::Styled::h(
-                        Input::new(&view.filters.log_exclude)
-                            .small()
-                            .cleanable(true),
-                        control_height,
-                    )),
+                    .child(SearchField::new(&view.filters.log_exclude)),
             )
             .child(clear_logs_btn),
     );
@@ -1082,7 +1044,6 @@ fn level_filter_band(
     cx: &mut Context<MainView>,
 ) -> Div {
     let lang = view.lang();
-    let dark = is_dark(cx);
     let current = view.filters.logs.level.as_deref();
 
     struct PillSpec {
@@ -1090,14 +1051,14 @@ fn level_filter_band(
         value: Option<String>,
         label: String,
         count: usize,
-        tone: cell_ui::Tone,
-        accent: Option<cell_ui::Tone>,
+        active_variant: BadgeVariant,
+        dot: bool,
     }
 
-    let problem_tone = if counts.error > 0 || counts.warning == 0 {
-        c::DESTRUCTIVE
+    let problem_variant = if counts.error > 0 || counts.warning == 0 {
+        BadgeVariant::Danger
     } else {
-        c::WARNING
+        BadgeVariant::Warning
     };
 
     let mut pills = vec![
@@ -1106,60 +1067,59 @@ fn level_filter_band(
             value: None,
             label: tr(lang, "logs.level.all").into(),
             count: counts.all,
-            tone: c::PRIMARY,
-            accent: None,
+            active_variant: BadgeVariant::Tinted,
+            dot: false,
         },
         PillSpec {
             key: "problems".into(),
             value: Some("problems".into()),
             label: tr(lang, "logs.level.problems_short").into(),
             count: counts.problems,
-            tone: problem_tone,
-            accent: Some(problem_tone),
+            active_variant: problem_variant,
+            dot: true,
         },
         PillSpec {
             key: "error".into(),
             value: Some("error".into()),
             label: "ERROR".into(),
             count: counts.error,
-            tone: c::DESTRUCTIVE,
-            accent: Some(c::DESTRUCTIVE),
+            active_variant: BadgeVariant::Danger,
+            dot: true,
         },
         PillSpec {
             key: "warning".into(),
             value: Some("warning".into()),
             label: "WARNING".into(),
             count: counts.warning,
-            tone: c::WARNING,
-            accent: Some(c::WARNING),
+            active_variant: BadgeVariant::Warning,
+            dot: true,
         },
         PillSpec {
             key: "info".into(),
             value: Some("info".into()),
             label: "INFO".into(),
             count: counts.info,
-            tone: c::INFO,
-            accent: Some(c::INFO),
+            active_variant: BadgeVariant::Info,
+            dot: true,
         },
         PillSpec {
             key: "debug".into(),
             value: Some("debug".into()),
             label: "DEBUG".into(),
             count: counts.debug,
-            tone: c::MUTED_FOREGROUND,
-            accent: Some(c::MUTED_FOREGROUND),
+            active_variant: BadgeVariant::Outline,
+            dot: true,
         },
     ];
 
     for extra in view.log_layout.extra_levels() {
-        let tone = level_tone(extra);
         pills.push(PillSpec {
             key: extra.clone(),
             value: Some(extra.clone()),
             label: extra.to_ascii_uppercase(),
             count: counts.extras.get(extra).copied().unwrap_or(0),
-            tone,
-            accent: Some(tone),
+            active_variant: level_badge_variant(extra),
+            dot: true,
         });
     }
 
@@ -1169,14 +1129,13 @@ fn level_filter_band(
             .iter()
             .any(|pill| pill.value.as_deref() == Some(selected_level))
     {
-        let tone = level_tone(selected_level);
         pills.push(PillSpec {
             key: selected_level.to_owned(),
             value: Some(selected_level.to_owned()),
             label: selected_level.to_ascii_uppercase(),
             count: 0,
-            tone,
-            accent: Some(tone),
+            active_variant: level_badge_variant(selected_level),
+            dot: true,
         });
     }
 
@@ -1195,33 +1154,10 @@ fn level_filter_band(
                 .flex_wrap()
                 .children(pills.into_iter().map(|pill| {
                     let selected = current == pill.value.as_deref();
-                    let (look, text_color) = if selected {
-                        match pill.accent {
-                            Some(tone) => (
-                                Look::new()
-                                    .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
-                                    .border(
-                                        line::HAIRLINE,
-                                        ink_alpha(tone, if dark { 0.36 } else { 0.28 }, cx),
-                                    ),
-                                ink(tone, cx),
-                            ),
-                            None => (
-                                Look::new()
-                                    .fill(ink(c::SIDEBAR_SELECTED, cx))
-                                    .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx)),
-                                ink(c::FOREGROUND, cx),
-                            ),
-                        }
+                    let variant = if selected {
+                        pill.active_variant
                     } else {
-                        (
-                            Look::new()
-                                .fill(ink(c::MUTED, cx))
-                                .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
-                                .hover(ink(c::ACCENT, cx))
-                                .press(ink(c::ACCENT_PRESSED, cx)),
-                            ink(c::MUTED_FOREGROUND, cx),
-                        )
+                        BadgeVariant::Secondary
                     };
                     let next_level = if selected && pill.value.is_some() {
                         None
@@ -1229,45 +1165,19 @@ fn level_filter_band(
                         pill.value.clone()
                     };
                     let debug_key = pill.key.clone();
+                    let badge_label = format!("{}  {}", pill.label, pill.count);
 
                     div()
                         .id(SharedString::from(format!("log-level-pill-{}", pill.key)))
                         .debug_selector(move || format!("log-level-pill-{debug_key}"))
                         .cursor_pointer()
-                        .h(px(24.))
-                        .px_n(space::_10)
-                        .flex()
-                        .items_center()
-                        .gap_n(space::_6)
-                        .type_style(if selected {
-                            style::CAPTION_MEDIUM.tabular()
-                        } else {
-                            style::CAPTION.tabular()
-                        })
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(ink(pill.tone, cx)),
-                        )
-                        .child(div().text_color(text_color).child(pill.label))
-                        .child(
-                            div()
-                                .mono()
-                                .text_color(if selected {
-                                    text_color
-                                } else {
-                                    ink(c::FAINT_FOREGROUND, cx)
-                                })
-                                .child(pill.count.to_string()),
-                        )
+                        .flex_shrink_0()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.filters.logs.level = next_level.clone();
                             this.log_scroll.set_offset(point(px(0.), px(0.)));
                             cx.notify();
                         }))
-                        .capsule_look(look)
+                        .child(Badge::new(badge_label).variant(variant).dot(pill.dot))
                 })),
         )
 }
@@ -1352,7 +1262,7 @@ fn render_detail_drawer(
                 .items_center()
                 .border_b_1()
                 .border_color(hairline)
-                .child(render_level_badge(&item.event.level, cx))
+                .child(render_level_badge(&item.event.level))
                 .child(
                     div()
                         .flex_1()

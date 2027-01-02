@@ -2,8 +2,8 @@
 //! with a GPUI vector canvas renderer. Zero external dependencies.
 
 use gpui_kit::{
-    AnyElement, Bounds, Hsla, IntoElement as _, Pixels, Styled as _, canvas, fill, point, px, rgb,
-    size,
+    AnyElement, Bounds, Hsla, IntoElement as _, Pixels, Styled as _, black, canvas, fill, point,
+    px, size, white,
 };
 
 const QUIET_ZONE_MODULES: usize = 4;
@@ -131,8 +131,8 @@ impl QrCode {
 
 /// Renders a scannable QR code onto a GPUI canvas with a standard 4-module white quiet zone.
 pub(super) fn render_qr_canvas(qr: QrCode, side: Pixels) -> AnyElement {
-    let white: Hsla = rgb(0xffffff).into();
-    let black: Hsla = rgb(0x000000).into();
+    let white_ink: Hsla = white();
+    let black_ink: Hsla = black();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -141,7 +141,7 @@ pub(super) fn render_qr_canvas(qr: QrCode, side: Pixels) -> AnyElement {
             if width <= 0.0 || height <= 0.0 {
                 return;
             }
-            window.paint_quad(fill(bounds, white));
+            window.paint_quad(fill(bounds, white_ink));
 
             let side_px = width.min(height);
             let origin_x = f32::from(bounds.left()) + (width - side_px) * 0.5;
@@ -163,7 +163,7 @@ pub(super) fn render_qr_canvas(qr: QrCode, side: Pixels) -> AnyElement {
                     let cell_w = (x1 - x0).max(1.0);
                     let cell_bounds =
                         Bounds::new(point(px(x0), px(y0)), size(px(cell_w), px(cell_h)));
-                    window.paint_quad(fill(cell_bounds, black));
+                    window.paint_quad(fill(cell_bounds, black_ink));
                 }
             }
         },

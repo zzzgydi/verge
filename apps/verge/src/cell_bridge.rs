@@ -5,10 +5,18 @@
 
 #![allow(dead_code)]
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use cell_ui::palette as c;
 use cell_ui::prelude::*;
 use cell_ui::tokens::{icon as I, radius, role::line};
-use gpui_kit::{App, Hsla, ParentElement as _, Styled as _, Svg, px};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement as _, Point, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Svg, Window, div, prelude::FluentBuilder as _,
+    px,
+};
 
 /// Resolve any legacy `icons/<name>.svg` asset path (from gpui-kit components or Verge legacy calls)
 /// onto Cell's canonical Hugeicons Stroke Rounded SVG bytes (100% aligned with Cell iOS).
@@ -215,4 +223,224 @@ pub fn divider_h(cx: &App) -> gpui_kit::Div {
         .h(px(line::HAIRLINE))
         .bg(ink(c::HAIRLINE, cx))
         .flex_shrink_0()
+}
+
+/// Cell semantic badge variant for proxy latency tiers (unified quiet badge grammar).
+#[inline]
+pub fn delay_badge_variant(delay_ms: u32) -> BadgeVariant {
+    match delay_ms {
+        0 => BadgeVariant::Danger,
+        1..200 => BadgeVariant::Success,
+        200..800 => BadgeVariant::Warning,
+        _ => BadgeVariant::Tinted,
+    }
+}
+
+/// Build a 1:1 Cell Figma 3034:405 dropdown trigger + floating Menu (`popup` + `Shown::reveal`).
+///
+/// The `build_trigger` closure receives `(is_open, toggle_callback)` and renders any Cell button/pill;
+/// the `build_menu` closure receives `dismiss_callback` and returns a `cell_ui::Menu`.
+/// Clicking an item, pressing Escape, or clicking outside automatically closes the popup.
+pub fn cell_dropdown(
+    id: impl Into<ElementId>,
+    placement: Placement,
+    window: &mut Window,
+    cx: &mut App,
+    build_trigger: impl FnOnce(bool, Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>) -> AnyElement,
+    build_menu: impl FnOnce(Rc<dyn Fn(&mut Window, &mut App)>) -> cell_ui::Menu,
+) -> AnyElement {
+    let id = id.into();
+    let open_id = ElementId::NamedChild(Arc::new(id.clone()), "open".into());
+    let menu_id = ElementId::NamedChild(Arc::new(id), "menu".into());
+    let open: Entity<bool> = window.use_keyed_state(open_id, cx, |_, _| false);
+    let is_open = *open.read(cx);
+    let shown = Shown::reveal(menu_id, is_open, cell_ui::motion::transition::MENU, window, cx);
+
+    let toggle_state = open.clone();
+    let toggle: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Rc::new(move |_, _, cx| {
+        toggle_state.update(cx, |o, cx| {
+            *o = !*o;
+            cx.notify();
+        });
+    });
+
+    let close_state = open.clone();
+    let dismiss: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+        close_state.update(cx, |o, cx| {
+            if *o {
+                *o = false;
+                cx.notify();
+            }
+        });
+    });
+
+    let trigger_el = build_trigger(is_open, toggle);
+    let popup_el = shown.map(|shown| {
+        let menu = build_menu(dismiss.clone());
+        let dismiss_out = dismiss.clone();
+        cell_ui::popup(
+            placement,
+            None,
+            shown,
+            menu,
+            move |_: &MouseDownEvent, window, cx| dismiss_out(window, cx),
+            window,
+            cx,
+        )
+    });
+
+    div()
+        .relative()
+        .flex_none()
+        .child(trigger_el)
+        .children(popup_el)
+        .into_any_element()
+}
+
+/// Build a 1:1 Cell right-click context menu around any child element (`popup` anchored at cursor).
+pub fn cell_context_menu(
+    id: impl Into<ElementId>,
+    child: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+    build_menu: impl FnOnce(Rc<dyn Fn(&mut Window, &mut App)>) -> cell_ui::Menu,
+) -> AnyElement {
+    let id = id.into();
+    let state_id = ElementId::NamedChild(Arc::new(id.clone()), "ctx-pos".into());
+    let menu_id = ElementId::NamedChild(Arc::new(id.clone()), "ctx-menu".into());
+    let pos_state: Entity<Option<Point<Pixels>>> =
+        window.use_keyed_state(state_id, cx, |_, _| None);
+    let current_pos = *pos_state.read(cx);
+    let is_open = current_pos.is_some();
+    let shown = Shown::reveal(
+        menu_id,
+        is_open,
+        cell_ui::motion::transition::MENU,
+        window,
+        cx,
+    );
+
+    let open_state = pos_state.clone();
+    let close_state = pos_state.clone();
+    let dismiss: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+        close_state.update(cx, |p, cx| {
+            if p.is_some() {
+                *p = None;
+                cx.notify();
+            }
+        });
+    });
+
+    let popup_el = shown.map(|shown| {
+        let menu = build_menu(dismiss.clone());
+        let dismiss_out = dismiss.clone();
+        cell_ui::popup(
+            Placement::new(Side::Below, Align::Start),
+            current_pos,
+            shown,
+            menu,
+            move |_: &MouseDownEvent, window, cx| dismiss_out(window, cx),
+            window,
+            cx,
+        )
+    });
+
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            open_state.update(cx, |p, cx| {
+                *p = Some(ev.position);
+                cx.notify();
+            });
+        })
+        .child(child)
+        .children(popup_el)
+        .into_any_element()
+}
+
+/// Convenience `RenderOnce` wrapper around [`cell_menu_pill_trigger`] that resolves colors
+/// during `render`, avoiding `&mut App` vs `&App` borrow conflicts inside `cell_dropdown`.
+#[derive(gpui_kit::IntoElement)]
+pub struct CellMenuPillTrigger {
+    id: ElementId,
+    label_text: SharedString,
+    leading_icon: Option<Icon>,
+    active: bool,
+    is_open: bool,
+    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+}
+
+impl CellMenuPillTrigger {
+    pub fn new(
+        id: impl Into<ElementId>,
+        label_text: impl Into<SharedString>,
+        leading_icon: Option<Icon>,
+        active: bool,
+        is_open: bool,
+        on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label_text: label_text.into(),
+            leading_icon,
+            active,
+            is_open,
+            on_click,
+        }
+    }
+}
+
+impl gpui_kit::RenderOnce for CellMenuPillTrigger {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        cell_menu_pill_trigger(
+            self.id,
+            self.label_text,
+            self.leading_icon,
+            self.active,
+            self.is_open,
+            self.on_click,
+            cx,
+        )
+    }
+}
+
+/// Convenience Cell pill dropdown trigger styled 1:1 like `cell_ui::SelectVariant::Pill`
+/// (secondary cream pill, 36px height, label + trailing chevron, ring border while open).
+pub fn cell_menu_pill_trigger(
+    id: impl Into<ElementId>,
+    label_text: impl Into<SharedString>,
+    leading_icon: Option<Icon>,
+    active: bool,
+    is_open: bool,
+    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    cx: &App,
+) -> AnyElement {
+    let fg = if active {
+        ink(c::FOREGROUND, cx)
+    } else {
+        ink(c::MUTED_FOREGROUND, cx)
+    };
+    let glyph = if active {
+        ink(c::PRIMARY, cx)
+    } else {
+        ink(c::GLYPH, cx)
+    };
+    let mut look = cell_ui::skin::secondary(cx);
+    if is_open || active {
+        look = look.border(1., ink(c::RING, cx));
+    }
+    click_row(id, cell_ui::tokens::space::_6)
+        .h_n(cell_ui::tokens::role::control::SMALL)
+        .px_n(cell_ui::tokens::space::_12)
+        .type_style(if active { style::LABEL_MEDIUM } else { style::LABEL })
+        .text_color(fg)
+        .when_some(leading_icon, |d, ic| d.child(ic.el(I::SM, glyph)))
+        .child(div().min_w_0().truncate().child(label_text.into()))
+        .child(Icon::ChevronDown.el(I::XS, ink(c::MUTED_FOREGROUND, cx)))
+        .on_click(move |ev, window, cx| on_click(ev, window, cx))
+        .capsule_look(look)
+        .into_any_element()
 }

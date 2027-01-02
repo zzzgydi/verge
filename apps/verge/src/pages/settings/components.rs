@@ -140,7 +140,7 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
         return text.clone().into_any_element();
     }
     let style = HighlightStyle {
-        color: Some(ink(c::NEON_TYPE, cx)),
+        color: Some(ink(c::PRIMARY, cx)),
         background_color: Some(ink(c::SELECTION, cx)),
         font_weight: Some(FontWeight::MEDIUM),
         ..Default::default()
@@ -434,53 +434,6 @@ impl RenderOnce for SettingRow {
 
 pub(super) fn v_form() -> Div {
     v_flex().w_full()
-}
-
-/// Cell-styled segmented container (used where individual options need per-option debug selectors,
-/// e.g. accent color picker tabs). General settings controls prefer `cell_ui::Segmented` directly.
-pub(super) fn segmented_group(cx: &App) -> Surface<Div> {
-    h_flex()
-        .h_n(space::_32)
-        .p_n(space::_2)
-        .gap_n(space::_2)
-        .squircle_look(
-            radius::CONTROL,
-            Look::new()
-                .fill(ink(c::MUTED, cx))
-                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-        )
-}
-
-pub(super) fn segmented_option(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    cx: &App,
-) -> gpui_kit::component::button::Button {
-    use gpui_kit::component::{
-        Selectable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-    };
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .h_full()
-        .px_n(space::_10)
-        .rounded(px(radius::MD))
-        .border_1()
-        .border_color(gpui_kit::transparent_black())
-        .type_style(if active { ts::LABEL_MEDIUM } else { ts::LABEL })
-        .label(label)
-        .selected(active)
-        .when(!active, |button| {
-            button.text_color(ink(c::MUTED_FOREGROUND, cx))
-        })
-        .when(active, |button| {
-            button
-                .bg(ink(c::CARD, cx))
-                .text_color(ink(c::FOREGROUND, cx))
-                .border_color(ink(c::HAIRLINE_STRONG, cx))
-        })
 }
 
 enum SectionEntry {

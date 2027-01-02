@@ -560,7 +560,7 @@ pub(super) fn render(
                         .items_center()
                         .child(
                             Badge::new(context_label)
-                                .variant(BadgeVariant::Outline)
+                                .variant(BadgeVariant::Info)
                                 .icon(Icon::Wifi),
                         )
                         .child(cell_button_box(

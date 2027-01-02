@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 cell_ui（showcase、palette、tokens、theme、typeface、frosted、skin、push_toast、Button、Switch、Segmented、Badge、ScrollBody、Icon、TwExt、TwSurfaceExt），gpui_kit，crate::cell_bridge::delay_tone 与 crate::view::MainView。
-// [OUTPUT]: 导出 DesignSystemState 状态结构体与 render(view, window, cx) 渲染入口，承载 12 分区 Cell UI ShowcaseView 与 Verge × Cell 体系及 64 枚 Hugeicons Stroke Rounded 图库。
+// [INPUT]: 依赖 cell_ui（showcase、palette、tokens、theme、typeface、frosted、skin、push_toast、SearchField、Input、Select、Menu、Button、Switch、Segmented、Badge、ScrollBody、Icon、TwExt、TwSurfaceExt），gpui_kit，crate::cell_bridge（cell_dropdown、cell_menu_pill_trigger、delay_tone）与 crate::view::MainView。
+// [OUTPUT]: 导出 DesignSystemState 状态结构体与 render(view, window, cx) 渲染入口，承载 12 分区 Cell UI ShowcaseView 与 Verge × Cell 暮紫品牌体系（#796295 / #C9ABE6）、交互控件展台与 64 枚 Hugeicons Stroke Rounded 图库。
 // [POS]: apps/verge/src/pages 的实时交互式设计系统展台页，与 MainView 仅通过 DesignSystemState 和 render 接缝耦合。
 // [PROTOCOL]: 变更时更新此头部，然后检查 GEMINI.md
 
@@ -10,18 +10,20 @@ use cell_ui::showcase::{ShowcaseCallbacks, ShowcaseSection, ShowcaseState, Showc
 use cell_ui::theme::{ink, is_dark};
 use cell_ui::tokens::{icon as I, radius, role, space, width};
 use cell_ui::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Look, ScrollBody, SegmentItem,
-    Segmented, Switch, SwitchSize, ToastKind, Tone, TwExt as _, TwSurfaceExt as _, TypeStyle,
-    center_sq, click_col, click_row, frosted, hstack, label, push_toast, row_between_gap, style,
-    typeface, vstack, vstack_full, wrap_row,
+    Align, Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Look,
+    Menu, MenuItem, Placement, ScrollBody, SearchField, SegmentItem, Segmented, Select, SelectItem,
+    SelectVariant, Side, Switch, SwitchSize, ToastKind, Tone, TwExt as _, TwSurfaceExt as _,
+    TypeStyle, center_sq, click_col, click_row, frosted, hstack, label, push_toast,
+    row_between_gap, style, typeface, vstack, vstack_full, wrap_row,
 };
+use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Div, Hsla, IntoElement, ParentElement as _,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, Hsla, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
     prelude::FluentBuilder as _, rgba,
 };
 
-use crate::cell_bridge::delay_tone;
+use crate::cell_bridge::{cell_dropdown, cell_menu_pill_trigger, delay_tone};
 use crate::view::MainView;
 
 /// Stored on `MainView` as the single cross-module seam for the Design System page.
@@ -71,6 +73,8 @@ impl PreviewPolarity {
 struct VergeDemoState {
     polarity: PreviewPolarity,
     routing_mode: SharedString,
+    protocol: SharedString,
+    menu_action: SharedString,
     sys_proxy: bool,
     tun_mode: bool,
     ipv6_enabled: bool,
@@ -81,6 +85,8 @@ impl Default for VergeDemoState {
         Self {
             polarity: PreviewPolarity::Auto,
             routing_mode: "rule".into(),
+            protocol: "mixed".into(),
+            menu_action: "Ping All".into(),
             sys_proxy: true,
             tun_mode: false,
             ipv6_enabled: true,
@@ -187,23 +193,23 @@ const PALETTE_SWATCHES: [(&str, &str, &str, Tone, Tone); 12] = [
     (
         "Primary",
         "palette::PRIMARY",
-        "主墨动作",
+        "Verge 暮紫主色 · #796295 / #C9ABE6",
         c::PRIMARY,
         c::PRIMARY_FOREGROUND,
     ),
     (
-        "Neon",
-        "palette::NEON",
-        "品牌点睛",
-        c::NEON,
-        c::NEON_INK,
+        "Primary Hover",
+        "palette::PRIMARY_HOVER",
+        "暮紫悬停态",
+        c::PRIMARY_HOVER,
+        c::PRIMARY_FOREGROUND,
     ),
     (
-        "Azure",
-        "palette::AZURE",
-        "信息/上行",
-        c::AZURE,
-        c::AZURE_INK,
+        "Excite Wash",
+        "palette::EXCITE_WASH",
+        "柔紫轻洗底",
+        c::EXCITE_WASH,
+        c::FOREGROUND,
     ),
     (
         "Success",
@@ -229,7 +235,7 @@ const PALETTE_SWATCHES: [(&str, &str, &str, Tone, Tone); 12] = [
     (
         "Info",
         "palette::INFO",
-        "系统提示",
+        "克制板蓝 · #4C74B8 / #7BA7EB",
         c::INFO,
         c::INVERSE,
     ),
@@ -238,7 +244,7 @@ const PALETTE_SWATCHES: [(&str, &str, &str, Tone, Tone); 12] = [
 const DELAY_TIERS: [(&str, &str, u32, &str); 4] = [
     ("< 200 ms", "优 · Fast", 68, "palette::SUCCESS"),
     ("200–799 ms", "良 · Normal", 342, "palette::WARNING"),
-    ("≥ 800 ms", "慢 · Slow", 980, "palette::NEON_STRONG"),
+    ("≥ 800 ms", "慢 · Slow", 980, "palette::PRIMARY"),
     ("Failed", "超时 · Timeout", 0, "palette::DESTRUCTIVE"),
 ];
 
@@ -566,7 +572,7 @@ fn render_verge_system(
                         .type_style(style::BODY)
                         .text_color(muted_fg)
                         .child(format!(
-                            "本地 vendored crates/cell-ui · {} + {} · 预览极性: {}",
+                            "Verge 暮紫品牌色 (#796295 / #C9ABE6) × Cell 纸面/黑曜单色阶 · {} + {} · 预览极性: {}",
                             typeface::BRAND,
                             typeface::MONO,
                             if preview_dark { "Dark" } else { "Light" }
@@ -575,11 +581,20 @@ fn render_verge_system(
         )
         .child(polarity_switch);
 
+    let search_input = window.use_keyed_state("verge-ds-search-input", cx, |window, cx| {
+        InputState::new(window, cx).placeholder("Search nodes, rules, settings…")
+    });
+    let form_input = window.use_keyed_state("verge-ds-form-input", cx, |window, cx| {
+        InputState::new(window, cx).placeholder("127.0.0.1:7897")
+    });
+
     let palette_section = render_palette_and_telemetry(preview_dark, bg_muted, bg_card, line_color, fg, muted_fg);
     let type_section = render_typography_section(preview_dark, bg_card, line_color, fg, muted_fg);
     let controls_section = render_controls_and_radii(
         &demo,
         &demo_handle,
+        &search_input,
+        &form_input,
         &entity,
         use_glass,
         preview_dark,
@@ -589,6 +604,7 @@ fn render_verge_system(
         line_color,
         fg,
         muted_fg,
+        window,
         cx,
     );
     let icons_section = render_hugeicons_gallery(preview_dark, bg_card, bg_muted, line_color, fg, muted_fg);
@@ -808,8 +824,8 @@ fn render_typography_section(
         )
         .children(
             [
-                ("下行速率 Download", "42.8 MB/s", c::AZURE),
-                ("上行速率 Upload", "6.4 MB/s", c::NEON_TYPE),
+                ("下行速率 Download", "42.8 MB/s", c::INFO),
+                ("上行速率 Upload", "6.4 MB/s", c::PRIMARY),
                 ("主节点延迟 Latency", "38 ms", c::SUCCESS),
                 ("活跃连接 Active", "124", c::FOREGROUND),
             ]
@@ -859,7 +875,9 @@ fn render_typography_section(
 #[allow(clippy::too_many_arguments)]
 fn render_controls_and_radii(
     demo: &VergeDemoState,
-    demo_handle: &gpui_kit::Entity<VergeDemoState>,
+    demo_handle: &Entity<VergeDemoState>,
+    search_input: &Entity<InputState>,
+    form_input: &Entity<InputState>,
     entity: &WeakEntity<MainView>,
     use_glass: bool,
     dark: bool,
@@ -869,7 +887,8 @@ fn render_controls_and_radii(
     line_color: Hsla,
     fg: Hsla,
     muted_fg: Hsla,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Div {
     let sw_sys_h = demo_handle.clone();
     let sw_sys_e = entity.clone();
@@ -1033,11 +1052,114 @@ fn render_controls_and_radii(
         .child(routing_seg)
         .child(
             wrap_row(space::_8)
-                .child(Badge::new("Running").variant(BadgeVariant::Primary).icon(Icon::CheckOk))
-                .child(Badge::new("Mihomo").variant(BadgeVariant::Secondary).icon(Icon::Cpu))
-                .child(Badge::new("Error").variant(BadgeVariant::Danger).icon(Icon::Alert))
-                .child(Badge::new("Outline").variant(BadgeVariant::Outline).icon(Icon::Info))
-                .child(Badge::new("Beta").variant(BadgeVariant::Beta).icon(Icon::Sparkles)),
+                .child(Badge::new("Running").variant(BadgeVariant::Success).dot(true))
+                .child(Badge::new("Upgrade").variant(BadgeVariant::Warning).dot(true))
+                .child(Badge::new("Error").variant(BadgeVariant::Danger).dot(true))
+                .child(Badge::new("Info").variant(BadgeVariant::Info).icon(Icon::Info))
+                .child(Badge::new("Primary").variant(BadgeVariant::Primary).icon(Icon::Sparkles))
+                .child(Badge::new("Tinted").variant(BadgeVariant::Tinted).icon(Icon::Shield))
+                .child(Badge::new("Secondary").variant(BadgeVariant::Secondary).icon(Icon::Cpu))
+                .child(Badge::new("Outline").variant(BadgeVariant::Outline).icon(Icon::Wifi)),
+        );
+
+    let sel_h = demo_handle.clone();
+    let sel_e = entity.clone();
+    let protocol_select = Select::new(
+        "verge-ds-select-pill",
+        vec![
+            SelectItem::new("mixed", "Mixed (HTTP+SOCKS)"),
+            SelectItem::new("http", "HTTP Proxy"),
+            SelectItem::new("socks5", "SOCKS5"),
+            SelectItem::new("tun", "TUN Virtual NIC"),
+        ],
+        demo.protocol.clone(),
+    )
+    .variant(SelectVariant::Pill)
+    .size(ControlSize::Small)
+    .width(196.)
+    .on_change(move |val, _, cx| {
+        let next = val.clone();
+        sel_h.update(cx, |s, _| s.protocol = next.clone());
+        let _ = sel_e.update(cx, |_, cx| cx.notify());
+        push_toast(ToastKind::Info, format!("协议切换为 {next}"), cx);
+    });
+
+    let menu_label = demo.menu_action.clone();
+    let menu_h = demo_handle.clone();
+    let menu_e = entity.clone();
+    let menu_active_label = demo.menu_action.clone();
+    let dropdown_demo = cell_dropdown(
+        "verge-ds-menu-demo",
+        Placement::new(Side::Below, Align::Start),
+        window,
+        cx,
+        |is_open, toggle| {
+            crate::cell_bridge::CellMenuPillTrigger::new(
+                "verge-ds-menu-trigger",
+                menu_label,
+                Some(Icon::Sliders),
+                is_open,
+                is_open,
+                toggle,
+            )
+            .into_any_element()
+        },
+        move |dismiss| {
+            let mut menu = Menu::new("verge-ds-actions-menu").width(196.);
+            for (ix, (label_text, icon, destructive)) in [
+                ("Ping All", Icon::Activity, false),
+                ("Reload Core", Icon::RotateCw, false),
+                ("Export Diagnostics", Icon::Download, false),
+                ("Clear Connections", Icon::Trash, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = menu_active_label.as_ref() == label_text;
+                let h = menu_h.clone();
+                let e = menu_e.clone();
+                let d = dismiss.clone();
+                menu = menu.item(
+                    MenuItem::new(("verge-ds-menu-item", ix), label_text)
+                        .icon(icon)
+                        .active(active)
+                        .destructive(destructive)
+                        .trailing(active.then_some(Icon::Check))
+                        .on_click(move |_, window, cx| {
+                            d(window, cx);
+                            h.update(cx, |s, _| s.menu_action = label_text.into());
+                            let _ = e.update(cx, |_, cx| cx.notify());
+                            push_toast(ToastKind::Success, format!("已选择 {label_text}"), cx);
+                        }),
+                );
+            }
+            menu
+        },
+    );
+
+    let inputs_card = vstack(space::_12)
+        .w_full()
+        .p_n(space::_20)
+        .squircle_look(
+            radius::SURFACE,
+            Look::new()
+                .fill(bg_card)
+                .border(role::line::HAIRLINE, line_color),
+        )
+        .child(
+            div()
+                .type_style(style::LABEL_MEDIUM)
+                .text_color(fg)
+                .child("输入原语与浮层菜单 · SearchField / Input / Select (Pill) / Menu"),
+        )
+        .child(
+            wrap_row(space::_12)
+                .w_full()
+                .items_center()
+                .child(div().flex_1().min_w_n(width::_240).child(SearchField::new(search_input).hint("⌘K")))
+                .child(div().w_n(width::_240).child(CellInput::new(form_input).size(ControlSize::Small)))
+                .child(protocol_select)
+                .child(dropdown_demo),
         );
 
     let radii_cards = RADII_SPECS.iter().enumerate().map(|(i, &(name, r, desc))| {
@@ -1093,6 +1215,7 @@ fn render_controls_and_radii(
                 .child(switches_card)
                 .child(buttons_card),
         )
+        .child(inputs_card)
         .child(
             vstack_full(space::_12)
                 .p_n(space::_16)

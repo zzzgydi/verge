@@ -18,14 +18,14 @@ use crate::{
 };
 use cell_ui::palette as c;
 use cell_ui::prelude::{
-    Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize, Icon as CellIcon,
-    TwExt as _, TwSurfaceExt as _, ink,
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
+    Icon as CellIcon, SearchField, TwExt as _, TwSurfaceExt as _, ink,
 };
-use cell_ui::tokens::{icon as I, radius, role::control, space, style};
+use cell_ui::tokens::{icon as I, space, style};
 use cell_ui::{motion, skin, tip};
 use gpui_kit::component::{
-    StyledExt as _, VirtualListScrollHandle, h_flex,
-    input::{Input, InputEvent, InputState},
+    VirtualListScrollHandle, h_flex,
+    input::{InputEvent, InputState},
     scroll::{ScrollableElement as _, Scrollbar},
     v_flex, v_virtual_list,
 };
@@ -66,7 +66,6 @@ fn resolve_leaf_in<'a>(
     current
 }
 
-pub(super) const TOOLBAR_CONTROL_RADIUS: f32 = radius::CONTROL;
 pub(super) const TOOLBAR_ICON_SIZE: f32 = I::SM;
 /// Shared left inset for the middle-pane group header, filter bar, and node cell content so the
 /// group heading, filter input, and left-column node labels align on one vertical spine.
@@ -1126,7 +1125,7 @@ impl Render for ProxyPage {
             let compact_nav = !global && self.content_width < metrics::PROXIES_COMPACT_BREAKPOINT;
 
             let middle_pane = if let Some(group_index) = active_group {
-                let command_band = tools::render(group_index, self, hairline, cx);
+                let command_band = tools::render(group_index, self, hairline, window, cx);
                 let matrix_body = if self.rows.is_empty() {
                     v_flex()
                         .debug_selector(|| "proxies-empty-filtered".into())
@@ -1170,13 +1169,15 @@ impl Render for ProxyPage {
                                 cx.entity(),
                                 "proxy-list",
                                 self.sizes.clone(),
-                                move |this, range, _, cx| {
+                                move |this, range, window, cx| {
                                     let hairline = skin::hairline(cx);
                                     let cursor = this.keyboard_cursor();
                                     range
                                         .filter_map(|ix| rows.get(ix))
                                         .map(|row| {
-                                            rows::render_node_row(row, this, cursor, hairline, cx)
+                                            rows::render_node_row(
+                                                row, this, cursor, hairline, window, cx,
+                                            )
                                         })
                                         .collect()
                                 },
@@ -1298,13 +1299,10 @@ impl Render for ProxyPage {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .px_n(space::_6)
-                                        .py_n(space::_2)
-                                        .type_style(style::CAPTION_MEDIUM.tabular())
-                                        .mono()
-                                        .muted_fg(cx)
-                                        .child(nav_entries.len().to_string())
-                                        .pill_surface(c::MUTED, cx),
+                                        .child(
+                                            Badge::new(nav_entries.len().to_string())
+                                                .variant(BadgeVariant::Secondary),
+                                        ),
                                 ),
                         )
                         .child(
@@ -1486,15 +1484,8 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     .debug_selector(|| "proxies-global-search".into())
                     .w_n(if compact_search { 156. } else { 216. })
                     .min_w_n(120.)
-                    .h_n(control::SMALL)
                     .flex_shrink(1.)
-                    .child(Styled::h(
-                        Input::new(&search)
-                            .rounded(px(radius::CONTROL))
-                            .cleanable(true)
-                            .prefix(CellIcon::Search.el(I::SM, ink(c::GLYPH, cx))),
-                        px(control::SMALL),
-                    )),
+                    .child(SearchField::new(&search)),
             )
         });
     let refresh_loading = view.is_pending(&["proxy_groups"]);

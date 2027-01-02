@@ -300,11 +300,11 @@ impl MainView {
                                         let look = if active {
                                             Look::new()
                                                 .fill(ink_alpha(
-                                                    c::AZURE,
+                                                    c::PRIMARY,
                                                     if dark { 0.18 } else { 0.10 },
                                                     cx,
                                                 ))
-                                                .border(line::HAIRLINE, ink(c::AZURE, cx))
+                                                .border(line::HAIRLINE, ink(c::PRIMARY, cx))
                                         } else {
                                             Look::new()
                                                 .fill(ink(c::MUTED, cx))
@@ -326,7 +326,7 @@ impl MainView {
                                                 style::LABEL
                                             })
                                             .text_color(if active {
-                                                ink(c::AZURE, cx)
+                                                ink(c::PRIMARY, cx)
                                             } else {
                                                 ink(c::FOREGROUND, cx)
                                             })
@@ -358,11 +358,11 @@ impl MainView {
                                         let look = if active {
                                             Look::new()
                                                 .fill(ink_alpha(
-                                                    c::AZURE,
+                                                    c::PRIMARY,
                                                     if dark { 0.18 } else { 0.10 },
                                                     cx,
                                                 ))
-                                                .border(line::HAIRLINE, ink(c::AZURE, cx))
+                                                .border(line::HAIRLINE, ink(c::PRIMARY, cx))
                                         } else {
                                             Look::new()
                                                 .fill(ink(c::MUTED, cx))
@@ -388,7 +388,7 @@ impl MainView {
                                                 style::LABEL
                                             })
                                             .text_color(if active {
-                                                ink(c::AZURE, cx)
+                                                ink(c::PRIMARY, cx)
                                             } else {
                                                 ink(c::FOREGROUND, cx)
                                             })

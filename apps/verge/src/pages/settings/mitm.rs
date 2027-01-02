@@ -92,7 +92,7 @@ fn ca_trust_cell_badge(
     ca_cert_path: Option<&str>,
 ) -> (&'static str, BadgeVariant, Icon) {
     match ca_trusted {
-        Some(true) => ("mitm.cert.trusted", BadgeVariant::Primary, Icon::CheckOk),
+        Some(true) => ("mitm.cert.trusted", BadgeVariant::Success, Icon::CheckOk),
         Some(false) => ("mitm.cert.untrusted", BadgeVariant::Danger, Icon::Alert),
         None => {
             if ca_cert_path.is_some_and(|p| !p.is_empty()) {
@@ -174,18 +174,10 @@ pub(super) fn render(
 
     if let Some(proxy_addr) = active_proxy_addr {
         let copy_proxy_addr = proxy_addr.clone();
-        let (status_variant, status_icon, status_label) = if paused {
-            (
-                BadgeVariant::Outline,
-                Icon::Pause,
-                tr(lang, "mitm.status.paused"),
-            )
+        let (status_variant, status_label) = if paused {
+            (BadgeVariant::Warning, tr(lang, "mitm.status.paused"))
         } else {
-            (
-                BadgeVariant::Primary,
-                Icon::Activity,
-                tr(lang, "mitm.status.running"),
-            )
+            (BadgeVariant::Success, tr(lang, "mitm.status.running"))
         };
         cert_section = cert_section.row(
             field()
@@ -200,11 +192,7 @@ pub(super) fn render(
                     h_flex()
                         .items_center()
                         .gap_n(space::_8)
-                        .child(
-                            Badge::new(status_label)
-                                .variant(status_variant)
-                                .icon(status_icon),
-                        )
+                        .child(Badge::new(status_label).variant(status_variant).dot(true))
                         .child(cell_mono_chip(
                             None,
                             "mitm-active-port-addr",
@@ -932,7 +920,7 @@ fn open_cert_qr_dialog(
                     .squircle_look(
                         radius::CARD,
                         Look::new()
-                            .fill(rgb(0xffffff))
+                            .fill(ink(c::INVERSE, cx))
                             .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
                             .clip(),
                     ),

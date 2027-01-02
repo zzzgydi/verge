@@ -6,16 +6,17 @@ use crate::{
     i18n::{Lang, tr},
     view::MainView,
 };
-use cell_ui::Icon as CellIcon;
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
+use cell_ui::{
+    ControlSize, Icon as CellIcon, Input as CellInput, SegmentItem, Segmented as CellSegmented,
+};
 use gpui_kit::base::{ColorSwatch, Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     color_picker::ColorPickerState,
     h_flex,
-    input::Input,
     popover::Popover,
     separator::Separator,
     slider::SliderState,
@@ -130,25 +131,44 @@ fn panel(
         .unwrap_or_else(|| appearance::default_accent_hsla(mode));
     let input = picker.hex_input().clone();
     let sliders = picker.sliders().clone();
-    let mut tabs = super::components::segmented_group(cx).w_full();
-    for (index, (id, label)) in [
-        ("accent-palette", tr(lang, "settings.accent.palette")),
-        ("accent-hsl", "HSL"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let target = state.clone();
-        tabs = tabs.child(
-            super::components::segmented_option(id, label, tab == index, cx)
-                .debug_selector(move || id.into())
-                .flex_1()
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    target.update(cx, |picker, cx| picker.set_active_tab(index, cx))
-                }),
+    let tabs_state = state.clone();
+    let tabs = div()
+        .relative()
+        .w_full()
+        .child(
+            CellSegmented::new(
+                "accent-tabs",
+                vec![
+                    SegmentItem::new("palette", tr(lang, "settings.accent.palette")),
+                    SegmentItem::new("hsl", "HSL"),
+                ],
+                if tab == 0 { "palette" } else { "hsl" },
+            )
+            .full_width()
+            .tone(ink(c::POPOVER, cx))
+            .on_change(move |value, _, cx| {
+                let index = if value.as_ref() == "hsl" { 1 } else { 0 };
+                tabs_state.update(cx, |picker, cx| picker.set_active_tab(index, cx));
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "accent-palette".into()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(|| "accent-hsl".into()),
+                ),
         );
-    }
     let mut panel = v_flex()
         .debug_selector(|| "accent-panel".into())
         .gap_3()
@@ -243,7 +263,12 @@ fn panel(
             .items_center()
             .gap_2()
             .child(chip(color.opacity(1.), cx).size(px(20.)).flex_shrink_0())
-            .child(Input::new(&input).small()),
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(CellInput::new(&input).size(ControlSize::Small)),
+            ),
     )
 }
 

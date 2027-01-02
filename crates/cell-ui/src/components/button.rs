@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::foundation::tokens::role::control as K;
 use crate::foundation::tokens::role::state::DISABLED;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -282,6 +283,8 @@ impl RenderOnce for Button {
                 ink(c::MUTED_FOREGROUND, cx),
                 ink_alpha(c::FOREGROUND, lit, cx),
             )
+        } else if self.variant == ButtonVariant::Primary {
+            cx.theme().primary_foreground
         } else {
             ink(fg_of(self.variant), cx)
         };

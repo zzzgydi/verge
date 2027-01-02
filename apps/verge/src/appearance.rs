@@ -11,8 +11,7 @@ use gpui_kit::component::{
     theme::{Theme, ThemeMode},
 };
 use gpui_kit::{
-    App, Background, BoxShadow, FontFeatures, Hsla, Rgba, WindowAppearance, linear_color_stop,
-    linear_gradient, point, px, rgb, rgba,
+    App, BoxShadow, FontFeatures, Hsla, Rgba, WindowAppearance, point, px, rgb, rgba,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -25,11 +24,11 @@ pub(crate) const BRAND_PURPLE_DARK: u32 = 0xc9abe6;
 pub struct AccentPreset {
     pub id: &'static str,
     pub label_key: &'static str,
-    /// `None` selects Cell's authentic monochromatic primary ink (`#1A1A1A` light / `#ECECEC` dark).
+    /// `None` selects Verge's Muted Violet primary brand palette (`#796295` light / `#C9ABE6` dark).
     pub color: Option<AccentColor>,
 }
 
-/// Compact curated accent presets aligned with Cell's monochrome base + optional chromatic accents.
+/// Compact curated accent presets anchored on Verge Muted Violet + optional chromatic accents.
 pub const ACCENT_PRESETS: &[AccentPreset] = &[
     AccentPreset {
         id: "default",
@@ -144,7 +143,7 @@ pub fn delay_bar_colors(cx: &App) -> DelayBarColors {
     DelayBarColors {
         low: ink(c::SUCCESS, cx),
         slow: ink(c::WARNING, cx),
-        high: ink(c::NEON_STRONG, cx),
+        high: ink(c::EXCITE_STRONG, cx),
         failed: ink(c::DESTRUCTIVE, cx),
         untested: ink(c::MUTED_FOREGROUND, cx),
     }
@@ -184,25 +183,9 @@ pub fn panel_shadows(cx: &App) -> Vec<BoxShadow> {
     depth_shadows(cell_depth::CARD, cx)
 }
 
-/// Floating workspace shadow for the main content pane (`cell_ui::tokens::depth::FLOAT`).
-pub fn content_pane_shadows(cx: &App) -> Vec<BoxShadow> {
-    depth_shadows(cell_depth::FLOAT, cx)
-}
-
 /// Tactile elevated pill shadow (`cell_ui::tokens::depth::RAISED`).
 pub fn elevated_pill_shadows(cx: &App) -> Vec<BoxShadow> {
     depth_shadows(cell_depth::RAISED, cx)
-}
-
-/// Restrained Cell monochrome card tile gradient for brand and hero emblems.
-pub fn emblem_surface(cx: &App) -> Background {
-    let start = ink(c::CARD, cx);
-    let end = ink(c::MUTED, cx);
-    linear_gradient(
-        135.,
-        linear_color_stop(start, 0.),
-        linear_color_stop(end, 1.),
-    )
 }
 
 /// Recessed tonal well fill inside elevated cards (`cell_ui::palette::MUTED`).
@@ -323,7 +306,7 @@ fn oklch_to_hsla(lightness: f32, chroma: f32, hue: f32) -> Hsla {
 fn derive_accent_palette(mode: ThemeMode, accent: Option<AccentColor>, cx: &App) -> AccentPalette {
     let dark = mode == ThemeMode::Dark;
     let Some(seed) = accent else {
-        // Default state: authentic Cell monochromatic ink & neutral selection surfaces.
+        // Default state: Verge Muted Violet brand primary (`c::PRIMARY`) + Cell neutral selection surfaces.
         return AccentPalette {
             primary: ink(c::PRIMARY, cx),
             primary_foreground: ink(c::PRIMARY_FOREGROUND, cx),
@@ -556,8 +539,8 @@ pub fn apply_theme(appearance: WindowAppearance, accent: Option<AccentColor>, cx
     let warning = ink(c::WARNING, cx);
     let destructive = ink(c::DESTRUCTIVE, cx);
     let destructive_fg = ink(c::DESTRUCTIVE_FOREGROUND, cx);
-    let azure = ink(c::AZURE, cx);
-    let neon = ink(c::NEON, cx);
+    let chart_1 = ink(c::PRIMARY, cx);
+    let chart_2 = ink(c::INFO, cx);
 
     let theme = Theme::global_mut(cx);
     theme.mode = mode;
@@ -687,8 +670,8 @@ pub fn apply_theme(appearance: WindowAppearance, accent: Option<AccentColor>, cx
     colors.warning = warning;
     colors.danger = destructive;
     colors.danger_foreground = destructive_fg;
-    colors.chart_1 = azure;
-    colors.chart_2 = neon;
+    colors.chart_1 = chart_1;
+    colors.chart_2 = chart_2;
     colors.chart_grid = hairline;
     theme.tokens = theme.colors.into();
     Theme::sync_base(cx);
@@ -718,16 +701,24 @@ mod tests {
                 assert_eq!(t.muted, ink(c::MUTED, cx));
                 assert_eq!(t.border, ink(c::HAIRLINE, cx));
                 assert_eq!(t.primary, ink(c::PRIMARY, cx));
+                assert_eq!(
+                    t.primary,
+                    Hsla::from(rgb(if mode == ThemeMode::Dark {
+                        BRAND_PURPLE_DARK
+                    } else {
+                        BRAND_PURPLE_LIGHT
+                    }))
+                );
                 assert_eq!(t.primary_foreground, ink(c::PRIMARY_FOREGROUND, cx));
                 assert_eq!(t.success, ink(c::SUCCESS, cx));
                 assert_eq!(t.warning, ink(c::WARNING, cx));
                 assert_eq!(t.danger, ink(c::DESTRUCTIVE, cx));
-                assert_eq!(t.chart_1, ink(c::AZURE, cx));
-                assert_eq!(t.chart_2, ink(c::NEON, cx));
+                assert_eq!(t.chart_1, ink(c::PRIMARY, cx));
+                assert_eq!(t.chart_2, ink(c::INFO, cx));
                 assert_eq!(t.font_family, typeface::family(cx));
                 assert_eq!(t.mono_font_family, typeface::MONO);
 
-                for fg in [t.foreground, t.muted_foreground, t.primary] {
+                for fg in [t.foreground, t.muted_foreground] {
                     for bg in [
                         t.group_box,
                         t.background,
@@ -739,6 +730,12 @@ mod tests {
                     ] {
                         assert!(contrast(fg, bg) >= 4.5, "{mode:?}: {fg:?} on {bg:?}");
                     }
+                }
+                for bg in [t.group_box, t.background, t.popover] {
+                    assert!(contrast(t.primary, bg) >= 4.5, "{mode:?}: primary on {bg:?}");
+                }
+                for bg in [t.table_head, t.sidebar, t.list_active, t.list_hover] {
+                    assert!(contrast(t.primary, bg) >= 3.0, "{mode:?}: primary on {bg:?}");
                 }
                 for bg in [t.primary, t.primary_hover, t.primary_active] {
                     assert!(contrast(t.primary_foreground, bg) >= 4.5);
@@ -790,13 +787,13 @@ mod tests {
                 assert_eq!(delay_color(0, cx), ink(c::DESTRUCTIVE, cx));
                 assert_eq!(delay_color(80, cx), ink(c::SUCCESS, cx));
                 assert_eq!(delay_color(350, cx), ink(c::WARNING, cx));
-                assert_eq!(delay_color(950, cx), ink(c::NEON_STRONG, cx));
+                assert_eq!(delay_color(950, cx), ink(c::EXCITE_STRONG, cx));
                 assert_eq!(delay_neutral(cx), ink(c::MUTED_FOREGROUND, cx));
 
                 let bars = delay_bar_colors(cx);
                 assert_eq!(bars.low, ink(c::SUCCESS, cx));
                 assert_eq!(bars.slow, ink(c::WARNING, cx));
-                assert_eq!(bars.high, ink(c::NEON_STRONG, cx));
+                assert_eq!(bars.high, ink(c::EXCITE_STRONG, cx));
                 assert_eq!(bars.failed, ink(c::DESTRUCTIVE, cx));
                 assert_eq!(bars.untested, ink(c::MUTED_FOREGROUND, cx));
             }

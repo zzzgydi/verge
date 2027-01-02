@@ -1,14 +1,15 @@
 //! Local display filters. No filter changes subscriptions or backend data.
-use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
+use std::{borrow::Cow, cmp::Ordering, collections::HashSet, rc::Rc, sync::Arc};
 
-use cell_ui::{TwExt as _, style};
+use cell_ui::tokens::space;
+use cell_ui::{Align, Icon as CellIcon, Menu, MenuItem, Placement, SearchField, Side};
 use gpui_kit::component::{
-    Sizable as _,
-    button::Button,
-    input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    input::{InputEvent, InputState},
+    tooltip::Tooltip,
 };
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder as _, *};
+
+use crate::cell_bridge;
 
 #[cfg(test)]
 use crate::domain::ProviderSummary;
@@ -422,17 +423,11 @@ pub fn clear(view: &mut MainView, page: Page, window: &mut Window, cx: &mut Cont
 }
 
 pub fn search(input: &Entity<InputState>, id: &'static str) -> impl IntoElement {
-    let height = px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT);
     div()
         .debug_selector(move || id.into())
         .flex_1()
         .min_w(px(110.))
-        .h(height)
-        .type_style(style::LABEL)
-        .child(gpui_kit::Styled::h(
-            Input::new(input).small().cleanable(true),
-            height,
-        ))
+        .child(SearchField::new(input))
 }
 
 pub fn choices<'a>(values: impl IntoIterator<Item = Cow<'a, str>>) -> Vec<(String, String)> {
@@ -458,6 +453,178 @@ pub struct Choice {
     pub options: Vec<(String, String)>,
     pub set: fn(&mut MainView, Option<String>),
 }
+#[derive(IntoElement)]
+struct ChoiceDropdown {
+    id: &'static str,
+    lang: Lang,
+    label: &'static str,
+    page: Page,
+    selected: Option<String>,
+    options: Vec<(String, String)>,
+    entity: WeakEntity<MainView>,
+    set: fn(&mut MainView, Option<String>),
+}
+
+impl RenderOnce for ChoiceDropdown {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let value = self
+            .selected
+            .as_ref()
+            .and_then(|v| self.options.iter().find(|(key, _)| key == v))
+            .map_or_else(|| tr(self.lang, "filters.all"), |(_, label)| label.as_str());
+        let label = if self.page == Page::Logs {
+            crate::i18n::fmt_logs_filter(self.lang, value)
+        } else {
+            format!("{}: {value}", tr(self.lang, self.label))
+        };
+        let tip = label.clone();
+        let active = self.selected.is_some();
+        let id = self.id;
+        let page = self.page;
+        let selected = self.selected;
+        let entity = self.entity;
+        let set = self.set;
+
+        let base_id = Arc::new(ElementId::from(id));
+        let child_id = |name: &'static str| ElementId::NamedChild(base_id.clone(), name.into());
+        let highlighted: Entity<Option<usize>> =
+            window.use_keyed_state(child_id("highlight"), cx, |_, _| None);
+
+        let all_options: Rc<Vec<(Option<String>, String)>> = Rc::new(
+            std::iter::once((None, tr(self.lang, "filters.all").to_owned()))
+                .chain(
+                    self.options
+                        .into_iter()
+                        .map(|(v, text)| (Some(v), text)),
+                )
+                .collect(),
+        );
+        let active_highlight = *highlighted.read(cx);
+
+        let mut is_open_now = false;
+        let mut dismiss_for_key: Option<Rc<dyn Fn(&mut Window, &mut App)>> = None;
+
+        let dropdown = cell_bridge::cell_dropdown(
+            id,
+            Placement::new(Side::Below, Align::Start).gap(space::_6),
+            window,
+            cx,
+            |is_open, toggle| {
+                is_open_now = is_open;
+                let hl_reset = highlighted.clone();
+                let toggle_cb: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> =
+                    Rc::new(move |ev, window, cx| {
+                        hl_reset.update(cx, |h, _| *h = None);
+                        toggle(ev, window, cx);
+                    });
+                div()
+                    .id(child_id("tip"))
+                    .flex_none()
+                    .max_w(px(160.))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(cell_bridge::CellMenuPillTrigger::new(
+                        child_id("trigger"),
+                        label,
+                        None,
+                        active,
+                        is_open,
+                        toggle_cb,
+                    ))
+                    .into_any_element()
+            },
+            |dismiss| {
+                dismiss_for_key = Some(dismiss.clone());
+                let mut menu = Menu::new(child_id("menu")).width(180.);
+                for (ix, (val, text)) in all_options.iter().enumerate() {
+                    let checked = *val == selected;
+                    let is_hl = active_highlight == Some(ix);
+                    let val = val.clone();
+                    let entity = entity.clone();
+                    let dismiss = dismiss.clone();
+                    let hl_click = highlighted.clone();
+                    menu = menu.item(
+                        MenuItem::new(
+                            ElementId::NamedInteger(format!("{id}-opt").into(), ix as u64),
+                            text.clone(),
+                        )
+                        .active(checked || is_hl)
+                        .trailing(checked.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            hl_click.update(cx, |h, _| *h = None);
+                            dismiss(window, cx);
+                            let _ = entity.update(cx, |view, cx| {
+                                (set)(view, val.clone());
+                                changed(view, page, cx);
+                            });
+                        }),
+                    );
+                }
+                menu
+            },
+        );
+
+        div()
+            .debug_selector(move || id.into())
+            .flex_shrink_0()
+            .max_w(px(160.))
+            .when(is_open_now, |d| {
+                let options = all_options.clone();
+                let highlighted = highlighted.clone();
+                let entity = entity.clone();
+                let dismiss = dismiss_for_key.clone();
+                d.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    if options.is_empty() {
+                        return;
+                    }
+                    match ev.keystroke.key.as_str() {
+                        "down" => {
+                            cx.stop_propagation();
+                            let len = options.len();
+                            highlighted.update(cx, |h, cx| {
+                                *h = Some(match *h {
+                                    None => 0,
+                                    Some(i) => (i + 1) % len,
+                                });
+                                cx.notify();
+                            });
+                            window.refresh();
+                        }
+                        "up" => {
+                            cx.stop_propagation();
+                            let len = options.len();
+                            highlighted.update(cx, |h, cx| {
+                                *h = Some(match *h {
+                                    None | Some(0) => len - 1,
+                                    Some(i) => i - 1,
+                                });
+                                cx.notify();
+                            });
+                            window.refresh();
+                        }
+                        "enter" => {
+                            if let Some(ix) = *highlighted.read(cx)
+                                && let Some((value, _)) = options.get(ix)
+                            {
+                                cx.stop_propagation();
+                                highlighted.update(cx, |h, _| *h = None);
+                                if let Some(dismiss) = &dismiss {
+                                    dismiss(window, cx);
+                                }
+                                let value = value.clone();
+                                let _ = entity.update(cx, |view, cx| {
+                                    (set)(view, value);
+                                    changed(view, page, cx);
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                })
+            })
+            .child(dropdown)
+    }
+}
+
 pub fn choice(view: &MainView, mut choice: Choice, cx: &mut Context<MainView>) -> impl IntoElement {
     let lang = view.lang();
     // Keep a vanished live value visible until the user explicitly clears it.
@@ -471,50 +638,14 @@ pub fn choice(view: &MainView, mut choice: Choice, cx: &mut Context<MainView>) -
         };
         choice.options.push((selected.clone(), label));
     }
-    let value = choice
-        .selected
-        .as_ref()
-        .and_then(|v| choice.options.iter().find(|(key, _)| key == v))
-        .map_or_else(|| tr(lang, "filters.all"), |(_, label)| label.as_str());
-    let label = if choice.page == Page::Logs {
-        crate::i18n::fmt_logs_filter(lang, value)
-    } else {
-        format!("{}: {value}", tr(lang, choice.label))
-    };
-    let entity = cx.entity().downgrade();
-    let id = choice.id;
-    Button::new(id)
-        .debug_selector(move || id.into())
-        .small()
-        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-        .type_style(style::LABEL)
-        .outline()
-        .max_w(px(145.))
-        .dropdown_caret(true)
-        .tooltip(label.clone())
-        .label(label)
-        .dropdown_menu(move |menu, _, _| {
-            let options = std::iter::once((None, tr(lang, "filters.all").to_owned())).chain(
-                choice
-                    .options
-                    .iter()
-                    .map(|(v, label)| (Some(v.clone()), label.clone())),
-            );
-            options.fold(
-                menu.scrollable(true).max_h(px(300.)),
-                |menu, (value, label)| {
-                    let entity = entity.clone();
-                    menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(value == choice.selected)
-                            .on_click(move |_, _, cx| {
-                                let _ = entity.update(cx, |view, cx| {
-                                    (choice.set)(view, value.clone());
-                                    changed(view, choice.page, cx);
-                                });
-                            }),
-                    )
-                },
-            )
-        })
+    ChoiceDropdown {
+        id: choice.id,
+        lang,
+        label: choice.label,
+        page: choice.page,
+        selected: choice.selected,
+        options: choice.options,
+        entity: cx.entity().downgrade(),
+        set: choice.set,
+    }
 }

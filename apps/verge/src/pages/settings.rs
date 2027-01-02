@@ -63,18 +63,18 @@ fn helper_label(lang: Lang, view: &MainView) -> String {
     }
 }
 
-fn helper_badge_variant(status: Option<&HelperStatus>) -> BadgeVariant {
+fn helper_badge_spec(status: Option<&HelperStatus>) -> (BadgeVariant, bool) {
     match status {
         Some(HelperStatus::Ready {
             upgrade_available: false,
             ..
-        }) => BadgeVariant::Primary,
+        }) => (BadgeVariant::Success, true),
         Some(HelperStatus::Ready {
             upgrade_available: true,
             ..
-        }) => BadgeVariant::Outline,
-        Some(HelperStatus::Incompatible { .. }) => BadgeVariant::Danger,
-        Some(HelperStatus::NotInstalled) | None => BadgeVariant::Secondary,
+        }) => (BadgeVariant::Warning, true),
+        Some(HelperStatus::Incompatible { .. }) => (BadgeVariant::Danger, true),
+        Some(HelperStatus::NotInstalled) | None => (BadgeVariant::Secondary, false),
     }
 }
 
@@ -890,7 +890,7 @@ fn build_system_section(
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
     let helper = helper_label(lang, view);
-    let helper_variant = helper_badge_variant(view.state.helper_status.as_ref());
+    let (helper_variant, helper_dot) = helper_badge_spec(view.state.helper_status.as_ref());
     let helper_busy = view.is_pending(&["helper_write"]);
     let settings_writing = view.is_pending(&["application_settings_write"]);
     let import_preview_loading = view.is_pending(&["settings_import_preview"]);
@@ -998,7 +998,7 @@ fn build_system_section(
                     h_flex()
                         .items_center()
                         .gap_n(space::_8)
-                        .child(Badge::new(helper).variant(helper_variant))
+                        .child(Badge::new(helper).variant(helper_variant).dot(helper_dot))
                         .when_some(helper_action_label_key, |row, label_key| {
                             row.child(cell_button_box(
                                 "install-helper",

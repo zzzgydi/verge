@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cell_ui::palette as c;
-use cell_ui::theme::{ink, ink_alpha, is_dark};
-use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::theme::ink;
+use cell_ui::tokens::{icon as I, radius, space, style};
 use cell_ui::typeface;
 use cell_ui::{
-    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
-    Icon as CellIcon, Look, SegmentItem, Segmented, TwExt, TwSurfaceExt,
+    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
+    Icon as CellIcon, Input as CellInput, Menu, MenuItem, Placement, SegmentItem, Segmented, Side,
+    TwExt, TwSurfaceExt,
 };
 use futures::StreamExt as _;
 use gpui_kit::component::{
@@ -17,8 +18,7 @@ use gpui_kit::component::{
     dialog::DialogButtonProps,
     form::{field as form_field, v_form as dialog_v_form},
     h_flex,
-    input::{Input, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    input::InputState,
     notification::Notification,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -28,7 +28,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::components::{PageHeader, full_bleed_topbar};
 use crate::appearance::{self, metrics};
-use crate::cell_bridge::delay_tone;
+use crate::cell_bridge::{cell_dropdown, delay_tone};
 use crate::domain::{
     BUILTIN_IP_PROVIDERS, Connection, CustomIpFieldMapping, CustomIpProviderConfig,
     CustomIpResponseFormat, IpEndpointInfo, IpProviderKind, IpProviderSettings,
@@ -1858,14 +1858,14 @@ impl MainView {
                                 form_field()
                                     .label(tr(lang, "test.modal.name"))
                                     .required(true)
-                                    .child(Input::new(&name_input)),
+                                    .child(CellInput::new(&name_input)),
                             )
                             .child(
                                 form_field()
                                     .label(tr(lang, "test.modal.url"))
                                     .required(true)
                                     .description(tr(lang, "test.modal.url_hint"))
-                                    .child(Input::new(&url_input)),
+                                    .child(CellInput::new(&url_input)),
                             ),
                     ),
                 )
@@ -1913,9 +1913,9 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let narrow = super::connections::available_content_width(view, window) < TEST_NARROW_BREAKPOINT;
     let active_tab = view.test_page.read(cx).active_tab;
 
-    let topbar = render_topbar(view, hairline, cx);
+    let topbar = render_topbar(view, hairline, window, cx);
     let body = match active_tab {
-        TestTab::Overview => render_overview_tab(view, narrow, cx),
+        TestTab::Overview => render_overview_tab(view, narrow, window, cx),
         TestTab::RouteProbe => render_route_probe_tab(view, cx),
     };
 
@@ -1939,7 +1939,12 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .into_any_element()
 }
 
-fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> AnyElement {
+fn render_topbar(
+    view: &MainView,
+    hairline: Hsla,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
     const TABS: [TestTab; 2] = [TestTab::Overview, TestTab::RouteProbe];
     let lang = view.lang();
     let snapshot = view.test_page.read(cx);
@@ -2041,86 +2046,87 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
         let view_for_menu = cx.entity();
         let provider_label = tr(lang, "test.ip_provider.label");
         let provider_subtitle = tr(lang, "test.ip_provider.menu.subtitle");
-        let provider_selector = Button::new("test-ip-provider-selector")
-            .debug_selector(|| "test-ip-provider-selector".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .px_2p5()
-            .max_w(px(230.))
-            .outline()
-            .dropdown_caret(true)
-            .cursor_pointer()
-            .tooltip(provider_label)
-            .accessibility_label(format!("{provider_label}: {active_provider_text}"))
-            .child(
+        let short_label = tr(lang, "test.ip_provider.short_label");
+        let provider_base_look = cell_ui::skin::secondary(cx);
+        let provider_ring = ink(c::RING, cx);
+        let provider_glyph = ink(c::GLYPH, cx);
+        let provider_muted = ink(c::MUTED_FOREGROUND, cx);
+        let provider_fg = cx.theme().foreground;
+        let provider_border = cx.theme().border;
+        let provider_selector = cell_dropdown(
+            "test-ip-provider-dd",
+            Placement::new(Side::Below, Align::End).gap(space::_6),
+            window,
+            cx,
+            move |is_open, toggle| {
+                let look = if is_open {
+                    provider_base_look.border(1., provider_ring)
+                } else {
+                    provider_base_look
+                };
                 h_flex()
+                    .id("test-ip-provider-selector")
+                    .debug_selector(|| "test-ip-provider-selector".into())
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .px_2p5()
+                    .max_w(px(230.))
                     .min_w_0()
                     .items_center()
                     .gap(px(5.))
-                    .child(CellIcon::Globe.el(I::SM, ink(c::GLYPH, cx)))
+                    .cursor_pointer()
+                    .child(CellIcon::Globe.el(I::SM, provider_glyph))
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(tr(lang, "test.ip_provider.short_label")),
+                            .text_color(provider_muted)
+                            .child(short_label),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .w(px(1.))
                             .h(px(10.))
-                            .bg(cx.theme().border),
+                            .bg(provider_border),
                     )
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .whitespace_nowrap()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
+                            .type_style(style::LABEL_MEDIUM)
+                            .text_color(provider_fg)
                             .child(active_provider_text),
-                    ),
-            )
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                menu = menu
-                    .min_w(px(148.))
-                    .max_w(px(176.))
-                    .item(
-                        PopupMenuItem::element(move |_, cx| {
-                            v_flex()
-                                .debug_selector(|| "test-ip-provider-menu-header".into())
-                                .w_full()
-                                .min_w_0()
-                                .py(px(3.))
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .line_height(px(15.))
-                                        .font_semibold()
-                                        .text_color(cx.theme().foreground)
-                                        .child(provider_label),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(provider_subtitle),
-                                )
-                        })
-                        .disabled(true),
                     )
-                    .separator();
-                for kind in BUILTIN_IP_PROVIDERS {
+                    .child(CellIcon::ChevronDown.el(I::XS, provider_muted))
+                    .on_click(move |ev, window, cx| toggle(ev, window, cx))
+                    .capsule_look(look)
+                    .into_any_element()
+            },
+            move |dismiss| {
+                let mut menu = Menu::new("test-ip-provider-menu")
+                    .width(216.)
+                    .label(provider_label)
+                    .child(
+                        div()
+                            .debug_selector(|| "test-ip-provider-menu-header".into())
+                            .px_n(space::_12)
+                            .pb_n(space::_6)
+                            .type_style(style::CAPTION)
+                            .text_color(provider_muted)
+                            .child(provider_subtitle),
+                    );
+                for (i, kind) in BUILTIN_IP_PROVIDERS.into_iter().enumerate() {
                     let checked = active_provider_kind == kind;
                     let owner = view_for_menu.clone();
+                    let on_pick_dismiss = dismiss.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(ip_provider_preset_label(kind, lang))
-                            .checked(checked)
+                        MenuItem::new(("test-ip-provider-item", i), ip_provider_preset_label(kind, lang))
+                            .active(checked)
+                            .trailing(checked.then_some(CellIcon::Check))
                             .on_click(move |_, window, cx| {
+                                on_pick_dismiss(window, cx);
                                 owner.update(cx, |this, cx| {
                                     this.select_ip_provider_preset(kind, window, cx);
                                 });
@@ -2128,16 +2134,25 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                     );
                 }
                 let custom_owner = view_for_menu.clone();
-                menu.separator().item(
-                    PopupMenuItem::new(tr(lang, "test.ip_provider.menu.custom"))
-                        .checked(active_provider_kind == IpProviderKind::Custom)
-                        .on_click(move |_, window, cx| {
-                            custom_owner.update(cx, |this, cx| {
-                                this.open_custom_ip_provider_dialog(window, cx);
-                            });
-                        }),
+                let custom_active = active_provider_kind == IpProviderKind::Custom;
+                let custom_dismiss = dismiss;
+                menu.item(
+                    MenuItem::new(
+                        "test-ip-provider-custom",
+                        tr(lang, "test.ip_provider.menu.custom"),
+                    )
+                    .icon(CellIcon::Sliders)
+                    .active(custom_active)
+                    .trailing(custom_active.then_some(CellIcon::Check))
+                    .on_click(move |_, window, cx| {
+                        custom_dismiss(window, cx);
+                        custom_owner.update(cx, |this, cx| {
+                            this.open_custom_ip_provider_dialog(window, cx);
+                        });
+                    }),
                 )
-            });
+            },
+        );
 
         h_flex()
             .items_center()
@@ -2207,43 +2222,19 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
         .into_any_element()
 }
 
-fn render_overview_tab(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
+fn render_overview_tab(
+    view: &MainView,
+    narrow: bool,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
     v_flex()
         .w_full()
-        .child(render_local_network_section(view, narrow, cx))
+        .child(render_local_network_section(view, narrow, window, cx))
         .child(render_ip_outbound_section(view, narrow, cx))
         .child(render_multi_source_strip(view, narrow, cx))
         .child(render_sites_section(view, narrow, cx))
         .into_any_element()
-}
-
-fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
-    let dark = is_dark(cx);
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_n(space::_8)
-        .py_n(space::_2)
-        .rounded_full()
-        .type_style(style::CAPTION_MEDIUM)
-        .bg(color.opacity(if dark { 0.16 } else { 0.11 }))
-        .text_color(color)
-        .child(label.into())
-}
-
-fn neutral_pill(label: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .max_w(px(220.))
-        .truncate_line()
-        .px_n(space::_8)
-        .py_n(space::_2)
-        .rounded_full()
-        .type_style(style::CAPTION_MEDIUM)
-        .bg_card(cx)
-        .border_1()
-        .border_color(ink(c::HAIRLINE, cx))
-        .muted_fg(cx)
-        .child(label.into())
 }
 
 fn section_bar(cx: &App) -> Div {
@@ -2323,7 +2314,7 @@ fn render_ip_outbound_section(
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "test.direct.title")),
                         )
-                        .child(semantic_pill("DIRECT", cx.theme().success, cx)),
+                        .child(Badge::new("DIRECT").variant(BadgeVariant::Success)),
                 )
                 .child(
                     div()
@@ -2368,12 +2359,14 @@ fn render_ip_outbound_section(
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "test.proxy.title")),
                         )
-                        .child(semantic_pill("PROXY", cx.theme().primary, cx)),
+                        .child(Badge::new("PROXY").variant(BadgeVariant::Tinted)),
                 )
                 .child(
-                    neutral_pill(proxy_node_label, cx)
+                    div()
+                        .max_w(px(220.))
                         .min_w_0()
-                        .whitespace_nowrap(),
+                        .truncate_line()
+                        .child(Badge::new(proxy_node_label).variant(BadgeVariant::Secondary)),
                 ),
         )
         .child(render_ip_rows(
@@ -2465,6 +2458,7 @@ fn normalize_local_dns_servers(servers: &[String]) -> Vec<String> {
 fn render_local_network_section(
     view: &MainView,
     narrow: bool,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
@@ -2480,11 +2474,13 @@ fn render_local_network_section(
         local_network_loading,
         narrow,
         lang,
+        window,
         cx,
     )
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_local_network_card(
     snapshot: Option<&LocalNetworkSnapshot>,
     selected_interface: Option<&str>,
@@ -2492,7 +2488,8 @@ fn render_local_network_card(
     loading: bool,
     narrow: bool,
     lang: Lang,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Div {
     let dark = cx.theme().is_dark();
     let hairline = cx.theme().border;
@@ -2516,66 +2513,80 @@ fn render_local_network_card(
             .or_else(|| active_iface_name.clone())
             .unwrap_or_else(|| interfaces[0].name.clone());
         let menu_interfaces = interfaces;
-        let switch_label = tr(lang, "test.local_net.switch_interface");
-        Some(
-            Button::new("test-local-network-iface-selector")
-                .debug_selector(|| "test-local-network-iface-selector".into())
-                .xsmall()
-                .outline()
-                .h(px(22.))
-                .px_2()
-                .max_w(px(220.))
-                .rounded(px(5.))
-                .bg(cx.theme().group_box)
-                .border_color(cx.theme().border.opacity(0.85))
-                .dropdown_caret(true)
-                .cursor_pointer()
-                .tooltip(switch_label)
-                .accessibility_label(format!("{switch_label}: {badge_text}"))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .whitespace_nowrap()
-                        .text_size(px(10.5))
-                        .line_height(px(16.))
-                        .font_medium()
-                        .text_color(cx.theme().foreground)
-                        .child(badge_text),
-                )
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                    menu = menu.min_w(px(164.)).max_w(px(260.));
-                    for iface in &menu_interfaces {
-                        let is_selected = active_iface_name.as_deref() == Some(iface.name.as_str());
-                        let target = test_page.clone();
-                        let iface_name = iface.name.clone();
-                        let item_label = format_local_interface_menu_label(iface);
-                        menu = menu.item(
-                            PopupMenuItem::new(item_label)
-                                .checked(is_selected)
-                                .on_click(move |_, _, cx| {
-                                    target.update(cx, |page, cx| {
-                                        if page.selected_local_interface.as_deref()
-                                            != Some(iface_name.as_str())
-                                        {
-                                            page.selected_local_interface =
-                                                Some(iface_name.clone());
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                })
-                .into_any_element(),
-        )
+        let iface_base_look = cell_ui::skin::secondary(cx);
+        let iface_ring = ink(c::RING, cx);
+        let iface_fg = cx.theme().foreground;
+        let iface_muted = ink(c::MUTED_FOREGROUND, cx);
+        Some(cell_dropdown(
+            "test-local-network-iface-dd",
+            Placement::new(Side::Below, Align::End).gap(space::_6),
+            window,
+            cx,
+            move |is_open, toggle| {
+                let look = if is_open {
+                    iface_base_look.border(1., iface_ring)
+                } else {
+                    iface_base_look
+                };
+                h_flex()
+                    .id("test-local-network-iface-selector")
+                    .debug_selector(|| "test-local-network-iface-selector".into())
+                    .h(px(26.))
+                    .px_2()
+                    .max_w(px(220.))
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .type_style(style::CAPTION_MEDIUM)
+                            .text_color(iface_fg)
+                            .child(badge_text),
+                    )
+                    .child(CellIcon::ChevronDown.el(I::XS, iface_muted))
+                    .on_click(move |ev, window, cx| toggle(ev, window, cx))
+                    .capsule_look(look)
+                    .into_any_element()
+            },
+            move |dismiss| {
+                let mut menu = Menu::new("test-local-network-iface-menu").width(240.);
+                for (i, iface) in menu_interfaces.iter().enumerate() {
+                    let is_selected = active_iface_name.as_deref() == Some(iface.name.as_str());
+                    let target = test_page.clone();
+                    let iface_name = iface.name.clone();
+                    let item_label = format_local_interface_menu_label(iface);
+                    let on_pick_dismiss = dismiss.clone();
+                    menu = menu.item(
+                        MenuItem::new(("test-local-iface-item", i), item_label)
+                            .active(is_selected)
+                            .trailing(is_selected.then_some(CellIcon::Check))
+                            .on_click(move |_, window, cx| {
+                                on_pick_dismiss(window, cx);
+                                target.update(cx, |page, cx| {
+                                    if page.selected_local_interface.as_deref()
+                                        != Some(iface_name.as_str())
+                                    {
+                                        page.selected_local_interface = Some(iface_name.clone());
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            },
+        ))
     } else {
         iface_badge.map(|badge| {
-            neutral_pill(badge, cx)
+            div()
+                .max_w(px(220.))
                 .min_w_0()
-                .whitespace_nowrap()
-                .text_color(cx.theme().foreground)
+                .truncate_line()
+                .child(Badge::new(badge).variant(BadgeVariant::Secondary))
                 .into_any_element()
         })
     };
@@ -3047,7 +3058,7 @@ fn dialog_input_field(
                     row.child(div().text_xs().text_color(cx.theme().danger).child("*"))
                 }),
         )
-        .child(Input::new(input).small())
+        .child(CellInput::new(input))
 }
 
 fn ip_provider_preset_label(kind: IpProviderKind, lang: Lang) -> &'static str {
@@ -3631,12 +3642,12 @@ fn render_multi_source_strip(
             let is_last = index + 1 == total;
             let source_probing = multi_probing || in_flight_multi.contains(&source.name);
             let route_pill = source.deterministic_route_tag().map(|tag| {
-                let color = match tag {
-                    "PROXY" => cx.theme().primary,
-                    "TAILSCALE" => cx.theme().chart_2,
-                    _ => cx.theme().success,
+                let variant = match tag {
+                    "PROXY" => BadgeVariant::Tinted,
+                    "TAILSCALE" => BadgeVariant::Info,
+                    _ => BadgeVariant::Success,
                 };
-                (tag.to_owned(), color)
+                (tag.to_owned(), variant)
             });
             let value_text = if source.name == "DNS" {
                 if source_probing && source.colo.is_none() && source.error.is_none() {
@@ -3786,10 +3797,15 @@ fn render_multi_source_strip(
                                         .text_color(cx.theme().foreground)
                                         .child(source.name),
                                 )
-                                .when_some(route_pill, |row, (tag, color)| {
-                                    row.child(semantic_pill(tag, color, cx).debug_selector(
-                                        move || format!("test-multi-route-badge-{index}"),
-                                    ))
+                                .when_some(route_pill, |row, (tag, variant)| {
+                                    row.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("test-multi-route-badge-{index}")
+                                            })
+                                            .flex_shrink_0()
+                                            .child(Badge::new(tag).variant(variant)),
+                                    )
                                 }),
                         )
                         .when_some(refresh_btn, |row, btn| row.child(btn)),
@@ -4156,9 +4172,9 @@ fn render_site_cell(
     let dark = cx.theme().is_dark();
     let mono = SharedString::new_static(typeface::MONO);
     let route_badge = match route_kind {
-        SiteRouteKind::Direct => Some((tr(lang, "test.route.direct"), cx.theme().success)),
-        SiteRouteKind::Proxy => Some((tr(lang, "test.route.proxy"), cx.theme().primary)),
-        SiteRouteKind::Tailscale => Some((tr(lang, "test.route.tailscale"), cx.theme().chart_2)),
+        SiteRouteKind::Direct => Some((tr(lang, "test.route.direct"), BadgeVariant::Success)),
+        SiteRouteKind::Proxy => Some((tr(lang, "test.route.proxy"), BadgeVariant::Tinted)),
+        SiteRouteKind::Tailscale => Some((tr(lang, "test.route.tailscale"), BadgeVariant::Info)),
         SiteRouteKind::Rule | SiteRouteKind::Unknown => None,
     };
     let node_sublabel = route_kind.card_node_label(route_label);
@@ -4398,10 +4414,15 @@ fn render_site_cell(
                                 })
                                 .child(site.name.clone()),
                         )
-                        .when_some(route_badge, |row, (label, color)| {
-                            row.child(semantic_pill(label, color, cx).debug_selector(move || {
-                                format!("test-site-route-badge-{site_id_for_badge}")
-                            }))
+                        .when_some(route_badge, |row, (label, variant)| {
+                            row.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("test-site-route-badge-{site_id_for_badge}")
+                                    })
+                                    .flex_shrink_0()
+                                    .child(Badge::new(label).variant(variant)),
+                            )
                         }),
                 )
                 .child(actions),
@@ -4615,7 +4636,7 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
+                        .min_h(px(ROUTE_PROBE_CONTROL_HEIGHT))
                         .items_center()
                         .gap_2()
                         .child(
@@ -4625,11 +4646,7 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
                                 .items_center()
                                 .flex_1()
                                 .min_w_0()
-                                .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
-                                .child(gpui_kit::Styled::h(
-                                    Input::new(&probe_input).small().cleanable(true),
-                                    px(ROUTE_PROBE_CONTROL_HEIGHT),
-                                )),
+                                .child(CellInput::new(&probe_input)),
                         )
                         .child(run_btn),
                 )

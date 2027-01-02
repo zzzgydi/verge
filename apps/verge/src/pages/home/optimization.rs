@@ -673,7 +673,7 @@ impl MainView {
 
 fn state_color(state: VisualState, cx: &App) -> Hsla {
     match state {
-        VisualState::Running => ink(c::NEON, cx),
+        VisualState::Running => cx.theme().primary,
         VisualState::Healthy => ink(c::SUCCESS, cx),
         VisualState::Attention => ink(c::WARNING, cx),
         VisualState::Fault => ink(c::DESTRUCTIVE, cx),
@@ -701,7 +701,7 @@ fn hero_surface(state: VisualState, cx: &App) -> Hsla {
         VisualState::Fault => {
             base.blend(ink_alpha(c::DESTRUCTIVE, if dark { 0.12 } else { 0.06 }, cx))
         }
-        VisualState::Running => base.blend(ink_alpha(c::NEON, if dark { 0.12 } else { 0.06 }, cx)),
+        VisualState::Running => base.blend(ink_alpha(c::PRIMARY, if dark { 0.12 } else { 0.06 }, cx)),
         VisualState::Ready => base,
     }
 }
@@ -712,7 +712,7 @@ fn hero_border(state: VisualState, cx: &App) -> Hsla {
         VisualState::Healthy => ink_alpha(c::SUCCESS, if dark { 0.30 } else { 0.24 }, cx),
         VisualState::Attention => ink_alpha(c::WARNING, if dark { 0.32 } else { 0.26 }, cx),
         VisualState::Fault => ink_alpha(c::DESTRUCTIVE, if dark { 0.32 } else { 0.25 }, cx),
-        VisualState::Running => ink_alpha(c::NEON, if dark { 0.30 } else { 0.24 }, cx),
+        VisualState::Running => ink_alpha(c::PRIMARY, if dark { 0.30 } else { 0.24 }, cx),
         VisualState::Ready => skin::hairline(cx),
     }
 }
@@ -809,7 +809,7 @@ pub(crate) fn clear_optimization_error_notification(window: &mut Window, cx: &mu
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = v_flex()
             .relative()
             .flex_1()
@@ -831,7 +831,7 @@ impl Render for Panel {
         }
 
         let body = match self.subview {
-            SubView::Main => self.main_view(cx),
+            SubView::Main => self.main_view(window, cx),
             SubView::History => self.history(cx),
         };
         let scroll = match self.subview {
@@ -1107,7 +1107,7 @@ impl Panel {
         )
     }
 
-    fn main_view(&self, cx: &mut Context<Self>) -> Div {
+    fn main_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = v_flex()
             .w_full()
             .min_w_0()
@@ -1115,7 +1115,7 @@ impl Panel {
             .pt_4()
             .pb(px(3.))
             .gap_3()
-            .child(self.hero_band(cx));
+            .child(self.hero_band(window, cx));
         let Some(report) = &self.snapshot.report else {
             return body.child(
                 card_shell(cx)
@@ -1139,9 +1139,8 @@ impl Panel {
         body.child(self.details_card(report, &passed, cx))
     }
 
-    fn hero_band(&self, cx: &mut Context<Self>) -> Div {
+    fn hero_band(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
-        let dark = is_dark(cx);
         let verdict = summarize(&self.snapshot);
         let pending_start = self.pending && !self.snapshot.busy();
         let busy = self.snapshot.busy() || self.pending;
@@ -1150,7 +1149,6 @@ impl Panel {
         } else {
             verdict.state
         };
-        let accent = state_color(visual_state, cx);
         let summary_text = hero_summary(lang, &self.snapshot, &verdict, pending_start);
         let weak = cx.entity().downgrade();
 
@@ -1167,22 +1165,20 @@ impl Panel {
             hero = hero.child(strip);
         }
 
-        let status_pill = h_flex()
+        let status_variant = match visual_state {
+            VisualState::Running => BadgeVariant::Tinted,
+            VisualState::Healthy => BadgeVariant::Success,
+            VisualState::Attention => BadgeVariant::Warning,
+            VisualState::Fault => BadgeVariant::Danger,
+            VisualState::Ready => BadgeVariant::Secondary,
+        };
+        let status_pill = div()
             .debug_selector(|| "health-status-pill".into())
             .flex_shrink_0()
-            .items_center()
-            .gap_n(space::_6)
-            .px_n(space::_8)
-            .py(px(2.5))
-            .rounded_full()
-            .bg(accent.opacity(if dark { 0.18 } else { 0.11 }))
-            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(accent))
             .child(
-                div()
-                    .type_style(style::CAPTION_MEDIUM)
-                    .whitespace_nowrap()
-                    .text_color(accent)
-                    .child(tr(lang, visual_state.label_key())),
+                Badge::new(tr(lang, visual_state.label_key()))
+                    .variant(status_variant)
+                    .dot(true),
             );
 
         hero = hero.child(
@@ -1246,7 +1242,7 @@ impl Panel {
                     .child(cell_ui::motion::spinner(
                         "health-busy-spinner",
                         I::SM,
-                        ink(c::NEON, cx),
+                        cx.theme().primary,
                     ))
                     .child(note(
                         tr(
@@ -1294,7 +1290,7 @@ impl Panel {
             && show_manual_replacement
             && (verdict.next == Next::Compare || self.optimize)
         {
-            return hero.child(self.inline_compare_bar(report, cx));
+            return hero.child(self.inline_compare_bar(report, window, cx));
         }
 
         let mut actions = h_flex().gap_n(space::_8).items_center().flex_wrap();
@@ -1574,9 +1570,15 @@ impl Panel {
                 let col_w = if target_idx == 0 { 74. } else { 80. };
                 let (label, text_color) = match sample {
                     Some(m) => match m.delay_ms {
-                        Some(ms) if ms > 0 => {
-                            (format!("{ms} ms"), ink(cell_bridge::delay_tone(ms), cx))
-                        }
+                        Some(ms) if ms > 0 => (
+                            format!("{ms} ms"),
+                            match cell_bridge::delay_badge_variant(ms) {
+                                BadgeVariant::Danger => ink(c::DESTRUCTIVE, cx),
+                                BadgeVariant::Success => ink(c::SUCCESS, cx),
+                                BadgeVariant::Warning => ink(c::WARNING, cx),
+                                _ => cx.theme().primary,
+                            },
+                        ),
                         _ => (
                             tr(self.lang, "health.unreachable").into(),
                             ink(c::DESTRUCTIVE, cx),

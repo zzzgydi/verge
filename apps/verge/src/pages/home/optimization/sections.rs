@@ -1,9 +1,5 @@
 use super::*;
-use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::{Button as KitButton, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenuItem},
-};
+use cell_ui::{Align, Menu, MenuItem, Placement, Side};
 
 fn format_probe_summary(
     lang: Lang,
@@ -217,7 +213,12 @@ impl Panel {
             )
     }
 
-    pub(super) fn inline_compare_bar(&self, report: &Report, cx: &mut Context<Self>) -> Div {
+    pub(super) fn inline_compare_bar(
+        &self,
+        report: &Report,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let lang = self.lang;
         let weak = cx.entity().downgrade();
         let disabled = self.disabled();
@@ -326,7 +327,109 @@ impl Panel {
             .selected_group
             .clone()
             .unwrap_or_else(|| tr(lang, "health.choose_group").into());
-        let chevron_fg = ink(c::GLYPH, cx);
+        let chevron_fg = ink(c::MUTED_FOREGROUND, cx);
+        let label_fg = ink(c::FOREGROUND, cx);
+        let look_idle = skin::secondary(cx);
+        let look_open = skin::secondary(cx).border(1., ink(c::RING, cx));
+        let selected_for_menu = self.selected_group.clone();
+        let group_picker: AnyElement = if disabled {
+            click_row("health-group-picker", space::_6)
+                .debug_selector(|| "health-group-picker".into())
+                .h_n(cell_ui::tokens::role::control::SMALL)
+                .max_w_full()
+                .px_n(space::_12)
+                .type_style(style::LABEL)
+                .text_color(label_fg)
+                .opacity(0.45)
+                .cursor_not_allowed()
+                .aria_label(group_label.clone())
+                .child(
+                    div()
+                        .debug_selector(|| "health-group-picker-label".into())
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .child(group_label.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "health-group-picker-icon".into())
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(Icon::ChevronDown.el(I::XS, chevron_fg)),
+                )
+                .squircle_look(radius::CONTROL, look_idle)
+                .into_any_element()
+        } else {
+            cell_bridge::cell_dropdown(
+                "health-group-picker-dropdown",
+                Placement::new(Side::Below, Align::Start).gap(space::_6),
+                window,
+                cx,
+                move |is_open, toggle| {
+                    click_row("health-group-picker", space::_6)
+                        .debug_selector(|| "health-group-picker".into())
+                        .h_n(cell_ui::tokens::role::control::SMALL)
+                        .max_w_full()
+                        .px_n(space::_12)
+                        .type_style(style::LABEL)
+                        .text_color(label_fg)
+                        .aria_label(group_label.clone())
+                        .child(
+                            div()
+                                .debug_selector(|| "health-group-picker-label".into())
+                                .min_w_0()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(group_label),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "health-group-picker-icon".into())
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(Icon::ChevronDown.el(I::XS, chevron_fg)),
+                        )
+                        .on_click(move |ev, window, cx| toggle(ev, window, cx))
+                        .squircle_look(
+                            radius::CONTROL,
+                            if is_open { look_open } else { look_idle },
+                        )
+                        .into_any_element()
+                },
+                move |dismiss| {
+                    let mut menu = Menu::new("health-group-picker-menu").width(220.);
+                    for (ix, group) in groups.iter().enumerate() {
+                        let is_selected = selected_for_menu.as_deref() == Some(group.as_str());
+                        let group_val = group.clone();
+                        let owner = owner.clone();
+                        let dismiss = dismiss.clone();
+                        menu = menu.child(
+                            div()
+                                .id(("health-group-item-wrap", ix))
+                                .w_full()
+                                .role(Role::MenuItem)
+                                .aria_label(group.clone())
+                                .child(
+                                    MenuItem::new(("health-group-item", ix), group.clone())
+                                        .active(is_selected)
+                                        .trailing(is_selected.then_some(Icon::Check))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = owner.update(cx, |panel, cx| {
+                                                panel.selected_group = Some(group_val.clone());
+                                                cx.notify();
+                                            });
+                                            dismiss(window, cx);
+                                        }),
+                                ),
+                        );
+                    }
+                    menu
+                },
+            )
+        };
         v_flex()
             .gap_n(space::_8)
             .child(note(tr(lang, "health.compare_scope_short"), cx))
@@ -335,51 +438,7 @@ impl Panel {
                     .gap_n(space::_8)
                     .items_center()
                     .flex_wrap()
-                    .child(
-                        KitButton::new("health-group-picker")
-                            .debug_selector(|| "health-group-picker".into())
-                            .outline()
-                            .h(px(cell_ui::tokens::role::control::SMALL))
-                            .px_n(space::_14)
-                            .rounded_full()
-                            .bg(ink(c::SECONDARY, cx))
-                            .border_color(skin::hairline_strong(cx))
-                            .text_color(ink(c::FOREGROUND, cx))
-                            .type_style(style::LABEL)
-                            .disabled(disabled)
-                            .when(!disabled, |b| b.cursor_pointer())
-                            .accessibility_label(group_label.clone())
-                            .child(
-                                div()
-                                    .debug_selector(|| "health-group-picker-label".into())
-                                    .min_w_0()
-                                    .whitespace_nowrap()
-                                    .child(group_label),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "health-group-picker-icon".into())
-                                    .flex()
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .child(Icon::ChevronDown.el(I::XS, chevron_fg)),
-                            )
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for group in &groups {
-                                    let group = group.clone();
-                                    let owner = owner.clone();
-                                    menu = menu.item(PopupMenuItem::new(group.clone()).on_click(
-                                        move |_, _, cx| {
-                                            let _ = owner.update(cx, |panel, cx| {
-                                                panel.selected_group = Some(group.clone());
-                                                cx.notify();
-                                            });
-                                        },
-                                    ));
-                                }
-                                menu
-                            }),
-                    )
+                    .child(group_picker)
                     .child(
                         div()
                             .debug_selector(|| "health-optimize".into())

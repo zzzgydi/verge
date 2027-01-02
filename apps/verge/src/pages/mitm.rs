@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use cell_ui::palette as c;
 use cell_ui::theme::{ink, ink_alpha, is_dark};
-use cell_ui::tokens::{icon as I, radius, role::line, space, style};
+use cell_ui::tokens::{icon as I, radius, space, style};
 use cell_ui::typeface;
 use cell_ui::{
-    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon, Look,
-    Rounding, SegmentItem, Segmented, SurfaceExt, TwExt, TwSurfaceExt,
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Icon as CellIcon,
+    SegmentItem, Segmented, SurfaceExt, TwExt, TwSurfaceExt,
 };
 use futures::StreamExt as _;
 use gpui_kit::component::{
@@ -1609,7 +1609,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         MitmTab::Routing => routing::render(view, cx),
         MitmTab::Flows => {
             if running {
-                flows::render(view, cx)
+                flows::render(view, window, cx)
             } else {
                 render_stopped_flows(view, cx)
             }
@@ -1651,52 +1651,23 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
     let current_tab = page_state.active_tab;
     let paused = page_state.is_paused(tap_status);
 
-    let (status_variant, status_tone, status_label) = if running {
+    let (status_variant, status_label) = if running {
         if paused {
-            (
-                BadgeVariant::Outline,
-                c::WARNING,
-                tr(lang, "mitm.status.paused"),
-            )
+            (BadgeVariant::Outline, tr(lang, "mitm.status.paused"))
         } else {
-            (
-                BadgeVariant::Primary,
-                c::SUCCESS,
-                tr(lang, "mitm.status.running"),
-            )
+            (BadgeVariant::Primary, tr(lang, "mitm.status.running"))
         }
     } else {
-        (
-            BadgeVariant::Secondary,
-            c::MUTED_FOREGROUND,
-            tr(lang, "mitm.status.stopped"),
-        )
+        (BadgeVariant::Secondary, tr(lang, "mitm.status.stopped"))
     };
     let status_badge = div()
         .debug_selector(|| "mitm-status-badge".into())
         .flex_shrink_0()
-        .child(if running && !paused {
-            div()
-                .h(px(22.))
-                .px_n(space::_8)
-                .flex()
-                .items_center()
-                .gap_n(space::_6)
-                .type_style(style::CAPTION_MEDIUM)
-                .text_color(ink(status_tone, cx))
-                .capsule_look(
-                    Look::new()
-                        .fill(ink_alpha(status_tone, 0.12, cx))
-                        .border(line::HAIRLINE, ink_alpha(status_tone, 0.28, cx)),
-                )
-                .child(div().sq(6.).round_full().bg(ink(status_tone, cx)))
-                .child(status_label)
-                .into_any_element()
-        } else {
+        .child(
             Badge::new(status_label)
                 .variant(status_variant)
-                .into_any_element()
-        });
+                .dot(running && !paused),
+        );
 
     let tab_key = |tab: MitmTab| -> &'static str {
         match tab {
@@ -1988,7 +1959,11 @@ fn render_diagnosis_banner(
     } else {
         c::WARNING
     };
-    let accent = ink(accent_tone, cx);
+    let badge_variant = if diagnosis.taken_over {
+        BadgeVariant::Info
+    } else {
+        BadgeVariant::Warning
+    };
     let badge_label = tr(
         lang,
         if diagnosis.taken_over {
@@ -2050,19 +2025,13 @@ fn render_diagnosis_banner(
                         div()
                             .debug_selector(|| "mitm-diagnosis-badge".into())
                             .flex_shrink_0()
-                            .child(semantic_pill(badge_label, accent, cx)),
+                            .child(Badge::new(badge_label).variant(badge_variant)),
                     )
                     .when_some(instance_tag, |row, tag| {
                         row.child(
                             div()
                                 .flex_shrink_0()
-                                .px_n(space::_6)
-                                .py_n(space::_2)
-                                .font_family(mono.clone())
-                                .type_style(style::CAPTION.tabular())
-                                .muted_fg(cx)
-                                .hairline_card(radius::SM, c::MUTED, cx)
-                                .child(tag),
+                                .child(Badge::new(tag).variant(BadgeVariant::Secondary)),
                         )
                     })
                     .child(
@@ -2077,10 +2046,11 @@ fn render_diagnosis_banner(
                             .min_w_0()
                             .px_n(space::_6)
                             .py_n(space::_2)
+                            .rounded(px(radius::SM))
+                            .bg_muted(cx)
                             .font_family(mono)
                             .type_style(style::CAPTION)
                             .muted_fg(cx)
-                            .hairline_card(radius::SM, c::MUTED, cx)
                             .child(scope_summary),
                     ),
             )
@@ -2157,12 +2127,8 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
         TapScopeMode::AllHttp => tr(lang, "mitm.scope.mode_all").to_owned(),
     };
 
-    let (ca_label, ca_color) = ca_trust_badge(
-        lang,
-        tap_status.ca_trusted,
-        tap_status.ca_cert_path.as_deref(),
-        cx,
-    );
+    let (ca_label, ca_variant) =
+        ca_trust_badge(lang, tap_status.ca_trusted, tap_status.ca_cert_path.as_deref());
 
     let mut target_chips: Vec<String> = config.domains.iter().take(4).cloned().collect();
     if target_chips.len() < 4 {
@@ -2323,7 +2289,7 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                                 .muted_fg(cx)
                                                 .child(tr(lang, "mitm.cert.title")),
                                         )
-                                        .child(semantic_pill(ca_label, ca_color, cx)),
+                                        .child(Badge::new(ca_label).variant(ca_variant)),
                                 ),
                         )
                         .child(
@@ -2388,26 +2354,13 @@ pub(super) fn section_bar(cx: &App) -> Div {
         .fg(cx)
 }
 
-pub(crate) fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> impl IntoElement {
-    let dark = is_dark(cx);
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_n(space::_8)
-        .py_n(space::_2)
-        .type_style(style::CAPTION_MEDIUM)
-        .text_color(color)
-        .capsule_look(Look::new().fill(color.opacity(if dark { 0.16 } else { 0.11 })))
-        .child(label.into())
-}
-
-pub(super) fn method_color(method: &str, cx: &App) -> Hsla {
+pub(super) fn method_badge_variant(method: &str) -> BadgeVariant {
     match method.to_ascii_uppercase().as_str() {
-        "GET" | "HEAD" => ink(c::INFO, cx),
-        "POST" => ink(c::PRIMARY, cx),
-        "PUT" | "PATCH" => ink(c::WARNING, cx),
-        "DELETE" => ink(c::DESTRUCTIVE, cx),
-        _ => ink(c::MUTED_FOREGROUND, cx),
+        "GET" | "HEAD" => BadgeVariant::Info,
+        "POST" => BadgeVariant::Tinted,
+        "PUT" | "PATCH" => BadgeVariant::Warning,
+        "DELETE" => BadgeVariant::Danger,
+        _ => BadgeVariant::Secondary,
     }
 }
 
@@ -2457,15 +2410,14 @@ pub(crate) fn ca_trust_badge(
     lang: Lang,
     ca_trusted: Option<bool>,
     ca_cert_path: Option<&str>,
-    cx: &App,
-) -> (&'static str, Hsla) {
+) -> (&'static str, BadgeVariant) {
     let label = tr(lang, ca_trust_badge_key(ca_trusted, ca_cert_path));
-    let color = match ca_trusted {
-        Some(true) => ink(c::SUCCESS, cx),
-        Some(false) => ink(c::WARNING, cx),
-        None => ink(c::MUTED_FOREGROUND, cx),
+    let variant = match ca_trusted {
+        Some(true) => BadgeVariant::Success,
+        Some(false) => BadgeVariant::Warning,
+        None => BadgeVariant::Secondary,
     };
-    (label, color)
+    (label, variant)
 }
 
 pub(crate) fn validate_storage_mb(raw: &str) -> Option<u32> {

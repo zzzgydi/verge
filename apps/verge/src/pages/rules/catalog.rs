@@ -14,15 +14,15 @@ use cell_ui::palette as c;
 use cell_ui::theme::ink;
 use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::{
-    Badge, BadgeVariant, Button as CellButton, ButtonVariant, Icon as CellIcon, Look, Rounding,
-    SurfaceExt as _, TwExt as _, motion, typeface,
+    Badge, BadgeVariant, Button as CellButton, ButtonVariant, Icon as CellIcon, Input as CellInput,
+    Look, Rounding, SurfaceExt as _, TwExt as _, motion, typeface,
 };
 use gpui_kit::component::{
-    Sizable as _, StyledExt as _, WindowExt as _,
+    WindowExt as _,
     alert::Alert,
     form::{field, v_form},
     h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{InputState, Textarea, TextareaState},
     notification::Notification,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -471,11 +471,11 @@ pub(super) fn render_rule_set_row(
                             .variant(if is_builtin {
                                 BadgeVariant::Secondary
                             } else {
-                                BadgeVariant::Outline
+                                BadgeVariant::Tinted
                             }),
                         )
                         .when(!category.is_empty(), |el| {
-                            el.child(Badge::new(category).variant(BadgeVariant::Secondary))
+                            el.child(Badge::new(category).variant(BadgeVariant::Outline))
                         }),
                 )
                 .child(
@@ -1141,10 +1141,10 @@ fn open_rule_set_detail_dialog(
                                 .variant(if rule_set.builtin {
                                     BadgeVariant::Secondary
                                 } else {
-                                    BadgeVariant::Outline
+                                    BadgeVariant::Tinted
                                 }),
                             )
-                            .child(Badge::new(source.label()).variant(BadgeVariant::Secondary))
+                            .child(Badge::new(source.label()).variant(BadgeVariant::Info))
                             .child(target_badge(status_label, status_tone, cx)),
                     )
                     .when(
@@ -1580,7 +1580,7 @@ pub(super) fn open_rule_set_editor_dialog(
                 .child(
                     div()
                         .debug_selector(|| "ruleset-editor-id".into())
-                        .child(Input::new(&id_input).small()),
+                        .child(CellInput::new(&id_input)),
                 )
         };
 
@@ -1595,7 +1595,7 @@ pub(super) fn open_rule_set_editor_dialog(
                     .child(
                         div()
                             .debug_selector(|| "ruleset-editor-name".into())
-                            .child(Input::new(&name_input).small()),
+                            .child(CellInput::new(&name_input)),
                     ),
             )
             .child(
@@ -1604,7 +1604,7 @@ pub(super) fn open_rule_set_editor_dialog(
                     .child(
                         div()
                             .debug_selector(|| "ruleset-editor-category".into())
-                            .child(Input::new(&category_input).small()),
+                            .child(CellInput::new(&category_input)),
                     ),
             )
             .child(
@@ -1633,7 +1633,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-url".into())
-                                .child(Input::new(&url_input).small()),
+                                .child(CellInput::new(&url_input)),
                         ),
                 )
                 .child(
@@ -1643,7 +1643,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-interval".into())
-                                .child(Input::new(&interval_input).small()),
+                                .child(CellInput::new(&interval_input)),
                         ),
                 ),
             RuleSetSource::File => form
@@ -1655,7 +1655,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-path".into())
-                                .child(Input::new(&path_input).small()),
+                                .child(CellInput::new(&path_input)),
                         ),
                 )
                 .child(
@@ -1665,7 +1665,7 @@ pub(super) fn open_rule_set_editor_dialog(
                         .child(
                             div()
                                 .debug_selector(|| "ruleset-editor-interval".into())
-                                .child(Input::new(&interval_input).small()),
+                                .child(CellInput::new(&interval_input)),
                         ),
                 ),
             RuleSetSource::Inline => form.child(

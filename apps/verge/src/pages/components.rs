@@ -2,8 +2,8 @@
 use crate::appearance::metrics;
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
-use cell_ui::tokens::{role::line, role::state::DISABLED, space};
-use cell_ui::{Badge, BadgeVariant, Look, TwExt as _, TwSurfaceExt as _, style};
+use cell_ui::tokens::space;
+use cell_ui::{Badge, BadgeVariant, SegmentItem, Segmented, TwExt as _, style};
 use gpui_kit::component::{ActiveTheme as _, InteractiveElementExt as _, h_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -97,45 +97,37 @@ pub fn full_bleed_topbar(debug_id: &'static str, hairline: Hsla) -> Div {
         .border_color(hairline)
 }
 
-/// Cell-styled semantic status pill with leading indicator dot.
-pub fn status_pill(color: Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    h_flex()
-        .flex_shrink_0()
-        .gap(px(space::_6))
-        .px(px(space::_8))
-        .h(px(22.))
-        .rounded_full()
-        .bg(color.opacity(if dark { 0.14 } else { 0.08 }))
-        .border_1()
-        .border_color(color.opacity(if dark { 0.30 } else { 0.22 }))
-        .type_style(style::CAPTION_MEDIUM)
-        .text_color(color)
-        .child(div().size(px(6.)).rounded_full().bg(color).flex_shrink_0())
-        .child(label.into())
+fn badge_variant_for_status_color(color: Hsla, cx: &App) -> BadgeVariant {
+    let theme = cx.theme();
+    if color == theme.success || color == ink(c::SUCCESS, cx) {
+        BadgeVariant::Success
+    } else if color == theme.warning || color == ink(c::WARNING, cx) {
+        BadgeVariant::Warning
+    } else if color == theme.danger
+        || color == ink(c::DESTRUCTIVE, cx)
+        || color == ink(c::DESTRUCTIVE_TEXT, cx)
+    {
+        BadgeVariant::Danger
+    } else if color == ink(c::INFO, cx) || color == theme.chart_2 {
+        BadgeVariant::Info
+    } else if color == theme.primary || color == ink(c::PRIMARY, cx) {
+        BadgeVariant::Tinted
+    } else {
+        BadgeVariant::Secondary
+    }
 }
 
-/// Cell Badge-aligned pill tag (`Div` return preserves caller `.debug_selector` / `.bg` chains).
-pub fn tag_pill(text: impl Into<SharedString>, accented: bool, cx: &App) -> Div {
+/// Cell-styled semantic status badge with crisp 6px leading dot (`Div` wrapper preserves caller chains).
+pub fn status_pill(color: Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
+    let variant = badge_variant_for_status_color(color, cx);
     div()
         .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(space::_8))
-        .py(px(space::_2))
-        .rounded_full()
-        .type_style(style::CAPTION_MEDIUM)
-        .border_1()
-        .when(accented, |this| {
-            this.bg(cx.theme().primary)
-                .border_color(cx.theme().primary)
-                .text_color(cx.theme().primary_foreground)
-        })
-        .when(!accented, |this| {
-            this.bg(ink(c::MUTED, cx))
-                .border_color(ink(c::HAIRLINE, cx))
-                .text_color(ink(c::MUTED_FOREGROUND, cx))
-        })
-        .child(text.into())
+        .child(status_badge(variant, label))
+}
+
+/// Direct constructor for Cell quiet status `Badge` with 6px semantic indicator dot.
+pub fn status_badge(variant: BadgeVariant, label: impl Into<SharedString>) -> Badge {
+    Badge::new(label).variant(variant).dot(true)
 }
 
 /// Direct constructor for canonical Cell `Badge` components.
@@ -230,6 +222,14 @@ pub fn mode_selector_full_width(
     mode_selector_sized(view, true, cx)
 }
 
+fn mode_key(mode: crate::domain::RunMode) -> &'static str {
+    match mode {
+        crate::domain::RunMode::Rule => "rule",
+        crate::domain::RunMode::Global => "global",
+        crate::domain::RunMode::Direct => "direct",
+    }
+}
+
 fn mode_selector_sized(
     view: &crate::view::MainView,
     full_width: bool,
@@ -237,62 +237,52 @@ fn mode_selector_sized(
 ) -> impl IntoElement {
     use crate::{domain::RunMode, ui::UiAction};
     const MODES: [RunMode; 3] = [RunMode::Rule, RunMode::Global, RunMode::Direct];
+    let lang = view.lang();
     let disabled = view.state.mode.is_none() || view.is_pending(&["mode"]);
-    let track_look = Look::new()
-        .fill(ink(c::MUTED, cx))
-        .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
-        .clip();
-    h_flex()
+    let current = view.state.mode.map_or("", mode_key);
+    let items: Vec<SegmentItem> = MODES
+        .into_iter()
+        .map(|mode| SegmentItem::new(mode_key(mode), super::home::mode_label(lang, mode)))
+        .collect();
+    let entity = cx.entity();
+    let seg_id = if full_width {
+        "mode-group-full-segmented"
+    } else {
+        "mode-group-segmented"
+    };
+    let segmented = Segmented::new(seg_id, items, current)
+        .glass(true)
+        .full_width()
+        .disabled(disabled)
+        .on_change(move |value, _, cx| {
+            let next = match value.as_ref() {
+                "global" => RunMode::Global,
+                "direct" => RunMode::Direct,
+                _ => RunMode::Rule,
+            };
+            entity.update(cx, |this, cx| {
+                this.dispatch(UiAction::SetMode(next), cx);
+            });
+        });
+
+    div()
         .id("mode-group")
-        .when(full_width, |group| group.w_full())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .p(px(space::_2))
-        .gap(px(space::_2))
-        .when(disabled, |group| group.opacity(DISABLED))
-        .children(MODES.map(|mode| {
-            let active = view.state.mode == Some(mode);
-            let item_look = if active {
-                Look::new()
-                    .fill(ink(c::SEGMENT_THUMB, cx))
-                    .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
-            } else if disabled {
-                Look::new()
-            } else {
-                Look::new()
-                    .hover(ink(c::HOVER, cx))
-                    .press(ink(c::ACCENT_PRESSED, cx))
-            };
-            let item_fg = if active {
-                ink(c::FOREGROUND, cx)
-            } else {
-                ink(c::MUTED_FOREGROUND, cx)
-            };
+        .debug_selector(|| "mode-group".into())
+        .relative()
+        .when(full_width, |el| el.w_full())
+        .when(!full_width, |el| el.flex_shrink_0().w(px(204.)))
+        .child(segmented)
+        .child(
             div()
-                .id(SharedString::from(format!("mode-{mode:?}")))
-                .debug_selector(move || format!("mode-{mode:?}"))
+                .absolute()
+                .inset_0()
                 .flex()
-                .items_center()
-                .justify_center()
-                .h_full()
-                .px(px(space::_10))
-                .when(full_width, |el| el.flex_1().min_w_0())
-                .when(!full_width, |el| el.min_w(px(64.)))
-                .type_style(if active {
-                    style::LABEL_MEDIUM
-                } else {
-                    style::LABEL
-                })
-                .whitespace_nowrap()
-                .text_color(item_fg)
-                .when(!disabled, |el| {
-                    el.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dispatch(UiAction::SetMode(mode), cx);
-                        }))
-                })
-                .when(disabled, |el| el.cursor_not_allowed())
-                .child(super::home::mode_label(view.lang(), mode))
-                .capsule_look(item_look)
-        }))
-        .capsule_look(track_look)
+                .flex_row()
+                .children(MODES.map(|mode| {
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .debug_selector(move || format!("mode-{mode:?}"))
+                })),
+        )
 }

@@ -1,25 +1,24 @@
 use super::{MIDDLE_PANE_LEFT_INSET, MIDDLE_PANE_RIGHT_INSET, ProxyPage, TOOLBAR_ICON_SIZE};
 use crate::{
+    cell_bridge,
     i18n::{Lang, fmt, tr},
     pages::filters::{cmp_ignore_case, contains_ignore_case},
     ui::UiAction,
 };
 use cell_ui::palette as c;
 use cell_ui::prelude::{
-    Button as CellButton, ButtonVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _,
-    ink,
+    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Icon as CellIcon,
+    Menu as CellMenu, MenuItem, Placement, SearchField, Side, TwExt as _, TwSurfaceExt as _, ink,
 };
 use cell_ui::tip;
-use cell_ui::tokens::{icon as I, radius, role::{control, line}, space, style};
+use cell_ui::tokens::{icon as I, role::line, space, style};
 use gpui_kit::component::{
-    Selectable as _, StyledExt as _,
-    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
-    input::{InputEvent, Input, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct GroupFilter {
@@ -270,23 +269,43 @@ pub(super) fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
     max_label_width + chrome
 }
 
-fn cell_dropdown_variant(active: bool, cx: &App) -> ButtonCustomVariant {
-    let fill = if active {
-        ink(c::SIDEBAR_SELECTED, cx)
-    } else {
-        ink(c::CARD, cx)
-    };
-    ButtonCustomVariant::new(cx)
-        .foreground(ink(c::FOREGROUND, cx))
-        .color(fill)
-        .hover(ink(c::ACCENT, cx))
-        .active(ink(c::ACCENT_PRESSED, cx))
+#[derive(IntoElement)]
+struct PillTrigger {
+    id: ElementId,
+    btn_id: ElementId,
+    debug_id: SharedString,
+    tooltip_text: SharedString,
+    label: SharedString,
+    icon: CellIcon,
+    active: bool,
+    is_open: bool,
+    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+}
+
+impl RenderOnce for PillTrigger {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .id(self.id)
+            .debug_selector(move || self.debug_id.to_string())
+            .flex_shrink_0()
+            .tooltip(tip(self.tooltip_text))
+            .child(cell_bridge::cell_menu_pill_trigger(
+                self.btn_id,
+                self.label,
+                Some(self.icon),
+                self.active,
+                self.is_open,
+                self.on_click,
+                cx,
+            ))
+    }
 }
 
 pub(super) fn render(
     group: usize,
     page: &mut ProxyPage,
     hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let entry = &page.snapshot.groups[group];
@@ -482,12 +501,17 @@ pub(super) fn render(
         .border_color(hairline)
         .child(identity_row)
         .when(page.filters_expanded, |band| {
-            band.child(render_filters(group, page, cx))
+            band.child(render_filters(group, page, window, cx))
         })
         .into_any_element()
 }
 
-fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> impl IntoElement {
+fn render_filters(
+    group: usize,
+    page: &ProxyPage,
+    window: &mut Window,
+    cx: &mut Context<ProxyPage>,
+) -> impl IntoElement {
     let entry = &page.snapshot.groups[group];
     let name = entry.name.clone();
     let lang = page.lang;
@@ -513,20 +537,161 @@ fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -
         1 => "proxies.sort_name_short",
         _ => "proxies.sort_default_short",
     };
-    let sort_label = fmt(
+    let sort_label: SharedString = fmt(
         lang,
         "proxies.sort_trigger",
         &[("value", tr(lang, sort_short_key))],
-    );
+    )
+    .into();
     let filter_value = match (udp_only, available) {
         (false, false) => tr(lang, "proxies.filter_all").to_owned(),
         (true, false) => tr(lang, "proxies.filter_udp_only").to_owned(),
         (false, true) => tr(lang, "proxies.hide_unavailable").to_owned(),
         (true, true) => fmt(lang, "proxies.filter_count", &[("count", "2")]),
     };
-    let filter_label = fmt(lang, "proxies.filter_trigger", &[("value", &filter_value)]);
-    let fg = ink(c::FOREGROUND, cx);
-    let glyph = ink(c::GLYPH, cx);
+    let filter_label: SharedString =
+        fmt(lang, "proxies.filter_trigger", &[("value", &filter_value)]).into();
+    let divider_color = ink(c::HAIRLINE, cx);
+
+    let sort_dropdown = {
+        let sort_label_tip = sort_label.clone();
+        let sort_label_btn = sort_label.clone();
+        cell_bridge::cell_dropdown(
+            ("node-sort-dd", group),
+            Placement::new(Side::Below, Align::End),
+            window,
+            cx,
+            move |is_open, toggle| {
+                PillTrigger {
+                    id: ("node-sort", group).into(),
+                    btn_id: ("node-sort-trigger", group).into(),
+                    debug_id: format!("node-sort-{group}").into(),
+                    tooltip_text: sort_label_tip,
+                    label: sort_label_btn,
+                    icon: CellIcon::ArrowUpDown,
+                    active: sort != 0,
+                    is_open,
+                    on_click: toggle,
+                }
+                .into_any_element()
+            },
+            move |dismiss| {
+                let mut menu = CellMenu::new(("node-sort-menu", group)).width(184.);
+                for (value, key) in [
+                    (0u8, "proxies.sort_default_short"),
+                    (2u8, "proxies.sort_delay_asc"),
+                    (1u8, "proxies.sort_name_asc"),
+                ] {
+                    let entity = sort_entity.clone();
+                    let name = sort_name.clone();
+                    let dismiss_item = dismiss.clone();
+                    let checked = sort == value;
+                    menu = menu.item(
+                        MenuItem::new(
+                            SharedString::from(format!("node-sort-item-{group}-{value}")),
+                            tr(lang, key),
+                        )
+                        .active(checked)
+                        .trailing(checked.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            dismiss_item(window, cx);
+                            let _ = entity.update(cx, |this, cx| {
+                                this.set_group_sort(&name, value, cx);
+                            });
+                        }),
+                    );
+                }
+                menu
+            },
+        )
+    };
+
+    let filter_dropdown = {
+        let filter_label_tip = filter_label.clone();
+        let filter_label_btn = filter_label.clone();
+        cell_bridge::cell_dropdown(
+            ("node-filter-dd", group),
+            Placement::new(Side::Below, Align::End),
+            window,
+            cx,
+            move |is_open, toggle| {
+                PillTrigger {
+                    id: ("node-filter", group).into(),
+                    btn_id: ("node-filter-trigger", group).into(),
+                    debug_id: format!("node-filter-{group}").into(),
+                    tooltip_text: filter_label_tip,
+                    label: filter_label_btn,
+                    icon: CellIcon::Filter,
+                    active: active_filters > 0,
+                    is_open,
+                    on_click: toggle,
+                }
+                .into_any_element()
+            },
+            move |dismiss| {
+                let udp_entity = filter_entity.clone();
+                let udp_name = filter_name.clone();
+                let udp_dismiss = dismiss.clone();
+                let avail_entity = filter_entity.clone();
+                let avail_name = filter_name.clone();
+                let avail_dismiss = dismiss.clone();
+                let reset_entity = filter_entity.clone();
+                let reset_name = filter_name.clone();
+                let reset_dismiss = dismiss.clone();
+                CellMenu::new(("node-filter-menu", group))
+                    .width(208.)
+                    .item(
+                        MenuItem::new(
+                            ("node-filter-udp", group),
+                            tr(lang, "proxies.filter_udp_only"),
+                        )
+                        .active(udp_only)
+                        .trailing(udp_only.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            udp_dismiss(window, cx);
+                            let _ = udp_entity.update(cx, |this, cx| {
+                                this.toggle_group_udp_only(&udp_name, cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        MenuItem::new(
+                            ("node-filter-avail", group),
+                            tr(lang, "proxies.hide_unavailable"),
+                        )
+                        .active(available)
+                        .trailing(available.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            avail_dismiss(window, cx);
+                            let _ = avail_entity.update(cx, |this, cx| {
+                                this.toggle_group_available_only(&avail_name, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        div()
+                            .my_n(space::_4)
+                            .mx_n(space::_8)
+                            .h(px(line::HAIRLINE))
+                            .bg(divider_color),
+                    )
+                    .item(
+                        MenuItem::new(
+                            ("node-filter-reset", group),
+                            tr(lang, "proxies.filter_reset"),
+                        )
+                        .icon(CellIcon::Undo)
+                        .disabled(active_filters == 0)
+                        .on_click(move |_, window, cx| {
+                            reset_dismiss(window, cx);
+                            let _ = reset_entity.update(cx, |this, cx| {
+                                this.reset_group_filter_flags(&reset_name, cx);
+                            });
+                        }),
+                    )
+            },
+        )
+    };
 
     h_flex()
         .w_full()
@@ -538,147 +703,20 @@ fn render_filters(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -
                 .debug_selector(move || format!("group-search-{group}"))
                 .flex_1()
                 .min_w_n(96.)
-                .h_n(control::SMALL)
                 .when_some(page.group_searches.get(&name), |slot, search| {
-                    slot.child(Styled::h(
-                        Input::new(search)
-                            .rounded(px(radius::CONTROL))
-                            .cleanable(true)
-                            .prefix(CellIcon::Search.el(I::SM, glyph)),
-                        px(control::SMALL),
-                    ))
+                    slot.child(SearchField::new(search))
                 }),
         )
         .when(shown_count != total_count, |bar| {
             bar.child(
-                h_flex()
+                div()
                     .flex_shrink_0()
-                    .h_n(24.)
-                    .px_n(space::_8)
-                    .items_center()
-                    .mono()
-                    .type_style(style::CAPTION_MEDIUM.tabular())
-                    .fg(cx)
-                    .child(format!("{shown_count}/{total_count}"))
-                    .capsule_look(
-                        Look::new()
-                            .fill(ink(c::SIDEBAR_SELECTED, cx))
-                            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx)),
+                    .child(
+                        Badge::new(format!("{shown_count}/{total_count}"))
+                            .variant(BadgeVariant::Tinted),
                     ),
             )
         })
-        .child(
-            Button::new(("node-sort", group))
-                .debug_selector(move || format!("node-sort-{group}"))
-                .h_n(control::SMALL)
-                .px_n(space::_12)
-                .flex_shrink_0()
-                .rounded(px(radius::FULL))
-                .border_1()
-                .border_color(if sort != 0 {
-                    ink(c::HAIRLINE_STRONG, cx)
-                } else {
-                    ink(c::HAIRLINE, cx)
-                })
-                .custom(cell_dropdown_variant(sort != 0, cx))
-                .cursor_pointer()
-                .dropdown_caret(false)
-                .selected(sort != 0)
-                .tooltip(sort_label.clone())
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_n(space::_6)
-                        .type_style(style::LABEL)
-                        .text_color(fg)
-                        .child(CellIcon::ArrowUpDown.el(I::SM, glyph))
-                        .child(sort_label)
-                        .child(CellIcon::ChevronDown.el(I::XS, glyph)),
-                )
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (value, key) in [
-                        (0u8, "proxies.sort_default_short"),
-                        (2u8, "proxies.sort_delay_asc"),
-                        (1u8, "proxies.sort_name_asc"),
-                    ] {
-                        let entity = sort_entity.clone();
-                        let name = sort_name.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(tr(lang, key))
-                                .checked(sort == value)
-                                .on_click(move |_, _, cx| {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.set_group_sort(&name, value, cx);
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
-        .child(
-            Button::new(("node-filter", group))
-                .debug_selector(move || format!("node-filter-{group}"))
-                .h_n(control::SMALL)
-                .px_n(space::_12)
-                .flex_shrink_0()
-                .rounded(px(radius::FULL))
-                .border_1()
-                .border_color(if active_filters > 0 {
-                    ink(c::HAIRLINE_STRONG, cx)
-                } else {
-                    ink(c::HAIRLINE, cx)
-                })
-                .custom(cell_dropdown_variant(active_filters > 0, cx))
-                .cursor_pointer()
-                .dropdown_caret(false)
-                .selected(active_filters > 0)
-                .tooltip(filter_label.clone())
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_n(space::_6)
-                        .type_style(style::LABEL)
-                        .text_color(fg)
-                        .child(CellIcon::Filter.el(I::SM, glyph))
-                        .child(filter_label)
-                        .child(CellIcon::ChevronDown.el(I::XS, glyph)),
-                )
-                .dropdown_menu(move |menu, _, _| {
-                    let udp_entity = filter_entity.clone();
-                    let udp_name = filter_name.clone();
-                    let avail_entity = filter_entity.clone();
-                    let avail_name = filter_name.clone();
-                    let reset_entity = filter_entity.clone();
-                    let reset_name = filter_name.clone();
-                    menu.item(
-                        PopupMenuItem::new(tr(lang, "proxies.filter_udp_only"))
-                            .checked(udp_only)
-                            .on_click(move |_, _, cx| {
-                                let _ = udp_entity.update(cx, |this, cx| {
-                                    this.toggle_group_udp_only(&udp_name, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(tr(lang, "proxies.hide_unavailable"))
-                            .checked(available)
-                            .on_click(move |_, _, cx| {
-                                let _ = avail_entity.update(cx, |this, cx| {
-                                    this.toggle_group_available_only(&avail_name, cx);
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(tr(lang, "proxies.filter_reset"))
-                            .disabled(active_filters == 0)
-                            .on_click(move |_, _, cx| {
-                                let _ = reset_entity.update(cx, |this, cx| {
-                                    this.reset_group_filter_flags(&reset_name, cx);
-                                });
-                            }),
-                    )
-                }),
-        )
+        .child(sort_dropdown)
+        .child(filter_dropdown)
 }

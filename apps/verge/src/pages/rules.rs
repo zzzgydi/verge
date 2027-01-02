@@ -3,6 +3,7 @@ mod catalog;
 use super::components::{PageHeader, full_bleed_topbar};
 use super::filters;
 use crate::appearance::metrics;
+use crate::cell_bridge;
 use crate::domain::{ProviderKind, ProviderSummary, RuleEntry, TAILSCALE_PROXY};
 use crate::i18n::{self, Lang, tr};
 use crate::tap::TAP_PROXY_NAME;
@@ -12,17 +13,12 @@ use cell_ui::palette as c;
 use cell_ui::theme::{self as cell_theme, ink, ink_alpha};
 use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::{
-    Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, EmptySize, Icon as CellIcon,
-    Look, Rounding, SegmentItem, Segmented, SurfaceExt as _, Tone, TwExt as _, motion,
+    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, EmptySize,
+    Icon as CellIcon, Look, Menu, MenuItem, Placement, Rounding, SegmentItem, Segmented, Side,
+    SurfaceExt as _, Tone, TwExt as _, motion,
 };
 use gpui_kit::component::{
-    Sizable as _, StyledExt as _, WindowExt as _,
-    button::{Button as KitButton, ButtonVariants as _},
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
-    notification::Notification,
-    scroll::Scrollbar,
-    tooltip::Tooltip,
+    WindowExt as _, h_flex, notification::Notification, scroll::Scrollbar, tooltip::Tooltip,
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -132,8 +128,8 @@ impl TargetCategory {
         match self {
             Self::Proxy => c::PRIMARY,
             Self::Direct => c::SUCCESS,
-            Self::Tailscale => c::AZURE,
-            Self::Tap => c::NEON,
+            Self::Tailscale => c::INFO,
+            Self::Tap => c::MUTED_FOREGROUND,
             Self::Reject => c::DESTRUCTIVE,
             Self::Pass => c::WARNING,
         }
@@ -859,80 +855,148 @@ struct RuleChoiceSpec {
     set: fn(&mut MainView, Option<String>),
 }
 
+#[derive(IntoElement)]
+struct RuleChoice {
+    id: &'static str,
+    lang: Lang,
+    label_key: &'static str,
+    width: f32,
+    selected: Option<String>,
+    fallback_display: Option<String>,
+    options: Rc<Vec<(String, String)>>,
+    entity: WeakEntity<MainView>,
+    set: fn(&mut MainView, Option<String>),
+}
+
+impl RenderOnce for RuleChoice {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // filters::choices uses the value itself as the display label.
+        let value = self
+            .selected
+            .as_deref()
+            .or(self.fallback_display.as_deref())
+            .unwrap_or_else(|| tr(self.lang, "filters.all"));
+        let label = format!("{}: {value}", tr(self.lang, self.label_key));
+        let tip = label.clone();
+        let active = self.selected.is_some() || self.fallback_display.is_some();
+        let all_checked = !active;
+        let id = self.id;
+        let base_id = std::sync::Arc::new(ElementId::from(id));
+        let child_id = |name: &'static str| ElementId::NamedChild(base_id.clone(), name.into());
+        let lang = self.lang;
+        let width = self.width;
+        let selected = self.selected;
+        let fallback_display = self.fallback_display;
+        let options = self.options;
+        let entity = self.entity;
+        let set = self.set;
+
+        let dropdown = cell_bridge::cell_dropdown(
+            id,
+            Placement::new(Side::Below, Align::Start).gap(space::_6),
+            window,
+            cx,
+            |is_open, toggle| {
+                div()
+                    .id(child_id("tip"))
+                    .flex_none()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(cell_bridge::CellMenuPillTrigger::new(
+                        child_id("trigger"),
+                        label,
+                        None,
+                        active,
+                        is_open,
+                        toggle,
+                    ))
+                    .into_any_element()
+            },
+            |dismiss| {
+                let mut menu = Menu::new(child_id("menu")).width(width.max(180.));
+                let dismiss_all = dismiss.clone();
+                let entity_all = entity.clone();
+                menu = menu.item(
+                    MenuItem::new(child_id("all"), tr(lang, "filters.all"))
+                        .active(all_checked)
+                        .trailing(all_checked.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            dismiss_all(window, cx);
+                            let _ = entity_all.update(cx, |view, cx| {
+                                set(view, None);
+                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                        }),
+                );
+                if selected.is_none()
+                    && let Some(active_category) = &fallback_display
+                {
+                    let dismiss_cat = dismiss.clone();
+                    menu = menu.item(
+                        MenuItem::new(child_id("active-category"), active_category.clone())
+                            .active(true)
+                            .trailing(Some(CellIcon::Check))
+                            .on_click(move |_, window, cx| {
+                                dismiss_cat(window, cx);
+                            }),
+                    );
+                }
+                let missing = selected
+                    .as_ref()
+                    .filter(|sel| !options.iter().any(|(val, _)| val == *sel))
+                    .map(|val| (val.clone(), val.clone()));
+                for (ix, (val, text)) in options.iter().chain(missing.iter()).enumerate() {
+                    let checked = selected.as_deref() == Some(val.as_str());
+                    let val = val.clone();
+                    let entity = entity.clone();
+                    let dismiss = dismiss.clone();
+                    menu = menu.item(
+                        MenuItem::new(
+                            ElementId::NamedInteger(format!("{id}-opt").into(), ix as u64),
+                            text.clone(),
+                        )
+                        .active(checked)
+                        .trailing(checked.then_some(CellIcon::Check))
+                        .on_click(move |_, window, cx| {
+                            dismiss(window, cx);
+                            let _ = entity.update(cx, |view, cx| {
+                                set(view, Some(val.clone()));
+                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                        }),
+                    );
+                }
+                menu
+            },
+        );
+
+        div()
+            .debug_selector(move || id.into())
+            .w(px(width))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(dropdown)
+    }
+}
+
 fn render_rule_choice(
     lang: Lang,
     spec: RuleChoiceSpec,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    // filters::choices uses the value itself as the display label.
-    let value = spec
-        .selected
-        .as_deref()
-        .or(spec.fallback_display.as_deref())
-        .unwrap_or_else(|| tr(lang, "filters.all"));
-    let label = format!("{}: {value}", tr(lang, spec.label_key));
-    let entity = cx.entity().downgrade();
-    let id = spec.id;
-    let set = spec.set;
-    let all_checked = spec.selected.is_none() && spec.fallback_display.is_none();
-    let selected = spec.selected;
-    let fallback_display = spec.fallback_display;
-    let options = spec.options;
-    KitButton::new(id)
-        .debug_selector(move || id.into())
-        .small()
-        .cursor_pointer()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .w(px(spec.width))
-        .flex_shrink_0()
-        .outline()
-        .dropdown_caret(true)
-        .tooltip(label.clone())
-        .label(label)
-        .dropdown_menu(move |menu, _, _| {
-            let mut menu = menu.scrollable(true).max_h(px(300.)).item(
-                PopupMenuItem::new(tr(lang, "filters.all"))
-                    .checked(all_checked)
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, _, cx| {
-                            let _ = entity.update(cx, |view, cx| {
-                                set(view, None);
-                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            });
-                        }
-                    }),
-            );
-            if selected.is_none()
-                && let Some(active_category) = &fallback_display
-            {
-                menu = menu
-                    .item(PopupMenuItem::new(active_category.clone()).checked(true))
-                    .separator();
-            }
-            let missing = selected
-                .as_ref()
-                .filter(|selected| !options.iter().any(|(value, _)| value == *selected))
-                .map(|value| (value.clone(), value.clone()));
-            options
-                .iter()
-                .chain(missing.iter())
-                .fold(menu, |menu, (value, text)| {
-                    let checked = selected.as_deref() == Some(value.as_str());
-                    let value = value.clone();
-                    let entity = entity.clone();
-                    menu.item(PopupMenuItem::new(text.clone()).checked(checked).on_click(
-                        move |_, _, cx| {
-                            let _ = entity.update(cx, |view, cx| {
-                                set(view, Some(value.clone()));
-                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            });
-                        },
-                    ))
-                })
-        })
+    RuleChoice {
+        id: spec.id,
+        lang,
+        label_key: spec.label_key,
+        width: spec.width,
+        selected: spec.selected,
+        fallback_display: spec.fallback_display,
+        options: spec.options,
+        entity: cx.entity().downgrade(),
+        set: spec.set,
+    }
 }
 
 fn render_rules_toolbar_band(
@@ -1458,9 +1522,9 @@ fn render_provider_row(
     let name = provider.name.clone();
     let name_tip = name.clone();
     let kind = provider.kind;
-    let (kind_label, kind_tone) = match kind {
-        ProviderKind::Rule => (tr(lang, "rules.provider_kind.rule"), c::PRIMARY),
-        ProviderKind::Proxy => (tr(lang, "rules.provider_kind.proxy"), c::AZURE),
+    let (kind_label, kind_variant) = match kind {
+        ProviderKind::Rule => (tr(lang, "rules.provider_kind.rule"), BadgeVariant::Tinted),
+        ProviderKind::Proxy => (tr(lang, "rules.provider_kind.proxy"), BadgeVariant::Info),
     };
     let vehicle = provider.vehicle.clone();
     let item_count = if core_running {
@@ -1515,7 +1579,7 @@ fn render_provider_row(
                         .fg(cx)
                         .child(name.clone()),
                 )
-                .child(target_badge(kind_label, kind_tone, cx)),
+                .child(Badge::new(kind_label).variant(kind_variant)),
         )
         .child(
             div()
@@ -1595,7 +1659,7 @@ fn render_provider_row(
 
 fn rule_kind_badge(kind: &str, accented: bool) -> AnyElement {
     let variant = if accented {
-        BadgeVariant::Primary
+        BadgeVariant::Tinted
     } else {
         BadgeVariant::Secondary
     };
@@ -1606,49 +1670,24 @@ fn rule_kind_badge(kind: &str, accented: bool) -> AnyElement {
         .into_any_element()
 }
 
-pub(super) fn target_badge(label: &str, tone: Tone, cx: &App) -> AnyElement {
-    if tone == c::PRIMARY {
-        return div()
-            .max_w_full()
-            .overflow_hidden()
-            .child(Badge::new(label.to_owned()).variant(BadgeVariant::Outline))
-            .into_any_element();
-    }
-    if tone == c::DESTRUCTIVE {
-        return div()
-            .max_w_full()
-            .overflow_hidden()
-            .child(Badge::new(label.to_owned()).variant(BadgeVariant::Danger))
-            .into_any_element();
-    }
-    if tone == c::MUTED_FOREGROUND {
-        return div()
-            .max_w_full()
-            .overflow_hidden()
-            .child(Badge::new(label.to_owned()).variant(BadgeVariant::Secondary))
-            .into_any_element();
-    }
-    let dark = cell_theme::is_dark(cx);
-    let fg = ink(tone, cx);
-    let look = Look::new()
-        .fill(ink_alpha(tone, if dark { 0.16 } else { 0.10 }, cx))
-        .border(
-            line::HAIRLINE,
-            ink_alpha(tone, if dark { 0.36 } else { 0.24 }, cx),
-        );
+pub(super) fn target_badge(label: &str, tone: Tone, _cx: &App) -> AnyElement {
+    let (variant, dot) = if tone == c::SUCCESS {
+        (BadgeVariant::Success, true)
+    } else if tone == c::INFO {
+        (BadgeVariant::Info, true)
+    } else if tone == c::WARNING {
+        (BadgeVariant::Warning, true)
+    } else if tone == c::DESTRUCTIVE {
+        (BadgeVariant::Danger, false)
+    } else if tone == c::PRIMARY {
+        (BadgeVariant::Tinted, false)
+    } else {
+        (BadgeVariant::Secondary, false)
+    };
     div()
         .max_w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap_n(space::_6)
-        .py_n(space::_2)
-        .px_n(space::_8)
-        .type_style(style::LABEL_MEDIUM)
-        .text_color(fg)
-        .child(div().sq(5.).round_full().bg(fg))
-        .child(div().min_w_0().truncate().child(label.to_owned()))
-        .surface(Rounding::capsule(), look)
+        .overflow_hidden()
+        .child(Badge::new(label.to_owned()).variant(variant).dot(dot))
         .into_any_element()
 }
 

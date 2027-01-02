@@ -23,7 +23,7 @@ use crate::{
     domain::{AppError, ProfileId},
     i18n::{self, Lang, tr},
     mcp::backend::McpNodeSummary,
-    pages::{components::tag_pill, filters::contains_ignore_case},
+    pages::filters::contains_ignore_case,
     ui::UiAction,
     view::MainView,
 };
@@ -31,16 +31,17 @@ use cell_ui::palette as c;
 use cell_ui::prelude::{Look, TwExt as _, TwSurfaceExt as _, ink};
 use cell_ui::tokens::{icon as I, radius, space, style};
 use cell_ui::{
-    Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon,
-    SegmentItem as CellSegmentItem, Segmented as CellSegmented, Switch as CellSwitch,
-    SwitchSize as CellSwitchSize,
+    Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
+    ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
+    SearchField as CellSearchField, SegmentItem as CellSegmentItem, Segmented as CellSegmented,
+    Switch as CellSwitch, SwitchSize as CellSwitchSize,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Editor, EditorState, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
@@ -139,7 +140,6 @@ impl PipelineOpKind {
     }
 
     fn pill_color(self, cx: &App) -> Hsla {
-        let dark = cx.theme().is_dark();
         match self {
             Self::ProxyNode => cx.theme().primary,
             Self::ChainProvider => appearance::tailscale_outbound_color(cx),
@@ -148,13 +148,7 @@ impl PipelineOpKind {
             Self::PrependRules | Self::AppendRules => cx.theme().success,
             Self::RemoveRules => cx.theme().danger,
             Self::RawYaml => cx.theme().warning,
-            Self::Js => {
-                if dark {
-                    rgb(0x2dd4bf).into()
-                } else {
-                    rgb(0x0f766e).into()
-                }
-            }
+            Self::Js => ink(c::INFO, cx),
         }
     }
 }
@@ -2529,11 +2523,13 @@ fn render_step_row(
                                                     .debug_selector(|| {
                                                         "pipeline-pinned-badge".into()
                                                     })
-                                                    .child(tag_pill(
-                                                        tr(lang, "pipeline.badge.pinned_routes"),
-                                                        true,
-                                                        cx,
-                                                    )),
+                                                    .child(
+                                                        CellBadge::new(tr(
+                                                            lang,
+                                                            "pipeline.badge.pinned_routes",
+                                                        ))
+                                                        .variant(CellBadgeVariant::Tinted),
+                                                    ),
                                             )
                                         }),
                                 )
@@ -2904,7 +2900,7 @@ fn render_step_form(
         .child(
             field_block(
                 tr(lang, "pipeline.field.name"),
-                Input::new(&form.name_input).small().readonly(busy),
+                CellInput::new(&form.name_input).disabled(busy),
                 cx,
             )
             .flex_1()
@@ -2913,10 +2909,7 @@ fn render_step_form(
         .child(
             field_block(
                 tr(lang, "pipeline.field.id"),
-                Input::new(&form.id_input)
-                    .small()
-                    .readonly(busy || is_pinned)
-                    .disabled(is_pinned),
+                CellInput::new(&form.id_input).disabled(busy || is_pinned),
                 cx,
             )
             .w(px(180.)),
@@ -3050,7 +3043,7 @@ fn render_step_form(
                                             .flex_1()
                                             .min_w_0()
                                             .font_family(mono.clone())
-                                            .child(Input::new(node_id).small().readonly(busy)),
+                                            .child(CellInput::new(node_id).disabled(busy)),
                                     )
                                     .child(
                                         Button::new(SharedString::from(format!(
@@ -3108,7 +3101,7 @@ fn render_step_form(
                 }
                 ProxyTargetMode::Proxy => field_block(
                     tr(lang, "pipeline.field.proxy_name"),
-                    Input::new(proxy).small().readonly(busy),
+                    CellInput::new(proxy).disabled(busy),
                     cx,
                 )
                 .w_full()
@@ -3136,7 +3129,7 @@ fn render_step_form(
                 .into_any_element(),
                 ProxyTargetMode::Uri => field_block(
                     tr(lang, "pipeline.field.proxy_uri"),
-                    Input::new(uri).small().readonly(busy),
+                    CellInput::new(uri).disabled(busy),
                     cx,
                 )
                 .w_full()
@@ -3196,7 +3189,7 @@ fn render_step_form(
                         .child(
                             field_block(
                                 tr(lang, "pipeline.field.alias"),
-                                Input::new(alias).small().readonly(busy),
+                                CellInput::new(alias).disabled(busy),
                                 cx,
                             )
                             .flex_1()
@@ -3205,7 +3198,7 @@ fn render_step_form(
                         .child(
                             field_block(
                                 tr(lang, "pipeline.field.dialer"),
-                                Input::new(dialer).small().readonly(busy),
+                                CellInput::new(dialer).disabled(busy),
                                 cx,
                             )
                             .flex_1()
@@ -3242,7 +3235,7 @@ fn render_step_form(
                     .child(
                         field_block(
                             tr(lang, "pipeline.field.provider"),
-                            Input::new(provider).small().readonly(busy),
+                            CellInput::new(provider).disabled(busy),
                             cx,
                         )
                         .flex_1()
@@ -3251,7 +3244,7 @@ fn render_step_form(
                     .child(
                         field_block(
                             tr(lang, "pipeline.field.dialer"),
-                            Input::new(dialer).small().readonly(busy),
+                            CellInput::new(dialer).disabled(busy),
                             cx,
                         )
                         .flex_1()
@@ -3264,7 +3257,7 @@ fn render_step_form(
                     div()
                         .w_full()
                         .font_family(mono.clone())
-                        .child(Input::new(override_expr).small().readonly(busy)),
+                        .child(CellInput::new(override_expr).disabled(busy)),
                     cx,
                 )
                 .w_full(),
@@ -3329,7 +3322,7 @@ fn render_step_form(
                         .child(
                             field_block(
                                 tr(lang, "pipeline.field.group"),
-                                Input::new(group).small().readonly(busy),
+                                CellInput::new(group).disabled(busy),
                                 cx,
                             )
                             .flex_1()
@@ -3373,7 +3366,7 @@ fn render_step_form(
                         .child(
                             field_block(
                                 tr(lang, "pipeline.field.include_regex"),
-                                Input::new(include_regex).small().readonly(busy),
+                                CellInput::new(include_regex).disabled(busy),
                                 cx,
                             )
                             .flex_1()
@@ -3382,7 +3375,7 @@ fn render_step_form(
                         .child(
                             field_block(
                                 tr(lang, "pipeline.field.exclude_regex"),
-                                Input::new(exclude_regex).small().readonly(busy),
+                                CellInput::new(exclude_regex).disabled(busy),
                                 cx,
                             )
                             .flex_1()
@@ -3398,7 +3391,7 @@ fn render_step_form(
                             .child(
                                 field_block(
                                     tr(lang, "pipeline.field.health_url"),
-                                    Input::new(url).small().readonly(busy),
+                                    CellInput::new(url).disabled(busy),
                                     cx,
                                 )
                                 .flex_1()
@@ -3407,7 +3400,7 @@ fn render_step_form(
                             .child(
                                 field_block(
                                     tr(lang, "pipeline.field.health_interval"),
-                                    Input::new(interval).small().readonly(busy),
+                                    CellInput::new(interval).disabled(busy),
                                     cx,
                                 )
                                 .w(px(140.)),
@@ -3428,7 +3421,7 @@ fn render_step_form(
             .child(
                 field_block(
                     tr(lang, "pipeline.field.group"),
-                    Input::new(group).small().readonly(busy),
+                    CellInput::new(group).disabled(busy),
                     cx,
                 )
                 .w_full(),
@@ -3441,7 +3434,7 @@ fn render_step_form(
                     .child(
                         field_block(
                             tr(lang, "pipeline.field.include_regex"),
-                            Input::new(include_regex).small().readonly(busy),
+                            CellInput::new(include_regex).disabled(busy),
                             cx,
                         )
                         .flex_1()
@@ -3450,7 +3443,7 @@ fn render_step_form(
                     .child(
                         field_block(
                             tr(lang, "pipeline.field.exclude_regex"),
-                            Input::new(exclude_regex).small().readonly(busy),
+                            CellInput::new(exclude_regex).disabled(busy),
                             cx,
                         )
                         .flex_1()
@@ -3661,7 +3654,7 @@ fn render_step_form(
                         div()
                             .w_full()
                             .font_family(mono.clone())
-                            .child(Input::new(file).small().readonly(busy)),
+                            .child(CellInput::new(file).disabled(busy)),
                         cx,
                     )
                     .w_full()
@@ -4157,21 +4150,13 @@ fn render_node_ref_card(
                                 .child(node.name.clone()),
                         )
                         .when(!proto.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(5.))
-                                    .py(px(0.5))
-                                    .rounded(px(4.))
-                                    .bg(cx.theme().muted)
-                                    .font_family(mono.clone())
-                                    .text_size(px(10.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(proto),
-                            )
+                            row.child(CellBadge::new(proto).variant(CellBadgeVariant::Secondary))
                         })
                         .when(node.hidden, |row| {
-                            row.child(tag_pill(tr(lang, "pipeline.node_picker.hidden"), false, cx))
+                            row.child(
+                                CellBadge::new(tr(lang, "pipeline.node_picker.hidden"))
+                                    .variant(CellBadgeVariant::Secondary),
+                            )
                         }),
                 )
                 .child(
@@ -4323,12 +4308,7 @@ fn open_node_picker_dialog(
                     .debug_selector(|| "pipeline-node-picker-search".into())
                     .flex_1()
                     .min_w(px(180.))
-                    .child(
-                        Input::new(&search_input)
-                            .small()
-                            .cleanable(true)
-                            .prefix(CellIcon::Search.el(I::SM, ink(c::GLYPH, cx))),
-                    ),
+                    .child(CellSearchField::new(&search_input)),
             )
             .child(
                 h_flex()
@@ -4482,24 +4462,18 @@ fn open_node_picker_dialog(
                                         )
                                         .when(!proto.is_empty(), |row| {
                                             row.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.))
-                                                    .py(px(0.5))
-                                                    .rounded(px(4.))
-                                                    .bg(cx.theme().muted)
-                                                    .font_family(mono.clone())
-                                                    .text_size(px(10.))
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(proto),
+                                                CellBadge::new(proto)
+                                                    .variant(CellBadgeVariant::Secondary),
                                             )
                                         })
                                         .when(opt.hidden, |row| {
-                                            row.child(tag_pill(
-                                                tr(lang, "pipeline.node_picker.hidden"),
-                                                false,
-                                                cx,
-                                            ))
+                                            row.child(
+                                                CellBadge::new(tr(
+                                                    lang,
+                                                    "pipeline.node_picker.hidden",
+                                                ))
+                                                .variant(CellBadgeVariant::Secondary),
+                                            )
                                         }),
                                 )
                                 .child(

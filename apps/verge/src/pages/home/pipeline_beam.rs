@@ -199,13 +199,13 @@ impl PipelineBeam {
 
     fn resolve_color(&self, use_secondary: bool, cx: &App) -> Hsla {
         match self.state.mode {
-            Some(RunMode::Direct) => ink(c::AZURE, cx),
-            Some(RunMode::Global) | None => ink(c::NEON, cx),
+            Some(RunMode::Direct) => ink(c::INFO, cx),
+            Some(RunMode::Global) | None => ink(c::PRIMARY, cx),
             Some(RunMode::Rule) => {
                 if use_secondary {
-                    ink(c::AZURE, cx)
+                    ink(c::INFO, cx)
                 } else {
-                    ink(c::NEON, cx)
+                    ink(c::PRIMARY, cx)
                 }
             }
         }

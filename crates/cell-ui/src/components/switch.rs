@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::foundation::tokens::role::state::DISABLED;
 use crate::foundation::tokens::role::switch as sw;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -105,10 +106,10 @@ impl RenderOnce for Switch {
         )
         .clamp(0., 1.);
 
-        // 微凹陶瓷指肚点（直径 ≈ thumb × 0.44）：开启态泛起 --neon 柔光
+        // 微凹陶瓷指肚点（直径 ≈ thumb × 0.44）：开启态泛起品牌主色（Verge Violet）柔光
         let dimple_size = (thumb * 0.44).round().max(4.);
         let dimple_fill = if on {
-            mix(ink(c::INVERSE, cx), ink(c::NEON, cx), 0.45)
+            mix(ink(c::INVERSE, cx), cx.theme().primary, 0.48)
         } else {
             ink_alpha(c::SCRIM, 0.10, cx)
         };
