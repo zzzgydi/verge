@@ -2,6 +2,7 @@
 //! redacted MCP projections for `pipeline.yaml` v1.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use base64::{
     Engine as _,
@@ -625,7 +626,7 @@ pub fn redact_proxy_uri_for_mcp(raw: &str) -> String {
     }
     out.push_str(&parts.host);
     if let Some(port) = parts.explicit_port {
-        out.push_str(&format!(":{port}"));
+        write!(out, ":{port}").unwrap();
     }
     if !parts.path.is_empty() {
         if parts.path == "/" {

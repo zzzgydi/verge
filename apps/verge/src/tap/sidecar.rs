@@ -1799,6 +1799,7 @@ mod tests {
 
     #[test]
     fn drain_stderr_captures_bounded_log_ring_and_preserves_stderr_tail() {
+        use std::fmt::Write as _;
         let mut input = String::new();
         for index in 0..(MAX_TAP_LOG_LINES + 25) {
             let level = match index % 4 {
@@ -1807,7 +1808,7 @@ mod tests {
                 2 => "DEBUG",
                 _ => "INFO",
             };
-            input.push_str(&format!("time=2026 level={level} msg=line-{index}\r\n"));
+            write!(input, "time=2026 level={level} msg=line-{index}\r\n").unwrap();
         }
         input.push_str("trailing partial line without newline");
 

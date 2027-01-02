@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,
     env, fmt, fs,
@@ -152,12 +153,14 @@ fn generate_locales(directory: &Path) {
 
     let mut source = String::from("const LOCALES: &[Locale] = &[\n");
     for (code, entries) in &locales {
-        source.push_str(&format!(
-            "    Locale {{ code: {code:?}, name: {:?}, entries: &[\n",
+        writeln!(
+            source,
+            "    Locale {{ code: {code:?}, name: {:?}, entries: &[",
             entries["language.name"]
-        ));
+        )
+        .unwrap();
         for (key, value) in entries {
-            source.push_str(&format!("        ({key:?}, {value:?}),\n"));
+            writeln!(source, "        ({key:?}, {value:?}),").unwrap();
         }
         source.push_str("    ] },\n");
     }

@@ -19,6 +19,7 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::fmt::Write as _;
 
 pub(crate) struct Form {
     name: Entity<InputState>,
@@ -211,7 +212,7 @@ pub(super) fn render(
     let mut connection = tr(lang, label).to_string();
     if ts.enabled && !checking && !no_profile {
         if let TailscaleStatus::Authorized { ipv4: Some(ip) } = status {
-            connection.push_str(&format!(" · {ip}"));
+            write!(connection, " · {ip}").unwrap();
         }
         if !rule_mode || !proxied {
             connection.push(' ');

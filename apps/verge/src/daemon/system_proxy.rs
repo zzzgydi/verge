@@ -402,15 +402,20 @@ impl Backend {
                 && let Some(snapshot) = snapshot
                 && let Err(rollback) = self.system_proxy.restore_snapshot(&snapshot)
             {
-                error
-                    .message
-                    .push_str(&format!("; proxy rollback failed: {}", rollback.message));
+                write!(
+                    error.message,
+                    "; proxy rollback failed: {}",
+                    rollback.message
+                )
+                .unwrap();
             }
             if login_changed && let Err(rollback) = self.login_item.set_mode(previous_login) {
-                error.message.push_str(&format!(
+                write!(
+                    error.message,
                     "; login item rollback failed: {}",
                     rollback.message
-                ));
+                )
+                .unwrap();
             }
             return Err(error);
         }
@@ -556,9 +561,12 @@ fn enable_and_remember<P: crate::platform::SystemProxyPlatform>(
             proxy.recover_pending().map(|_| ())
         };
         if let Err(rollback) = rollback {
-            error
-                .message
-                .push_str(&format!("; proxy recovery failed: {}", rollback.message));
+            write!(
+                error.message,
+                "; proxy recovery failed: {}",
+                rollback.message
+            )
+            .unwrap();
         }
         return Err(error);
     }
@@ -605,9 +613,12 @@ fn synchronize_owned_proxy_with<P: crate::platform::SystemProxyPlatform>(
             return Err(error);
         }
         if let Err(restore) = proxy.disable() {
-            error
-                .message
-                .push_str(&format!("; proxy recovery failed: {}", restore.message));
+            write!(
+                error.message,
+                "; proxy recovery failed: {}",
+                restore.message
+            )
+            .unwrap();
         } else {
             session.disarm_recovery_watcher();
         }

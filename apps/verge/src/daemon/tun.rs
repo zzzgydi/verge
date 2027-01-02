@@ -1802,7 +1802,7 @@ impl Backend {
                 |error| format!("Helper upgrade failed: {error}"),
             );
             if let Err(error) = cleanup {
-                detail.push_str(&format!("; failed to close old TUN lease: {error}"));
+                write!(detail, "; failed to close old TUN lease: {error}").unwrap();
             }
             return Err(self.helper_tun_failure(&detail, fallback.err()));
         }

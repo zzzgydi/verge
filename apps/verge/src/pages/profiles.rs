@@ -9,6 +9,7 @@ mod sheets;
 mod tests;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
 use crate::appearance::{self, metrics};
@@ -1690,11 +1691,13 @@ fn render_profile_overview(
             |panel| {
                 let mut notice = String::new();
                 if profile.consecutive_failures > 0 {
-                    notice.push_str(&format!(
+                    write!(
+                        notice,
                         "{} {}",
                         tr(lang, "profiles.policy.failures"),
                         profile.consecutive_failures
-                    ));
+                    )
+                    .unwrap();
                 }
                 if let Some(error) = &profile.last_error {
                     if !notice.is_empty() {

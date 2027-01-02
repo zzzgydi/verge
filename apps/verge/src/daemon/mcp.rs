@@ -1,4 +1,5 @@
 use crate::mcp::backend::TapControlArgs;
+use std::fmt::Write as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, mpsc::Sender},
@@ -6263,10 +6264,12 @@ fn handle_update_network_settings(
             apply_network_settings_transactional(backend, &next_core, next_system_proxy, next_tun)
         {
             if recover && let Err(rollback) = backend.update_core_network(current_core) {
-                error.message.push_str(&format!(
+                write!(
+                    error.message,
                     "; rollback of network settings failed: {}",
                     rollback.message
-                ));
+                )
+                .unwrap();
             }
             return Err(error);
         }
@@ -6674,10 +6677,12 @@ fn apply_network_settings_transactional(
         })
     {
         if core_changed && let Err(rollback_err) = backend.update_core_network(before_core) {
-            err.message.push_str(&format!(
+            write!(
+                err.message,
                 "; rollback of core network settings failed: {}",
                 rollback_err.message
-            ));
+            )
+            .unwrap();
         }
         return Err(err);
     }
@@ -6699,16 +6704,20 @@ fn apply_network_settings_transactional(
                         enabled: before_system_proxy,
                     })
             {
-                err.message.push_str(&format!(
+                write!(
+                    err.message,
                     "; rollback of system proxy state failed: {}",
                     rollback_err.message
-                ));
+                )
+                .unwrap();
             }
             if core_changed && let Err(rollback_err) = backend.update_core_network(before_core) {
-                err.message.push_str(&format!(
+                write!(
+                    err.message,
                     "; rollback of core network settings failed: {}",
                     rollback_err.message
-                ));
+                )
+                .unwrap();
             }
             return Err(err);
         }
@@ -7784,7 +7793,7 @@ pub(super) fn redact_pac_url(raw: &str) -> String {
     }
     let mut out = format!("{}://{host_str}", parsed.scheme());
     if let Some(port) = parsed.port() {
-        out.push_str(&format!(":{port}"));
+        write!(out, ":{port}").unwrap();
     }
     let has_path = !matches!(parsed.path(), "" | "/");
     if has_path {
@@ -8039,10 +8048,12 @@ pub(super) fn apply_system_proxy_worker<P: crate::platform::SystemProxyPlatform>
                 if settings_changed
                     && let Err(rollback_err) = settings_store.update(before_app_settings)
                 {
-                    err.message.push_str(&format!(
+                    write!(
+                        err.message,
                         "; rollback of system_proxy settings failed: {}",
                         rollback_err.message
-                    ));
+                    )
+                    .unwrap();
                 }
                 return Err(err);
             }
@@ -8064,10 +8075,12 @@ pub(super) fn apply_system_proxy_worker<P: crate::platform::SystemProxyPlatform>
             if settings_changed
                 && let Err(rollback_err) = settings_store.update(before_app_settings)
             {
-                err.message.push_str(&format!(
+                write!(
+                    err.message,
                     "; rollback of system_proxy settings failed: {}",
                     rollback_err.message
-                ));
+                )
+                .unwrap();
             }
             return Err(err);
         }
@@ -11432,10 +11445,12 @@ fn apply_network_test_config_transactional(
                             backend.network_test_sites = prev_sites;
                         }
                         Err(rollback_err) => {
-                            err.message.push_str(&format!(
+                            write!(
+                                err.message,
                                 "; rollback of network-test-sites.json also failed: {}",
                                 rollback_err.message
-                            ));
+                            )
+                            .unwrap();
                         }
                     }
                 }

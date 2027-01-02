@@ -14,6 +14,7 @@ repository = "https://github.com/zzzgydi/verge"
 
 [workspace.lints.clippy]
 format_collect = "deny"
+format_push_string = "deny"
 needless_collect = "deny"
 option_as_ref_cloned = "deny"
 redundant_clone = "deny"

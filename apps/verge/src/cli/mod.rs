@@ -1,6 +1,7 @@
 pub mod client;
 pub mod ops;
 
+use std::fmt::Write as _;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -666,13 +667,15 @@ fn format_proxies(proxies: &ProxiesOutput) -> String {
     }
     let mut out = String::new();
     for group in &proxies.groups {
-        out.push_str(&format!(
-            "{} [{}] -> {} ({} nodes)\n",
+        writeln!(
+            out,
+            "{} [{}] -> {} ({} nodes)",
             group.name,
             group.kind,
             group.selected.as_deref().unwrap_or("-"),
             group.member_count
-        ));
+        )
+        .unwrap();
         for member in &group.members {
             let delay = member
                 .delay_ms
@@ -683,10 +686,7 @@ fn format_proxies(proxies: &ProxiesOutput) -> String {
             } else {
                 " "
             };
-            out.push_str(&format!(
-                "  {marker} {} ({}, {delay})\n",
-                member.name, member.kind
-            ));
+            writeln!(out, "  {marker} {} ({}, {delay})", member.name, member.kind).unwrap();
         }
     }
     out
@@ -708,10 +708,12 @@ fn format_connections(connections: &ConnectionsOutput) -> String {
             conn.host.as_str()
         };
         let chain = conn.chains.join(" -> ");
-        out.push_str(&format!(
-            "  {} | {} | {} | {} ({})\n",
+        writeln!(
+            out,
+            "  {} | {} | {} | {} ({})",
             host, conn.network, chain, conn.rule, conn.rule_payload
-        ));
+        )
+        .unwrap();
     }
     out
 }
@@ -725,12 +727,9 @@ fn format_rules(rules: &RulesOutput) -> String {
     );
     for entry in &rules.rules {
         if entry.payload.is_empty() {
-            out.push_str(&format!("  {}, {}\n", entry.kind, entry.proxy));
+            writeln!(out, "  {}, {}", entry.kind, entry.proxy).unwrap();
         } else {
-            out.push_str(&format!(
-                "  {},{},{}\n",
-                entry.kind, entry.payload, entry.proxy
-            ));
+            writeln!(out, "  {},{},{}", entry.kind, entry.payload, entry.proxy).unwrap();
         }
     }
     out
@@ -742,52 +741,57 @@ fn format_logs(logs: &LogsOutput) -> String {
     }
     let mut out = String::new();
     for entry in &logs.logs {
-        out.push_str(&format!("[{}] {}\n", entry.level, entry.payload));
+        writeln!(out, "[{}] {}", entry.level, entry.payload).unwrap();
     }
     out
 }
 
 fn format_doctor(doctor: &DoctorOutput) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "Core: {} ({})\n",
+    writeln!(
+        out,
+        "Core: {} ({})",
         if doctor.core_running {
             "running"
         } else {
             "stopped"
         },
         doctor.core_version.as_deref().unwrap_or("-")
-    ));
+    )
+    .unwrap();
     if let Some(ref error) = doctor.core_error {
-        out.push_str(&format!("Core Error: {error}\n"));
+        writeln!(out, "Core Error: {error}").unwrap();
     }
     if let Some(mode) = doctor.mode {
-        out.push_str(&format!("Mode: {mode:?}\n"));
+        writeln!(out, "Mode: {mode:?}").unwrap();
     }
     if let Some(ref audit) = doctor.static_config_audit {
-        out.push_str(&format!(
-            "Config Audit [{}]: {}\n",
-            audit.severity, audit.detail
-        ));
+        writeln!(out, "Config Audit [{}]: {}", audit.severity, audit.detail).unwrap();
     }
-    out.push_str(&format!(
-        "Failover: enabled={}, threshold={}, cooldown={}s, events={}\n",
+    writeln!(
+        out,
+        "Failover: enabled={}, threshold={}, cooldown={}s, events={}",
         doctor.failover_policy.enabled,
         doctor.failover_policy.failure_threshold,
         doctor.failover_policy.cooldown_secs,
         doctor.recent_failover_events.len()
-    ));
+    )
+    .unwrap();
     if let Some(ref report) = doctor.latest_report {
-        out.push_str(&format!(
-            "Latest Doctor Report: {} findings, {} measurements\n",
+        writeln!(
+            out,
+            "Latest Doctor Report: {} findings, {} measurements",
             report.findings.len(),
             report.measurements.len()
-        ));
+        )
+        .unwrap();
         for finding in &report.findings {
-            out.push_str(&format!(
-                "  [{:?}] {}: {}\n",
+            writeln!(
+                out,
+                "  [{:?}] {}: {}",
                 finding.severity, finding.code, finding.detail
-            ));
+            )
+            .unwrap();
         }
     } else {
         out.push_str("Latest Doctor Report: none\n");
@@ -805,18 +809,20 @@ fn format_explain_rule(explanation: &crate::domain::RuleExplanation) -> String {
         explanation.normalized_target, explanation.target_kind
     );
     if explanation.matched {
-        out.push_str(&format!(
-            "Matched: #{} {},{} -> {}\n",
+        writeln!(
+            out,
+            "Matched: #{} {},{} -> {}",
             explanation.rule_index.unwrap_or(0),
             explanation.rule_kind.as_deref().unwrap_or(""),
             explanation.rule_payload.as_deref().unwrap_or(""),
             explanation.proxy.as_deref().unwrap_or("")
-        ));
+        )
+        .unwrap();
     } else {
         out.push_str("Matched: none\n");
     }
     if let Some(ref note) = explanation.note {
-        out.push_str(&format!("Note: {note}\n"));
+        writeln!(out, "Note: {note}").unwrap();
     }
     out
 }
@@ -855,12 +861,9 @@ fn format_merge_preview(preview: &MergePreviewOutput) -> String {
         out.push_str("No effective changes.\n");
         return out;
     }
-    out.push_str(&format!(
-        "Changed keys: {}\n",
-        preview.changed_keys.join(", ")
-    ));
+    writeln!(out, "Changed keys: {}", preview.changed_keys.join(", ")).unwrap();
     for change in &preview.changes {
-        out.push_str(&format!("\n[{}] {}\n", change.change_kind, change.key));
+        writeln!(out, "\n[{}] {}", change.change_kind, change.key).unwrap();
         if let Some(ref before) = change.before {
             out.push_str("--- before ---\n");
             out.push_str(before);
@@ -876,7 +879,7 @@ fn format_merge_preview(preview: &MergePreviewOutput) -> String {
             }
         }
     }
-    out.push_str(&format!("\nNote: {}\n", preview.note));
+    writeln!(out, "\nNote: {}", preview.note).unwrap();
     out
 }
 
