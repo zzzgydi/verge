@@ -698,7 +698,7 @@ fn show_context_menu(hwnd: HWND) {
         let copy_id = push_cmd(TrayCommand::CopyProxyEnv);
         append_item(
             root,
-            tr(lang, "tray.copy_env"),
+            tr(lang, "tray.copy_env_powershell"),
             copy_id,
             false,
             menu_state.proxy_env_command.is_some(),

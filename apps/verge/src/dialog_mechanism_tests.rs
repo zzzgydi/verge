@@ -9906,12 +9906,26 @@ fn unknown_linux_desktop_disables_system_proxy_and_offers_copy_and_tun_guidance(
     cx.simulate_click(copy_env.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+    let posix = "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897";
     assert_eq!(
         copied.as_deref(),
-        Some(
-            "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
-        )
+        Some(if cfg!(windows) {
+            "$env:https_proxy='http://127.0.0.1:7897'; $env:http_proxy='http://127.0.0.1:7897'; $env:all_proxy='socks5://127.0.0.1:7897'"
+        } else {
+            posix
+        })
     );
+
+    cx.simulate_click(
+        copy_env.center(),
+        gpui_kit::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    cx.run_until_parked();
+    let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some(posix));
 
     // Clicking "Use TUN" navigates directly to Settings -> Network.
     let open_tun = cx

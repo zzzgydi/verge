@@ -27,6 +27,12 @@ Suppose a site that should use a direct connection goes through a proxy.
 
 Verge saves the rule in the **Pinned Routes** step of the active profile’s [Profile Merge](/en/docs/profiles/). If the pipeline is off, enable it before testing with a new connection. To revert the last pin, click **Undo** in the notification.
 
+## Use the proxy in a terminal
+
+Click the copy button next to **Overview → Listen port** or **Settings → Network → Proxy port**. Review and run the command in your terminal. The proxy variables apply to that session and the programs you start from it.
+
+On Windows the buttons and tray menu copy a PowerShell command. For Git Bash, hold **Shift** while clicking either button in the window. On macOS and Linux the default is an `export` command for Bash and Zsh.
+
 ## When to use TUN
 
 Start with **System Proxy** for browsers and other apps that respect system settings. Consider TUN for apps that ignore these settings or need UDP. TUN changes system routing, so choose a time when a brief interruption is acceptable.

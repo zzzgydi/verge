@@ -9,7 +9,7 @@ use super::components::{
 };
 use crate::appearance::{self, metrics};
 use crate::domain::{ProfileSource, ProxyGroup, RunMode};
-use crate::pages::settings::SettingsCategory;
+use crate::pages::settings::{SettingsCategory, network};
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::{
     i18n::{Lang, tr},
@@ -978,18 +978,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
     let proxy_address = crate::pages::settings::system_proxy::resolve_proxy_address(
         view.state.runtime_settings.as_ref(),
     );
-    let proxy_env = view.state.runtime_settings.as_ref().and_then(|settings| {
-        let http = (settings.system_proxy_endpoint.port > 0).then_some((
-            settings.system_proxy_endpoint.host.as_str(),
-            settings.system_proxy_endpoint.port,
-        ));
-        let socks = settings
-            .system_proxy_socks_endpoint
-            .as_ref()
-            .filter(|endpoint| endpoint.port > 0)
-            .map(|endpoint| (endpoint.host.as_str(), endpoint.port));
-        crate::format::proxy_env_command_from_endpoints(http, socks)
-    });
+    let proxy_env = network::resolve_proxy_env_command(view.state.runtime_settings.as_ref());
     let copy_env_disabled = proxy_env.is_none();
     let system_proxy_disabled = crate::identity::AppChannel::current().is_dev()
         || !desktop_proxy_supported
@@ -998,7 +987,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
         || view.is_pending(&["system_proxy"]);
     let copy_env_tooltip = proxy_env
         .as_ref()
-        .map(|command| format!("{} · {command}", tr(lang, "proxy_env.copy")))
+        .map(|command| format!("{} · {command}", network::proxy_env_copy_hint(lang)))
         .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").to_owned());
     let port_hint = tr(lang, "home.proxy_port_hint");
     let port_accessible = format!(
@@ -1013,8 +1002,6 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
         );
         let addr_copy = proxy_address.clone();
         let addr_disabled = addr_copy.is_none();
-        let cmd_copy = proxy_env.clone();
-        let cmd_disabled = cmd_copy.is_none();
         v_flex()
             .debug_selector(|| "home-system-proxy-unsupported".into())
             .w_full()
@@ -1072,18 +1059,10 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                             .px(px(6.))
                             .icon(IconName::Copy)
                             .label(tr(lang, "proxy.unsupported_desktop.copy_command"))
-                            .tooltip(tr(lang, "proxy.unsupported_desktop.hint"))
-                            .disabled(cmd_disabled)
-                            .when(!cmd_disabled, |b| b.cursor_pointer())
-                            .on_click(move |_, window, cx| {
-                                if let Some(command) = cmd_copy.clone() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "proxy_env.copied")),
-                                        cx,
-                                    );
-                                }
-                            }),
+                            .tooltip(network::proxy_env_copy_hint(lang))
+                            .disabled(copy_env_disabled)
+                            .when(!copy_env_disabled, |b| b.cursor_pointer())
+                            .on_click(cx.listener(network::copy_proxy_env)),
                     )
                     .child(
                         Button::new("home-unsupported-open-tun")
@@ -1240,24 +1219,11 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                         .h(px(22.))
                                         .rounded(px(4.))
                                         .icon(IconName::Copy)
-                                        .accessibility_label(tr(lang, "proxy_env.copy"))
+                                        .accessibility_label(network::proxy_env_copy_hint(lang))
                                         .tooltip(copy_env_tooltip)
                                         .disabled(copy_env_disabled)
                                         .when(!copy_env_disabled, |button| button.cursor_pointer())
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(command) = proxy_env.clone() {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    command,
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success(tr(
-                                                        lang,
-                                                        "proxy_env.copied",
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        }),
+                                        .on_click(cx.listener(network::copy_proxy_env)),
                                 ),
                         ),
                 ),

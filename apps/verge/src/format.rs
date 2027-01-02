@@ -127,53 +127,76 @@ fn normalize_proxy_env_host(host: &str) -> String {
     }
 }
 
-/// 按本机生效的 HTTP / SOCKS 端口生成 macOS zsh/bash 可直接粘贴的代理环境变量命令。
+/// Exercise the POSIX format on every test host, including Windows.
 #[cfg(test)]
-pub fn proxy_env_command(
+fn proxy_env_command(
     host: &str,
     http_port: Option<u16>,
     socks_port: Option<u16>,
 ) -> Option<String> {
     let http = http_port.filter(|&port| port > 0).map(|port| (host, port));
     let socks = socks_port.filter(|&port| port > 0).map(|port| (host, port));
-    proxy_env_command_from_endpoints(http, socks)
+    proxy_env_command_from_endpoints(http, socks, ProxyEnvShell::Posix)
 }
 
-/// 按独立的 HTTP 与 SOCKS 端点（允许各自携带 host 与 port）生成代理环境变量命令。
-pub fn proxy_env_command_from_endpoints(
+#[derive(Clone, Copy)]
+enum ProxyEnvShell {
+    Posix,
+    PowerShell,
+}
+
+fn proxy_env_command_from_endpoints(
     http: Option<(&str, u16)>,
     socks: Option<(&str, u16)>,
+    shell: ProxyEnvShell,
 ) -> Option<String> {
-    let http = http.filter(|(_, port)| *port > 0);
-    let socks = socks.filter(|(_, port)| *port > 0);
     let mut parts = Vec::with_capacity(3);
-    if let Some((host, port)) = http {
+    let mut add = |name: &str, scheme: &str, host: &str, port: u16| {
+        parts.push(match shell {
+            ProxyEnvShell::Posix => format!("{name}={scheme}://{host}:{port}"),
+            ProxyEnvShell::PowerShell => {
+                let host = host.replace('\'', "''");
+                format!("$env:{name}='{scheme}://{host}:{port}'")
+            }
+        });
+    };
+    if let Some((host, port)) = http.filter(|(_, port)| *port > 0) {
         let host = normalize_proxy_env_host(host);
-        parts.push(format!("https_proxy=http://{host}:{port}"));
-        parts.push(format!("http_proxy=http://{host}:{port}"));
+        add("https_proxy", "http", &host, port);
+        add("http_proxy", "http", &host, port);
     }
-    if let Some((host, port)) = socks {
+    if let Some((host, port)) = socks.filter(|(_, port)| *port > 0) {
         let host = normalize_proxy_env_host(host);
-        parts.push(format!("all_proxy=socks5://{host}:{port}"));
+        add("all_proxy", "socks5", &host, port);
     }
     if parts.is_empty() {
         return None;
     }
-    Some(format!("export {}", parts.join(" ")))
+    Some(match shell {
+        ProxyEnvShell::Posix => format!("export {}", parts.join(" ")),
+        ProxyEnvShell::PowerShell => parts.join("; "),
+    })
 }
 
-/// 从 `RuntimeSettings` 生成代理环境变量命令。
+/// The tray and unmodified clicks always use the same local shell.
 pub fn proxy_env_command_for_runtime(runtime: &RuntimeSettings) -> Option<String> {
-    let http = (runtime.system_proxy_endpoint.port > 0).then_some((
-        runtime.system_proxy_endpoint.host.as_str(),
-        runtime.system_proxy_endpoint.port,
-    ));
-    let socks = runtime
-        .system_proxy_socks_endpoint
-        .as_ref()
-        .filter(|endpoint| endpoint.port > 0)
-        .map(|endpoint| (endpoint.host.as_str(), endpoint.port));
-    proxy_env_command_from_endpoints(http, socks)
+    proxy_env_command_for_click(runtime, false)
+}
+
+/// Shift-click preserves access to the POSIX command for Git Bash and WSL.
+pub fn proxy_env_command_for_click(runtime: &RuntimeSettings, shift: bool) -> Option<String> {
+    let shell = if cfg!(windows) && !shift {
+        ProxyEnvShell::PowerShell
+    } else {
+        ProxyEnvShell::Posix
+    };
+    let http = &runtime.system_proxy_endpoint;
+    let socks = runtime.system_proxy_socks_endpoint.as_ref();
+    proxy_env_command_from_endpoints(
+        Some((http.host.as_str(), http.port)),
+        socks.map(|ep| (ep.host.as_str(), ep.port)),
+        shell,
+    )
 }
 
 #[cfg(test)]
@@ -291,6 +314,39 @@ mod tests {
     }
 
     #[test]
+    fn formats_powershell_proxy_env_for_mixed_split_and_disabled_ports() {
+        let command =
+            |http, socks| proxy_env_command_from_endpoints(http, socks, ProxyEnvShell::PowerShell);
+        let mixed = Some(("0.0.0.0", 7890));
+        let socks = Some(("[::1]", 7891));
+        let off = Some(("127.0.0.1", 0));
+        assert_eq!(
+            command(mixed, mixed).as_deref(),
+            Some(
+                "$env:https_proxy='http://127.0.0.1:7890'; $env:http_proxy='http://127.0.0.1:7890'; $env:all_proxy='socks5://127.0.0.1:7890'"
+            )
+        );
+        assert_eq!(
+            command(mixed, socks).as_deref(),
+            Some(
+                "$env:https_proxy='http://127.0.0.1:7890'; $env:http_proxy='http://127.0.0.1:7890'; $env:all_proxy='socks5://[::1]:7891'"
+            )
+        );
+        assert_eq!(
+            command(mixed, None).as_deref(),
+            Some(
+                "$env:https_proxy='http://127.0.0.1:7890'; $env:http_proxy='http://127.0.0.1:7890'"
+            )
+        );
+        assert_eq!(
+            command(off, Some(("::", 7891))).as_deref(),
+            Some("$env:all_proxy='socks5://[::1]:7891'")
+        );
+        assert_eq!(command(off, off), None);
+        assert_eq!(command(None, None), None);
+    }
+
+    #[test]
     fn formats_proxy_env_from_runtime_settings() {
         let runtime = RuntimeSettings {
             system_proxy_services: vec!["Wi-Fi".into()],
@@ -304,11 +360,15 @@ mod tests {
             }),
             system_proxy_unified: false,
         };
+        let posix = "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://[::1]:7891";
+        let powershell = "$env:https_proxy='http://127.0.0.1:7890'; $env:http_proxy='http://127.0.0.1:7890'; $env:all_proxy='socks5://[::1]:7891'";
         assert_eq!(
             proxy_env_command_for_runtime(&runtime).as_deref(),
-            Some(
-                "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://[::1]:7891"
-            )
+            Some(if cfg!(windows) { powershell } else { posix })
+        );
+        assert_eq!(
+            proxy_env_command_for_click(&runtime, true).as_deref(),
+            Some(posix)
         );
 
         let disabled = RuntimeSettings {

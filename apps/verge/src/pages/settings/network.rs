@@ -65,6 +65,32 @@ pub(crate) fn resolve_proxy_env_command(
     runtime_settings.and_then(format::proxy_env_command_for_runtime)
 }
 
+pub(crate) fn proxy_env_copy_hint(lang: Lang) -> &'static str {
+    if cfg!(windows) {
+        tr(lang, "proxy_env.copy_windows")
+    } else {
+        tr(lang, "proxy_env.copy")
+    }
+}
+
+pub(crate) fn copy_proxy_env(
+    view: &mut MainView,
+    event: &ClickEvent,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) {
+    let Some(runtime) = view.state.runtime_settings.as_ref() else {
+        return;
+    };
+    if let Some(command) = format::proxy_env_command_for_click(runtime, event.modifiers().shift) {
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+        window.push_notification(
+            Notification::success(tr(view.lang(), "proxy_env.copied")),
+            cx,
+        );
+    }
+}
+
 fn is_benchmarking_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     a == 198 && (b == 18 || b == 19)
@@ -154,7 +180,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     let busy = view.is_pending(&["core_network_write"]);
     let proxy_env = resolve_proxy_env_command(view.state.runtime_settings.as_ref());
     let proxy_env_tooltip = if proxy_env.is_some() {
-        tr(lang, "proxy_env.copy")
+        proxy_env_copy_hint(lang)
     } else {
         tr(lang, "proxy_env.unavailable")
     };
@@ -186,20 +212,12 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                             .w(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                             .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                             .icon(IconName::Copy)
-                            .accessibility_label(tr(lang, "proxy_env.copy"))
+                            .accessibility_label(proxy_env_copy_hint(lang))
                             .tooltip(proxy_env_tooltip)
                             .outline()
                             .disabled(copy_env_disabled)
                             .when(!copy_env_disabled, |b| b.cursor_pointer())
-                            .on_click(move |_, window, cx| {
-                                if let Some(command) = proxy_env.clone() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "proxy_env.copied")),
-                                        cx,
-                                    );
-                                }
-                            }),
+                            .on_click(cx.listener(copy_proxy_env)),
                     )
                     .child(div().w(px(84.)).flex_shrink_0().child(gpui_kit::Styled::h(
                         Input::new(&view.network_form.port).small().disabled(busy),
@@ -1303,9 +1321,11 @@ mod tests {
         assert!(!runtime.supports_system_proxy());
         assert_eq!(
             resolve_proxy_env_command(Some(&runtime)).as_deref(),
-            Some(
+            Some(if cfg!(windows) {
+                "$env:https_proxy='http://127.0.0.1:7890'; $env:http_proxy='http://127.0.0.1:7890'; $env:all_proxy='socks5://127.0.0.1:7891'"
+            } else {
                 "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891"
-            )
+            })
         );
     }
 
@@ -1326,7 +1346,11 @@ mod tests {
         assert!(!socks_only.supports_system_proxy());
         assert_eq!(
             resolve_proxy_env_command(Some(&socks_only)).as_deref(),
-            Some("export all_proxy=socks5://[::1]:7891")
+            Some(if cfg!(windows) {
+                "$env:all_proxy='socks5://[::1]:7891'"
+            } else {
+                "export all_proxy=socks5://[::1]:7891"
+            })
         );
         assert_eq!(resolve_proxy_env_command(None), None);
     }

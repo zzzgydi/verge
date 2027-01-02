@@ -1057,6 +1057,8 @@
   "health.history_local_alerts": "{count} local issue(s)",
   "home.listen_port": "Listen port",
   "tray.copy_env": "Copy Env",
+  "tray.copy_env_powershell": "Copy Env (PowerShell)",
+  "proxy_env.copy_windows": "Copy proxy variables for PowerShell (Shift+click for Bash)",
   "proxy_env.copy": "Copy proxy environment variables",
   "proxy_env.copied": "Proxy env command copied to clipboard",
   "proxy_env.unavailable": "No active proxy port available",

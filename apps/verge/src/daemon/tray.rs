@@ -880,6 +880,18 @@ mod tests {
         )));
     }
 
+    const MIXED_PROXY_ENV: &str = if cfg!(windows) {
+        "$env:https_proxy='http://127.0.0.1:7897'; $env:http_proxy='http://127.0.0.1:7897'; $env:all_proxy='socks5://127.0.0.1:7897'"
+    } else {
+        "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
+    };
+
+    const SPLIT_PROXY_ENV: &str = if cfg!(windows) {
+        "$env:https_proxy='http://127.0.0.1:7890'; $env:http_proxy='http://127.0.0.1:7890'; $env:all_proxy='socks5://127.0.0.1:7891'"
+    } else {
+        "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891"
+    };
+
     #[test]
     fn tray_proxy_env_command_tracks_profile_ports_and_rejects_unavailable_copy() {
         let (mut backend, directory) = super::super::tests::test_backend("tray-proxy-env");
@@ -911,9 +923,7 @@ mod tests {
         backend.profiles.select(&mixed_id).unwrap();
         assert_eq!(
             proxy_env_command_for_backend(&backend).as_deref(),
-            Some(
-                "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
-            )
+            Some(MIXED_PROXY_ENV)
         );
 
         let split_id = crate::domain::ProfileId::parse("split-env").unwrap();
@@ -935,9 +945,7 @@ mod tests {
         backend.profiles.select(&split_id).unwrap();
         assert_eq!(
             proxy_env_command_for_backend(&backend).as_deref(),
-            Some(
-                "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891"
-            )
+            Some(SPLIT_PROXY_ENV)
         );
 
         let mut state = TrayState::new();
@@ -946,9 +954,7 @@ mod tests {
         let snapshot = rx.recv().unwrap();
         assert_eq!(
             snapshot.menu.proxy_env_command.as_deref(),
-            Some(
-                "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891"
-            )
+            Some(SPLIT_PROXY_ENV)
         );
         assert!(!snapshot.menu.can_enable_system_proxy);
         let split_runtime = backend.runtime_settings_snapshot().unwrap();
@@ -1026,9 +1032,7 @@ mode: rule
         assert!(!snapshot.menu.can_enable_system_proxy);
         assert_eq!(
             snapshot.menu.proxy_env_command.as_deref(),
-            Some(
-                "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
-            )
+            Some(MIXED_PROXY_ENV)
         );
 
         drop(backend);
