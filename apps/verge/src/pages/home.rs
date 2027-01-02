@@ -1374,14 +1374,32 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                 Some(false) => (tr(lang, "home.pill_off"), tr(lang, "home.disabled")),
                 None => ("—", tr(lang, "common.unknown")),
             };
-            let tooltip_text = format!("{label}: {state_long} · {hint}");
-            let pill_bg = if active == Some(true) {
-                cx.theme().success.opacity(if dark { 0.14 } else { 0.10 })
+            let warning = if id == "home-net-dns" {
+                view.tun_dns_notice()
+            } else {
+                None
+            };
+            let color = if warning.is_some() {
+                cx.theme().warning
+            } else {
+                cx.theme().success
+            };
+            let state_short = if warning.is_some() {
+                tr(lang, "tun.dns.check")
+            } else {
+                state_short
+            };
+            let tooltip_text = warning
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{label}: {state_long} · {hint}"));
+            let highlighted = warning.is_some() || active == Some(true);
+            let pill_bg = if highlighted {
+                color.opacity(if dark { 0.14 } else { 0.10 })
             } else {
                 cx.theme().group_box
             };
-            let pill_border = if active == Some(true) {
-                cx.theme().success.opacity(if dark { 0.34 } else { 0.28 })
+            let pill_border = if highlighted {
+                color.opacity(if dark { 0.34 } else { 0.28 })
             } else {
                 neutral_border
             };
@@ -1418,8 +1436,8 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                         )
                         .child(
                             div()
-                                .text_color(if active == Some(true) {
-                                    cx.theme().success
+                                .text_color(if highlighted {
+                                    color
                                 } else {
                                     cx.theme().muted_foreground
                                 })

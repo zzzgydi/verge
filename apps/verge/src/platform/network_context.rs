@@ -154,8 +154,8 @@ fn read_macos_network_context() -> NetworkContext {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn run_command_with_timeout(
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(super) fn run_command_with_timeout(
     mut command: std::process::Command,
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {

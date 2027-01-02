@@ -144,6 +144,10 @@ pub struct MainView {
     pub log_layout: pages::logs::LogLayout,
     pub log_drawer: pages::logs::LogDrawerState,
     pub log_source: pages::logs::LogSource,
+    #[cfg(any(target_os = "linux", test))]
+    tun_dns_task: Option<Task<()>>,
+    #[cfg(any(target_os = "linux", test))]
+    tun_dns_warning: Option<crate::platform::tun_dns::DnsWarning>,
     tap_logs_poll_task: Option<Task<()>>,
     tap_diagnosis_poll_task: Option<Task<()>>,
     pub proxy_page: Entity<pages::proxies::ProxyPage>,
@@ -211,6 +215,8 @@ impl MainView {
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             let active = window.is_window_active();
+            #[cfg(any(target_os = "linux", test))]
+            view.sync_tun_dns_check(active, cx);
             if active {
                 view.resume_tailscale_login(cx);
                 view.sync_tap_logs_polling(window, cx);
@@ -486,6 +492,10 @@ impl MainView {
             log_layout: pages::logs::LogLayout::default(),
             log_drawer: pages::logs::LogDrawerState::default(),
             log_source: pages::logs::LogSource::Mihomo,
+            #[cfg(any(target_os = "linux", test))]
+            tun_dns_task: None,
+            #[cfg(any(target_os = "linux", test))]
+            tun_dns_warning: None,
             tap_logs_poll_task: None,
             tap_diagnosis_poll_task: None,
             proxy_page,
@@ -1804,6 +1814,64 @@ impl MainView {
         self.focus_handle.focus(window, cx);
     }
 
+    pub(crate) fn tun_dns_notice(&self) -> Option<&'static str> {
+        #[cfg(any(target_os = "linux", test))]
+        if self
+            .state
+            .network_settings
+            .as_ref()
+            .is_some_and(|s| s.tun_enabled)
+            && let Some(warning) = self.tun_dns_warning
+        {
+            return Some(tr(self.lang(), warning.label()));
+        }
+        None
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn sync_tun_dns_check(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !cfg!(all(target_os = "linux", not(test)))
+            || !self
+                .state
+                .network_settings
+                .as_ref()
+                .is_some_and(|s| s.tun_enabled)
+        {
+            self.tun_dns_task = None;
+            self.tun_dns_warning = None;
+            return;
+        }
+        if !active || !matches!(self.state.page, Page::Home | Page::Settings) {
+            self.tun_dns_task = None;
+            return;
+        }
+        if self.tun_dns_task.is_some() {
+            return;
+        }
+        self.tun_dns_task = Some(cx.spawn(async move |view, cx| {
+            loop {
+                let status = cx
+                    .background_executor()
+                    .spawn(async { crate::platform::tun_dns::check() })
+                    .await;
+                if view
+                    .update(cx, |this, cx| {
+                        if this.tun_dns_warning != status {
+                            this.tun_dns_warning = status;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+            }
+        }));
+    }
+
     fn sync_tap_logs_polling(&mut self, window: &Window, cx: &mut Context<Self>) {
         let should_poll = self.state.page == Page::Logs
             && self.log_source == pages::logs::LogSource::Tap
@@ -2484,6 +2552,8 @@ impl Render for MainView {
         } else {
             self.log_drawer.begin_frame(window, cx);
         }
+        #[cfg(any(target_os = "linux", test))]
+        self.sync_tun_dns_check(window.is_window_active(), cx);
         self.sync_tap_logs_polling(window, cx);
         self.sync_tap_diagnosis_polling(window, cx);
         if page != Page::Settings || self.pending_clear_settings_search {

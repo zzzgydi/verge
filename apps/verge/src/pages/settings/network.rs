@@ -379,6 +379,18 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 .child(control),
         );
     }
+    if let Some(warning) = view.tun_dns_notice() {
+        section = section.persistent_notice(
+            div()
+                .debug_selector(|| "tun-dns-warning".into())
+                .p_3()
+                .rounded_md()
+                .bg(cx.theme().warning.opacity(0.1))
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(warning),
+        );
+    }
     let mut lan_controls = h_flex().justify_end().items_center().gap_2();
     if settings.allow_lan {
         let lan_address = format_lan_proxy_address(detect_local_lan_ipv4(), settings.mixed_port);

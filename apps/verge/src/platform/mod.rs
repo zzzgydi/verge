@@ -7,6 +7,8 @@ pub(crate) use desktop_proxy::proxy_resume_block_path;
 mod network_context;
 mod pac;
 mod proxy_watch;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod tun_dns;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use proxy_watch::ProxyWatchController;
 pub(crate) use proxy_watch::proxy_watch_main;
