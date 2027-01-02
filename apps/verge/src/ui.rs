@@ -2114,8 +2114,8 @@ impl UiState {
                 yaml,
                 enabled,
                 revision,
-                steps: _,
                 warnings,
+                ..
             } => {
                 match &id {
                     Some(profile_id) => {
@@ -3598,9 +3598,7 @@ mod tests {
         let preview = UiAction::LoadMergedYaml(id.clone()).requests();
         assert!(matches!(
             preview.as_slice(),
-            [UiRequest::Profile(AppCommand::GetMergedProfileYaml {
-                id: _
-            })]
+            [UiRequest::Profile(AppCommand::GetMergedProfileYaml { .. })]
         ));
 
         let mut state = UiState::default();

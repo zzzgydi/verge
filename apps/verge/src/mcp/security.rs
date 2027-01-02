@@ -308,7 +308,7 @@ pub fn validate_cimd_client_id_url(client_id: &str) -> Result<Url, String> {
             }
             Ok(parsed)
         }
-        Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => {
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => {
             Err("CIMD client_id must not use raw IP addresses".into())
         }
         None => Err("CIMD client_id URL missing host".into()),

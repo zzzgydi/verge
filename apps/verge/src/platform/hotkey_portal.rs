@@ -407,8 +407,9 @@ mod linux_portal {
                 PortalErrorKind::Failed(format!("{reason}. Install Verge for this user or use the system package, then restart Verge."))
             }
             ashpd::Error::Response(ResponseError::Cancelled)
-            | ashpd::Error::Portal(ashpd::PortalError::Cancelled(_))
-            | ashpd::Error::Portal(ashpd::PortalError::NotAllowed(_)) => PortalErrorKind::Cancelled,
+            | ashpd::Error::Portal(
+                ashpd::PortalError::Cancelled(_) | ashpd::PortalError::NotAllowed(_),
+            ) => PortalErrorKind::Cancelled,
             ashpd::Error::PortalNotFound(_) => PortalErrorKind::Unsupported(error.to_string()),
             ashpd::Error::Zbus(zbus_error) => {
                 let text = zbus_error.to_string();
