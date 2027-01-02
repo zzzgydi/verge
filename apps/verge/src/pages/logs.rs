@@ -484,14 +484,9 @@ fn extract_leading_module_tag(line: &str) -> Option<String> {
     if tag.is_empty() || tag.len() > 24 {
         return None;
     }
-    if tag
-        .bytes()
+    tag.bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
-    {
-        Some(tag.to_owned())
-    } else {
-        None
-    }
+        .then(|| tag.to_owned())
 }
 
 fn extract_target_address(line: &str) -> Option<String> {
@@ -526,11 +521,7 @@ fn extract_target_address(line: &str) -> Option<String> {
 fn extract_route_target(line: &str) -> Option<String> {
     let (_, after_using) = line.split_once(" using ")?;
     let route = after_using.trim().trim_end_matches([',', ';']);
-    if !route.is_empty() && route.len() <= 80 && !route.contains('\n') {
-        Some(route.to_owned())
-    } else {
-        None
-    }
+    (!route.is_empty() && route.len() <= 80 && !route.contains('\n')).then(|| route.to_owned())
 }
 
 fn display_text(row: &LogEvent) -> String {

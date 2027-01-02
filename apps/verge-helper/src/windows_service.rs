@@ -499,11 +499,7 @@ fn create_and_start_service(cmdline: &str) -> io::Result<()> {
             return Err(last_err.unwrap_or_else(io::Error::last_os_error));
         }
         let started = StartServiceW(service, 0, std::ptr::null());
-        let start_err = if started == 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
+        let start_err = (started == 0).then(io::Error::last_os_error);
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
         if let Some(err) = start_err {

@@ -86,11 +86,7 @@ fn validate_yaml_value_for_verge_merge(
 ) -> Result<(), AppError> {
     match value {
         Value::Mapping(map) => {
-            let mut seen_root_lower = if is_root {
-                Some(HashSet::with_capacity(map.len()))
-            } else {
-                None
-            };
+            let mut seen_root_lower = is_root.then(|| HashSet::with_capacity(map.len()));
             for (raw_key, child) in map {
                 let Some(key_str) = raw_key.as_str() else {
                     let loc = if path.is_empty() {

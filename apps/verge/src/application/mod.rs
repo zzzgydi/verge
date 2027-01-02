@@ -687,12 +687,10 @@ fn redact_sensitive_urls(text: &str) -> Option<String> {
         }
         search_from = url_end;
     }
-    if any_changed {
+    any_changed.then(|| {
         result.push_str(&text[last_copied..]);
-        Some(result)
-    } else {
-        None
-    }
+        result
+    })
 }
 
 fn redact_realtime_event(

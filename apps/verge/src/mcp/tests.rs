@@ -729,11 +729,8 @@ impl McpBackend for MockBackend {
         Box::pin(async move {
             Ok(McpPipelineGetOutput {
                 scope: scope.clone(),
-                profile_id: if scope == "profile" {
-                    Some(profile_id.unwrap_or_else(|| "sub_main".into()))
-                } else {
-                    None
-                },
+                profile_id: (scope == "profile")
+                    .then(|| profile_id.unwrap_or_else(|| "sub_main".into())),
                 profile_name: (scope == "profile").then(|| "Main Subscription".into()),
                 revision: "rev_mock_1".into(),
                 enabled: true,
@@ -1083,11 +1080,7 @@ impl McpBackend for MockBackend {
         Box::pin(async move {
             let saved = !dry_run;
             Ok(McpComposeProfileOutput {
-                profile_id: if saved {
-                    Some(profile_id.unwrap_or_else(|| "composed-mock0001".into()))
-                } else {
-                    None
-                },
+                profile_id: saved.then(|| profile_id.unwrap_or_else(|| "composed-mock0001".into())),
                 name,
                 dry_run,
                 saved,
