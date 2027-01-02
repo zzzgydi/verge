@@ -1872,6 +1872,8 @@ const PROXY_URI_PREFIXES: &[&str] = &[
 pub struct ReqwestProfileFetcher {
     timeout: Duration,
     max_bytes: u64,
+    #[cfg(test)]
+    test_root: Option<reqwest::Certificate>,
 }
 
 impl ReqwestProfileFetcher {
@@ -1882,13 +1884,22 @@ impl ReqwestProfileFetcher {
                 "profile fetch timeout and size limit must be greater than zero",
             ));
         }
-        Ok(Self { timeout, max_bytes })
+        Ok(Self {
+            timeout,
+            max_bytes,
+            #[cfg(test)]
+            test_root: None,
+        })
     }
 
     fn build_client(&self, parsed: &reqwest::Url) -> Result<reqwest::blocking::Client, AppError> {
         let mut builder = reqwest::blocking::Client::builder().timeout(self.timeout);
         if is_loopback_host(parsed.host_str()) {
             builder = builder.no_proxy();
+        }
+        #[cfg(test)]
+        if let Some(root) = &self.test_root {
+            builder = builder.tls_certs_only([root.clone()]);
         }
         builder.build().map_err(reqwest_fetch_error)
     }
@@ -4117,12 +4128,54 @@ mod tests {
     }
 
     #[test]
-    fn http_profile_fetcher_tls_backend_supports_tls_1_3() {
-        reqwest::blocking::Client::builder()
-            .use_rustls_tls()
-            .min_tls_version(reqwest::tls::Version::TLS_1_3)
-            .build()
-            .expect("reqwest must build a rustls client capable of TLS 1.3 on all platforms");
+    fn http_profile_fetcher_fetches_from_tls_1_3_only_server() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::io::{BufRead, BufReader};
+
+        // Keep both the identity and trust override local to this loopback test.
+        let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert = identity.cert.der().clone();
+        let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(5), 1024).unwrap();
+        fetcher.test_root = Some(reqwest::Certificate::from_der(&cert).unwrap());
+        let config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert],
+            PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/sub.yaml", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn = rustls::ServerConnection::new(config.into()).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            for line in BufReader::new(&mut tls).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(
+                tls.conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            let yaml = "mode: rule\n";
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{yaml}",
+                yaml.len()
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+        assert_eq!(fetcher.fetch(&url, None).unwrap().yaml, "mode: rule\n");
+        server.join().unwrap();
     }
 
     struct FakeArtifactFetcher {
