@@ -37,7 +37,8 @@ impl AppChannel {
         override_path: Option<&Path>,
     ) -> Result<PathBuf, AppError> {
         let support = home.join("Library/Application Support");
-        let path = resolve_path(override_path.unwrap_or(&support.join(self.name())))?;
+        let path =
+            override_path.map_or_else(|| resolve_path(&support.join(self.name())), resolve_path)?;
         if self.is_dev() {
             let stable = resolve_path(&support.join("Verge"))?;
             if path.starts_with(&stable) || stable.starts_with(&path) {

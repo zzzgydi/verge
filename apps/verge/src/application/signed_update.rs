@@ -285,7 +285,7 @@ pub fn download(
     let parent = dest
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(storage)?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(storage)?;
     file.write_all(&bytes).map_err(storage)?;

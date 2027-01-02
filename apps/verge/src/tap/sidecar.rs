@@ -438,7 +438,8 @@ fn normalize_tap_version(raw: &str) -> Option<String> {
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().strip_prefix(['v', 'V']).unwrap_or(raw.trim());
+    let raw = raw.trim();
+    let trimmed = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
     let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
@@ -463,10 +464,8 @@ pub(crate) fn tap_version_is_up_to_date(current: Option<&str>, latest: &str) -> 
         return current_ver >= latest_ver;
     }
     let current_norm = current.strip_prefix(['v', 'V']).unwrap_or(current);
-    let latest_norm = latest
-        .trim()
-        .strip_prefix(['v', 'V'])
-        .unwrap_or(latest.trim());
+    let latest = latest.trim();
+    let latest_norm = latest.strip_prefix(['v', 'V']).unwrap_or(latest);
     current_norm.eq_ignore_ascii_case(latest_norm)
 }
 

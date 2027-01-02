@@ -1189,7 +1189,8 @@ impl MergeRollback<'_> {
             .map_or(Ok(()), |yaml| self.target.set_yaml(profiles, yaml));
         if self.restore_override {
             // Attempt both writes even if restoring YAML failed, retaining the first error.
-            result = result.and(self.target.set_override(profiles, self.previous_override));
+            let override_result = self.target.set_override(profiles, self.previous_override);
+            result = result.and(override_result);
         }
         let recovery = result
             .map(|()| RecoveryStatus::Restored)
@@ -5462,12 +5463,16 @@ proxies:
     impl RuntimeControl for FakeRuntime {
         fn version(&mut self) -> Result<String, AppError> {
             self.calls.push("version".into());
-            self.failure.take().map_or(Ok("1.19.0-fake".into()), Err)
+            self.failure
+                .take()
+                .map_or_else(|| Ok("1.19.0-fake".into()), Err)
         }
 
         fn mode(&mut self) -> Result<RunMode, AppError> {
             self.calls.push("mode".into());
-            self.failure.take().map_or(Ok(self.mode.unwrap()), Err)
+            self.failure
+                .take()
+                .map_or_else(|| Ok(self.mode.unwrap()), Err)
         }
 
         fn set_mode(&mut self, mode: RunMode) -> Result<(), AppError> {

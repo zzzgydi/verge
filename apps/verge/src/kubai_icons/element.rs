@@ -175,7 +175,7 @@ impl KubaiIcons {
         window_active: bool,
     ) -> &mut SlotState {
         self.prune_idle_slots_if_needed(now_ms);
-        let entry = self.slots.entry(slot).or_insert(SlotState {
+        let entry = self.slots.entry(slot).or_insert_with(|| SlotState {
             icon,
             interactive: true,
             pointer_hovered: false,
@@ -308,16 +308,15 @@ impl KubaiIcons {
         let motion = LineMotion::new(icon.def(), KubaiLineVariant::Outline);
         if !interactive {
             self.prune_idle_slots_if_needed(now_ms);
-            let entry = self.slots.entry(slot).or_insert(SlotState {
-                icon,
-                interactive: false,
-                pointer_hovered: false,
-                playback: LinePlayback::default(),
-            });
-            entry.icon = icon;
-            entry.interactive = false;
-            entry.pointer_hovered = window_active && hovered;
-            entry.playback = LinePlayback::default();
+            self.slots.insert(
+                slot,
+                SlotState {
+                    icon,
+                    interactive: false,
+                    pointer_hovered: window_active && hovered,
+                    playback: LinePlayback::default(),
+                },
+            );
             return;
         }
         let entry = self.slot_mut(slot, icon, now_ms, reduce_motion, window_active);

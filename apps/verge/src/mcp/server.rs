@@ -139,7 +139,7 @@ impl VergeMcpHandler {
             .get::<http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<AuthContext>())
             .cloned()
-            .unwrap_or(AuthContext {
+            .unwrap_or_else(|| AuthContext {
                 client_id: None,
                 client_name: "Unknown Client".into(),
                 auth_kind: McpAuthKind::StaticToken,
