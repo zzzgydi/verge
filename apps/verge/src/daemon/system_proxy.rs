@@ -370,8 +370,12 @@ impl Backend {
             return self.settings.update(settings.clone());
         }
         let previous = self.settings.get().clone();
-        let previous_login = self.login_item.status().unwrap_or(previous.launch_at_login);
-        let login_changed = settings.launch_at_login != previous_login;
+        let previous_login = self
+            .login_item
+            .status()
+            .unwrap_or_else(|_| LoginMode::from_settings(&previous));
+        let login = LoginMode::from_settings(settings);
+        let login_changed = login != previous_login;
         let proxy_changed =
             settings.system_proxy != previous.system_proxy && self.proxy_session.target.is_some();
         let target = if proxy_changed {
@@ -385,7 +389,7 @@ impl Backend {
             None
         };
         if login_changed {
-            self.login_item.set_enabled(settings.launch_at_login)?;
+            self.login_item.set_mode(login)?;
         }
         let result = (|| {
             if let Some(target) = &target {
@@ -402,7 +406,7 @@ impl Backend {
                     .message
                     .push_str(&format!("; proxy rollback failed: {}", rollback.message));
             }
-            if login_changed && let Err(rollback) = self.login_item.set_enabled(previous_login) {
+            if login_changed && let Err(rollback) = self.login_item.set_mode(previous_login) {
                 error.message.push_str(&format!(
                     "; login item rollback failed: {}",
                     rollback.message

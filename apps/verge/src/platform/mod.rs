@@ -116,12 +116,43 @@ mod login_item;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use login_item::AutoLaunchLoginItem;
 
+/// Compare the actual registration, including its arguments, when saving settings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LoginMode {
+    #[default]
+    Disabled,
+    Window,
+    Tray,
+}
+
+impl LoginMode {
+    pub(crate) fn from_settings(settings: &crate::domain::ApplicationSettings) -> Self {
+        if cfg!(windows) && settings.launch_at_login && settings.launch_in_tray {
+            Self::Tray
+        } else {
+            Self::from_enabled(settings.launch_at_login)
+        }
+    }
+
+    fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Window
+        } else {
+            Self::Disabled
+        }
+    }
+
+    pub(crate) fn enabled(self) -> bool {
+        self != Self::Disabled
+    }
+}
+
 /// 登录启动（launch at login）能力抽象，实现可注入、可 fake 测试。
 pub trait LoginItemService {
-    /// 当前是否已启用登录项（等待系统批准不视为启用）。
-    fn status(&mut self) -> Result<bool, AppError>;
+    /// 当前登录方式（等待系统批准不视为启用）。
+    fn status(&mut self) -> Result<LoginMode, AppError>;
     /// 注册或注销登录项。
-    fn set_enabled(&mut self, enabled: bool) -> Result<(), AppError>;
+    fn set_mode(&mut self, mode: LoginMode) -> Result<(), AppError>;
 }
 
 /// 当前平台的默认登录启动实现。
@@ -141,13 +172,13 @@ struct UnsupportedLoginItem;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl LoginItemService for UnsupportedLoginItem {
-    fn status(&mut self) -> Result<bool, AppError> {
+    fn status(&mut self) -> Result<LoginMode, AppError> {
         Err(platform_error(
             "launch at login is not supported on this platform",
         ))
     }
 
-    fn set_enabled(&mut self, _enabled: bool) -> Result<(), AppError> {
+    fn set_mode(&mut self, _mode: LoginMode) -> Result<(), AppError> {
         Err(platform_error(
             "launch at login is not supported on this platform",
         ))
@@ -2873,26 +2904,27 @@ mod tests {
 
     #[derive(Default)]
     struct FakeLoginItem {
-        enabled: bool,
+        mode: LoginMode,
         calls: Vec<&'static str>,
         failure: Option<AppError>,
     }
 
     impl LoginItemService for FakeLoginItem {
-        fn status(&mut self) -> Result<bool, AppError> {
+        fn status(&mut self) -> Result<LoginMode, AppError> {
             self.calls.push("status");
             match &self.failure {
                 Some(error) => Err(error.clone()),
-                None => Ok(self.enabled),
+                None => Ok(self.mode),
             }
         }
 
-        fn set_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
-            self.calls.push(if enabled { "enable" } else { "disable" });
+        fn set_mode(&mut self, mode: LoginMode) -> Result<(), AppError> {
+            self.calls
+                .push(if mode.enabled() { "enable" } else { "disable" });
             match self.failure.take() {
                 Some(error) => Err(error),
                 None => {
-                    self.enabled = enabled;
+                    self.mode = mode;
                     Ok(())
                 }
             }
@@ -2902,20 +2934,20 @@ mod tests {
     #[test]
     fn login_item_service_fake_records_sequence_and_maps_errors() {
         let mut item = FakeLoginItem::default();
-        assert!(!item.status().unwrap());
-        item.set_enabled(true).unwrap();
-        assert!(item.status().unwrap());
-        item.set_enabled(false).unwrap();
+        assert_eq!(item.status().unwrap(), LoginMode::Disabled);
+        item.set_mode(LoginMode::Window).unwrap();
+        assert_eq!(item.status().unwrap(), LoginMode::Window);
+        item.set_mode(LoginMode::Disabled).unwrap();
         assert_eq!(item.calls, ["status", "enable", "status", "disable"]);
 
         item.failure = Some(AppError::new(
             ErrorCode::PlatformFailed,
             "not a bundled .app",
         ));
-        let error = item.set_enabled(true).unwrap_err();
+        let error = item.set_mode(LoginMode::Window).unwrap_err();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
         assert!(error.message.contains("not a bundled .app"));
-        assert!(!item.status().unwrap());
+        assert_eq!(item.status().unwrap(), LoginMode::Disabled);
     }
 
     #[test]

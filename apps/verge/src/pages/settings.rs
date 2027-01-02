@@ -840,11 +840,34 @@ fn build_general_section(
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                 let mut updated = current.clone();
                                 updated.launch_at_login = *checked;
+                                if !checked {
+                                    updated.launch_in_tray = false;
+                                }
                                 this.dispatch(UiAction::UpdateSettings(updated), cx);
                             })),
                     )
                 }),
         )
+        .when_row(cfg!(windows) && settings.launch_at_login, || {
+            let current = settings.clone();
+            let disabled = dev || view.is_pending(&["application_settings_write"]);
+            field()
+                .label(tr(lang, "settings.launch_in_tray"))
+                .description(tr(lang, "settings.launch_in_tray.desc"))
+                .keywords(&["silent", "tray", "login", "静默", "托盘"])
+                .child(
+                    Switch::new("switch-launch-in-tray")
+                        .accessibility_label(tr(lang, "settings.launch_in_tray"))
+                        .checked(settings.launch_in_tray)
+                        .disabled(disabled)
+                        .when(!disabled, |s| s.cursor_pointer())
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            let mut updated = current.clone();
+                            updated.launch_in_tray = *checked;
+                            this.dispatch(UiAction::UpdateSettings(updated), cx);
+                        })),
+                )
+        })
         .row({
             let hotkey_desc = global_hotkey_description(
                 &view.state.desktop_capabilities,

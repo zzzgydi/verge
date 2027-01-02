@@ -5,7 +5,7 @@ mod macos {
 
     use crate::domain::{AppError, ErrorCode};
 
-    use super::super::LoginItemService;
+    use super::super::{LoginItemService, LoginMode};
 
     /// Registers the current main `.app` through auto-launch's SMAppService backend.
     /// Login starts the normal GUI entry point, which connects to or starts the daemon.
@@ -35,17 +35,18 @@ mod macos {
     }
 
     impl LoginItemService for AutoLaunchLoginItem {
-        fn status(&mut self) -> Result<bool, AppError> {
+        fn status(&mut self) -> Result<LoginMode, AppError> {
             enabled_from_status(
                 self.backend.status(),
                 super::super::current_app_bundle().is_some(),
             )
+            .map(LoginMode::from_enabled)
         }
 
-        fn set_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
+        fn set_mode(&mut self, mode: LoginMode) -> Result<(), AppError> {
             set_registration(
                 &mut self.backend,
-                enabled,
+                mode.enabled(),
                 super::super::current_app_bundle().is_some(),
             )
         }
@@ -280,9 +281,10 @@ pub use macos::AutoLaunchLoginItem;
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod desktop {
-    use crate::domain::{AppError, ErrorCode};
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     use super::super::LoginItemService;
+    use super::super::LoginMode;
+    use crate::domain::{AppError, ErrorCode};
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub struct AutoLaunchLoginItem {
@@ -307,18 +309,18 @@ mod desktop {
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     impl LoginItemService for AutoLaunchLoginItem {
-        fn status(&mut self) -> Result<bool, AppError> {
-            self.backend.is_enabled()
+        fn status(&mut self) -> Result<LoginMode, AppError> {
+            self.backend.mode()
         }
 
-        fn set_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
-            set_desktop_registration(&mut self.backend, enabled)
+        fn set_mode(&mut self, mode: LoginMode) -> Result<(), AppError> {
+            set_desktop_registration(&mut self.backend, mode)
         }
     }
 
     trait DesktopAutoLaunchBackend {
-        fn is_enabled(&self) -> Result<bool, AppError>;
-        fn enable(&mut self) -> Result<(), AppError>;
+        fn mode(&self) -> Result<LoginMode, AppError>;
+        fn enable(&mut self, mode: LoginMode, already_enabled: bool) -> Result<(), AppError>;
         fn disable(&mut self) -> Result<(), AppError>;
     }
 
@@ -335,6 +337,16 @@ mod desktop {
         } else {
             Ok(path.to_owned())
         }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn windows_run_command(path: &str, mode: LoginMode) -> Result<String, AppError> {
+        let exe = quote_windows_autostart_path(path)?;
+        Ok(if mode == LoginMode::Tray {
+            format!("{exe} --daemon")
+        } else {
+            exe
+        })
     }
 
     #[cfg(any(target_os = "windows", test))]
@@ -382,13 +394,7 @@ mod desktop {
     }
 
     #[cfg(any(target_os = "windows", test))]
-    fn windows_run_entry_matches_exe(entry: &str, current_exe: &std::path::Path) -> bool {
-        let Some((exe, args)) = parse_windows_run_command(entry) else {
-            return false;
-        };
-        if !args.is_empty() && args != "--daemon" {
-            return false;
-        }
+    fn windows_run_entry_matches_exe(exe: &str, current_exe: &std::path::Path) -> bool {
         let expected = normalize_windows_exe_path(&current_exe.to_string_lossy());
         if expected.is_empty() {
             return false;
@@ -415,18 +421,24 @@ mod desktop {
     }
 
     #[cfg(any(target_os = "windows", test))]
-    fn evaluate_windows_autostart_status(
+    fn windows_autostart_mode(
         run_entry: Option<&str>,
         startup_approved: Option<&[u8]>,
         current_exe: &std::path::Path,
-    ) -> bool {
-        let Some(entry) = run_entry else {
-            return false;
+    ) -> LoginMode {
+        let Some((exe, args)) = run_entry.and_then(parse_windows_run_command) else {
+            return LoginMode::Disabled;
         };
-        if !windows_run_entry_matches_exe(entry, current_exe) {
-            return false;
+        if !startup_approved.is_none_or(is_windows_startup_approved_enabled)
+            || !windows_run_entry_matches_exe(exe, current_exe)
+        {
+            return LoginMode::Disabled;
         }
-        startup_approved.is_none_or(is_windows_startup_approved_enabled)
+        match args {
+            "" => LoginMode::Window,
+            "--daemon" => LoginMode::Tray,
+            _ => LoginMode::Disabled,
+        }
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -651,31 +663,31 @@ mod desktop {
             }
         }
 
-        pub(super) fn is_enabled() -> Result<bool, AppError> {
+        pub(super) fn mode() -> Result<LoginMode, AppError> {
             let exe = std::env::current_exe()
                 .map(crate::identity::clean_windows_path)
                 .map_err(|error| login_item_error("resolve executable", &error.to_string()))?;
             let app_name = crate::identity::AppChannel::current().name();
             let run_entry = read_run_entry(app_name)?;
             let startup_approved = read_startup_approved(app_name)?;
-            Ok(evaluate_windows_autostart_status(
+            Ok(windows_autostart_mode(
                 run_entry.as_deref(),
                 startup_approved.as_deref(),
                 &exe,
             ))
         }
 
-        pub(super) fn enable() -> Result<(), AppError> {
+        pub(super) fn enable(mode: LoginMode, already_enabled: bool) -> Result<(), AppError> {
             let exe = std::env::current_exe()
                 .map(crate::identity::clean_windows_path)
                 .map_err(|error| login_item_error("resolve executable", &error.to_string()))?;
             let raw_path = exe.to_str().ok_or_else(|| {
                 login_item_error("resolve executable", "executable path is not valid UTF-8")
             })?;
-            let quoted_path = quote_windows_autostart_path(raw_path)?;
+            let command = windows_run_command(raw_path, mode)?;
             let app_name = crate::identity::AppChannel::current().name();
             let name_w = wide_null(app_name);
-            let value_w = wide_null(&quoted_path);
+            let value_w = wide_null(&command);
             let value_bytes: Vec<u8> = value_w
                 .iter()
                 .flat_map(|unit| unit.to_le_bytes())
@@ -699,8 +711,11 @@ mod desktop {
                 ));
             }
 
-            if let Some(approved_key) =
-                open_hkcu(STARTUP_APPROVED_SUBKEY, KEY_SET_VALUE, "enable")?
+            // A window/tray switch changes only the command. Keep Task Manager's
+            // approval record intact, including any concurrent change by the user.
+            if !already_enabled
+                && let Some(approved_key) =
+                    open_hkcu(STARTUP_APPROVED_SUBKEY, KEY_SET_VALUE, "enable")?
             {
                 let status = unsafe {
                     RegSetValueExW(
@@ -732,12 +747,12 @@ mod desktop {
 
     #[cfg(target_os = "windows")]
     impl DesktopAutoLaunchBackend for NativeDesktopAutoLaunch {
-        fn is_enabled(&self) -> Result<bool, AppError> {
-            windows_registry_backend::is_enabled()
+        fn mode(&self) -> Result<LoginMode, AppError> {
+            windows_registry_backend::mode()
         }
 
-        fn enable(&mut self) -> Result<(), AppError> {
-            windows_registry_backend::enable()
+        fn enable(&mut self, mode: LoginMode, already_enabled: bool) -> Result<(), AppError> {
+            windows_registry_backend::enable(mode, already_enabled)
         }
 
         fn disable(&mut self) -> Result<(), AppError> {
@@ -765,13 +780,14 @@ mod desktop {
 
     #[cfg(target_os = "linux")]
     impl DesktopAutoLaunchBackend for NativeDesktopAutoLaunch {
-        fn is_enabled(&self) -> Result<bool, AppError> {
+        fn mode(&self) -> Result<LoginMode, AppError> {
             Self::build()?
                 .is_enabled()
+                .map(LoginMode::from_enabled)
                 .map_err(|error| login_item_error("read status", &error.to_string()))
         }
 
-        fn enable(&mut self) -> Result<(), AppError> {
+        fn enable(&mut self, _mode: LoginMode, _already_enabled: bool) -> Result<(), AppError> {
             Self::build()?
                 .enable()
                 .map_err(|error| login_item_error("enable", &error.to_string()))
@@ -786,19 +802,19 @@ mod desktop {
 
     fn set_desktop_registration(
         backend: &mut impl DesktopAutoLaunchBackend,
-        enabled: bool,
+        mode: LoginMode,
     ) -> Result<(), AppError> {
-        let current = backend.is_enabled()?;
-        if current == enabled {
+        let current = backend.mode()?;
+        if current == mode {
             return Ok(());
         }
-        let operation = if enabled { "enable" } else { "disable" };
-        if enabled {
-            backend.enable()?;
+        let operation = if mode.enabled() { "enable" } else { "disable" };
+        if mode.enabled() {
+            backend.enable(mode, current.enabled())?;
         } else {
             backend.disable()?;
         }
-        if backend.is_enabled()? != enabled {
+        if backend.mode()? != mode {
             return Err(login_item_error(
                 operation,
                 "the system did not apply the requested login item state",
@@ -820,26 +836,27 @@ mod desktop {
 
         #[derive(Default)]
         struct FakeDesktopBackend {
-            enabled: bool,
+            mode: LoginMode,
             apply_change: bool,
             calls: Vec<&'static str>,
         }
 
         impl DesktopAutoLaunchBackend for FakeDesktopBackend {
-            fn is_enabled(&self) -> Result<bool, AppError> {
-                Ok(self.enabled)
+            fn mode(&self) -> Result<LoginMode, AppError> {
+                Ok(self.mode)
             }
-            fn enable(&mut self) -> Result<(), AppError> {
-                self.calls.push("enable");
+            fn enable(&mut self, mode: LoginMode, already_enabled: bool) -> Result<(), AppError> {
+                self.calls
+                    .push(if already_enabled { "update" } else { "enable" });
                 if self.apply_change {
-                    self.enabled = true;
+                    self.mode = mode;
                 }
                 Ok(())
             }
             fn disable(&mut self) -> Result<(), AppError> {
                 self.calls.push("disable");
                 if self.apply_change {
-                    self.enabled = false;
+                    self.mode = LoginMode::Disabled;
                 }
                 Ok(())
             }
@@ -848,18 +865,24 @@ mod desktop {
         #[test]
         fn desktop_login_item_is_idempotent_and_verifies_state() {
             let mut backend = FakeDesktopBackend {
-                enabled: false,
+                mode: LoginMode::Disabled,
                 apply_change: true,
                 calls: Vec::new(),
             };
-            set_desktop_registration(&mut backend, false).unwrap();
-            set_desktop_registration(&mut backend, true).unwrap();
-            set_desktop_registration(&mut backend, true).unwrap();
-            set_desktop_registration(&mut backend, false).unwrap();
-            assert_eq!(backend.calls, ["enable", "disable"]);
+            set_desktop_registration(&mut backend, LoginMode::Disabled).unwrap();
+            set_desktop_registration(&mut backend, LoginMode::Window).unwrap();
+            set_desktop_registration(&mut backend, LoginMode::Window).unwrap();
+            set_desktop_registration(&mut backend, LoginMode::Tray).unwrap();
+            assert_eq!(backend.mode, LoginMode::Tray);
+            set_desktop_registration(&mut backend, LoginMode::Tray).unwrap();
+            set_desktop_registration(&mut backend, LoginMode::Window).unwrap();
+            set_desktop_registration(&mut backend, LoginMode::Disabled).unwrap();
+            assert_eq!(backend.calls, ["enable", "update", "update", "disable"]);
 
             backend.apply_change = false;
-            assert!(set_desktop_registration(&mut backend, true).is_err());
+            assert!(set_desktop_registration(&mut backend, LoginMode::Window).is_err());
+            backend.mode = LoginMode::Window;
+            assert!(set_desktop_registration(&mut backend, LoginMode::Tray).is_err());
         }
 
         #[test]
@@ -882,7 +905,37 @@ mod desktop {
             );
         }
         #[test]
+        fn windows_login_mode_roundtrips_and_respects_startup_overrides() {
+            for path in [
+                r"C:\Verge\verge-gpui.exe",
+                r"C:\Program Files\Verge\verge-gpui.exe",
+            ] {
+                let exe = std::path::Path::new(path);
+                for mode in [LoginMode::Window, LoginMode::Tray] {
+                    let command = windows_run_command(path, mode).unwrap();
+                    assert_eq!(windows_autostart_mode(Some(&command), None, exe), mode);
+                    assert_eq!(
+                        windows_autostart_mode(Some(&command), Some(&[3]), exe),
+                        LoginMode::Disabled
+                    );
+                }
+            }
+            assert_eq!(
+                windows_run_command(r"C:\Program Files\Verge\verge-gpui.exe", LoginMode::Tray)
+                    .unwrap(),
+                r#""C:\Program Files\Verge\verge-gpui.exe" --daemon"#
+            );
+        }
+
+        #[test]
         fn windows_autostart_status_validates_exe_path_and_startup_approved_flags() {
+            fn evaluate_windows_autostart_status(
+                entry: Option<&str>,
+                approved: Option<&[u8]>,
+                exe: &std::path::Path,
+            ) -> bool {
+                windows_autostart_mode(entry, approved, exe).enabled()
+            }
             let current = std::path::Path::new(r"C:\Program Files\Verge\verge-gpui.exe");
             let enabled_zero_ts = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             let enabled_alt = [0x06, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];

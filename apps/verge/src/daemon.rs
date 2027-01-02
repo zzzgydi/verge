@@ -46,9 +46,9 @@ use crate::platform::{
     discover_bundled_helper,
 };
 use crate::platform::{
-    LoginItemService, MacHelperClient, MacSystemProxy, ProcessRunner, SingleInstance, StderrLog,
-    TrayCommand, TrayService, TrayUpdateSender, daemon_socket_path, default_login_item_service,
-    redirect_stderr_to_log,
+    LoginItemService, LoginMode, MacHelperClient, MacSystemProxy, ProcessRunner, SingleInstance,
+    StderrLog, TrayCommand, TrayService, TrayUpdateSender, daemon_socket_path,
+    default_login_item_service, redirect_stderr_to_log,
 };
 use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse, UiResponseEnvelope};
 
@@ -3978,6 +3978,7 @@ impl Backend {
         validated: Option<crate::config::CandidateConfig>,
     ) -> Result<ApplicationSettings, AppError> {
         let mut settings = bundle.settings;
+        settings.launch_in_tray = settings.launch_at_login && self.settings.get().launch_in_tray;
         settings.restore_tun_on_startup = self.settings.get().restore_tun_on_startup;
         let effective_scenes = if bundle.automation.network_scenes != settings.network_scenes
             && !bundle.automation.network_scenes.is_empty()
@@ -4354,13 +4355,15 @@ impl Backend {
         let mut settings = self.settings.get().clone();
         if self.config.channel.is_dev() {
             settings.launch_at_login = false;
+            settings.launch_in_tray = false;
             settings.global_hotkey = None;
         }
         // Respect changes made in system settings; reading never registers an item.
         if !self.config.channel.is_dev()
-            && let Ok(enabled) = self.login_item.status()
+            && let Ok(mode) = self.login_item.status()
         {
-            settings.launch_at_login = enabled;
+            settings.launch_at_login = mode.enabled();
+            settings.launch_in_tray = mode == LoginMode::Tray;
         }
         ApplicationSettingsSnapshot {
             settings,
@@ -8389,8 +8392,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeLoginItemState {
-        enabled: bool,
-        calls: Vec<bool>,
+        mode: LoginMode,
+        calls: Vec<LoginMode>,
         fail: bool,
     }
 
@@ -8399,20 +8402,20 @@ mod tests {
     }
 
     impl LoginItemService for FakeLoginItem {
-        fn status(&mut self) -> Result<bool, AppError> {
-            Ok(self.state.lock().unwrap().enabled)
+        fn status(&mut self) -> Result<LoginMode, AppError> {
+            Ok(self.state.lock().unwrap().mode)
         }
 
-        fn set_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
+        fn set_mode(&mut self, mode: LoginMode) -> Result<(), AppError> {
             let mut state = self.state.lock().unwrap();
-            state.calls.push(enabled);
+            state.calls.push(mode);
             if state.fail {
                 return Err(AppError::new(
                     ErrorCode::PlatformFailed,
                     "launch at login requires a bundled .app",
                 ));
             }
-            state.enabled = enabled;
+            state.mode = mode;
             Ok(())
         }
     }
@@ -8534,11 +8537,11 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        state.lock().unwrap().enabled = false;
+        state.lock().unwrap().mode = LoginMode::Disabled;
         assert!(backend.settings.get().launch_at_login);
         let snapshot = backend.initial_snapshot();
         assert!(!snapshot.application_settings.settings.launch_at_login);
-        assert_eq!(state.lock().unwrap().calls, [true]);
+        assert_eq!(state.lock().unwrap().calls, [LoginMode::Window]);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -8567,7 +8570,7 @@ mod tests {
                 },
             })
             .unwrap();
-        assert_eq!(state.lock().unwrap().calls, [true]);
+        assert_eq!(state.lock().unwrap().calls, [LoginMode::Window]);
         assert!(current_settings(&mut backend).launch_at_login);
 
         // 系统侧失败:命令报错且设置不落盘,保持两边一致。
@@ -8590,7 +8593,10 @@ mod tests {
                 scope: crate::domain::SettingsScope::System,
             })
             .unwrap();
-        assert_eq!(state.lock().unwrap().calls, [true, false, false]);
+        assert_eq!(
+            state.lock().unwrap().calls,
+            [LoginMode::Window, LoginMode::Disabled, LoginMode::Disabled]
+        );
         assert!(!current_settings(&mut backend).launch_at_login);
         let _ = fs::remove_dir_all(data_dir);
     }
@@ -8615,9 +8621,58 @@ mod tests {
         let _ = fs::remove_file(&sf);
         fs::create_dir(&sf).unwrap();
         assert!(backend.persist_settings(&settings).is_err());
-        assert_eq!(state.lock().unwrap().calls, [true, false]);
-        assert!(!state.lock().unwrap().enabled);
+        assert_eq!(
+            state.lock().unwrap().calls,
+            [LoginMode::Window, LoginMode::Disabled]
+        );
+        assert_eq!(state.lock().unwrap().mode, LoginMode::Disabled);
         assert!(!backend.settings.get().launch_at_login);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_login_switches_mode_while_enabled_and_rolls_back_on_save_failure() {
+        let (mut backend, directory) = test_backend("login-tray");
+        let state = Arc::new(std::sync::Mutex::new(FakeLoginItemState::default()));
+        backend.login_item = Box::new(FakeLoginItem {
+            state: state.clone(),
+        });
+        let mut settings = ApplicationSettings {
+            launch_at_login: true,
+            ..Default::default()
+        };
+        backend.persist_settings(&settings).unwrap();
+        assert!(!current_settings(&mut backend).launch_in_tray);
+        settings.launch_in_tray = true;
+        backend.persist_settings(&settings).unwrap();
+        backend.persist_settings(&settings).unwrap();
+        assert_eq!(
+            state.lock().unwrap().calls,
+            [LoginMode::Window, LoginMode::Tray]
+        );
+        assert!(current_settings(&mut backend).launch_in_tray);
+        state.lock().unwrap().mode = LoginMode::Window;
+        assert!(!current_settings(&mut backend).launch_in_tray);
+        state.lock().unwrap().mode = LoginMode::Tray;
+
+        // A failed save must put back the existing --daemon argument, not just re-enable login.
+        let path = crate::config::DataPaths::new(&directory).settings_file();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        settings.launch_in_tray = false;
+        assert!(backend.persist_settings(&settings).is_err());
+        assert_eq!(
+            state.lock().unwrap().calls,
+            [
+                LoginMode::Window,
+                LoginMode::Tray,
+                LoginMode::Window,
+                LoginMode::Tray
+            ]
+        );
+        assert_eq!(state.lock().unwrap().mode, LoginMode::Tray);
+        assert!(backend.settings.get().launch_in_tray);
         let _ = fs::remove_dir_all(directory);
     }
 
@@ -8625,7 +8680,7 @@ mod tests {
     fn settings_read_reflects_login_item_changed_outside_verge() {
         let (mut backend, directory) = test_backend("login-external");
         let state = Arc::new(std::sync::Mutex::new(FakeLoginItemState {
-            enabled: true,
+            mode: LoginMode::Window,
             ..Default::default()
         }));
         backend.login_item = Box::new(FakeLoginItem {
@@ -8639,7 +8694,7 @@ mod tests {
                 .settings
                 .launch_at_login
         );
-        state.lock().unwrap().enabled = false;
+        state.lock().unwrap().mode = LoginMode::Disabled;
         assert!(!current_settings(&mut backend).launch_at_login);
         assert!(
             !backend

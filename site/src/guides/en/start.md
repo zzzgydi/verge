@@ -11,6 +11,8 @@ description: Set up a browser connection through Verge, then check which rule an
 - **Windows** — Use Setup for a per-user installation, or extract the entire ZIP and run `verge-gpui.exe`. Keep the bundled folders together. Windows builds are [currently unsigned](/en/code-signing/).
 - **Linux** — Official builds target Ubuntu 24.04 and require glibc 2.39 or later. Extract the tar.gz and run `./verge-gpui` in the extracted folder. To add a desktop entry, choose **Install for this user** in **Settings → About** or run `./verge-gpui --install-for-user`.
 
+On Windows, to start Verge without opening the main window, go to **Settings → General** and turn on **Launch at Login**, then **Start in System Tray**. Click the tray icon or launch Verge manually to open the window.
+
 ## Import and activate the profile
 
 Verge does not supply proxy nodes. Bring a Clash or Mihomo profile and click **Import Profile** in **Profiles → List**. Subscription URLs can contain credentials. Keep them private.

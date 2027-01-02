@@ -11,6 +11,8 @@ description: 第一次用 Verge，先让浏览器通过一个可用节点访问�
 - **Windows** 用 Setup 安装到当前用户，或完整解压 ZIP 后运行 `verge-gpui.exe`。保留随附目录。Windows 构建[尚未签名](/code-signing/)。
 - **Linux** 官方包基于 Ubuntu 24.04，要求 glibc 2.39 或更高版本。完整解压 tar.gz，在解压目录运行 `./verge-gpui`。要添加桌面入口，可在 **设置 → 关于** 选择 **安装到当前用户**，或在终端运行 `./verge-gpui --install-for-user`。
 
+在 Windows 上，如果希望登录时只显示托盘图标，请在 **设置 → 常规** 先打开 **开机启动**，再打开 **开机静默启动**。点击托盘图标或手动启动 Verge 都可以打开主窗口。
+
 ## 导入并启用
 
 Verge 不提供节点。准备好兼容 Clash 或 Mihomo 的配置，在 **配置 → 列表** 里点 **导入配置**。订阅链接可能含有访问凭证，请勿公开分享。

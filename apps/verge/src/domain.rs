@@ -916,9 +916,12 @@ pub struct ApplicationSettings {
     pub auto_update_checks: AutomaticChecks,
     #[serde(default)]
     pub update_channel: crate::application::signed_update::Channel,
-    /// 登录时自动启动（macOS SMAppService 登录项）。
+    /// Start Verge when the user logs in.
     #[serde(default)]
     pub launch_at_login: bool,
+    /// Windows only. Start the daemon and tray without opening the GUI at login.
+    #[serde(default)]
+    pub launch_in_tray: bool,
     /// Local opt-in. Only an orderly shutdown with a live lease records intent.
     #[serde(default)]
     pub restore_tun_on_startup: bool,
@@ -1106,6 +1109,7 @@ impl Default for ApplicationSettings {
             auto_update_checks: Default::default(),
             update_channel: Default::default(),
             launch_at_login: false,
+            launch_in_tray: false,
             restore_tun_on_startup: false,
             global_hotkey: None,
             network_scenes: Vec::new(),
@@ -1161,6 +1165,7 @@ impl ApplicationSettings {
                 self.auto_update_checks = AutomaticChecks::default();
                 self.update_channel = Default::default();
                 self.launch_at_login = defaults.launch_at_login;
+                self.launch_in_tray = false;
                 self.global_hotkey = defaults.global_hotkey.clone();
                 self.network_scenes = defaults.network_scenes;
             }
@@ -2471,15 +2476,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_login_settings_keep_opening_the_window() {
+        let settings: ApplicationSettings =
+            serde_json::from_str(r#"{"launch_at_login":true}"#).unwrap();
+        assert!(settings.launch_at_login);
+        assert!(!settings.launch_in_tray);
+    }
+
+    #[test]
     fn system_scope_reset_clears_launch_at_login_and_global_hotkey() {
         let mut settings = ApplicationSettings {
             launch_at_login: true,
+            launch_in_tray: true,
             global_hotkey: Some("CmdOrCtrl+Shift+V".into()),
             log_limit: 1_000,
             ..ApplicationSettings::default()
         };
         settings.reset_scope(SettingsScope::System);
         assert!(!settings.launch_at_login);
+        assert!(!settings.launch_in_tray);
         assert_eq!(settings.global_hotkey, None);
     }
 

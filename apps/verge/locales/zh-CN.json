@@ -551,6 +551,8 @@
   "settings.language": "语言",
   "settings.launch_at_login": "开机启动",
   "settings.launch_at_login.desc": "登录系统时自动启动 Verge",
+  "settings.launch_in_tray": "开机静默启动",
+  "settings.launch_in_tray.desc": "登录时仅在系统托盘运行，点击托盘图标可打开主窗口。",
   "settings.log_limit": "日志缓冲",
   "settings.log_limit.desc": "保留最近 100–5000 条日志",
   "settings.nav.general": "常规",
