@@ -376,13 +376,36 @@ pub(crate) fn validate_config_file_with_timeout(
     if status.success() {
         return Ok(());
     }
-    Err(AppError::new(
-        ErrorCode::CoreRejectedConfig,
-        format!(
-            "Mihomo rejected candidate config: {}",
-            rejected_config_reason(&stdout, &stderr, status.code())
-        ),
-    ))
+    Err(validation_exit_error(&stdout, &stderr, status.code()))
+}
+
+fn validation_exit_error(stdout: &[u8], stderr: &[u8], code: Option<i32>) -> AppError {
+    // Unix reports no exit code on a signal. Windows exposes the full NTSTATUS
+    // as a signed integer, while ordinary Unix exit codes only use eight bits.
+    let mut message = match code {
+        None => "Mihomo validation terminated by a signal".to_owned(),
+        Some(n) if n as u32 >= 0xC000_0000 => {
+            let reason = if n as u32 == 0xC000_0005 {
+                " (access violation)"
+            } else {
+                ""
+            };
+            format!("Mihomo validation exited with status {n} (0x{n:08X}){reason}")
+        }
+        Some(n) => {
+            let detail = validation_diagnostics(stdout, stderr)
+                .unwrap_or_else(|| format!("mihomo exited with status {n} without diagnostics"));
+            return AppError::new(
+                ErrorCode::CoreRejectedConfig,
+                format!("Mihomo rejected candidate config: {detail}"),
+            );
+        }
+    };
+    if let Some(detail) = validation_diagnostics(stdout, stderr) {
+        message.push_str(": ");
+        message.push_str(&detail);
+    }
+    AppError::new(ErrorCode::ConfigValidationAborted, message)
 }
 
 // Only expose known database labels, never the validator's URL or input.
@@ -461,7 +484,7 @@ fn validation_detail(line: &str) -> String {
     crate::config::quarantine::sanitize_log_reason(&safe)
 }
 
-fn rejected_config_reason(stdout: &[u8], stderr: &[u8], exit_code: Option<i32>) -> String {
+fn validation_diagnostics(stdout: &[u8], stderr: &[u8]) -> Option<String> {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
     let mut reasons = Vec::new();
@@ -481,18 +504,16 @@ fn rejected_config_reason(stdout: &[u8], stderr: &[u8], exit_code: Option<i32>) 
         }
     }
     if !reasons.is_empty() {
-        return reasons.join("; ");
+        return Some(reasons.join("; "));
     }
     // Plain stderr was supported before parsing structured Mihomo logs.
-    if let Some(line) = stderr.lines().map(str::trim).find(|line| {
-        !line.is_empty() && !line.contains("level=") && !line.starts_with("configuration file ")
-    }) {
-        return validation_detail(line);
-    }
-    match exit_code {
-        Some(code) => format!("mihomo exited with status {code} without diagnostics"),
-        None => "mihomo terminated without diagnostics".to_owned(),
-    }
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty() && !line.contains("level=") && !line.starts_with("configuration file ")
+        })
+        .map(validation_detail)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1531,24 +1552,39 @@ rules:
     }
 
     #[test]
+    fn validation_distinguishes_abnormal_exit_from_yaml_rejection() {
+        let crash = validation_exit_error(b"", b"", Some(-1073741819));
+        assert_eq!(crash.code, ErrorCode::ConfigValidationAborted);
+        assert!(crash.message.contains("-1073741819 (0xC0000005)"));
+        assert!(crash.message.contains("access violation"));
+        let signal = validation_exit_error(b"", b"unexpected termination", None);
+        assert_eq!(signal.code, ErrorCode::ConfigValidationAborted);
+        assert!(signal.message.contains("unexpected termination"));
+        let rejected = validation_exit_error(b"", b"bad input", Some(1));
+        assert_eq!(rejected.code, ErrorCode::CoreRejectedConfig);
+        assert!(rejected.message.contains("bad input"));
+    }
+
+    #[test]
     fn validation_diagnostics_keep_the_cause_and_redact_inputs() {
         let log = br#"time="now" level=error msg="rules[52] [DOMAIN,private.invalid,DIRECT] error: can't download MMDB: Get \"https://example.invalid/private?token=sample\": connection refused""#;
-        let reason = rejected_config_reason(log, log, Some(1));
+        let reason = validation_diagnostics(log, log).unwrap();
         assert_eq!(reason.matches("rules[52]").count(), 1);
         assert!(reason.contains("can't download MMDB"));
         assert!(reason.contains("connection refused"));
         assert!(!reason.contains("private"));
         assert!(!reason.contains("sample"));
         assert_eq!(
-            rejected_config_reason(b"level=info msg=init", b"invalid YAML on line 3", Some(1)),
+            validation_diagnostics(b"level=info msg=init", b"invalid YAML on line 3").unwrap(),
             "invalid YAML on line 3"
         );
         assert_eq!(
-            rejected_config_reason(b"level=fatal msg=\"failed to parse rules\"", b"", Some(1)),
+            validation_diagnostics(b"level=fatal msg=\"failed to parse rules\"", b"").unwrap(),
             "failed to parse rules"
         );
         let empty =
-            rejected_config_reason(b"configuration file example.yaml test failed", b"", Some(2));
+            validation_exit_error(b"configuration file example.yaml test failed", b"", Some(2))
+                .message;
         assert!(empty.contains("status 2") && !empty.contains("example.yaml"));
     }
 
@@ -1586,7 +1622,7 @@ rules:
         let captured = validation_output(&bytes[..]);
         assert_eq!(captured.len(), 64 * 1024);
         assert_eq!(
-            rejected_config_reason(&captured, b"", Some(1)),
+            validation_diagnostics(&captured, b"").unwrap(),
             "bad proxy type"
         );
     }

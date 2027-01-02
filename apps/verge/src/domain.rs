@@ -2227,6 +2227,7 @@ pub enum ErrorCode {
     RequestTimeout,
     ProxyDelayFailed,
     CoreRejectedConfig,
+    ConfigValidationAborted,
     ConfigValidationTimeout,
     RuleSetsUnavailable,
     /// A newer peer may introduce codes without breaking the enclosing error response.

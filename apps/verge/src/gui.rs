@@ -1611,6 +1611,7 @@ fn recovery_hint(lang: Lang, error: &crate::domain::AppError) -> Option<&'static
         ErrorCode::ProxyDelayFailed => "hint.proxy_delay_failed",
         ErrorCode::ConfigValidationTimeout => return None,
         ErrorCode::CoreRejectedConfig => "hint.core_rejected",
+        ErrorCode::ConfigValidationAborted => "hint.validation_aborted",
         ErrorCode::RuleSetsUnavailable => "profiles.rules_pending_note",
         #[cfg(target_os = "linux")]
         ErrorCode::PlatformFailed if error.message.contains("pkexec") => "hint.helper_polkit",
@@ -2011,6 +2012,17 @@ mod tests {
         });
         let _client = super::connect_or_start_daemon(dir.path(), &socket).unwrap();
         worker.join().unwrap().shutdown();
+    }
+
+    #[test]
+    fn validation_crash_preserves_code_without_blame_on_yaml() {
+        let error = AppError::new(ErrorCode::ConfigValidationAborted, "0xC0000005");
+        for lang in [Lang::ZhCn, Lang::En] {
+            let message = toast_error_message(lang, &error);
+            assert!(message.contains("0xC0000005"));
+            assert!(message.contains(tr(lang, "hint.validation_aborted")));
+            assert!(!message.contains(tr(lang, "hint.core_rejected")));
+        }
     }
 
     #[test]

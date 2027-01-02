@@ -143,6 +143,7 @@
   "filters.empty": "没有匹配结果",
   "filters.empty.desc": "调整筛选条件，或点击清空查看全部。",
   "hint.conflict": "请刷新确认当前状态后重试",
+  "hint.validation_aborted": "Mihomo 在配置校验时异常退出。请检查内核版本和日志，若仍能复现，请在反馈时附上退出码。",
   "hint.core_rejected": "请检查配置 YAML 后重试",
   "hint.geosite_timeout": "校验超时时，Mihomo 正在下载 GeoSite。请到「设置 → Mihomo 内核 → Geo 数据」更新或导入 GeoSite，然后重试。",
   "hint.geoip_timeout": "校验超时时，Mihomo 正在下载 GeoIP。请到「设置 → Mihomo 内核 → Geo 数据」更新或导入 GeoIP，然后重试。",

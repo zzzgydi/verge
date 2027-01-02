@@ -1612,6 +1612,7 @@ impl UiState {
                     error.code,
                     ErrorCode::CoreUnavailable
                         | ErrorCode::RequestTimeout
+                        | ErrorCode::ConfigValidationAborted
                         | ErrorCode::ConfigValidationTimeout
                 )
             })
@@ -1682,7 +1683,9 @@ impl UiState {
                 UiRequest::Runtime(RuntimeCommand::GetMode | RuntimeCommand::GetNetworkSettings)
             ) && matches!(
                 error.code,
-                ErrorCode::ConfigValidationTimeout | ErrorCode::Conflict
+                ErrorCode::ConfigValidationTimeout
+                    | ErrorCode::ConfigValidationAborted
+                    | ErrorCode::Conflict
             ))
         {
             self.core_status = CoreStatus::Offline;

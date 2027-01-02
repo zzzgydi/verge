@@ -143,6 +143,7 @@
   "filters.empty": "No matching results",
   "filters.empty.desc": "Adjust the filters or clear them to show all results.",
   "hint.conflict": "Refresh to confirm the current state, then try again",
+  "hint.validation_aborted": "Mihomo stopped unexpectedly during validation. Check the core version and logs. Include the exit code in your report if the problem persists.",
   "hint.core_rejected": "Check the profile YAML and try again",
   "hint.geosite_timeout": "Mihomo validation timed out while downloading GeoSite. Update or import GeoSite in Settings → Mihomo Core → Geo data, then retry.",
   "hint.geoip_timeout": "Mihomo validation timed out while downloading GeoIP. Update or import GeoIP in Settings → Mihomo Core → Geo data, then retry.",

@@ -163,6 +163,7 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
             code,
             ErrorCode::CoreUnavailable
                 | ErrorCode::CoreRejectedConfig
+                | ErrorCode::ConfigValidationAborted
                 | ErrorCode::ConfigValidationTimeout
                 | ErrorCode::Conflict
         )
