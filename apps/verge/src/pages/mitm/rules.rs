@@ -8,12 +8,13 @@ use cell_ui::{
     TwExt, TwSurfaceExt,
 };
 use gpui_kit::component::{
-    Disableable as _, WindowExt as _, h_flex, input::Textarea, notification::Notification,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, input::Textarea,
+    notification::Notification, scroll::Scrollbar, v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::section_bar;
+use super::{ScrollRims, section_bar};
+use crate::cell_bridge;
 use crate::i18n::{Lang, tr};
 use crate::tap::{TapBreakpointRule, TapRuleGroup};
 use crate::view::MainView;
@@ -35,6 +36,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     let new_group_name = state.new_group_name.clone();
     let new_bp_pattern = state.new_bp_pattern.clone();
     let new_bp_stage = state.new_bp_stage.clone();
+    let rules_rail_scroll = state.rules_rail_scroll.clone();
 
     let active_group_name = selected_group_id
         .as_deref()
@@ -55,6 +57,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             new_group_name,
             new_bp_pattern,
             &new_bp_stage,
+            rules_rail_scroll,
             busy,
             hairline,
             lang,
@@ -73,11 +76,16 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         .py_0()
                         .items_center()
                         .child(
-                            div().flex_1().min_w_0().truncate_line().child(
+                            cell_bridge::fade_text(
                                 active_group_name
                                     .clone()
                                     .unwrap_or_else(|| tr(lang, "mitm.rules.editor_title").into()),
-                            ),
+                                style::LABEL,
+                                false,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            )
+                            .flex_1(),
                         )
                         .child(
                             h_flex()
@@ -151,14 +159,14 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                 .child(tr(lang, "mitm.rules.syntax_hint")),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono.clone())
-                                .type_style(style::CAPTION)
-                                .muted_fg(cx)
-                                .truncate_line()
-                                .child("api.example.com resHeaders://x-debug=1  ·  resDelay://300"),
+                            cell_bridge::fade_text(
+                                "api.example.com resHeaders://x-debug=1  ·  resDelay://300",
+                                style::CAPTION,
+                                true,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )
+                            .flex_1(),
                         )
                         .when(!running, |row| {
                             row.child(
@@ -249,425 +257,389 @@ fn render_left_rail(
     new_group_name: Entity<gpui_kit::component::input::InputState>,
     new_bp_pattern: Entity<gpui_kit::component::input::InputState>,
     new_bp_stage: &str,
+    rules_rail_scroll: ScrollHandle,
     busy: bool,
     hairline: Hsla,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let mono = SharedString::new_static(typeface::MONO);
     let group_count = groups.len();
     let bp_count = breakpoints.len();
     let stage_is_req = new_bp_stage != "response";
+    let rail_bg = cx.theme().background;
+    let fg = ink(c::FOREGROUND, cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+
+    let mut group_rows: Vec<AnyElement> = Vec::with_capacity(groups.len() + 1);
+    group_rows.push(
+        h_flex()
+            .w_full()
+            .px_n(space::_12)
+            .py_n(space::_10)
+            .gap_n(space::_6)
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(CellInput::new(&new_group_name).disabled(busy)),
+            )
+            .child({
+                let entity = cx.entity();
+                div()
+                    .debug_selector(|| "mitm-add-rule-group".into())
+                    .flex_shrink_0()
+                    .child(
+                        CellButton::new("mitm-add-rule-group")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Small)
+                            .disabled(busy)
+                            .icon(CellIcon::Plus)
+                            .icon_size(I::SM)
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    add_rule_group(this, window, cx);
+                                });
+                            }),
+                    )
+            })
+            .into_any_element(),
+    );
+    for group in groups {
+        let is_selected = selected_group_id == Some(group.id.as_str());
+        let select_id = group.id.clone();
+        let toggle_id = group.id.clone();
+        let delete_id = group.id.clone();
+        let group_name = group.name.clone();
+        let group_enabled = group.enabled;
+        let switch_id = SharedString::from(format!("mitm-rule-grp-sw-{}", group.id));
+        let del_btn_id = SharedString::from(format!("mitm-rule-grp-del-{}", group.id));
+        let group_label = cell_bridge::fade_text(
+            group_name,
+            style::LABEL,
+            false,
+            if is_selected { fg } else { muted_fg },
+            cx,
+        )
+        .flex_1();
+        let sw_entity = cx.entity();
+        let del_entity = cx.entity();
+
+        group_rows.push(
+            h_flex()
+                .id(SharedString::from(format!("mitm-rule-grp-{}", group.id)))
+                .w_full()
+                .px_n(space::_16)
+                .py_n(space::_8)
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .when(is_selected, |el| el.bg(ink(c::SIDEBAR_SELECTED, cx)))
+                .when(!is_selected, |el| el.hover(|h| h.bg(ink(c::HOVER, cx))))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let target = select_id.clone();
+                    this.mitm_page.update(cx, |page, cx| {
+                        if page.selected_group_id.as_deref() == Some(target.as_str()) {
+                            return;
+                        }
+                        page.commit_active_rule_editor_to_ruleset(cx);
+                        if let Some(group) = page.ruleset.groups.iter().find(|g| g.id == target) {
+                            let source = group.source.clone();
+                            page.selected_group_id = Some(target);
+                            page.rule_editor
+                                .update(cx, |ed, cx| ed.set_value(source, window, cx));
+                            cx.notify();
+                        }
+                    });
+                }))
+                .child(group_label)
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            CellSwitch::new(switch_id, group_enabled)
+                                .size(SwitchSize::Small)
+                                .disabled(busy)
+                                .on_change(move |checked, _, cx| {
+                                    let id = toggle_id.clone();
+                                    sw_entity.update(cx, |this, cx| {
+                                        this.mitm_page.update(cx, |page, cx| {
+                                            if let Some(group) =
+                                                page.ruleset.groups.iter_mut().find(|g| g.id == id)
+                                            {
+                                                group.enabled = checked;
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }),
+                        )
+                        .child(
+                            CellButton::new(del_btn_id)
+                                .variant(ButtonVariant::Icon)
+                                .icon(CellIcon::Close)
+                                .icon_size(I::SM)
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    let id = delete_id.clone();
+                                    del_entity.update(cx, |this, cx| {
+                                        this.mitm_page.update(cx, |page, cx| {
+                                            page.commit_active_rule_editor_to_ruleset(cx);
+                                            page.ruleset.groups.retain(|g| g.id != id);
+                                            if page.selected_group_id.as_deref()
+                                                == Some(id.as_str())
+                                            {
+                                                if let Some(first) =
+                                                    page.ruleset.groups.first().cloned()
+                                                {
+                                                    page.selected_group_id = Some(first.id);
+                                                    page.rule_editor.update(cx, |ed, cx| {
+                                                        ed.set_value(first.source, window, cx)
+                                                    });
+                                                } else {
+                                                    page.selected_group_id = None;
+                                                    page.rule_editor.update(cx, |ed, cx| {
+                                                        ed.set_value("", window, cx)
+                                                    });
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let mut bp_rows: Vec<AnyElement> = Vec::with_capacity(breakpoints.len() + 1);
+    bp_rows.push(
+        v_flex()
+            .w_full()
+            .px_n(space::_12)
+            .py_n(space::_10)
+            .gap_n(space::_8)
+            .child(CellInput::new(&new_bp_pattern).disabled(busy))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_n(space::_6)
+                    .child({
+                        let stage_entity = cx.entity();
+                        let stage_items = vec![
+                            SegmentItem::new("request", tr(lang, "mitm.rules.stage_request")),
+                            SegmentItem::new("response", tr(lang, "mitm.rules.stage_response")),
+                        ];
+                        div()
+                            .relative()
+                            .w(px(140.))
+                            .flex_shrink_0()
+                            .child(
+                                Segmented::new(
+                                    "mitm-bp-stage-segmented",
+                                    stage_items,
+                                    if stage_is_req { "request" } else { "response" },
+                                )
+                                .glass(true)
+                                .full_width()
+                                .on_change(move |value, _, cx| {
+                                    let stage = if value.as_ref() == "response" {
+                                        "response"
+                                    } else {
+                                        "request"
+                                    };
+                                    stage_entity.update(cx, |this, cx| {
+                                        this.mitm_page.update(cx, |page, cx| {
+                                            page.new_bp_stage = stage.to_owned();
+                                            cx.notify();
+                                        });
+                                    });
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .flex_row()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .debug_selector(|| "mitm-bp-stage-req".into()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .debug_selector(|| "mitm-bp-stage-res".into()),
+                                    ),
+                            )
+                    })
+                    .child({
+                        let entity = cx.entity();
+                        div()
+                            .debug_selector(|| "mitm-add-bp-rule".into())
+                            .child(
+                                CellButton::new("mitm-add-bp-rule")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Small)
+                                    .disabled(busy)
+                                    .leading(CellIcon::Plus)
+                                    .label(tr(lang, "mitm.rules.add_bp"))
+                                    .on_click(move |_, window, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            add_breakpoint_rule(this, window, cx);
+                                        });
+                                    }),
+                            )
+                    }),
+            )
+            .into_any_element(),
+    );
+    for rule in breakpoints {
+        let toggle_id = rule.id.clone();
+        let delete_id = rule.id.clone();
+        let is_res = rule.stage == "response";
+        let stage_label = if is_res { "RES" } else { "REQ" };
+        let stage_variant = if is_res {
+            BadgeVariant::Info
+        } else {
+            BadgeVariant::Warning
+        };
+        let switch_id = SharedString::from(format!("mitm-bp-rule-sw-{}", rule.id));
+        let del_id = SharedString::from(format!("mitm-bp-rule-del-{}", rule.id));
+        let sw_entity = cx.entity();
+        let del_entity = cx.entity();
+
+        bp_rows.push(
+            h_flex()
+                .id(SharedString::from(format!("mitm-bp-rule-{}", rule.id)))
+                .w_full()
+                .px_n(space::_16)
+                .py_n(space::_8)
+                .gap_1p5()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Badge::new(stage_label).variant(stage_variant))
+                        .child(
+                            cell_bridge::fade_text_tail(
+                                rule.pattern,
+                                style::CAPTION,
+                                true,
+                                fg,
+                                cx,
+                            )
+                            .flex_1(),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            CellSwitch::new(switch_id, rule.enabled)
+                                .size(SwitchSize::Small)
+                                .disabled(busy)
+                                .on_change(move |checked, _, cx| {
+                                    let id = toggle_id.clone();
+                                    sw_entity.update(cx, |this, cx| {
+                                        this.mitm_page.update(cx, |page, cx| {
+                                            if let Some(bp) = page
+                                                .ruleset
+                                                .breakpoints
+                                                .iter_mut()
+                                                .find(|b| b.id == id)
+                                            {
+                                                bp.enabled = checked;
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }),
+                        )
+                        .child(
+                            CellButton::new(del_id)
+                                .variant(ButtonVariant::Icon)
+                                .icon(CellIcon::Close)
+                                .icon_size(I::SM)
+                                .disabled(busy)
+                                .on_click(move |_, _, cx| {
+                                    let id = delete_id.clone();
+                                    del_entity.update(cx, |this, cx| {
+                                        this.mitm_page.update(cx, |page, cx| {
+                                            page.ruleset.breakpoints.retain(|b| b.id != id);
+                                            cx.notify();
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
 
     div()
-        .id("mitm-rules-rail")
-        .debug_selector(|| "mitm-rules-rail".into())
+        .relative()
         .w(px(268.))
         .flex_shrink_0()
         .h_full()
         .min_h_0()
         .border_r_1()
         .border_color(hairline)
-        .overflow_y_scrollbar()
-        .child(
-            v_flex()
-                .w_full()
-                .child(
-                    section_bar(cx)
-                        .h(px(40.))
-                        .py_0()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate_line()
-                                .child(tr(lang, "mitm.rules.groups_title")),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(
-                                    Badge::new(group_count.to_string())
-                                        .variant(BadgeVariant::Secondary),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .px_n(space::_10)
-                        .py_n(space::_8)
-                        .gap_n(space::_6)
-                        .items_center()
-                        .border_b_1()
-                        .border_color(hairline)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(CellInput::new(&new_group_name).disabled(busy)),
-                        )
-                        .child({
-                            let entity = cx.entity();
-                            div()
-                                .debug_selector(|| "mitm-add-rule-group".into())
-                                .flex_shrink_0()
-                                .child(
-                                    CellButton::new("mitm-add-rule-group")
-                                        .variant(ButtonVariant::Secondary)
-                                        .size(ControlSize::Small)
-                                        .disabled(busy)
-                                        .icon(CellIcon::Plus)
-                                        .icon_size(I::SM)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                add_rule_group(this, window, cx);
-                                            });
-                                        }),
-                                )
-                        }),
-                )
-                .children(groups.into_iter().map(|group| {
-                    let is_selected = selected_group_id == Some(group.id.as_str());
-                    let select_id = group.id.clone();
-                    let toggle_id = group.id.clone();
-                    let delete_id = group.id.clone();
-                    let group_name = group.name.clone();
-                    let group_enabled = group.enabled;
-                    let switch_id = SharedString::from(format!("mitm-rule-grp-sw-{}", group.id));
-                    let del_btn_id = SharedString::from(format!("mitm-rule-grp-del-{}", group.id));
-
-                    h_flex()
-                        .id(SharedString::from(format!("mitm-rule-grp-{}", group.id)))
-                        .w_full()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .border_b_1()
-                        .border_color(hairline.opacity(0.6))
-                        .cursor_pointer()
-                        .when(is_selected, |el| {
-                            el.bg(ink(c::SIDEBAR_SELECTED, cx))
-                                .fg(cx)
-                                .type_style(style::LABEL_MEDIUM)
-                        })
-                        .when(!is_selected, |el| {
-                            el.type_style(style::LABEL)
-                                .hover(|h| h.bg(ink(c::HOVER, cx)))
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let target = select_id.clone();
-                            this.mitm_page.update(cx, |page, cx| {
-                                if page.selected_group_id.as_deref() == Some(target.as_str()) {
-                                    return;
-                                }
-                                page.commit_active_rule_editor_to_ruleset(cx);
-                                if let Some(group) =
-                                    page.ruleset.groups.iter().find(|g| g.id == target)
-                                {
-                                    let source = group.source.clone();
-                                    page.selected_group_id = Some(target);
-                                    page.rule_editor
-                                        .update(cx, |ed, cx| ed.set_value(source, window, cx));
-                                    cx.notify();
-                                }
-                            });
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate_line()
-                                .text_xs()
-                                .child(group_name),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_1()
-                                .child({
-                                    let sw_entity = cx.entity();
-                                    CellSwitch::new(switch_id, group_enabled)
-                                        .size(SwitchSize::Small)
-                                        .disabled(busy)
-                                        .on_change(move |checked, _, cx| {
-                                            let id = toggle_id.clone();
-                                            sw_entity.update(cx, |this, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    if let Some(group) = page
-                                                        .ruleset
-                                                        .groups
-                                                        .iter_mut()
-                                                        .find(|g| g.id == id)
-                                                    {
-                                                        group.enabled = checked;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            });
-                                        })
-                                })
-                                .child({
-                                    let entity = cx.entity();
-                                    CellButton::new(del_btn_id)
-                                        .variant(ButtonVariant::Icon)
-                                        .icon(CellIcon::Close)
-                                        .icon_size(I::SM)
-                                        .disabled(busy)
-                                        .on_click(move |_, window, cx| {
-                                            let id = delete_id.clone();
-                                            entity.update(cx, |this, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    page.commit_active_rule_editor_to_ruleset(cx);
-                                                    page.ruleset.groups.retain(|g| g.id != id);
-                                                    if page.selected_group_id.as_deref()
-                                                        == Some(id.as_str())
-                                                    {
-                                                        if let Some(first) =
-                                                            page.ruleset.groups.first().cloned()
-                                                        {
-                                                            page.selected_group_id =
-                                                                Some(first.id);
-                                                            page.rule_editor.update(
-                                                                cx,
-                                                                |ed, cx| {
-                                                                    ed.set_value(
-                                                                        first.source,
-                                                                        window,
-                                                                        cx,
-                                                                    )
-                                                                },
-                                                            );
-                                                        } else {
-                                                            page.selected_group_id = None;
-                                                            page.rule_editor.update(
-                                                                cx,
-                                                                |ed, cx| {
-                                                                    ed.set_value("", window, cx)
-                                                                },
-                                                            );
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            });
-                                        })
-                                }),
-                        )
-                }))
-                .child(
-                    section_bar(cx)
-                        .h(px(36.))
-                        .py_0()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate_line()
-                                .child(tr(lang, "mitm.rules.breakpoints_title")),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(
-                                    Badge::new(bp_count.to_string())
-                                        .variant(BadgeVariant::Secondary),
-                                ),
-                        ),
-                )
+        .overflow_hidden()
+        .child(ScrollRims::vertical(
+            div()
+                .id("mitm-rules-rail")
+                .debug_selector(|| "mitm-rules-rail".into())
+                .size_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&rules_rail_scroll)
                 .child(
                     v_flex()
                         .w_full()
                         .px_n(space::_10)
-                        .py_n(space::_8)
-                        .gap_n(space::_6)
-                        .border_b_1()
-                        .border_color(hairline)
-                        .child(CellInput::new(&new_bp_pattern).disabled(busy))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_n(space::_6)
-                                .child({
-                                    let stage_entity = cx.entity();
-                                    let stage_items = vec![
-                                        SegmentItem::new(
-                                            "request",
-                                            tr(lang, "mitm.rules.stage_request"),
-                                        ),
-                                        SegmentItem::new(
-                                            "response",
-                                            tr(lang, "mitm.rules.stage_response"),
-                                        ),
-                                    ];
-                                    div()
-                                        .relative()
-                                        .w(px(140.))
-                                        .flex_shrink_0()
-                                        .child(
-                                            Segmented::new(
-                                                "mitm-bp-stage-segmented",
-                                                stage_items,
-                                                if stage_is_req {
-                                                    "request"
-                                                } else {
-                                                    "response"
-                                                },
-                                            )
-                                            .glass(true)
-                                            .full_width()
-                                            .on_change(move |value, _, cx| {
-                                                let stage = if value.as_ref() == "response" {
-                                                    "response"
-                                                } else {
-                                                    "request"
-                                                };
-                                                stage_entity.update(cx, |this, cx| {
-                                                    this.mitm_page.update(cx, |page, cx| {
-                                                        page.new_bp_stage = stage.to_owned();
-                                                        cx.notify();
-                                                    });
-                                                });
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .flex()
-                                                .flex_row()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .h_full()
-                                                        .debug_selector(|| {
-                                                            "mitm-bp-stage-req".into()
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .h_full()
-                                                        .debug_selector(|| {
-                                                            "mitm-bp-stage-res".into()
-                                                        }),
-                                                ),
-                                        )
-                                })
-                                .child({
-                                    let entity = cx.entity();
-                                    div()
-                                        .debug_selector(|| "mitm-add-bp-rule".into())
-                                        .child(
-                                            CellButton::new("mitm-add-bp-rule")
-                                                .variant(ButtonVariant::Secondary)
-                                                .size(ControlSize::Small)
-                                                .disabled(busy)
-                                                .leading(CellIcon::Plus)
-                                                .label(tr(lang, "mitm.rules.add_bp"))
-                                                .on_click(move |_, window, cx| {
-                                                    entity.update(cx, |this, cx| {
-                                                        add_breakpoint_rule(this, window, cx);
-                                                    });
-                                                }),
-                                        )
-                                }),
-                        ),
-                )
-                .children(breakpoints.into_iter().map(|rule| {
-                    let toggle_id = rule.id.clone();
-                    let delete_id = rule.id.clone();
-                    let is_res = rule.stage == "response";
-                    let stage_label = if is_res { "RES" } else { "REQ" };
-                    let stage_variant = if is_res {
-                        BadgeVariant::Info
-                    } else {
-                        BadgeVariant::Warning
-                    };
-                    let switch_id = SharedString::from(format!("mitm-bp-rule-sw-{}", rule.id));
-                    let del_id = SharedString::from(format!("mitm-bp-rule-del-{}", rule.id));
-
-                    h_flex()
-                        .id(SharedString::from(format!("mitm-bp-rule-{}", rule.id)))
-                        .w_full()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap_1p5()
-                        .items_center()
-                        .justify_between()
-                        .border_b_1()
-                        .border_color(hairline.opacity(0.6))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1p5()
-                                .child(Badge::new(stage_label).variant(stage_variant))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate_line()
-                                        .font_family(mono.clone())
-                                        .text_size(px(11.))
-                                        .child(rule.pattern),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_1()
-                                .child({
-                                    let sw_entity = cx.entity();
-                                    CellSwitch::new(switch_id, rule.enabled)
-                                        .size(SwitchSize::Small)
-                                        .disabled(busy)
-                                        .on_change(move |checked, _, cx| {
-                                            let id = toggle_id.clone();
-                                            sw_entity.update(cx, |this, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    if let Some(bp) = page
-                                                        .ruleset
-                                                        .breakpoints
-                                                        .iter_mut()
-                                                        .find(|b| b.id == id)
-                                                    {
-                                                        bp.enabled = checked;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            });
-                                        })
-                                })
-                                .child({
-                                    let entity = cx.entity();
-                                    CellButton::new(del_id)
-                                        .variant(ButtonVariant::Icon)
-                                        .icon(CellIcon::Close)
-                                        .icon_size(I::SM)
-                                        .disabled(busy)
-                                        .on_click(move |_, _, cx| {
-                                            let id = delete_id.clone();
-                                            entity.update(cx, |this, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    page.ruleset.breakpoints.retain(|b| b.id != id);
-                                                    cx.notify();
-                                                });
-                                            });
-                                        })
-                                }),
-                        )
-                })),
-        )
+                        .py_n(space::_12)
+                        .gap_n(space::_16)
+                        .child(cell_bridge::cell_list_group(
+                            Some(tr(lang, "mitm.rules.groups_title").into()),
+                            Some(
+                                Badge::new(group_count.to_string())
+                                    .variant(BadgeVariant::Secondary)
+                                    .into_any_element(),
+                            ),
+                            group_rows,
+                            cx,
+                        ))
+                        .child(cell_bridge::cell_list_group(
+                            Some(tr(lang, "mitm.rules.breakpoints_title").into()),
+                            Some(
+                                Badge::new(bp_count.to_string())
+                                    .variant(BadgeVariant::Secondary)
+                                    .into_any_element(),
+                            ),
+                            bp_rows,
+                            cx,
+                        )),
+                ),
+            rules_rail_scroll.clone(),
+            rail_bg,
+        ))
+        .child(Scrollbar::vertical(&rules_rail_scroll))
         .into_any_element()
 }
 

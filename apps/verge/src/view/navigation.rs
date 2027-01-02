@@ -1,6 +1,7 @@
+use crate::cell_bridge;
 use super::*;
 use cell_ui::palette as c;
-use cell_ui::theme::{ink, ink_alpha};
+use cell_ui::theme::ink;
 use cell_ui::tokens::{
     icon as cell_icon, radius as cell_radius, rail as cell_rail, role::line, space,
 };
@@ -254,18 +255,18 @@ impl Render for SidebarTrafficStrip {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .type_style(style::CAPTION_MEDIUM)
+                                .type_style(style::CAPTION)
                                 .text_color(up_accent)
                                 .child("↑"),
                         )
                         .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .type_style(style::CAPTION.tabular())
-                                .mono()
-                                .text_color(up_color)
-                                .child(up_text),
+                            cell_bridge::fade_text(
+                                up_text,
+                                style::CAPTION.tabular(),
+                                true,
+                                up_color,
+                                cx,
+                            ),
                         ),
                 )
                 .child(
@@ -277,18 +278,18 @@ impl Render for SidebarTrafficStrip {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .type_style(style::CAPTION_MEDIUM)
+                                .type_style(style::CAPTION)
                                 .text_color(down_accent)
                                 .child("↓"),
                         )
                         .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .type_style(style::CAPTION.tabular())
-                                .mono()
-                                .text_color(down_color)
-                                .child(down_text),
+                            cell_bridge::fade_text(
+                                down_text,
+                                style::CAPTION.tabular(),
+                                true,
+                                down_color,
+                                cx,
+                            ),
                         ),
                 )
                 .into_any_element();
@@ -405,17 +406,19 @@ impl Render for SidebarTrafficStrip {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .type_style(style::CAPTION_MEDIUM)
+                                            .type_style(style::CAPTION)
                                             .text_color(up_accent)
                                             .child("↑"),
                                     )
                                     .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .type_style(style::CAPTION)
-                                            .muted_fg(cx)
-                                            .child(tr(lang, "home.upload")),
+                                        cell_bridge::fade_text(
+                                            tr(lang, "home.upload"),
+                                            style::CAPTION,
+                                            false,
+                                            ink(c::MUTED_FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .flex_1(),
                                     ),
                             )
                             .child(
@@ -442,17 +445,19 @@ impl Render for SidebarTrafficStrip {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .type_style(style::CAPTION_MEDIUM)
+                                            .type_style(style::CAPTION)
                                             .text_color(down_accent)
                                             .child("↓"),
                                     )
                                     .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .type_style(style::CAPTION)
-                                            .muted_fg(cx)
-                                            .child(tr(lang, "home.download")),
+                                        cell_bridge::fade_text(
+                                            tr(lang, "home.download"),
+                                            style::CAPTION,
+                                            false,
+                                            ink(c::MUTED_FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .flex_1(),
                                     ),
                             )
                             .child(
@@ -577,6 +582,84 @@ fn reveal(element: Div, id: impl Into<ElementId>, expanded: f32) -> impl IntoEle
     })
 }
 
+/// Overlays `cell_bridge::list_rims` measured strictly post-prepaint so progressive
+/// vertical blur edges track the live scroll position with zero stale-frame lag.
+struct SidebarScrollRims {
+    child: AnyElement,
+    handle: ScrollHandle,
+    tone: Hsla,
+}
+
+impl IntoElement for SidebarScrollRims {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SidebarScrollRims {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let scrolled = (-f32::from(self.handle.offset().y)).max(0.);
+        let rest = (f32::from(self.handle.max_offset().y) - scrolled).max(0.);
+        let mut overlay = div()
+            .size_full()
+            .child(cell_bridge::list_rims(self.tone, scrolled, rest, cx))
+            .into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
 impl MainView {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
@@ -621,12 +704,12 @@ impl MainView {
             let icon_color = if active {
                 cx.theme().primary
             } else {
-                ink_alpha(c::FOREGROUND, 0.75, cx)
+                ink(c::GLYPH, cx)
             };
             let look = if active {
                 Look::new()
                     .fill(ink(c::SIDEBAR_SELECTED, cx))
-                    .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                    .border(line::HAIRLINE, cell_ui::skin::hairline(cx))
                     .shadows(cell_ui::skin::selected(cx))
             } else {
                 Look::new()
@@ -770,6 +853,22 @@ impl MainView {
                     .clip(),
             );
 
+        let nav_scroll_handle = window
+            .use_keyed_state("sidebar-nav-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let nav_viewport = SidebarScrollRims {
+            child: div()
+                .id("sidebar-nav-scroll-area")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&nav_scroll_handle)
+                .child(navigation.py(px(space::_2)).pb(px(space::_8)))
+                .into_any_element(),
+            handle: nav_scroll_handle,
+            tone: ink(c::WINDOW, cx),
+        };
+
         v_flex()
             .id("verge-sidebar")
             .debug_selector(|| "verge-sidebar".into())
@@ -791,20 +890,25 @@ impl MainView {
                             .h(px(44.))
                             .w_full()
                             .flex_shrink_0()
+                            .gap(px(space::_6))
                             .child(reveal(
                                 h_flex()
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
+                                    .items_center()
                                     .gap(px(space::_10))
                                     .whitespace_nowrap()
                                     .child(brand_emblem)
                                     .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .type_style(style::TITLE)
-                                            .fg(cx)
-                                            .child("Verge"),
+                                        cell_bridge::fade_text(
+                                            "Verge",
+                                            style::PROSE,
+                                            false,
+                                            ink(c::FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .flex_1(),
                                     ),
                                 "sidebar-brand",
                                 expanded,
@@ -816,9 +920,17 @@ impl MainView {
                                 |row, pad| row.px(px(pad.max(0.))),
                             ),
                     )
-                    .child(navigation)
-                    .child(div().flex_1())
-                    .when(show_traffic, |col| col.child(self.sidebar_traffic.clone())),
+                    .child(div().flex_1().min_h_0().w_full().child(nav_viewport))
+                    .when(show_traffic, |col| {
+                        col.child(
+                            v_flex()
+                                .flex_shrink_0()
+                                .w_full()
+                                .gap(px(space::_4))
+                                .child(div().px(px(space::_8)).child(hrule_subtle(cx)))
+                                .child(self.sidebar_traffic.clone()),
+                        )
+                    }),
             )
             .with_spring(
                 "sidebar-width",
@@ -839,7 +951,8 @@ impl MainView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::cell_bridge;
+use super::*;
     use core::prelude::v1::test;
 
     #[test]

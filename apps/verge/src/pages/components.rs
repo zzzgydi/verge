@@ -1,5 +1,6 @@
 //! Value-like visual components aligned with Cell Desktop primitives (`cell_ui`).
 use crate::appearance::metrics;
+use crate::cell_bridge;
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
 use cell_ui::tokens::space;
@@ -87,6 +88,7 @@ pub fn content_pane_corner_mask(_mask_color: Hsla, _outer_radius: Pixels) -> imp
 
 pub fn full_bleed_topbar(debug_id: &'static str, hairline: Hsla) -> Div {
     h_flex()
+        .relative()
         .debug_selector(move || debug_id.into())
         .w_full()
         .h(px(metrics::FULL_BLEED_HEADER_HEIGHT))
@@ -95,6 +97,31 @@ pub fn full_bleed_topbar(debug_id: &'static str, hairline: Hsla) -> Div {
         .px(px(metrics::FULL_BLEED_HEADER_PX))
         .border_b_1()
         .border_color(hairline)
+}
+
+/// Frosted sticky variant of `full_bleed_topbar` wearing `cell_bridge::top_frost`
+/// so content scrolling beneath melts smoothly under the header without harsh cuts.
+#[allow(dead_code)]
+pub fn full_bleed_topbar_frosted(
+    debug_id: &'static str,
+    tone: Hsla,
+    scrolled: f32,
+    hairline: Hsla,
+    cx: &App,
+) -> Div {
+    let active = scrolled > 0.5;
+    h_flex()
+        .relative()
+        .debug_selector(move || debug_id.into())
+        .w_full()
+        .h(px(metrics::FULL_BLEED_HEADER_HEIGHT))
+        .flex_shrink_0()
+        .items_center()
+        .px(px(metrics::FULL_BLEED_HEADER_PX))
+        .bg(if active { tone.opacity(0.92) } else { tone })
+        .border_b_1()
+        .border_color(if active { hairline } else { hairline.opacity(0.6) })
+        .child(cell_bridge::top_frost(tone, scrolled, cx))
 }
 
 fn badge_variant_for_status_color(color: Hsla, cx: &App) -> BadgeVariant {
@@ -173,7 +200,7 @@ impl RenderOnce for PageHeader {
             .w_full()
             .h(px(metrics::CONTROL))
             .flex_shrink_0()
-            .gap(px(space::_8))
+            .gap(px(space::_12))
             .items_center()
             .child(
                 h_flex()
@@ -181,11 +208,15 @@ impl RenderOnce for PageHeader {
                     .items_center()
                     .gap(px(space::_10))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .type_style(style::TITLE.in_line(metrics::CONTROL))
-                            .fg(cx)
-                            .child(self.title),
+                        cell_bridge::fade_text(
+                            self.title,
+                            style::PROSE.in_line(metrics::CONTROL),
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        )
+                        .flex_shrink_1()
+                        .pr(px(space::_4)),
                     )
                     .when_some(self.title_suffix, |row, suffix| row.child(suffix)),
             )

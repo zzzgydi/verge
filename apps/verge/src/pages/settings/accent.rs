@@ -8,8 +8,10 @@ use crate::{
 };
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
+use cell_ui::tokens::style as ts;
 use cell_ui::{
     ControlSize, Icon as CellIcon, Input as CellInput, SegmentItem, Segmented as CellSegmented,
+    TwExt as _,
 };
 use gpui_kit::base::{ColorSwatch, Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::{
@@ -323,7 +325,7 @@ fn slider_row(
     h_flex()
         .items_center()
         .gap_3()
-        .text_xs()
+        .type_style(ts::LABEL)
         .child(div().w(px(64.)).child(label))
         .child(
             Slider::new(state)

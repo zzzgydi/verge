@@ -1,12 +1,13 @@
 use cell_ui::palette as c;
 use cell_ui::theme::ink;
-use cell_ui::tokens::{radius, space, style};
+use cell_ui::tokens::{space, style};
 use cell_ui::typeface;
-use cell_ui::{Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, TwExt, TwSurfaceExt};
+use cell_ui::{Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, TwExt};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
+    cell_bridge,
     domain::{McpAuditEntry, TapSessionStatus},
     i18n::{self, Lang, tr},
     pages::settings::mcp::{self, ParsedAuditReadScope},
@@ -95,17 +96,17 @@ pub(super) fn render_flow_reads(
         return None;
     }
 
-    let hairline = ink(c::HAIRLINE, cx);
     let mono = SharedString::new_static(typeface::MONO);
+    let fg = ink(c::FOREGROUND, cx);
+    let info_fg = ink(c::INFO, cx);
     let muted_fg = ink(c::MUTED_FOREGROUND, cx);
     let visible_count = summary.records.len();
     let total_count = summary.total_count;
 
-    let rows = v_flex()
-        .w_full()
-        .overflow_hidden()
-        .hairline_card(radius::MD, c::MUTED, cx)
-        .children(summary.records.into_iter().enumerate().map(|(ix, record)| {
+    let row_elements: Vec<AnyElement> = summary
+        .records
+        .into_iter()
+        .map(|record| {
             let entry_id = record.id;
             let scope_label = i18n::fmt(
                 lang,
@@ -115,12 +116,9 @@ pub(super) fn render_flow_reads(
             v_flex()
                 .debug_selector(move || format!("mitm-flow-read-{entry_id}"))
                 .w_full()
-                .px_n(space::_10)
-                .py_n(space::_6)
+                .px_n(space::_20)
+                .py_n(space::_8)
                 .gap_n(space::_2)
-                .when(ix + 1 < visible_count, |row| {
-                    row.border_b_1().border_color(hairline)
-                })
                 .child(
                     h_flex()
                         .w_full()
@@ -128,13 +126,8 @@ pub(super) fn render_flow_reads(
                         .justify_between()
                         .gap_n(space::_8)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .type_style(style::LABEL_MEDIUM)
-                                .truncate_line()
-                                .fg(cx)
-                                .child(record.caller),
+                            cell_bridge::fade_text(record.caller, style::LABEL, false, fg, cx)
+                                .flex_1(),
                         )
                         .child(
                             div()
@@ -151,35 +144,45 @@ pub(super) fn render_flow_reads(
                         .debug_selector(move || format!("mitm-flow-read-scope-{entry_id}"))
                         .w_full()
                         .min_w_0()
-                        .type_style(style::CAPTION)
-                        .tone_fg(c::INFO, cx)
-                        .child(scope_label),
+                        .child(cell_bridge::fade_text(
+                            scope_label,
+                            style::CAPTION,
+                            false,
+                            info_fg,
+                            cx,
+                        )),
                 )
-        }));
+                .into_any_element()
+        })
+        .collect();
+    let rows = cell_bridge::cell_list_group(None, None, row_elements, cx);
 
     let audit_entity = cx.entity();
     Some(
         v_flex()
             .debug_selector(|| "mitm-flow-reads".into())
             .w_full()
-            .gap_n(space::_6)
-            .pt_n(space::_8)
+            .gap_n(space::_8)
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
                     .gap_n(space::_8)
+                    .px_n(space::_4)
                     .child(
                         h_flex()
                             .items_center()
                             .gap_n(space::_6)
                             .min_w_0()
                             .child(
-                                div()
-                                    .type_style(style::LABEL_MEDIUM)
-                                    .fg(cx)
-                                    .child(tr(lang, "mitm.overview.reads.title")),
+                                cell_bridge::fade_text(
+                                    tr(lang, "mitm.overview.reads.title"),
+                                    style::BASE,
+                                    false,
+                                    fg,
+                                    cx,
+                                ),
                             )
                             .child(
                                 Badge::new(total_count.to_string())

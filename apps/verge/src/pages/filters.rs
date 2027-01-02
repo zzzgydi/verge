@@ -1,8 +1,13 @@
 //! Local display filters. No filter changes subscriptions or backend data.
 use std::{borrow::Cow, cmp::Ordering, collections::HashSet, rc::Rc, sync::Arc};
 
-use cell_ui::tokens::space;
-use cell_ui::{Align, Icon as CellIcon, Menu, MenuItem, Placement, SearchField, Side};
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
+use cell_ui::tokens::{icon as I, role, space};
+use cell_ui::{
+    Align, Icon as CellIcon, Menu, MenuItem, Placement, SearchField, Side, TwExt as _,
+    TwSurfaceExt as _, click_row, skin, style,
+};
 use gpui_kit::component::{
     input::{InputEvent, InputState},
     tooltip::Tooltip,
@@ -503,6 +508,17 @@ impl RenderOnce for ChoiceDropdown {
 
         let mut is_open_now = false;
         let mut dismiss_for_key: Option<Rc<dyn Fn(&mut Window, &mut App)>> = None;
+        let trigger_fg = if active {
+            ink(c::FOREGROUND, cx)
+        } else {
+            ink(c::MUTED_FOREGROUND, cx)
+        };
+        let trigger_chevron_fg = ink(c::MUTED_FOREGROUND, cx);
+        let trigger_ring_fg = ink(c::RING, cx);
+        let trigger_base_look = skin::secondary(cx);
+        let trigger_fade_label = cell_bridge::fade_text(label, style::LABEL, false, trigger_fg, cx)
+            .flex_1()
+            .min_w_0();
 
         let dropdown = cell_bridge::cell_dropdown(
             id,
@@ -517,24 +533,37 @@ impl RenderOnce for ChoiceDropdown {
                         hl_reset.update(cx, |h, _| *h = None);
                         toggle(ev, window, cx);
                     });
+                let mut look = trigger_base_look;
+                if is_open || active {
+                    look = look.border(role::line::HAIRLINE, trigger_ring_fg);
+                }
+                let trigger = click_row(child_id("trigger"), space::_6)
+                    .h_n(role::control::SMALL)
+                    .max_w(px(180.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_n(space::_12)
+                    .type_style(style::LABEL)
+                    .text_color(trigger_fg)
+                    .child(trigger_fade_label)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(CellIcon::ChevronDown.el(I::XS, trigger_chevron_fg)),
+                    )
+                    .on_click(move |ev, window, cx| toggle_cb(ev, window, cx))
+                    .capsule_look(look);
                 div()
                     .id(child_id("tip"))
                     .flex_none()
-                    .max_w(px(160.))
+                    .max_w(px(180.))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .child(cell_bridge::CellMenuPillTrigger::new(
-                        child_id("trigger"),
-                        label,
-                        None,
-                        active,
-                        is_open,
-                        toggle_cb,
-                    ))
+                    .child(trigger)
                     .into_any_element()
             },
             |dismiss| {
                 dismiss_for_key = Some(dismiss.clone());
-                let mut menu = Menu::new(child_id("menu")).width(180.);
+                let mut menu = Menu::new(child_id("menu")).width(200.);
                 for (ix, (val, text)) in all_options.iter().enumerate() {
                     let checked = *val == selected;
                     let is_hl = active_highlight == Some(ix);
@@ -566,7 +595,7 @@ impl RenderOnce for ChoiceDropdown {
         div()
             .debug_selector(move || id.into())
             .flex_shrink_0()
-            .max_w(px(160.))
+            .max_w(px(180.))
             .when(is_open_now, |d| {
                 let options = all_options.clone();
                 let highlighted = highlighted.clone();

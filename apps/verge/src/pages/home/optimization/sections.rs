@@ -71,7 +71,12 @@ pub(super) fn allow_manual_replacement(verdict: &Verdict) -> bool {
 }
 
 impl Panel {
-    pub(super) fn plan_card(&self, report: &Report, plan: &Plan, cx: &mut Context<Self>) -> Div {
+    pub(super) fn plan_card(
+        &self,
+        report: &Report,
+        plan: &Plan,
+        cx: &mut Context<Self>,
+    ) -> cell_ui::Surface<Div> {
         let lang = self.lang;
         let id = plan.id.clone();
         let dismiss_id = plan.id.clone();
@@ -83,46 +88,50 @@ impl Panel {
         let discard_weak = weak;
         let apply_disabled = self.disabled() || !self.snapshot.active_probes || expired;
 
+        let fg_ink = ink(c::FOREGROUND, cx);
+        let muted_fg = ink(c::MUTED_FOREGROUND, cx);
         v_flex()
             .debug_selector(|| "health-plan-card".into())
             .gap_n(space::_10)
             .p_n(space::_12)
-            .rounded(px(radius::CARD))
-            .bg_card(cx)
-            .hairline_border(cx)
+            .squircle_look(
+                radius::CARD,
+                Look::new()
+                    .fill(ink(c::CARD, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                    .clip(),
+            )
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .gap_n(space::_8)
-                    .child(
-                        div()
-                            .type_style(style::LABEL_MEDIUM)
-                            .muted_fg(cx)
-                            .child(tr(lang, "health.change_proposal")),
-                    )
+                    .child(cell_bridge::fade_text(
+                        tr(lang, "health.change_proposal"),
+                        style::LABEL,
+                        false,
+                        muted_fg,
+                        cx,
+                    ))
                     .child(Badge::new(plan.group.clone()).variant(BadgeVariant::Secondary)),
             )
             .child(
                 v_flex()
                     .gap_n(space::_6)
-                    .px_n(space::_12)
-                    .py_n(space::_8)
-                    .rounded(px(radius::MD))
-                    .bg_muted(cx)
                     .child(
                         h_flex()
                             .gap_n(space::_8)
                             .items_center()
                             .min_w_0()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .type_style(style::LABEL)
-                                    .muted_fg(cx)
-                                    .child(plan.previous.clone()),
+                                cell_bridge::fade_text(
+                                    plan.previous.clone(),
+                                    style::LABEL,
+                                    false,
+                                    muted_fg,
+                                    cx,
+                                )
+                                .flex_1(),
                             )
                             .child(
                                 div()
@@ -133,6 +142,7 @@ impl Panel {
                                     .child(prev_summary),
                             ),
                     )
+                    .child(cell_bridge::cell_list_divider(cx))
                     .child(
                         h_flex()
                             .gap_n(space::_8)
@@ -140,18 +150,19 @@ impl Panel {
                             .min_w_0()
                             .child(Icon::ArrowRight.el(I::XS, ink(c::GLYPH, cx)))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .type_style(style::LABEL_MEDIUM)
-                                    .fg(cx)
-                                    .child(plan.proposed.clone()),
+                                cell_bridge::fade_text(
+                                    plan.proposed.clone(),
+                                    style::LABEL,
+                                    false,
+                                    fg_ink,
+                                    cx,
+                                )
+                                .flex_1(),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .type_style(style::LABEL_MEDIUM.tabular())
+                                    .type_style(style::LABEL.tabular())
                                     .mono()
                                     .tone_fg(c::SUCCESS, cx)
                                     .child(next_summary),
@@ -344,12 +355,8 @@ impl Panel {
                 .cursor_not_allowed()
                 .aria_label(group_label.clone())
                 .child(
-                    div()
-                        .debug_selector(|| "health-group-picker-label".into())
-                        .min_w_0()
-                        .truncate()
-                        .whitespace_nowrap()
-                        .child(group_label.clone()),
+                    cell_bridge::fade_text(group_label.clone(), style::LABEL, false, label_fg, cx)
+                        .debug_selector(|| "health-group-picker-label".into()),
                 )
                 .child(
                     div()
@@ -362,6 +369,9 @@ impl Panel {
                 .squircle_look(radius::CONTROL, look_idle)
                 .into_any_element()
         } else {
+            let picker_label_el =
+                cell_bridge::fade_text(group_label.clone(), style::LABEL, false, label_fg, cx)
+                    .debug_selector(|| "health-group-picker-label".into());
             cell_bridge::cell_dropdown(
                 "health-group-picker-dropdown",
                 Placement::new(Side::Below, Align::Start).gap(space::_6),
@@ -376,14 +386,7 @@ impl Panel {
                         .type_style(style::LABEL)
                         .text_color(label_fg)
                         .aria_label(group_label.clone())
-                        .child(
-                            div()
-                                .debug_selector(|| "health-group-picker-label".into())
-                                .min_w_0()
-                                .truncate()
-                                .whitespace_nowrap()
-                                .child(group_label),
-                        )
+                        .child(picker_label_el)
                         .child(
                             div()
                                 .debug_selector(|| "health-group-picker-icon".into())
@@ -483,7 +486,11 @@ impl Panel {
             )
     }
 
-    pub(super) fn alerts_section(&self, alerts: &[LocalCheckItem], cx: &mut Context<Self>) -> Div {
+    pub(super) fn alerts_section(
+        &self,
+        alerts: &[LocalCheckItem],
+        cx: &mut Context<Self>,
+    ) -> cell_ui::Surface<Div> {
         let lang = self.lang;
         let has_warning = alerts.iter().any(|item| item.severity == Severity::Warning);
         let count = alerts.len().to_string();
@@ -496,16 +503,13 @@ impl Panel {
                     .items_center()
                     .justify_between()
                     .gap_n(space::_8)
-                    .rounded_t(px(CARD_SHELL_INNER_RADIUS_PX))
-                    .bg_muted(cx)
-                    .hairline_b(cx)
                     .child(
                         h_flex()
                             .items_center()
                             .gap_n(space::_8)
                             .child(
                                 div()
-                                    .type_style(style::LABEL_MEDIUM)
+                                    .type_style(style::LABEL)
                                     .fg(cx)
                                     .child(tr(
                                         lang,
@@ -523,9 +527,9 @@ impl Panel {
                             })),
                     ),
             );
-        let total = alerts.len();
         for (index, item) in alerts.iter().enumerate() {
-            card = card.child(self.local_alert_row(index, item, true, index + 1 < total, cx));
+            card = card.child(cell_bridge::cell_list_divider(cx));
+            card = card.child(self.local_alert_row(index, item, true, cx));
         }
         card
     }
@@ -535,13 +539,15 @@ impl Panel {
         report: &Report,
         passed: &[LocalCheckItem],
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> cell_ui::Surface<Div> {
         let lang = self.lang;
         let mut card = card_shell(cx).debug_selector(|| "health-details-card".into());
         let has_passed = !passed.is_empty();
         let hover_bg = ink(c::ACCENT, cx);
         let press_bg = ink(c::ACCENT_PRESSED, cx);
         let glyph_fg = ink(c::GLYPH, cx);
+        let fg_ink = ink(c::FOREGROUND, cx);
+        let muted_fg = ink(c::MUTED_FOREGROUND, cx);
 
         if has_passed {
             let count = passed.len().to_string();
@@ -579,13 +585,13 @@ impl Panel {
                                     .rounded_full()
                                     .bg_tone(c::SUCCESS, cx),
                             )
-                            .child(
-                                div()
-                                    .type_style(style::LABEL_MEDIUM)
-                                    .fg(cx)
-                                    .truncate()
-                                    .child(summary_label),
-                            ),
+                            .child(cell_bridge::fade_text(
+                                summary_label,
+                                style::LABEL,
+                                false,
+                                fg_ink,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -604,26 +610,24 @@ impl Panel {
                     ),
             );
             if open {
-                let total_passed = passed.len();
-                let mut list = v_flex()
-                    .px_n(space::_14)
-                    .py_n(space::_4)
-                    .bg_muted(cx)
-                    .hairline_t(cx);
+                let mut list = v_flex().py_n(space::_4).bg_muted(cx);
                 for (idx, item) in passed.iter().enumerate() {
-                    list = list.child(self.local_passed_row(item, idx + 1 < total_passed, cx));
+                    if idx > 0 {
+                        list = list.child(cell_bridge::cell_list_divider(cx));
+                    }
+                    list = list.child(self.local_passed_row(item, cx).px_n(space::_14));
                 }
-                card = card.child(list);
+                card = card.child(cell_bridge::cell_list_divider(cx)).child(list);
             }
         }
 
         let total = (report.findings.len() + report.measurements.len()).to_string();
         let evidence_label = i18n::fmt(lang, "health.evidence_count", &[("count", total.as_str())]);
         let details_open = self.details;
-        let mut evidence_row = v_flex()
-            .w_full()
-            .min_w_0()
-            .when(has_passed, |wrap| wrap.hairline_t(cx));
+        let mut evidence_row = v_flex().w_full().min_w_0();
+        if has_passed {
+            evidence_row = evidence_row.child(cell_bridge::cell_list_divider(cx));
+        }
         evidence_row = evidence_row.child(
             click_row("health-details", space::_8)
                 .debug_selector(|| "health-details".into())
@@ -643,13 +647,8 @@ impl Panel {
                     cx.notify();
                 }))
                 .child(
-                    div()
-                        .debug_selector(|| "health-details-label".into())
-                        .min_w_0()
-                        .truncate()
-                        .type_style(style::LABEL_MEDIUM)
-                        .muted_fg(cx)
-                        .child(evidence_label),
+                    cell_bridge::fade_text(evidence_label, style::LABEL, false, muted_fg, cx)
+                        .debug_selector(|| "health-details-label".into()),
                 )
                 .child(
                     div()
@@ -668,33 +667,43 @@ impl Panel {
                 ),
         );
         if details_open {
-            evidence_row = evidence_row.child(
-                div()
-                    .px_n(space::_14)
-                    .py_n(space::_10)
-                    .rounded_b(px(CARD_SHELL_INNER_RADIUS_PX))
-                    .bg_muted(cx)
-                    .hairline_t(cx)
-                    .child(self.evidence(report, cx)),
-            );
+            evidence_row = evidence_row
+                .child(cell_bridge::cell_list_divider(cx))
+                .child(
+                    div()
+                        .px_n(space::_14)
+                        .py_n(space::_10)
+                        .rounded_b(px(CARD_SHELL_INNER_RADIUS_PX))
+                        .bg_muted(cx)
+                        .child(self.evidence(report, cx)),
+                );
         }
         card.child(evidence_row)
     }
 
-    fn history_local_checks(&self, report: &Report, cx: &mut Context<Self>) -> Div {
+    fn history_local_checks(&self, report: &Report, nested: bool, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
         let (alerts, passed) = partition_local_checks(report);
         let mut section = v_flex().w_full().min_w_0().gap_n(space::_8);
         if alerts.is_empty() && passed.is_empty() {
-            return section.child(note(tr(lang, "health.waiting"), cx));
+            return section.child(
+                note(tr(lang, "health.waiting"), cx).when(nested, |el| el.px_n(space::_14)),
+            );
         }
         if !alerts.is_empty() {
-            let total = alerts.len();
-            let mut card = card_shell(cx);
+            let mut inner = v_flex().w_full().min_w_0();
             for (index, item) in alerts.iter().enumerate() {
-                card = card.child(self.local_alert_row(index, item, false, index + 1 < total, cx));
+                if index > 0 {
+                    inner = inner.child(cell_bridge::cell_list_divider(cx));
+                }
+                inner = inner.child(self.local_alert_row(index, item, false, cx));
             }
-            section = section.child(card);
+            let list = if nested {
+                inner.into_any_element()
+            } else {
+                card_shell(cx).child(inner).into_any_element()
+            };
+            section = section.child(list);
         }
         if !passed.is_empty() {
             let count = passed.len().to_string();
@@ -705,6 +714,7 @@ impl Panel {
             );
             section = section.child(
                 h_flex()
+                    .when(nested, |el| el.px_n(space::_14))
                     .items_center()
                     .gap_n(space::_8)
                     .child(
@@ -725,10 +735,10 @@ impl Panel {
         index: usize,
         item: &LocalCheckItem,
         interactive: bool,
-        has_divider: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let lang = self.lang;
+        let fg_ink = ink(c::FOREGROUND, cx);
         let status_text = if item.detail.is_empty() {
             tr(lang, item.status_key).to_owned()
         } else if item.code == "logs" {
@@ -750,7 +760,6 @@ impl Panel {
             .gap_n(space::_8)
             .items_center()
             .justify_between()
-            .when(has_divider, |r| r.hairline_b(cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -771,10 +780,14 @@ impl Panel {
                             .min_w_0()
                             .gap_n(space::_2)
                             .child(
-                                div()
-                                    .type_style(style::LABEL_MEDIUM)
-                                    .fg(cx)
-                                    .child(tr(lang, item.label_key)),
+                                cell_bridge::fade_text(
+                                    tr(lang, item.label_key),
+                                    style::LABEL,
+                                    false,
+                                    fg_ink,
+                                    cx,
+                                )
+                                .w_full(),
                             )
                             .child(note(status_text, cx)),
                     ),
@@ -782,6 +795,7 @@ impl Panel {
         if interactive && let Some(action) = item.action {
             let action_label = tr(lang, action.label_key());
             let glyph_fg = ink(c::GLYPH, cx);
+            let muted_fg = ink(c::MUTED_FOREGROUND, cx);
             row = row.child(
                 click_row(("health-local-fix", index), space::_4)
                     .debug_selector(move || format!("health-local-fix-{index}"))
@@ -792,11 +806,8 @@ impl Panel {
                     .muted_fg(cx)
                     .aria_label(action_label)
                     .child(
-                        div()
-                            .debug_selector(move || format!("health-local-fix-label-{index}"))
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .child(action_label),
+                        cell_bridge::fade_text(action_label, style::LABEL, false, muted_fg, cx)
+                            .debug_selector(move || format!("health-local-fix-label-{index}")),
                     )
                     .child(
                         div()
@@ -819,24 +830,23 @@ impl Panel {
         row
     }
 
-    fn local_passed_row(&self, item: &LocalCheckItem, has_divider: bool, cx: &App) -> Div {
+    fn local_passed_row(&self, item: &LocalCheckItem, cx: &App) -> Div {
         let lang = self.lang;
+        let fg_ink = ink(c::FOREGROUND, cx);
         h_flex()
             .gap_n(space::_8)
             .items_center()
             .justify_between()
             .py_n(7.)
-            .when(has_divider, |r| r.hairline_b(cx))
             .child(
-                div()
-                    .type_style(style::LABEL)
-                    .fg(cx)
-                    .child(tr(lang, item.label_key)),
+                cell_bridge::fade_text(tr(lang, item.label_key), style::LABEL, false, fg_ink, cx)
+                    .flex_1(),
             )
             .child(note(tr(lang, item.status_key), cx))
     }
 
     fn evidence(&self, report: &Report, cx: &App) -> Div {
+        let muted_fg = ink(c::MUTED_FOREGROUND, cx);
         let mut body = v_flex().gap_1p5();
         for f in &report.findings {
             let label = match f.code.as_str() {
@@ -872,7 +882,13 @@ impl Panel {
                     .gap_2()
                     .justify_between()
                     .items_start()
-                    .child(note(tr(self.lang, label), cx))
+                    .child(cell_bridge::fade_text(
+                        tr(self.lang, label),
+                        style::LABEL.in_line(18.),
+                        false,
+                        muted_fg,
+                        cx,
+                    ))
                     .child(
                         div()
                             .type_style(style::LABEL)
@@ -883,40 +899,62 @@ impl Panel {
                     ),
             );
         }
-        body = body
-            .child(
-                div()
-                    .pt_1()
-                    .child(note(tr(self.lang, "health.evidence_scope"), cx)),
-            )
-            .child(
-                div()
-                    .type_style(style::LABEL.in_line(18.))
-                    .mono()
-                    .muted_fg(cx)
-                    .whitespace_normal()
-                    .child(crate::optimization::PROBES.join("\n")),
-            );
-        for m in &report.measurements {
+        body = body.child(
+            div()
+                .pt_1()
+                .child(note(tr(self.lang, "health.evidence_scope"), cx)),
+        );
+        for (idx, url) in crate::optimization::PROBES.iter().enumerate() {
             body = body.child(
-                div()
-                    .type_style(style::LABEL.tabular().in_line(18.))
-                    .mono()
-                    .muted_fg(cx)
-                    .whitespace_normal()
-                    .child(format!(
-                        "{} · {} · {}",
-                        m.node,
-                        if m.target == 0 {
-                            "Google"
-                        } else {
-                            "Cloudflare"
-                        },
-                        m.delay_ms
-                            .filter(|d| *d > 0)
-                            .map(|d| format!("{d} ms"))
-                            .unwrap_or_else(|| tr(self.lang, "health.unreachable").into())
-                    )),
+                cell_bridge::fade_text_tail(
+                    *url,
+                    style::LABEL.in_line(18.),
+                    true,
+                    muted_fg,
+                    cx,
+                )
+                .id(("health-probe-url", idx))
+                .w_full()
+                .tooltip(tip(*url)),
+            );
+        }
+        for (idx, m) in report.measurements.iter().enumerate() {
+            let target = if m.target == 0 {
+                "Google"
+            } else {
+                "Cloudflare"
+            };
+            let delay = m
+                .delay_ms
+                .filter(|d| *d > 0)
+                .map(|d| format!("{d} ms"))
+                .unwrap_or_else(|| tr(self.lang, "health.unreachable").into());
+            body = body.child(
+                h_flex()
+                    .gap_n(space::_8)
+                    .items_center()
+                    .justify_between()
+                    .min_w_0()
+                    .child(
+                        cell_bridge::fade_text(
+                            m.node.clone(),
+                            style::LABEL.in_line(18.),
+                            true,
+                            muted_fg,
+                            cx,
+                        )
+                        .id(("health-evidence-node", idx))
+                        .flex_1()
+                        .tooltip(tip(m.node.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .type_style(style::LABEL.tabular().in_line(18.))
+                            .mono()
+                            .muted_fg(cx)
+                            .child(format!("{target} · {delay}")),
+                    ),
             );
         }
         body
@@ -947,8 +985,13 @@ impl Panel {
             let hover_bg = ink(c::ACCENT, cx);
             let press_bg = ink(c::ACCENT_PRESSED, cx);
             let glyph_fg = ink(c::GLYPH, cx);
+            let fg_ink = ink(c::FOREGROUND, cx);
+            let muted_fg = ink(c::MUTED_FOREGROUND, cx);
             let mut list = card_shell(cx);
             for (index, r) in self.snapshot.history.iter().enumerate() {
+                if index > 0 {
+                    list = list.child(cell_bridge::cell_list_divider(cx));
+                }
                 let verdict = summarize(&Snapshot {
                     report: Some(r.clone()),
                     ..Default::default()
@@ -962,7 +1005,6 @@ impl Panel {
                 list = list.child(
                     v_flex()
                         .w_full()
-                        .when(index + 1 < total, |row| row.hairline_b(cx))
                         .child(
                             click_row(("health-history-row", index), space::_8)
                                 .w_full()
@@ -1000,18 +1042,24 @@ impl Panel {
                                                 .min_w_0()
                                                 .gap_n(space::_2)
                                                 .child(
-                                                    div()
-                                                        .type_style(style::LABEL_MEDIUM)
-                                                        .fg(cx)
-                                                        .truncate()
-                                                        .child(title),
+                                                    cell_bridge::fade_text(
+                                                        title,
+                                                        style::LABEL,
+                                                        false,
+                                                        fg_ink,
+                                                        cx,
+                                                    )
+                                                    .w_full(),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .type_style(style::LABEL)
-                                                        .muted_fg(cx)
-                                                        .truncate()
-                                                        .child(summary),
+                                                    cell_bridge::fade_text(
+                                                        summary,
+                                                        style::LABEL,
+                                                        false,
+                                                        muted_fg,
+                                                        cx,
+                                                    )
+                                                    .w_full(),
                                                 ),
                                         ),
                                 )
@@ -1039,20 +1087,23 @@ impl Panel {
                         .when(open, |row| {
                             let mut detail = v_flex()
                                 .gap_n(space::_8)
-                                .px_n(space::_14)
                                 .py_n(space::_12)
                                 .when(index + 1 == total, |d| {
                                     d.rounded_b(px(CARD_SHELL_INNER_RADIUS_PX))
                                 })
                                 .bg_muted(cx)
-                                .hairline_t(cx)
-                                .child(note(tr(lang, "health.historical"), cx))
-                                .child(self.history_local_checks(r, cx));
+                                .child(
+                                    div()
+                                        .px_n(space::_14)
+                                        .child(note(tr(lang, "health.historical"), cx)),
+                                )
+                                .child(self.history_local_checks(r, true, cx));
                             if !r.measurements.is_empty() {
-                                detail =
-                                    detail.child(card_shell(cx).child(self.node_results(r, cx)));
+                                detail = detail
+                                    .child(cell_bridge::cell_list_divider(cx))
+                                    .child(self.node_results(r, cx));
                             }
-                            row.child(detail)
+                            row.child(cell_bridge::cell_list_divider(cx)).child(detail)
                         }),
                 );
             }

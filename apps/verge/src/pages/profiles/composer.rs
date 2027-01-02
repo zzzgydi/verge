@@ -16,8 +16,8 @@ use crate::pages::filters::contains_ignore_case;
 use crate::ui::UiAction;
 use crate::view::MainView;
 use cell_ui::palette as c;
-use cell_ui::prelude::{TwExt as _, ink};
-use cell_ui::tokens::{icon as I, space, style};
+use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::{
     Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
     ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput, Menu as CellMenu,
@@ -25,12 +25,11 @@ use cell_ui::{
     Side as CellSide,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, InputEvent, InputState},
-    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -1861,8 +1860,7 @@ pub(crate) fn open(
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
-                                    .font_medium()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().foreground)
                                     .child(tr(lang, "profiles.nodepool.compose.name_label")),
                             )
@@ -1999,8 +1997,6 @@ fn render_stepper(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let muted_bg = cx.theme().muted;
     let primary = cx.theme().primary;
     let badge_ink = appearance::contrasting_swatch_ink(primary);
 
@@ -2008,16 +2004,18 @@ fn render_stepper(
         .w_full()
         .p(px(3.))
         .gap(px(4.))
-        .rounded(px(8.))
-        .bg(muted_bg)
-        .border_1()
-        .border_color(border)
+        .squircle_look(radius::CONTROL, Look::new().fill(ink(c::MUTED, cx)))
         .children(WizardStep::ALL.map(|step| {
             let idx = step.index();
             let selected = active_step == step;
             let count = counts[idx];
             let step_state = state_entity.clone();
             let id = step.id();
+            let label_fg = if selected {
+                ink(c::FOREGROUND, cx)
+            } else {
+                ink(c::MUTED_FOREGROUND, cx)
+            };
             h_flex()
                 .id(SharedString::from(id))
                 .debug_selector(move || id.into())
@@ -2028,18 +2026,18 @@ fn render_stepper(
                 .gap_1p5()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
-                .border_1()
                 .cursor_pointer()
-                .when(selected, |el| {
-                    el.bg(cx.theme().group_box)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                })
-                .when(!selected, |el| {
-                    el.border_color(transparent_black())
-                        .hover(|s| s.bg(cx.theme().background.opacity(0.5)))
-                })
+                .squircle_look(
+                    radius::SM,
+                    if selected {
+                        Look::new()
+                            .fill(ink(c::CARD, cx))
+                            .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
+                    } else {
+                        Look::new().hover(ink(c::CARD, cx).opacity(0.6))
+                    },
+                )
+                .when(selected, |el| el.shadow(appearance::elevated_pill_shadows(cx)))
                 .on_click(move |_, _, cx| {
                     step_state.update(cx, |s, cx| {
                         if s.step != step {
@@ -2055,34 +2053,25 @@ fn render_stepper(
                         .items_center()
                         .justify_center()
                         .rounded(px(9.))
-                        .text_size(px(10.5))
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::CAPTION.tabular())
                         .when(selected, |b| b.bg(primary).text_color(badge_ink))
                         .when(!selected, |b| {
-                            b.bg(cx.theme().background)
-                                .border_1()
-                                .border_color(border)
-                                .text_color(cx.theme().muted_foreground)
+                            b.bg(ink(c::CARD, cx))
+                                .text_color(ink(c::MUTED_FOREGROUND, cx))
                         })
                         .child((idx + 1).to_string()),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .when(selected, |t| {
-                            t.font_medium().text_color(cx.theme().foreground)
-                        })
-                        .when(!selected, |t| t.text_color(cx.theme().muted_foreground))
-                        .child(tr(lang, step.label_key())),
-                )
+                .child(crate::cell_bridge::fade_text(
+                    tr(lang, step.label_key()),
+                    style::LABEL,
+                    false,
+                    label_fg,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::CAPTION.tabular())
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("({count})")),
                 )
@@ -2096,8 +2085,6 @@ fn render_step_nodes(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let well_bg = appearance::well_background(cx);
     let mono = cx.theme().mono_font_family.clone();
 
     let state = state_entity.read(cx);
@@ -2151,24 +2138,25 @@ fn render_step_nodes(
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(
             v_flex()
                 .w_full()
                 .flex_shrink_0()
-                .p_2()
-                .gap_1p5()
+                .px_n(space::_12)
+                .py_n(space::_10)
+                .gap_n(space::_8)
                 .border_b_1()
-                .border_color(border)
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                 .child(
                     div()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(pool_header),
                 )
@@ -2180,55 +2168,56 @@ fn render_step_nodes(
                 ),
         )
         .child(
-            div()
-                .id("composer-pool-list")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(if pool_empty {
+            super::FrostedScroll::vertical(
+                "composer-pool-list",
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .child(if pool_empty {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.nodes.empty_pool"))
                         .into_any_element()
                 } else if filtered_pool.is_empty() {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.nodes.empty_search"))
                         .into_any_element()
                 } else {
-                    v_flex()
-                        .w_full()
-                        .children(filtered_pool.iter().enumerate().map(|(idx, &pool_idx)| {
-                            let opt = &state.pool_nodes[pool_idx];
-                            let added_count =
-                                counts_by_id.get(opt.node_id.as_str()).copied().unwrap_or(0);
-                            let add_state = state_entity.clone();
-                            let add_id = opt.node_id.clone();
-                            let add_name = opt.name.clone();
-                            let btn_id = format!("composer-pool-add-{idx}");
-                            let dbg_id = btn_id.clone();
-                            let add_tip = if added_count > 0 {
-                                tr(lang, "profiles.composer.nodes.add_line")
-                            } else {
-                                tr(lang, "profiles.composer.nodes.add")
-                            };
-                            let proto = opt.protocol.to_ascii_uppercase();
+                    let mut rows = v_flex().w_full();
+                    for (idx, &pool_idx) in filtered_pool.iter().enumerate() {
+                        if idx > 0 {
+                            rows = rows.child(crate::cell_bridge::cell_list_divider(cx));
+                        }
+                        let opt = &state.pool_nodes[pool_idx];
+                        let added_count =
+                            counts_by_id.get(opt.node_id.as_str()).copied().unwrap_or(0);
+                        let add_state = state_entity.clone();
+                        let add_id = opt.node_id.clone();
+                        let add_name = opt.name.clone();
+                        let btn_id = format!("composer-pool-add-{idx}");
+                        let dbg_id = btn_id.clone();
+                        let add_tip = if added_count > 0 {
+                            tr(lang, "profiles.composer.nodes.add_line")
+                        } else {
+                            tr(lang, "profiles.composer.nodes.add")
+                        };
+                        let proto = opt.protocol.to_ascii_uppercase();
 
+                        rows = rows.child(
                             h_flex()
                                 .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .gap_2()
+                                .px_n(space::_12)
+                                .py_n(space::_8)
+                                .gap_n(space::_8)
                                 .items_center()
                                 .justify_between()
-                                .border_b_1()
-                                .border_color(border.opacity(0.6))
-                                .hover(|s| s.bg(cx.theme().background.opacity(0.55)))
+                                .hover(|s| s.bg(ink(c::ACCENT, cx)))
                                 .child(
                                     v_flex()
                                         .flex_1()
@@ -2240,15 +2229,13 @@ fn render_step_nodes(
                                                 .min_w_0()
                                                 .items_center()
                                                 .gap_1()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(opt.name.clone()),
-                                                )
+                                                .child(crate::cell_bridge::fade_text(
+                                                    opt.name.clone(),
+                                                    style::LABEL,
+                                                    false,
+                                                    ink(c::FOREGROUND, cx),
+                                                    cx,
+                                                ))
                                                 .when(added_count > 0, |row| {
                                                     row.child(
                                                         div()
@@ -2270,7 +2257,7 @@ fn render_step_nodes(
                                                 .min_w_0()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .text_size(px(10.5))
+                                                .type_style(style::CAPTION)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(
                                                     div()
@@ -2278,12 +2265,13 @@ fn render_step_nodes(
                                                         .font_family(mono.clone())
                                                         .child(proto),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(opt.source_label.clone()),
-                                                )
+                                                .child(crate::cell_bridge::fade_text(
+                                                    opt.source_label.clone(),
+                                                    style::CAPTION,
+                                                    false,
+                                                    ink(c::MUTED_FOREGROUND, cx),
+                                                    cx,
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
@@ -2316,9 +2304,10 @@ fn render_step_nodes(
                                                     });
                                                 }),
                                         ),
-                                )
-                        }))
-                        .into_any_element()
+                                ),
+                        );
+                    }
+                    rows.into_any_element()
                 }),
         );
 
@@ -2327,41 +2316,41 @@ fn render_step_nodes(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px_3()
-                .py_2()
+                .px_n(space::_16)
+                .py_n(space::_10)
                 .items_center()
                 .justify_between()
                 .border_b_1()
-                .border_color(border)
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                 .child(
                     div()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(selected_header),
                 ),
         )
         .child(
-            div()
-                .id("composer-selected-lines")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(if state.nodes.is_empty() {
+            super::FrostedScroll::vertical(
+                "composer-selected-lines",
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .child(if state.nodes.is_empty() {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.nodes.empty_selected"))
                         .into_any_element()
@@ -2433,11 +2422,11 @@ fn render_step_nodes(
 
                                 v_flex()
                                     .w_full()
-                                    .px_3()
-                                    .py_2()
-                                    .gap_1p5()
+                                    .px_n(space::_16)
+                                    .py_n(space::_10)
+                                    .gap_n(space::_6)
                                     .border_b_1()
-                                    .border_color(border.opacity(0.6))
+                                    .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                                     .child(
                                         h_flex()
                                             .w_full()
@@ -2454,21 +2443,18 @@ fn render_step_nodes(
                                                         div()
                                                             .flex_shrink_0()
                                                             .font_family(mono.clone())
-                                                            .text_size(px(10.5))
+                                                            .type_style(style::CAPTION)
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(node.node_id.clone()),
                                                     )
                                                     .when_some(source_desc, |row, desc| {
-                                                        row.child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_size(px(11.))
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
-                                                                )
-                                                                .child(desc),
-                                                        )
+                                                        row.child(crate::cell_bridge::fade_text(
+                                                            desc,
+                                                            style::CAPTION,
+                                                            false,
+                                                            ink(c::MUTED_FOREGROUND, cx),
+                                                            cx,
+                                                        ))
                                                     })
                                                     .when(pool_meta.is_none(), |row| {
                                                         row.child(
@@ -2659,7 +2645,7 @@ fn render_step_nodes(
                                                     .gap_1()
                                                     .child(
                                                         div()
-                                                            .text_size(px(11.))
+                                                            .type_style(style::CAPTION)
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(tr(
                                                                 lang,
@@ -2764,7 +2750,7 @@ fn render_step_nodes(
                                         row.child(
                                             div()
                                                 .debug_selector(move || alias_err_dbg)
-                                                .text_size(px(11.))
+                                                .type_style(style::CAPTION)
                                                 .text_color(cx.theme().danger)
                                                 .child(message),
                                         )
@@ -2790,8 +2776,6 @@ fn render_step_groups(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let well_bg = appearance::well_background(cx);
     let mono = cx.theme().mono_font_family.clone();
 
     let state = state_entity.read(cx);
@@ -2824,26 +2808,26 @@ fn render_step_groups(
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px_2p5()
-                .py_2()
+                .px_n(space::_12)
+                .py_n(space::_10)
                 .items_center()
                 .justify_between()
                 .border_b_1()
-                .border_color(border)
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                 .child(
                     div()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(appearance::tabular_nums())
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(list_header),
                 )
@@ -2863,97 +2847,97 @@ fn render_step_groups(
                 ),
         )
         .child(
-            div()
-                .id("composer-groups-list")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(if state.groups.is_empty() {
+            super::FrostedScroll::vertical(
+                "composer-groups-list",
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .child(if state.groups.is_empty() {
                     div()
                         .p_3()
-                        .text_xs()
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.composer.groups.empty"))
                         .into_any_element()
                 } else {
-                    v_flex()
-                        .w_full()
-                        .children(state.groups.iter().zip(&group_name_vals).enumerate().map(
-                            |(idx, (g, raw_name))| {
-                                let g_uid = g.uid;
-                                let g_name = {
-                                    let trimmed = raw_name.trim();
-                                    if trimmed.is_empty() {
-                                        g.last_name.as_str()
-                                    } else {
-                                        trimmed
-                                    }
-                                };
-                                let is_selected = selected_uid == Some(g_uid);
-                                let select_state = state_entity.clone();
-                                let up_state = state_entity.clone();
-                                let down_state = state_entity.clone();
-                                let del_state = state_entity.clone();
-                                let row_id = format!("composer-group-row-{idx}");
-                                let row_dbg = row_id.clone();
-                                let del_id = format!("composer-group-delete-{idx}");
-                                let del_dbg = del_id.clone();
+                    let mut rows = v_flex().w_full();
+                    for (idx, (g, raw_name)) in
+                        state.groups.iter().zip(&group_name_vals).enumerate()
+                    {
+                        if idx > 0 {
+                            rows = rows.child(crate::cell_bridge::cell_list_divider(cx));
+                        }
+                        let g_uid = g.uid;
+                        let g_name = {
+                            let trimmed = raw_name.trim();
+                            if trimmed.is_empty() {
+                                g.last_name.as_str()
+                            } else {
+                                trimmed
+                            }
+                        };
+                        let is_selected = selected_uid == Some(g_uid);
+                        let select_state = state_entity.clone();
+                        let up_state = state_entity.clone();
+                        let down_state = state_entity.clone();
+                        let del_state = state_entity.clone();
+                        let row_id = format!("composer-group-row-{idx}");
+                        let row_dbg = row_id.clone();
+                        let del_id = format!("composer-group-delete-{idx}");
+                        let del_dbg = del_id.clone();
 
-                                h_flex()
-                                    .id(SharedString::from(row_id))
-                                    .debug_selector(move || row_dbg)
-                                    .relative()
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_2()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(border.opacity(0.6))
-                                    .cursor_pointer()
-                                    .when(is_selected, |el| el.bg(cx.theme().accent.opacity(0.5)))
-                                    .when(!is_selected, |el| {
-                                        el.hover(|s| s.bg(cx.theme().background.opacity(0.55)))
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        select_state.update(cx, |s, cx| {
-                                            if s.selected_group_uid != Some(g_uid) {
-                                                s.selected_group_uid = Some(g_uid);
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .when(is_selected, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top_0()
-                                                .bottom_0()
-                                                .w(px(3.))
-                                                .bg(cx.theme().primary),
-                                        )
-                                    })
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(if g_name.is_empty() {
-                                                        "—".to_owned()
-                                                    } else {
-                                                        g_name.to_owned()
-                                                    }),
-                                            )
+                        rows = rows.child(
+                            h_flex()
+                                .id(SharedString::from(row_id))
+                                .debug_selector(move || row_dbg)
+                                .relative()
+                                .w_full()
+                                .px_n(space::_12)
+                                .py_n(space::_10)
+                                .gap_1p5()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .when(is_selected, |el| el.bg(ink(c::SIDEBAR_SELECTED, cx)))
+                                .when(!is_selected, |el| {
+                                    el.hover(|s| s.bg(ink(c::ACCENT, cx)))
+                                })
+                                .on_click(move |_, _, cx| {
+                                    select_state.update(cx, |s, cx| {
+                                        if s.selected_group_uid != Some(g_uid) {
+                                            s.selected_group_uid = Some(g_uid);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .when(is_selected, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(3.))
+                                            .bg(ink(c::PRIMARY, cx)),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(crate::cell_bridge::fade_text(
+                                            if g_name.is_empty() {
+                                                "—".to_owned()
+                                            } else {
+                                                g_name.to_owned()
+                                            },
+                                            style::LABEL,
+                                            false,
+                                            ink(c::FOREGROUND, cx),
+                                            cx,
+                                        ))
                                             .child(
                                                 h_flex()
                                                     .items_center()
@@ -2961,16 +2945,13 @@ fn render_step_groups(
                                                     .child(
                                                         div()
                                                             .font_family(mono.clone())
-                                                            .text_size(px(10.5))
+                                                            .type_style(style::CAPTION)
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(g.group_type.clone()),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.5))
-                                                            .font_features(
-                                                                appearance::tabular_nums(),
-                                                            )
+                                                            .type_style(style::CAPTION.tabular())
                                                             .text_color(cx.theme().muted_foreground)
                                                             .child(format!(
                                                                 "· {}",
@@ -3044,10 +3025,10 @@ fn render_step_groups(
                                                             }),
                                                     ),
                                             ),
-                                    )
-                            },
-                        ))
-                        .into_any_element()
+                                    ),
+                        );
+                    }
+                    rows.into_any_element()
                 }),
         );
 
@@ -3067,15 +3048,17 @@ fn render_step_groups(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .rounded(px(8.))
-        .bg(well_bg)
-        .border_1()
-        .border_color(border)
-        .overflow_hidden()
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .child(match active_idx {
             None => div()
                 .p_3()
-                .text_xs()
+                .type_style(style::NOTE)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "profiles.composer.groups.empty"))
                 .into_any_element(),
@@ -3101,25 +3084,22 @@ fn render_step_groups(
                 let add_all_state = state_entity.clone();
                 let member_total = group.proxies.len();
 
-                div()
-                    .id("composer-group-editor-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .p_3()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_1()
+                super::FrostedScroll::vertical(
+                    "composer-group-editor-scroll",
+                    ink(c::CARD, cx),
+                    super::FrostedEdgeMode::TopFrost,
+                )
+                .scrollbar(true)
+                .px_n(space::_16)
+                .py_n(space::_14)
+                .gap_n(space::_12)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_medium()
+                                            .type_style(style::LABEL)
                                             .text_color(cx.theme().foreground)
                                             .child(tr(lang, "profiles.composer.groups.name_label")),
                                     )
@@ -3136,8 +3116,7 @@ fn render_step_groups(
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_medium()
+                                            .type_style(style::LABEL)
                                             .text_color(cx.theme().foreground)
                                             .child(tr(lang, "profiles.composer.groups.type_label")),
                                     )
@@ -3159,7 +3138,6 @@ fn render_step_groups(
                                                     b.bg(cx.theme().accent)
                                                         .border_color(cx.theme().list_active_border)
                                                         .text_color(cx.theme().accent_foreground)
-                                                        .font_medium()
                                                 })
                                                 .on_click(move |_, window, cx| {
                                                     type_state.update(cx, |s, cx| {
@@ -3182,8 +3160,7 @@ fn render_step_groups(
                                                 .gap_1()
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_medium()
+                                                        .type_style(style::LABEL)
                                                         .text_color(cx.theme().foreground)
                                                         .child(tr(
                                                             lang,
@@ -3206,8 +3183,7 @@ fn render_step_groups(
                                                 .gap_1()
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_medium()
+                                                        .type_style(style::LABEL)
                                                         .text_color(cx.theme().foreground)
                                                         .child(tr(
                                                             lang,
@@ -3240,9 +3216,7 @@ fn render_step_groups(
                                             .flex_wrap()
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .font_features(appearance::tabular_nums())
+                                                    .type_style(style::LABEL.tabular())
                                                     .text_color(cx.theme().foreground)
                                                     .child(members_header),
                                             )
@@ -3473,13 +3447,13 @@ fn render_step_groups(
                                     .child(if group.proxies.is_empty() {
                                         div()
                                             .w_full()
-                                            .px_2p5()
-                                            .py_2()
-                                            .rounded(px(6.))
-                                            .bg(cx.theme().background)
-                                            .border_1()
-                                            .border_color(border)
-                                            .text_xs()
+                                            .px_n(space::_14)
+                                            .py_n(space::_10)
+                                            .squircle_look(
+                                                radius::CONTROL,
+                                                Look::new().fill(ink(c::MUTED, cx)),
+                                            )
+                                            .type_style(style::NOTE)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(tr(
                                                 lang,
@@ -3489,11 +3463,10 @@ fn render_step_groups(
                                     } else {
                                         v_flex()
                                             .w_full()
-                                            .rounded(px(6.))
-                                            .bg(cx.theme().background)
-                                            .border_1()
-                                            .border_color(border)
-                                            .overflow_hidden()
+                                            .squircle_look(
+                                                radius::CONTROL,
+                                                Look::new().fill(ink(c::MUTED, cx)).clip(),
+                                            )
                                             .children(group.proxies.iter().enumerate().map(
                                                 |(i, member)| {
                                                     let (kind_key, kind_variant) =
@@ -3533,14 +3506,16 @@ fn render_step_groups(
 
                                                     h_flex()
                                                         .w_full()
-                                                        .px_2p5()
-                                                        .py_1p5()
-                                                        .gap_2()
+                                                        .px_n(space::_12)
+                                                        .py_n(space::_8)
+                                                        .gap_n(space::_8)
                                                         .items_center()
                                                         .justify_between()
                                                         .when(i + 1 < member_total, |row| {
-                                                            row.border_b_1()
-                                                                .border_color(border.opacity(0.6))
+                                                            row.border_b_1().border_color(ink(
+                                                                c::HAIRLINE_SUBTLE,
+                                                                cx,
+                                                            ))
                                                         })
                                                         .child(
                                                             h_flex()
@@ -3553,10 +3528,10 @@ fn render_step_groups(
                                                                         .flex_shrink_0()
                                                                         .w(px(22.))
                                                                         .font_family(mono.clone())
-                                                                        .font_features(
-                                                                            appearance::tabular_nums(),
+                                                                        .type_style(
+                                                                            style::CAPTION
+                                                                                .tabular(),
                                                                         )
-                                                                        .text_size(px(10.5))
                                                                         .text_color(
                                                                             cx.theme()
                                                                                 .muted_foreground,
@@ -3567,14 +3542,13 @@ fn render_step_groups(
                                                                         )),
                                                                 )
                                                                 .child(
-                                                                    div()
-                                                                        .min_w_0()
-                                                                        .truncate()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            cx.theme().foreground,
-                                                                        )
-                                                                        .child(member.clone()),
+                                                                    crate::cell_bridge::fade_text(
+                                                                        member.clone(),
+                                                                        style::LABEL,
+                                                                        false,
+                                                                        ink(c::FOREGROUND, cx),
+                                                                        cx,
+                                                                    ),
                                                                 )
                                                                 .child(
                                                                     CellBadge::new(tr(
@@ -3695,8 +3669,7 @@ fn render_step_groups(
                                             ))
                                             .into_any_element()
                                     }),
-                            ),
-                    )
+                            )
                     .into_any_element()
             }
         });
@@ -4107,8 +4080,6 @@ fn render_step_routing(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
-    let well_bg = appearance::well_background(cx);
     let mono = cx.theme().mono_font_family.clone();
 
     let state = state_entity.read(cx);
@@ -4184,8 +4155,7 @@ fn render_step_routing(
                         .flex_wrap()
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
+                                .type_style(style::LABEL)
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "profiles.composer.routing.templates")),
                         )
@@ -4208,7 +4178,6 @@ fn render_step_routing(
                                     b.bg(cx.theme().accent)
                                         .border_color(cx.theme().list_active_border)
                                         .text_color(cx.theme().accent_foreground)
-                                        .font_medium()
                                 })
                                 .on_click(move |_, window, cx| {
                                     apply_state.update(cx, |s, cx| {
@@ -4222,15 +4191,18 @@ fn render_step_routing(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
+                .px_n(space::_16)
+                .py_n(space::_10)
+                .squircle_look(
+                    radius::CARD,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                        .clip(),
+                )
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_n(space::_12)
                 .flex_wrap()
                 .child(
                     h_flex()
@@ -4238,8 +4210,7 @@ fn render_step_routing(
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
+                                .type_style(style::LABEL)
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "profiles.composer.routing.download_proxy")),
                         )
@@ -4251,8 +4222,7 @@ fn render_step_routing(
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
+                                .type_style(style::LABEL)
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "profiles.composer.routing.fallback")),
                         )
@@ -4264,27 +4234,27 @@ fn render_step_routing(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .overflow_hidden()
+                .squircle_look(
+                    radius::CARD,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                        .clip(),
+                )
                 .child(
                     h_flex()
                         .w_full()
                         .flex_shrink_0()
-                        .px_3()
-                        .py_2()
+                        .px_n(space::_16)
+                        .py_n(space::_10)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .border_b_1()
-                        .border_color(border)
+                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                         .child(
                             div()
-                                .text_xs()
-                                .font_medium()
-                                .font_features(appearance::tabular_nums())
+                                .type_style(style::LABEL.tabular())
                                 .text_color(cx.theme().foreground)
                                 .child(rules_title),
                         )
@@ -4364,16 +4334,16 @@ fn render_step_routing(
                         ),
                 )
                 .child(
-                    div()
-                        .id("composer-routes-list")
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scrollbar()
-                        .child(if state.routes.is_empty() {
+                    super::FrostedScroll::vertical(
+                        "composer-routes-list",
+                        ink(c::CARD, cx),
+                        super::FrostedEdgeMode::ListRims,
+                    )
+                    .scrollbar(true)
+                    .child(if state.routes.is_empty() {
                             div()
                                 .p_3()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "profiles.composer.routing.empty_rules"))
                                 .into_any_element()
@@ -4589,14 +4559,13 @@ fn render_step_routing(
                                         .gap_2()
                                         .items_center()
                                         .border_b_1()
-                                        .border_color(border.opacity(0.6))
+                                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                                         .child(
                                             div()
                                                 .flex_shrink_0()
                                                 .w(px(26.))
                                                 .font_family(mono.clone())
-                                                .font_features(appearance::tabular_nums())
-                                                .text_size(px(10.5))
+                                                .type_style(style::CAPTION.tabular())
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(format!("#{:02}", idx + 1)),
                                         )
@@ -4682,27 +4651,34 @@ fn render_step_routing(
             v_flex()
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(if merge_error.is_some() {
-                    cx.theme().danger
-                } else {
-                    border
-                })
-                .overflow_hidden()
+                .squircle_look(
+                    radius::CARD,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(
+                            line::HAIRLINE,
+                            if merge_error.is_some() {
+                                ink(c::DESTRUCTIVE, cx)
+                            } else {
+                                ink(c::HAIRLINE_SUBTLE, cx)
+                            },
+                        )
+                        .clip(),
+                )
                 .child(
                     h_flex()
                         .id("composer-merge-toggle")
                         .debug_selector(|| "composer-merge-toggle".into())
                         .w_full()
-                        .px_3()
-                        .py_1p5()
+                        .px_n(space::_16)
+                        .py_n(space::_8)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .cursor_pointer()
-                        .when(merge_expanded, |row| row.border_b_1().border_color(border))
+                        .when(merge_expanded, |row| {
+                            row.border_b_1().border_color(ink(c::HAIRLINE_SUBTLE, cx))
+                        })
                         .on_click(move |_, _, cx| {
                             toggle_merge_state.update(cx, |s, cx| {
                                 s.merge_expanded = !s.merge_expanded;
@@ -4723,8 +4699,7 @@ fn render_step_routing(
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
+                                        .type_style(style::LABEL)
                                         .text_color(cx.theme().foreground)
                                         .child(tr(lang, "profiles.composer.merge.title")),
                                 ),
@@ -4751,7 +4726,7 @@ fn render_step_routing(
                             .into_any_element()
                         } else {
                             div()
-                                .text_size(px(10.5))
+                                .type_style(style::CAPTION)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "profiles.composer.merge.optional_badge"))
                                 .into_any_element()
@@ -4774,20 +4749,27 @@ fn render_step_routing(
                                     .w_full()
                                     .h(px(120.))
                                     .font_family(mono.clone())
-                                    .text_xs()
-                                    .border_1()
-                                    .border_color(if merge_error.is_some() {
-                                        cx.theme().danger
-                                    } else {
-                                        border
-                                    })
-                                    .rounded(px(6.))
+                                    .type_style(style::LABEL)
                                     .overflow_hidden()
                                     .child(
                                         Editor::new(&merge_editor)
                                             .bordered(false)
                                             .readonly(pending)
                                             .h_full(),
+                                    )
+                                    .squircle_look(
+                                        radius::CONTROL,
+                                        Look::new()
+                                            .fill(ink(c::BACKGROUND, cx))
+                                            .border(
+                                                line::HAIRLINE,
+                                                if merge_error.is_some() {
+                                                    ink(c::DESTRUCTIVE, cx)
+                                                } else {
+                                                    ink(c::HAIRLINE_SUBTLE, cx)
+                                                },
+                                            )
+                                            .clip(),
                                     ),
                             )
                             .child(
@@ -4798,18 +4780,25 @@ fn render_step_routing(
                                     .h(px(18.))
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.))
-                                    .text_color(if merge_error.is_some() {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
                                     .when_some(tooltip_err, |el, err| {
                                         el.tooltip(move |window, cx| {
                                             Tooltip::new(err.clone()).build(window, cx)
                                         })
                                     })
-                                    .child(div().w_full().truncate().child(status_text)),
+                                    .child(
+                                        crate::cell_bridge::fade_text(
+                                            status_text,
+                                            style::CAPTION,
+                                            false,
+                                            if merge_error.is_some() {
+                                                ink(c::DESTRUCTIVE, cx)
+                                            } else {
+                                                ink(c::MUTED_FOREGROUND, cx)
+                                            },
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    ),
                             ),
                     )
                 }),

@@ -1,6 +1,7 @@
 use super::components::{
-    SettingsSearch, SettingsSection, cell_button_box, cell_button_tip, cell_mono_chip,
-    cell_notice_banner, cell_segmented_box, cell_switch_box, field, secondary_text_color,
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSearch, SettingsSection, cell_button_box,
+    cell_button_tip, cell_mono_path_chip, cell_notice_banner, cell_segmented_box, cell_switch_box,
+    field, secondary_text_color,
 };
 use crate::{
     domain::{
@@ -15,7 +16,7 @@ use crate::{
 };
 use cell_ui::palette as c;
 use cell_ui::theme::{ink, ink_alpha, is_dark};
-use cell_ui::tokens::{radius, role::line, space, style as ts};
+use cell_ui::tokens::{radius, space, style as ts};
 use cell_ui::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Look,
     SegmentItem, Segmented, Select, SelectItem, SelectVariant, Switch, SwitchSize, TwExt as _,
@@ -578,26 +579,21 @@ impl MainView {
                                 .muted_fg(cx)
                                 .child(tr(lang, "mcp.auth_dialog.callback")),
                         )
-                        .child(
-                            div()
-                                .type_style(ts::LABEL)
-                                .mono()
-                                .fg(cx)
-                                .child(request.redirect_uri.clone()),
-                        )
-                        .squircle_look(
-                            radius::CARD,
-                            Look::new()
-                                .fill(ink(c::MUTED, cx))
-                                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-                        ),
+                        .child(crate::cell_bridge::fade_text_tail(
+                            request.redirect_uri.clone(),
+                            ts::LABEL,
+                            true,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
+                        .squircle_look(radius::CARD, Look::new().fill(ink(c::MUTED, cx))),
                 )
                 .child(
                     v_flex()
                         .gap_n(space::_6)
                         .child(
                             div()
-                                .type_style(ts::LABEL_MEDIUM)
+                                .type_style(ts::LABEL)
                                 .fg(cx)
                                 .child(tr(lang, "mcp.auth_dialog.scope")),
                         )
@@ -690,7 +686,15 @@ impl MainView {
 
     pub(crate) fn open_mcp_clients_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let clients_scroll = window
+                .use_keyed_state("mcp-clients-dialog-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
+            let fg = ink(c::FOREGROUND, cx);
             let (lang, busy, active_clients) = {
                 let view = owner.read(cx);
                 let lang = view.lang();
@@ -711,7 +715,7 @@ impl MainView {
                 (lang, busy, clients)
             };
             let secondary = secondary_text_color(cx);
-            let border = ink(c::HAIRLINE, cx);
+            let border = ink(c::HAIRLINE_SUBTLE, cx);
 
             let body: AnyElement =
                 if active_clients.is_empty() {
@@ -727,97 +731,123 @@ impl MainView {
                         .into_any_element()
                 } else {
                     let total = active_clients.len();
-                    div()
-                        .id("mcp-clients-dialog-scroll")
-                        .debug_selector(|| "mcp-clients-dialog-scroll".into())
-                        .w_full()
-                        .max_h(px(400.))
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(v_flex().w_full().children(
-                            active_clients.into_iter().enumerate().map(|(ix, client)| {
-                                let has_write =
-                                    client.scopes.iter().any(|scope| scope == MCP_SCOPE_WRITE);
-                                let scope_label = tr(
-                                    lang,
-                                    if has_write {
-                                        "mcp.clients.scope_readwrite"
-                                    } else {
-                                        "mcp.clients.scope_readonly"
-                                    },
-                                );
-                                let time_desc = match client.last_used_at {
-                                    Some(ts) => {
-                                        i18n::fmt_mcp_client_last_used(lang, &format_grant_time(ts))
-                                    }
-                                    None => i18n::fmt_mcp_client_authorized(
-                                        lang,
-                                        &format_grant_time(client.created_at),
-                                    ),
-                                };
-                                let client_id = client.client_id.clone();
-                                let selector: SharedString =
-                                    format!("mcp-revoke-client-{client_id}").into();
-                                let revoke_owner = owner.clone();
-                                h_flex()
+                    ScrollEdgeOverlay::new(
+                        div()
+                            .relative()
+                            .w_full()
+                            .max_h(px(400.))
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("mcp-clients-dialog-scroll")
+                                    .debug_selector(|| "mcp-clients-dialog-scroll".into())
                                     .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_n(space::_12)
-                                    .py_n(space::_10)
-                                    .when(ix + 1 < total, |row| {
-                                        row.border_b_1().border_color(border)
-                                    })
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_n(space::_2)
-                                            .child(
-                                                div()
-                                                    .type_style(ts::BASE_MEDIUM)
-                                                    .fg(cx)
-                                                    .child(client.client_name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .type_style(ts::NOTE)
-                                                    .text_color(secondary)
-                                                    .child(time_desc),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap_n(space::_8)
-                                            .child(Badge::new(scope_label).variant(if has_write {
-                                                BadgeVariant::Tinted
-                                            } else {
-                                                BadgeVariant::Secondary
-                                            }))
-                                            .child(cell_button_box(
-                                                selector.clone(),
-                                                Button::new(selector)
-                                                    .variant(ButtonVariant::Danger)
-                                                    .size(ControlSize::Small)
-                                                    .disabled(busy)
-                                                    .label(tr(lang, "mcp.clients.revoke"))
-                                                    .on_click(move |_, _, cx| {
-                                                        revoke_owner.update(cx, |this, cx| {
-                                                            this.dispatch(
-                                                                UiAction::RevokeMcpClient(
-                                                                    client_id.clone(),
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )),
-                                    )
-                            }),
-                        ))
-                        .into_any_element()
+                                    .max_h(px(400.))
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&clients_scroll)
+                                    .child(v_flex().w_full().children(
+                                        active_clients.into_iter().enumerate().map(|(ix, client)| {
+                                            let has_write = client
+                                                .scopes
+                                                .iter()
+                                                .any(|scope| scope == MCP_SCOPE_WRITE);
+                                            let scope_label = tr(
+                                                lang,
+                                                if has_write {
+                                                    "mcp.clients.scope_readwrite"
+                                                } else {
+                                                    "mcp.clients.scope_readonly"
+                                                },
+                                            );
+                                            let time_desc = match client.last_used_at {
+                                                Some(ts) => i18n::fmt_mcp_client_last_used(
+                                                    lang,
+                                                    &format_grant_time(ts),
+                                                ),
+                                                None => i18n::fmt_mcp_client_authorized(
+                                                    lang,
+                                                    &format_grant_time(client.created_at),
+                                                ),
+                                            };
+                                            let client_id = client.client_id.clone();
+                                            let selector: SharedString =
+                                                format!("mcp-revoke-client-{client_id}").into();
+                                            let revoke_owner = owner.clone();
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_n(space::_12)
+                                                .py_n(space::_12)
+                                                .when(ix + 1 < total, |row| {
+                                                    row.border_b_1().border_color(border)
+                                                })
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_n(space::_2)
+                                                        .child(crate::cell_bridge::fade_text(
+                                                            client.client_name,
+                                                            ts::BASE,
+                                                            false,
+                                                            fg,
+                                                            cx,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .type_style(ts::NOTE)
+                                                                .text_color(secondary)
+                                                                .child(time_desc),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap_n(space::_8)
+                                                        .child(Badge::new(scope_label).variant(
+                                                            if has_write {
+                                                                BadgeVariant::Tinted
+                                                            } else {
+                                                                BadgeVariant::Secondary
+                                                            },
+                                                        ))
+                                                        .child(cell_button_box(
+                                                            selector.clone(),
+                                                            Button::new(selector)
+                                                                .variant(ButtonVariant::Danger)
+                                                                .size(ControlSize::Small)
+                                                                .disabled(busy)
+                                                                .label(tr(
+                                                                    lang,
+                                                                    "mcp.clients.revoke",
+                                                                ))
+                                                                .on_click(move |_, _, cx| {
+                                                                    revoke_owner.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.dispatch(
+                                                                                UiAction::RevokeMcpClient(
+                                                                                    client_id.clone(),
+                                                                                ),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )),
+                                                )
+                                        }),
+                                    )),
+                            )
+                            .vertical_scrollbar(&clients_scroll),
+                        clients_scroll,
+                        ScrollEdgeMode::ListRims(popover_bg),
+                    )
+                    .into_any_element()
                 };
 
             dialog
@@ -838,7 +868,15 @@ impl MainView {
     pub(crate) fn open_mcp_audit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dispatch(UiAction::RefreshTapStatus, cx);
         let owner = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let audit_scroll = window
+                .use_keyed_state("mcp-audit-dialog-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
+            let fg = ink(c::FOREGROUND, cx);
             let (lang, busy, tap_busy, tap_status, recent_calls) = {
                 let view = owner.read(cx);
                 let lang = view.lang();
@@ -855,7 +893,7 @@ impl MainView {
             };
             let total_calls = recent_calls.len();
             let secondary = secondary_text_color(cx);
-            let border = ink(c::HAIRLINE, cx);
+            let border = ink(c::HAIRLINE_SUBTLE, cx);
             let dark = is_dark(cx);
 
             let active_instance = tap_status
@@ -1001,12 +1039,7 @@ impl MainView {
                     )
                     .squircle_look(
                         radius::CARD,
-                        Look::new()
-                            .fill(ink_alpha(tone, if dark { 0.14 } else { 0.09 }, cx))
-                            .border(
-                                line::HAIRLINE,
-                                ink_alpha(tone, if dark { 0.34 } else { 0.25 }, cx),
-                            ),
+                        Look::new().fill(ink_alpha(tone, if dark { 0.14 } else { 0.09 }, cx)),
                     )
                     .into_any_element()
             });
@@ -1032,41 +1065,54 @@ impl MainView {
                         ),
                     );
                 }
-                container = container.child(
+                container = container.child(ScrollEdgeOverlay::new(
                     div()
-                        .id("mcp-audit-dialog-scroll")
-                        .debug_selector(|| "mcp-audit-dialog-scroll".into())
+                        .relative()
                         .w_full()
                         .max_h(px(420.))
                         .min_h_0()
-                        .overflow_y_scrollbar()
+                        .overflow_hidden()
                         .child(
-                            v_flex().w_full().children(
-                                recent_calls
-                                    .iter()
-                                    .take(MAX_VISIBLE_AUDIT_ENTRIES)
-                                    .enumerate()
-                                    .map(|(ix, entry)| {
-                                        let client_label = display_client_name(lang, entry);
-                                        let title = format!("{client_label} · {}", entry.target);
-                                        let status_color = if entry.ok {
-                                            ink(c::SUCCESS, cx)
-                                        } else {
-                                            ink(c::DESTRUCTIVE, cx)
-                                        };
-                                        let status_text = tr(
-                                            lang,
-                                            if entry.ok {
-                                                "mcp.audit.ok"
-                                            } else {
-                                                "mcp.audit.failed"
-                                            },
-                                        );
-                                        let time_text = format_audit_time(entry.timestamp);
-                                        let row_debug = format!("mcp-audit-entry-{}", entry.id);
-                                        let locator = parse_tap_flow_audit(entry);
-                                        let scope_text =
-                                            audit_read_scope_display(lang, entry, locator.as_ref())
+                            div()
+                                .id("mcp-audit-dialog-scroll")
+                                .debug_selector(|| "mcp-audit-dialog-scroll".into())
+                                .w_full()
+                                .max_h(px(420.))
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&audit_scroll)
+                                .child(
+                                    v_flex().w_full().children(
+                                        recent_calls
+                                            .iter()
+                                            .take(MAX_VISIBLE_AUDIT_ENTRIES)
+                                            .enumerate()
+                                            .map(|(ix, entry)| {
+                                                let client_label = display_client_name(lang, entry);
+                                                let title =
+                                                    format!("{client_label} · {}", entry.target);
+                                                let status_color = if entry.ok {
+                                                    ink(c::SUCCESS, cx)
+                                                } else {
+                                                    ink(c::DESTRUCTIVE, cx)
+                                                };
+                                                let status_text = tr(
+                                                    lang,
+                                                    if entry.ok {
+                                                        "mcp.audit.ok"
+                                                    } else {
+                                                        "mcp.audit.failed"
+                                                    },
+                                                );
+                                                let time_text = format_audit_time(entry.timestamp);
+                                                let row_debug =
+                                                    format!("mcp-audit-entry-{}", entry.id);
+                                                let locator = parse_tap_flow_audit(entry);
+                                                let scope_text = audit_read_scope_display(
+                                                    lang,
+                                                    entry,
+                                                    locator.as_ref(),
+                                                )
                                                 .map(|scope| {
                                                     i18n::fmt(
                                                         lang,
@@ -1074,161 +1120,192 @@ impl MainView {
                                                         &[("scope", &scope)],
                                                     )
                                                 });
-                                        let scope_debug = format!("mcp-audit-scope-{}", entry.id);
-                                        let locate_action: Option<AnyElement> =
-                                            locator.map(|loc| {
-                                                if matches_current_tap_instance(
-                                                    &tap_status,
-                                                    &loc.instance_id,
-                                                ) {
-                                                    let btn_id: SharedString =
-                                                        format!("mcp-audit-locate-{}", entry.id)
+                                                let scope_debug =
+                                                    format!("mcp-audit-scope-{}", entry.id);
+                                                let locate_action: Option<AnyElement> =
+                                                    locator.map(|loc| {
+                                                        if matches_current_tap_instance(
+                                                            &tap_status,
+                                                            &loc.instance_id,
+                                                        ) {
+                                                            let btn_id: SharedString = format!(
+                                                                "mcp-audit-locate-{}",
+                                                                entry.id
+                                                            )
                                                             .into();
-                                                    let locate_owner = owner.clone();
-                                                    let expected_instance = loc.instance_id;
-                                                    let flow_id = loc.flow_id;
-                                                    let label = i18n::fmt(
-                                                        lang,
-                                                        "mcp.audit.locate_flow",
-                                                        &[("id", &flow_id.to_string())],
-                                                    );
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "{btn_id}-tip"
-                                                        )))
-                                                        .fixed_box()
-                                                        .debug_selector({
-                                                            let btn_dbg = btn_id.clone();
-                                                            move || btn_dbg.to_string()
-                                                        })
-                                                        .tooltip(cell_ui::tip(tr(
-                                                            lang,
-                                                            "mcp.audit.locate_tooltip",
-                                                        )))
-                                                        .child(
-                                                            Button::new(btn_id)
-                                                                .variant(ButtonVariant::Secondary)
-                                                                .size(ControlSize::Small)
-                                                                .label(label)
-                                                                .on_click(move |_, window, cx| {
-                                                                    let located = locate_owner
-                                                                        .update(cx, |this, cx| {
-                                                                            this.locate_mitm_flow(
-                                                                                &expected_instance,
-                                                                                flow_id,
-                                                                                window,
-                                                                                cx,
-                                                                            )
-                                                                        });
-                                                                    if located {
-                                                                        window.close_dialog(cx);
-                                                                    }
-                                                                }),
-                                                        )
-                                                        .into_any_element()
-                                                } else {
-                                                    let pill_debug = format!(
-                                                        "mcp-audit-other-instance-{}",
-                                                        entry.id
-                                                    );
-                                                    let label = tr(
-                                                        lang,
-                                                        if tap_status.running {
-                                                            "mcp.audit.other_instance"
-                                                        } else {
-                                                            "mcp.audit.session_ended"
-                                                        },
-                                                    );
-                                                    div()
-                                                        .debug_selector(move || pill_debug)
-                                                        .fixed_box()
-                                                        .child(
-                                                            Badge::new(label)
-                                                                .variant(BadgeVariant::Secondary),
-                                                        )
-                                                        .into_any_element()
-                                                }
-                                            });
-                                        h_flex()
-                                            .debug_selector(move || row_debug)
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_n(space::_12)
-                                            .py_n(space::_10)
-                                            .when(ix + 1 < visible_count, |row| {
-                                                row.border_b_1().border_color(border)
-                                            })
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_n(space::_2)
-                                                    .child(
-                                                        div()
-                                                            .type_style(ts::BASE_MEDIUM)
-                                                            .fg(cx)
-                                                            .child(title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .type_style(ts::NOTE)
-                                                            .text_color(secondary)
-                                                            .child(entry.summary.clone()),
-                                                    )
-                                                    .when_some(scope_text, |col, scope| {
-                                                        col.child(
+                                                            let locate_owner = owner.clone();
+                                                            let expected_instance = loc.instance_id;
+                                                            let flow_id = loc.flow_id;
+                                                            let label = i18n::fmt(
+                                                                lang,
+                                                                "mcp.audit.locate_flow",
+                                                                &[("id", &flow_id.to_string())],
+                                                            );
                                                             div()
-                                                                .debug_selector(move || scope_debug)
-                                                                .type_style(ts::CAPTION_MEDIUM)
-                                                                .tone_fg(c::INFO, cx)
-                                                                .child(scope),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
+                                                                .id(SharedString::from(format!(
+                                                                    "{btn_id}-tip"
+                                                                )))
+                                                                .fixed_box()
+                                                                .debug_selector({
+                                                                    let btn_dbg = btn_id.clone();
+                                                                    move || btn_dbg.to_string()
+                                                                })
+                                                                .tooltip(cell_ui::tip(tr(
+                                                                    lang,
+                                                                    "mcp.audit.locate_tooltip",
+                                                                )))
+                                                                .child(
+                                                                    Button::new(btn_id)
+                                                                        .variant(
+                                                                            ButtonVariant::Secondary,
+                                                                        )
+                                                                        .size(ControlSize::Small)
+                                                                        .label(label)
+                                                                        .on_click(
+                                                                            move |_, window, cx| {
+                                                                                let located =
+                                                                                    locate_owner
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |this,
+                                                                                             cx| {
+                                                                                                this.locate_mitm_flow(
+                                                                                                    &expected_instance,
+                                                                                                    flow_id,
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                )
+                                                                                            },
+                                                                                        );
+                                                                                if located {
+                                                                                    window
+                                                                                        .close_dialog(
+                                                                                            cx,
+                                                                                        );
+                                                                                }
+                                                                            },
+                                                                        ),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            let pill_debug = format!(
+                                                                "mcp-audit-other-instance-{}",
+                                                                entry.id
+                                                            );
+                                                            let label = tr(
+                                                                lang,
+                                                                if tap_status.running {
+                                                                    "mcp.audit.other_instance"
+                                                                } else {
+                                                                    "mcp.audit.session_ended"
+                                                                },
+                                                            );
+                                                            div()
+                                                                .debug_selector(move || pill_debug)
+                                                                .fixed_box()
+                                                                .child(
+                                                                    Badge::new(label).variant(
+                                                                        BadgeVariant::Secondary,
+                                                                    ),
+                                                                )
+                                                                .into_any_element()
+                                                        }
+                                                    });
                                                 h_flex()
-                                                    .flex_shrink_0()
+                                                    .debug_selector(move || row_debug)
+                                                    .w_full()
                                                     .items_center()
-                                                    .gap_n(space::_8)
-                                                    .when_some(locate_action, |row, action| {
-                                                        row.child(action)
-                                                    })
-                                                    .when(entry.write_action, |row| {
-                                                        row.child(
-                                                            Badge::new(tr(lang, "mcp.audit.write"))
-                                                                .variant(BadgeVariant::Tinted),
-                                                        )
+                                                    .justify_between()
+                                                    .gap_n(space::_12)
+                                                    .py_n(space::_12)
+                                                    .when(ix + 1 < visible_count, |row| {
+                                                        row.border_b_1().border_color(border)
                                                     })
                                                     .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_n(space::_4)
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_n(space::_2)
+                                                            .child(crate::cell_bridge::fade_text(
+                                                                title,
+                                                                ts::BASE,
+                                                                false,
+                                                                fg,
+                                                                cx,
+                                                            ))
                                                             .child(
                                                                 div()
-                                                                    .size(px(6.))
-                                                                    .rounded_full()
-                                                                    .bg(status_color),
+                                                                    .type_style(ts::NOTE)
+                                                                    .text_color(secondary)
+                                                                    .child(entry.summary.clone()),
+                                                            )
+                                                            .when_some(scope_text, |col, scope| {
+                                                                col.child(
+                                                                    div()
+                                                                        .debug_selector(
+                                                                            move || scope_debug,
+                                                                        )
+                                                                        .type_style(ts::CAPTION)
+                                                                        .tone_fg(c::INFO, cx)
+                                                                        .child(scope),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .gap_n(space::_8)
+                                                            .when_some(
+                                                                locate_action,
+                                                                |row, action| row.child(action),
+                                                            )
+                                                            .when(entry.write_action, |row| {
+                                                                row.child(
+                                                                    Badge::new(tr(
+                                                                        lang,
+                                                                        "mcp.audit.write",
+                                                                    ))
+                                                                    .variant(BadgeVariant::Tinted),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_n(space::_4)
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.))
+                                                                            .rounded_full()
+                                                                            .bg(status_color),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .type_style(ts::LABEL)
+                                                                            .text_color(
+                                                                                status_color,
+                                                                            )
+                                                                            .child(status_text),
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .type_style(ts::LABEL)
-                                                                    .text_color(status_color)
-                                                                    .child(status_text),
+                                                                    .type_style(
+                                                                        ts::LABEL.tabular(),
+                                                                    )
+                                                                    .mono()
+                                                                    .muted_fg(cx)
+                                                                    .child(time_text),
                                                             ),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .type_style(ts::LABEL.tabular())
-                                                            .mono()
-                                                            .muted_fg(cx)
-                                                            .child(time_text),
-                                                    ),
-                                            )
-                                    }),
-                            ),
-                        ),
-                );
+                                            }),
+                                    ),
+                                ),
+                        )
+                        .vertical_scrollbar(&audit_scroll),
+                    audit_scroll,
+                    ScrollEdgeMode::ListRims(popover_bg),
+                ));
                 container.into_any_element()
             };
 
@@ -1383,12 +1460,14 @@ pub(super) fn render(
                     h_flex()
                         .justify_end()
                         .items_center()
+                        .flex_wrap()
                         .gap_n(space::_8)
-                        .child(cell_mono_chip(
+                        .child(cell_mono_path_chip(
                             None,
                             "mcp-endpoint-url",
                             endpoint_for_copy,
                             false,
+                            280.,
                             cx,
                         ))
                         .child(cell_button_tip(
@@ -1581,6 +1660,8 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_6)
                         .child(cell_button_tip(
                             "mcp-toggle-token-tip",
@@ -1701,6 +1782,8 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(
                             div()
@@ -1887,6 +1970,8 @@ pub(super) fn render(
                     .child(
                         h_flex()
                             .items_center()
+                            .justify_end()
+                            .flex_wrap()
                             .gap_n(space::_6)
                             .child(cell_button_box(
                                 review_selector.clone(),

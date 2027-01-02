@@ -28,8 +28,8 @@ use crate::{
     view::MainView,
 };
 use cell_ui::palette as c;
-use cell_ui::prelude::{Look, TwExt as _, TwSurfaceExt as _, ink};
-use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::{
     Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
     ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
@@ -37,12 +37,11 @@ use cell_ui::{
     Switch as CellSwitch, SwitchSize as CellSwitchSize,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, InputEvent, InputState, Textarea, TextareaState},
-    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -1752,14 +1751,14 @@ impl RenderOnce for PipelineEditorElement {
             .w_full()
             .flex_shrink_0()
             .px_n(space::_20)
-            .py_n(space::_10)
+            .py_n(space::_12)
             .gap_n(space::_8)
             .items_center()
             .justify_between()
             .flex_wrap()
             .bg_card(cx)
             .border_b_1()
-            .border_color(hairline)
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx))
             .child(
                 h_flex()
                     .min_w_0()
@@ -1767,13 +1766,13 @@ impl RenderOnce for PipelineEditorElement {
                     .gap_n(space::_8)
                     .child(back_button)
                     .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
-                    .child(
-                        div()
-                            .type_style(style::BASE_MEDIUM)
-                            .fg(cx)
-                            .truncate_line()
-                            .child(title),
-                    )
+                    .child(crate::cell_bridge::fade_text(
+                        title,
+                        style::BASE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ))
                     .child(help_tip(lang, help_desc_key, cx))
                     .child(segmented_tabs),
             )
@@ -2017,7 +2016,7 @@ impl RenderOnce for PipelineEditorElement {
                                 .gap_1()
                                 .children(self.warnings.iter().map(|warning| {
                                     div()
-                                        .text_xs()
+                                        .type_style(style::NOTE)
                                         .text_color(cx.theme().warning)
                                         .child(warning.clone())
                                 })),
@@ -2051,7 +2050,7 @@ fn render_steps_view(
             .px(px(metrics::PAGE_INSET))
             .child(
                 div()
-                    .text_xs()
+                    .type_style(style::LABEL)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(
                         lang,
@@ -2100,14 +2099,13 @@ fn render_steps_view(
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .font_semibold()
+                                        .type_style(style::BASE)
                                         .text_color(cx.theme().danger)
                                         .child(tr(lang, "pipeline.parse_error_title")),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_style(style::LABEL)
                                         .font_family(mono.clone())
                                         .text_color(cx.theme().muted_foreground)
                                         .child(error.message.clone()),
@@ -2155,183 +2153,199 @@ fn render_steps_view(
         })
         .count();
 
-    let mut list = v_flex().w_full();
-    if missing_ref_count > 0 {
+    let missing_banner = (missing_ref_count > 0).then(|| {
         let warn_color = cx.theme().warning;
-        list = list.child(
-            div()
-                .relative()
-                .debug_selector(|| "pipeline-missing-nodes-banner".into())
-                .w_full()
-                .bg(appearance::well_background(cx))
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(3.))
-                        .bg(warn_color),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(metrics::PAGE_INSET))
-                        .py(px(8.))
-                        .gap_2()
-                        .items_center()
-                        .child(CellIcon::TriangleAlert.el(13., warn_color))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(warn_color)
-                                .child(i18n::fmt(
-                                    lang,
-                                    "pipeline.node_ref.missing_banner",
-                                    &[("count", &missing_ref_count.to_string())],
-                                )),
-                        ),
-                ),
-        );
-    }
-    if config.steps.is_empty() {
-        list = list.child(
-            v_flex()
-                .debug_selector(|| "pipeline-steps-empty".into())
-                .w_full()
-                .px(px(metrics::PAGE_INSET))
-                .py(px(28.))
-                .gap_1p5()
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(tr(lang, "pipeline.empty_title")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "pipeline.empty_desc")),
-                ),
-        );
-    } else {
-        for (index, step) in config.steps.iter().enumerate() {
-            let is_expanded = expanded_id.as_deref() == Some(step.id.as_str());
-            list = list.child(render_step_row(
-                el,
-                ui_state,
-                index,
-                total_steps,
-                step,
-                is_expanded,
-                pool_ready_for_missing,
-                step_error.as_deref(),
-                hairline,
-                mono,
-                cx,
-            ));
-        }
-    }
-
-    // A Root dialog keeps all operations reachable even in a narrow detail pane.
-    let add_bar = v_flex().w_full().child(
-        h_flex()
+        div()
+            .relative()
+            .debug_selector(|| "pipeline-missing-nodes-banner".into())
             .w_full()
-            .px(px(metrics::PAGE_INSET))
-            .py(px(10.))
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(hairline)
-            .child(
-                div()
-                    .flex_none()
-                    .debug_selector(|| "pipeline-add-step-btn".into())
-                    .child(
-                        CellButton::new("pipeline-add-step-btn")
-                            .variant(CellButtonVariant::Secondary)
-                            .leading(CellIcon::Plus)
-                            .label(tr(lang, "pipeline.add_step"))
-                            .disabled(busy)
-                            .on_click({
-                        let ui_state = ui_state.clone();
-                        let view = el.view.clone();
-                        let merge_editor = el.merge_editor.clone();
-                        let mono = mono.clone();
-                        move |_, window, cx| {
-                            if let Err(err) = flush_active_form_if_modified(
-                                &ui_state,
-                                &merge_editor,
-                                &view,
-                                lang,
-                                window,
-                                cx,
-                            ) {
-                                ui_state.update(cx, |state, cx| {
-                                    state.step_error = Some(err);
-                                    cx.notify();
-                                });
-                                view.update(cx, |_, cx| cx.notify());
-                                return;
-                            }
-                            let view = view.clone();
-                            let ui_state = ui_state.clone();
-                            let merge_editor = merge_editor.clone();
-                            let mono = mono.clone();
-                            window.open_dialog(cx, move |dialog, window, cx| {
-                                dialog
-                                    .title(tr(lang, "pipeline.picker_title"))
-                                    .width(rems(36.).to_pixels(window.rem_size()))
-                                    .child(
-                                        div()
-                                            .id("pipeline-op-picker-scroll")
-                                            .max_h(px(360.))
-                                            .overflow_y_scrollbar()
-                                            .child(render_op_picker(
-                                                &view,
-                                                &merge_editor,
-                                                &ui_state,
-                                                lang,
-                                                &mono,
-                                                cx,
-                                            )),
-                                    )
-                            });
-                        }
-                    }),
-                ),
+            .squircle_look(
+                radius::CARD,
+                Look::new()
+                    .fill(ink(c::CARD, cx))
+                    .border(line::HAIRLINE, warn_color.opacity(0.35))
+                    .clip(),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .font_features(appearance::tabular_nums())
-                    .child(i18n::fmt(
-                        lang,
-                        "pipeline.step_count",
-                        &[("count", &total_steps.to_string())],
-                    )),
-            ),
-    );
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .bg(warn_color),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .px_n(space::_20)
+                    .py_n(space::_10)
+                    .gap_n(space::_8)
+                    .items_center()
+                    .child(CellIcon::TriangleAlert.el(13., warn_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .type_style(style::NOTE)
+                            .text_color(warn_color)
+                            .child(i18n::fmt(
+                                lang,
+                                "pipeline.node_ref.missing_banner",
+                                &[("count", &missing_ref_count.to_string())],
+                            )),
+                    ),
+            )
+    });
 
-    div()
-        .id("pipeline-steps-scroll")
-        .debug_selector(|| "pipeline-steps-view".into())
-        .flex_1()
-        .min_h_0()
+    let steps_card = if config.steps.is_empty() {
+        crate::cell_bridge::cell_list_group(
+            None,
+            None,
+            vec![
+                v_flex()
+                    .debug_selector(|| "pipeline-steps-empty".into())
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_28)
+                    .gap_n(space::_6)
+                    .child(
+                        div()
+                            .type_style(style::BASE)
+                            .text_color(cx.theme().foreground)
+                            .child(tr(lang, "pipeline.empty_title")),
+                    )
+                    .child(
+                        div()
+                            .type_style(style::NOTE)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(lang, "pipeline.empty_desc")),
+                    )
+                    .into_any_element(),
+            ],
+            cx,
+        )
+    } else {
+        let step_rows: Vec<AnyElement> = config
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let is_expanded = expanded_id.as_deref() == Some(step.id.as_str());
+                render_step_row(
+                    el,
+                    ui_state,
+                    index,
+                    total_steps,
+                    step,
+                    is_expanded,
+                    pool_ready_for_missing,
+                    step_error.as_deref(),
+                    hairline,
+                    mono,
+                    cx,
+                )
+            })
+            .collect();
+        crate::cell_bridge::cell_list_group(None, None, step_rows, cx)
+    };
+
+    // A Root dialog keeps all operations reachable even in a narrow detail pane.
+    let add_bar = h_flex()
         .w_full()
-        .overflow_y_scrollbar()
-        .child(v_flex().w_full().child(list).child(add_bar))
-        .into_any_element()
+        .px_n(space::_4)
+        .py_n(space::_4)
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap_n(space::_8)
+        .child(
+            div()
+                .flex_none()
+                .debug_selector(|| "pipeline-add-step-btn".into())
+                .child(
+                    CellButton::new("pipeline-add-step-btn")
+                        .variant(CellButtonVariant::Secondary)
+                        .leading(CellIcon::Plus)
+                        .label(tr(lang, "pipeline.add_step"))
+                        .disabled(busy)
+                        .on_click({
+                    let ui_state = ui_state.clone();
+                    let view = el.view.clone();
+                    let merge_editor = el.merge_editor.clone();
+                    let mono = mono.clone();
+                    move |_, window, cx| {
+                        if let Err(err) = flush_active_form_if_modified(
+                            &ui_state,
+                            &merge_editor,
+                            &view,
+                            lang,
+                            window,
+                            cx,
+                        ) {
+                            ui_state.update(cx, |state, cx| {
+                                state.step_error = Some(err);
+                                cx.notify();
+                            });
+                            view.update(cx, |_, cx| cx.notify());
+                            return;
+                        }
+                        let view = view.clone();
+                        let ui_state = ui_state.clone();
+                        let merge_editor = merge_editor.clone();
+                        let mono = mono.clone();
+                        window.open_dialog(cx, move |dialog, window, cx| {
+                            dialog
+                                .title(tr(lang, "pipeline.picker_title"))
+                                .width(rems(36.).to_pixels(window.rem_size()))
+                                .child(
+                                    super::FrostedScroll::max_height(
+                                        "pipeline-op-picker-scroll",
+                                        px(360.),
+                                        ink(c::CARD, cx),
+                                        super::FrostedEdgeMode::ListRims,
+                                    )
+                                    .scrollbar(true)
+                                    .child(render_op_picker(
+                                        &view,
+                                        &merge_editor,
+                                        &ui_state,
+                                        lang,
+                                        &mono,
+                                        cx,
+                                    )),
+                                )
+                        });
+                    }
+                }),
+            ),
+        )
+        .child(
+            div()
+                .type_style(style::LABEL.tabular())
+                .text_color(cx.theme().muted_foreground)
+                .child(i18n::fmt(
+                    lang,
+                    "pipeline.step_count",
+                    &[("count", &total_steps.to_string())],
+                )),
+        );
+
+    super::FrostedScroll::vertical(
+        "pipeline-steps-scroll",
+        ink(c::BACKGROUND, cx),
+        super::FrostedEdgeMode::TopFrost,
+    )
+    .debug_id("pipeline-steps-view")
+    .scrollbar(true)
+    .px_n(space::_20)
+    .py_n(space::_16)
+    .gap_n(space::_12)
+    .when_some(missing_banner, |col, banner| col.child(banner))
+    .child(steps_card)
+    .child(add_bar)
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2383,14 +2397,12 @@ fn render_step_row(
         })
         .w_full()
         .bg(if is_expanded {
-            appearance::well_background(cx)
+            ink(c::MUTED, cx)
         } else {
-            cx.theme().background
+            ink(c::CARD, cx)
         })
-        .border_b_1()
-        .border_color(hairline)
         .when(!is_expanded, |row| {
-            row.hover(|style| style.bg(cx.theme().list_hover))
+            row.hover(|style| style.bg(ink(c::ACCENT, cx)))
         })
         .when(is_expanded || missing_node_id.is_some(), |row| {
             let rail_color = if is_expanded {
@@ -2466,9 +2478,8 @@ fn render_step_row(
                             div()
                                 .w(px(20.))
                                 .flex_shrink_0()
-                                .text_xs()
+                                .type_style(style::LABEL.tabular())
                                 .text_color(cx.theme().muted_foreground)
-                                .font_features(appearance::tabular_nums())
                                 .child(format!("{}.", index + 1)),
                         )
                         .child(op_pill(op_kind.as_str(), op_color, mono, dark))
@@ -2482,23 +2493,22 @@ fn render_step_row(
                                         .min_w_0()
                                         .items_center()
                                         .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .truncate()
-                                                .text_color(if step.enabled {
-                                                    cx.theme().foreground
-                                                } else {
-                                                    cx.theme().muted_foreground
-                                                })
-                                                .child(step.name.clone()),
-                                        )
+                                        .child(crate::cell_bridge::fade_text(
+                                            step.name.clone(),
+                                            style::LABEL,
+                                            false,
+                                            if step.enabled {
+                                                ink(c::FOREGROUND, cx)
+                                            } else {
+                                                ink(c::MUTED_FOREGROUND, cx)
+                                            },
+                                            cx,
+                                        ))
                                         .child(
                                             div()
                                                 .flex_shrink_0()
                                                 .font_family(mono.clone())
-                                                .text_size(px(11.))
+                                                .type_style(style::CAPTION)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(format!("#{}", step.id)),
                                         )
@@ -2533,17 +2543,17 @@ fn render_step_row(
                                             )
                                         }),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(if missing_node_id.is_some() {
-                                            missing_accent
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .truncate()
-                                        .child(summary),
-                                ),
+                                .child(crate::cell_bridge::fade_text(
+                                    summary,
+                                    style::CAPTION,
+                                    false,
+                                    if missing_node_id.is_some() {
+                                        missing_accent
+                                    } else {
+                                        ink(c::MUTED_FOREGROUND, cx)
+                                    },
+                                    cx,
+                                )),
                         ),
                 )
                 .child(
@@ -3112,16 +3122,20 @@ fn render_step_form(
                         .w_full()
                         .h(px(120.))
                         .font_family(mono.clone())
-                        .text_xs()
-                        .border_1()
-                        .border_color(hairline)
-                        .rounded(px(6.))
+                        .type_style(style::LABEL)
                         .overflow_hidden()
                         .child(
                             Editor::new(inline_yaml)
                                 .bordered(false)
                                 .readonly(busy)
                                 .h_full(),
+                        )
+                        .squircle_look(
+                            radius::CARD,
+                            Look::new()
+                                .fill(ink(c::CARD, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                .clip(),
                         ),
                     cx,
                 )
@@ -3580,10 +3594,10 @@ fn render_step_form(
                     .overflow_hidden()
                     .child(Editor::new(yaml).bordered(false).readonly(busy).h_full())
                     .squircle_look(
-                        radius::MD,
+                        radius::CARD,
                         Look::new()
                             .fill(ink(c::CARD, cx))
-                            .border(1., ink(c::HAIRLINE, cx))
+                            .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
                             .clip(),
                     ),
             )
@@ -3639,10 +3653,10 @@ fn render_step_form(
                             .overflow_hidden()
                             .child(Editor::new(code).bordered(false).readonly(busy).h_full())
                             .squircle_look(
-                                radius::MD,
+                                radius::CARD,
                                 Look::new()
                                     .fill(ink(c::CARD, cx))
-                                    .border(1., ink(c::HAIRLINE, cx))
+                                    .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
                                     .clip(),
                             ),
                         cx,
@@ -3799,9 +3813,9 @@ fn render_step_form(
             move || format!("pipeline-step-editor-{step_id}")
         })
         .w_full()
-        .bg(appearance::well_background(cx))
-        .border_b_1()
-        .border_color(hairline)
+        .bg(ink(c::MUTED, cx))
+        .border_t_1()
+        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
         .child(
             div()
                 .absolute()
@@ -3824,7 +3838,7 @@ fn render_step_form(
                     col.child(
                         div()
                             .debug_selector(|| "pipeline-step-error".into())
-                            .text_xs()
+                            .type_style(style::NOTE)
                             .text_color(cx.theme().danger)
                             .child(err.to_owned()),
                     )
@@ -3843,17 +3857,13 @@ fn render_op_picker(
     cx: &App,
 ) -> AnyElement {
     let dark = cx.theme().is_dark();
-    let hairline = cx.theme().border;
-    let mut rows = v_flex()
-        .debug_selector(|| "pipeline-op-picker".into())
-        .w_full();
-
-    for op_kind in PipelineOpKind::ALL {
-        let color = op_kind.pill_color(cx);
-        let ui_state = ui_state.clone();
-        let merge_editor = merge_editor.clone();
-        let view = view.clone();
-        rows = rows.child(
+    let op_rows: Vec<AnyElement> = PipelineOpKind::ALL
+        .into_iter()
+        .map(|op_kind| {
+            let color = op_kind.pill_color(cx);
+            let ui_state = ui_state.clone();
+            let merge_editor = merge_editor.clone();
+            let view = view.clone();
             h_flex()
                 .id(SharedString::from(format!(
                     "pipeline-pick-op-{}",
@@ -3861,14 +3871,12 @@ fn render_op_picker(
                 )))
                 .debug_selector(move || format!("pipeline-pick-op-{}", op_kind.as_str()))
                 .w_full()
-                .px(px(metrics::PAGE_INSET))
-                .py(px(8.))
-                .gap_2p5()
+                .px_n(space::_20)
+                .py_n(space::_12)
+                .gap_n(space::_10)
                 .items_center()
-                .border_b_1()
-                .border_color(hairline.opacity(0.75))
                 .cursor_pointer()
-                .hover(|style| style.bg(cx.theme().list_hover))
+                .hover(|style| style.bg(ink(c::ACCENT, cx)))
                 .on_click(move |_, window, cx| {
                     let mut inserted_id = None;
                     let result = mutate_pipeline_yaml(&merge_editor, &view, window, cx, |cfg| {
@@ -3901,24 +3909,29 @@ fn render_op_picker(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_xs()
-                        .font_semibold()
+                        .type_style(style::LABEL)
                         .text_color(cx.theme().foreground)
                         .child(tr(lang, op_kind.title_key())),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .truncate()
-                        .child(tr(lang, op_kind.desc_key())),
-                ),
-        );
-    }
+                    crate::cell_bridge::fade_text(
+                        tr(lang, op_kind.desc_key()),
+                        style::LABEL,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )
+                    .flex_1(),
+                )
+                .into_any_element()
+        })
+        .collect();
 
-    rows.into_any_element()
+    div()
+        .debug_selector(|| "pipeline-op-picker".into())
+        .w_full()
+        .child(crate::cell_bridge::cell_list_group(None, None, op_rows, cx))
+        .into_any_element()
 }
 
 fn op_pill(label: &'static str, color: Hsla, mono: &SharedString, dark: bool) -> Div {
@@ -3931,9 +3944,7 @@ fn op_pill(label: &'static str, color: Hsla, mono: &SharedString, dark: bool) ->
         .border_1()
         .border_color(color.opacity(if dark { 0.38 } else { 0.28 }))
         .font_family(mono.clone())
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_semibold()
+        .type_style(style::CAPTION)
         .text_color(color)
         .child(label)
 }
@@ -3949,9 +3960,7 @@ fn missing_node_pill(label: &'static str, color: Hsla, dark: bool) -> Div {
         .bg(color.opacity(if dark { 0.18 } else { 0.11 }))
         .border_1()
         .border_color(color.opacity(if dark { 0.4 } else { 0.3 }))
-        .text_size(px(10.5))
-        .line_height(px(16.))
-        .font_semibold()
+        .type_style(style::CAPTION)
         .text_color(color)
         .child(CellIcon::TriangleAlert.el(11., color))
         .child(label)
@@ -3995,18 +4004,18 @@ fn render_node_ref_card(
             .border_t_1()
             .border_color(hairline.opacity(0.75))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(mono.clone())
-                    .text_size(px(11.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(i18n::fmt(
+                crate::cell_bridge::fade_text_tail(
+                    i18n::fmt(
                         lang,
                         "pipeline.node_ref.pending_replace",
                         &[("id", &orig_owned)],
-                    )),
+                    ),
+                    style::CAPTION,
+                    true,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
                 Button::new(SharedString::from(format!(
@@ -4041,11 +4050,16 @@ fn render_node_ref_card(
                 .relative()
                 .debug_selector(move || format!("pipeline-missing-node-card-{missing_dbg}"))
                 .w_full()
-                .rounded(px(6.))
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(missing_accent.opacity(if dark { 0.42 } else { 0.32 }))
-                .overflow_hidden()
+                .squircle_look(
+                    radius::CONTROL,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(
+                            line::HAIRLINE,
+                            missing_accent.opacity(if dark { 0.42 } else { 0.32 }),
+                        )
+                        .clip(),
+                )
                 .child(
                     div()
                         .absolute()
@@ -4071,8 +4085,7 @@ fn render_node_ref_card(
                                 .child(CellIcon::TriangleAlert.el(13., missing_accent))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_semibold()
+                                        .type_style(style::LABEL)
                                         .text_color(missing_accent)
                                         .child(tr(lang, "pipeline.node_ref.missing_title")),
                                 ),
@@ -4086,7 +4099,7 @@ fn render_node_ref_card(
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.))
+                                        .type_style(style::CAPTION)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
                                             "{}:",
@@ -4099,21 +4112,22 @@ fn render_node_ref_card(
                                             format!("pipeline-missing-node-id-{step_id_owned}")
                                         })
                                         .min_w_0()
-                                        .truncate()
                                         .px(px(6.))
                                         .py(px(1.))
                                         .rounded(px(4.))
                                         .bg(missing_accent.opacity(if dark { 0.16 } else { 0.1 }))
-                                        .font_family(mono.clone())
-                                        .text_size(px(11.))
-                                        .font_semibold()
-                                        .text_color(missing_accent)
-                                        .child(current_id.to_owned()),
+                                        .child(crate::cell_bridge::fade_text_tail(
+                                            current_id.to_owned(),
+                                            style::CAPTION,
+                                            true,
+                                            missing_accent,
+                                            cx,
+                                        )),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .type_style(style::CAPTION)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "pipeline.node_ref.missing_desc")),
                         )
@@ -4127,28 +4141,29 @@ fn render_node_ref_card(
                 .debug_selector(move || format!("pipeline-resolved-node-card-{step_id_owned}"))
                 .w_full()
                 .min_w_0()
-                .px_3()
-                .py_2()
-                .gap_1()
-                .rounded(px(6.))
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(hairline)
+                .px_n(space::_14)
+                .py_n(space::_10)
+                .gap_n(space::_4)
+                .squircle_look(
+                    radius::CONTROL,
+                    Look::new()
+                        .fill(ink(c::CARD, cx))
+                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                        .clip(),
+                )
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(node.name.clone()),
-                        )
+                        .child(crate::cell_bridge::fade_text(
+                            node.name.clone(),
+                            style::LABEL,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
                         .when(!proto.is_empty(), |row| {
                             row.child(CellBadge::new(proto).variant(CellBadgeVariant::Secondary))
                         })
@@ -4165,7 +4180,7 @@ fn render_node_ref_card(
                         .min_w_0()
                         .items_center()
                         .gap_1p5()
-                        .text_size(px(11.))
+                        .type_style(style::CAPTION)
                         .text_color(cx.theme().muted_foreground)
                         .child(
                             div()
@@ -4178,11 +4193,17 @@ fn render_node_ref_card(
                                 )),
                         )
                         .child(div().flex_shrink_0().child("·"))
-                        .child(div().min_w_0().truncate().child(format!(
-                            "{}: {}",
-                            tr(lang, "pipeline.node_ref.field_source"),
-                            node.source_label
-                        ))),
+                        .child(crate::cell_bridge::fade_text(
+                            format!(
+                                "{}: {}",
+                                tr(lang, "pipeline.node_ref.field_source"),
+                                node.source_label
+                            ),
+                            style::CAPTION,
+                            false,
+                            ink(c::MUTED_FOREGROUND, cx),
+                            cx,
+                        )),
                 )
                 .when_some(pending_replace_row, |col, row| col.child(row))
                 .into_any_element()
@@ -4190,29 +4211,32 @@ fn render_node_ref_card(
         NodeIdRefStatus::Loading => v_flex()
             .w_full()
             .min_w_0()
-            .px_3()
-            .py_2()
-            .gap_1()
-            .rounded(px(6.))
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(hairline)
+            .px_n(space::_14)
+            .py_n(space::_10)
+            .gap_n(space::_4)
+            .squircle_look(
+                radius::CONTROL,
+                Look::new()
+                    .fill(ink(c::CARD, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                    .clip(),
+            )
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .items_center()
                     .gap_1p5()
-                    .text_size(px(11.))
+                    .type_style(style::CAPTION)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(lang, "pipeline.node_ref.loading"))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .child(current_id.to_owned()),
-                    ),
+                    .child(crate::cell_bridge::fade_text_tail(
+                        current_id.to_owned(),
+                        style::CAPTION,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
             .when_some(pending_replace_row, |col, row| col.child(row))
             .into_any_element(),
@@ -4222,7 +4246,7 @@ fn render_node_ref_card(
             .gap_1()
             .child(
                 div()
-                    .text_size(px(11.))
+                    .type_style(style::CAPTION)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(lang, "pipeline.node_ref.empty_hint")),
             )
@@ -4274,7 +4298,6 @@ fn open_node_picker_dialog(
             search_input.focus_handle(cx).focus(window, cx);
         }
 
-        let hairline = cx.theme().border;
         let mono = cx.theme().mono_font_family.clone();
         let dark = cx.theme().is_dark();
         let query = search_input.read(cx).value().trim().to_lowercase();
@@ -4363,7 +4386,7 @@ fn open_node_picker_dialog(
             div()
                 .px_3()
                 .py(px(24.))
-                .text_xs()
+                .type_style(style::NOTE)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "pipeline.node_picker.loading"))
                 .into_any_element()
@@ -4371,7 +4394,7 @@ fn open_node_picker_dialog(
             div()
                 .px_3()
                 .py(px(24.))
-                .text_xs()
+                .type_style(style::NOTE)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "pipeline.node_picker.empty"))
                 .into_any_element()
@@ -4379,42 +4402,43 @@ fn open_node_picker_dialog(
             div()
                 .px_3()
                 .py(px(24.))
-                .text_xs()
+                .type_style(style::NOTE)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "pipeline.node_picker.empty_search"))
                 .into_any_element()
         } else {
-            v_flex()
-                .w_full()
-                .children(filtered.into_iter().map(|opt| {
-                    let is_current = !current_id.is_empty() && opt.node_id == current_id;
-                    let opt_id = opt.node_id.clone();
-                    let opt_id_dbg = opt_id.clone();
-                    let opt_id_click = opt_id.clone();
-                    let proto = opt.protocol.trim().to_ascii_uppercase();
-                    let node_id_input = node_id_input.clone();
-                    let ui_state = ui_state.clone();
-                    let view = view.clone();
-                    let step_id = step_id.clone();
-                    let orig_missing = original_missing_id.clone();
-                    let prev_id = current_id.clone();
+            let mut rows = v_flex().w_full();
+            for (ix, opt) in filtered.into_iter().enumerate() {
+                if ix > 0 {
+                    rows = rows.child(crate::cell_bridge::cell_list_divider(cx));
+                }
+                let is_current = !current_id.is_empty() && opt.node_id == current_id;
+                let opt_id = opt.node_id.clone();
+                let opt_id_dbg = opt_id.clone();
+                let opt_id_click = opt_id.clone();
+                let proto = opt.protocol.trim().to_ascii_uppercase();
+                let node_id_input = node_id_input.clone();
+                let ui_state = ui_state.clone();
+                let view = view.clone();
+                let step_id = step_id.clone();
+                let orig_missing = original_missing_id.clone();
+                let prev_id = current_id.clone();
 
+                rows = rows.child(
                     h_flex()
                         .id(SharedString::from(format!(
                             "pipeline-pick-node-opt-{opt_id}"
                         )))
                         .debug_selector(move || format!("pipeline-pick-node-opt-{opt_id_dbg}"))
                         .w_full()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .gap_n(space::_10)
                         .items_center()
                         .justify_between()
-                        .border_b_1()
-                        .border_color(hairline.opacity(0.75))
-                        .when(is_current, |row| row.bg(cx.theme().accent.opacity(0.45)))
+                        .when(is_current, |row| row.bg(ink(c::SIDEBAR_SELECTED, cx)))
                         .cursor_pointer()
-                        .hover(|style| style.bg(cx.theme().list_hover))
+                        .hover(|style| style.bg(ink(c::ACCENT, cx)))
                         .on_click(move |_, window, cx| {
                             let baseline_id = orig_missing
                                 .clone()
@@ -4451,15 +4475,13 @@ fn open_node_picker_dialog(
                                         .min_w_0()
                                         .items_center()
                                         .gap_1p5()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(cx.theme().foreground)
-                                                .child(opt.name.clone()),
-                                        )
+                                        .child(crate::cell_bridge::fade_text(
+                                            opt.name.clone(),
+                                            style::LABEL,
+                                            false,
+                                            ink(c::FOREGROUND, cx),
+                                            cx,
+                                        ))
                                         .when(!proto.is_empty(), |row| {
                                             row.child(
                                                 CellBadge::new(proto)
@@ -4482,7 +4504,7 @@ fn open_node_picker_dialog(
                                         .min_w_0()
                                         .items_center()
                                         .gap_1p5()
-                                        .text_size(px(11.))
+                                        .type_style(style::CAPTION)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(
                                             div().flex_shrink_0().font_family(mono.clone()).child(
@@ -4494,11 +4516,17 @@ fn open_node_picker_dialog(
                                             ),
                                         )
                                         .child(div().flex_shrink_0().child("·"))
-                                        .child(div().min_w_0().truncate().child(format!(
-                                            "{}: {}",
-                                            tr(lang, "pipeline.node_ref.field_source"),
-                                            opt.source_label
-                                        ))),
+                                        .child(crate::cell_bridge::fade_text(
+                                            format!(
+                                                "{}: {}",
+                                                tr(lang, "pipeline.node_ref.field_source"),
+                                                opt.source_label
+                                            ),
+                                            style::CAPTION,
+                                            false,
+                                            ink(c::MUTED_FOREGROUND, cx),
+                                            cx,
+                                        )),
                                 ),
                         )
                         .when(is_current, |row| {
@@ -4511,15 +4539,15 @@ fn open_node_picker_dialog(
                                     .py(px(1.))
                                     .rounded(px(4.))
                                     .bg(cx.theme().primary.opacity(if dark { 0.18 } else { 0.11 }))
-                                    .text_size(px(10.5))
-                                    .font_medium()
+                                    .type_style(style::CAPTION)
                                     .text_color(cx.theme().primary)
                                     .child(CellIcon::Check.el(11., ink(c::PRIMARY, cx)))
                                     .child(tr(lang, "pipeline.node_picker.current")),
                             )
-                        })
-                }))
-                .into_any_element()
+                        }),
+                );
+            }
+            rows.into_any_element()
         };
 
         dialog
@@ -4561,45 +4589,50 @@ fn open_node_picker_dialog(
                                         .child(CellIcon::TriangleAlert.el(13., warn_color))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_medium()
+                                                .type_style(style::LABEL)
                                                 .text_color(cx.theme().foreground)
                                                 .child(format!(
                                                     "{}:",
                                                     tr(lang, "pipeline.node_ref.original_id")
                                                 )),
                                         )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(warn_color)
-                                                .child(orig),
-                                        ),
+                                        .child(crate::cell_bridge::fade_text_tail(
+                                            orig,
+                                            style::LABEL,
+                                            true,
+                                            warn_color,
+                                            cx,
+                                        )),
                                 ),
                         )
                     })
                     .child(filter_bar)
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .type_style(style::CAPTION)
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "pipeline.node_picker.hint")),
                     )
                     .child(
                         div()
-                            .id("pipeline-node-picker-scroll")
                             .w_full()
-                            .max_h(px(340.))
-                            .overflow_y_scrollbar()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(hairline)
-                            .bg(cx.theme().background)
-                            .child(list_content),
+                            .squircle_look(
+                                radius::CARD,
+                                Look::new()
+                                    .fill(ink(c::CARD, cx))
+                                    .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                    .clip(),
+                            )
+                            .child(
+                                super::FrostedScroll::max_height(
+                                    "pipeline-node-picker-scroll",
+                                    px(340.),
+                                    ink(c::CARD, cx),
+                                    super::FrostedEdgeMode::ListRims,
+                                )
+                                .scrollbar(true)
+                                .child(list_content),
+                            ),
                     ),
             )
     });
@@ -4611,8 +4644,7 @@ fn field_block(label: &'static str, control: impl IntoElement, cx: &App) -> Div 
         .gap(px(4.))
         .child(
             div()
-                .text_size(px(11.5))
-                .font_medium()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
@@ -4634,19 +4666,18 @@ fn option_chip(
         .px(px(8.))
         .ghost()
         .rounded(px(5.))
-        .border_1()
+        .border(px(line::HAIRLINE))
         .disabled(disabled)
         .when(!disabled, |b| b.cursor_pointer())
         .selected(active)
         .when(active, |b| {
             b.bg(cx.theme().accent)
-                .border_color(cx.theme().list_active_border)
+                .border_color(ink(c::PRIMARY, cx))
                 .text_color(cx.theme().accent_foreground)
-                .font_medium()
         })
         .when(!active, |b| {
-            b.bg(cx.theme().background)
-                .border_color(cx.theme().border)
+            b.bg(ink(c::CARD, cx))
+                .border_color(ink(c::HAIRLINE, cx))
                 .text_color(cx.theme().muted_foreground)
         })
         .on_click(on_click)
@@ -4662,15 +4693,14 @@ fn help_tip(lang: Lang, desc_key: &'static str, cx: &App) -> impl IntoElement {
         .justify_center()
         .size(px(18.))
         .rounded_full()
-        .border_1()
-        .border_color(cx.theme().border)
-        .text_size(px(11.))
-        .font_medium()
+        .border(px(line::HAIRLINE))
+        .border_color(ink(c::HAIRLINE_STRONG, cx))
+        .type_style(style::CAPTION)
         .text_color(cx.theme().muted_foreground)
         .hover(|style| {
             style
                 .text_color(cx.theme().foreground)
-                .border_color(cx.theme().muted_foreground)
+                .border_color(ink(c::PRIMARY, cx))
         })
         .tooltip(move |window, cx| {
             Tooltip::element(move |_, _| {
@@ -4679,8 +4709,7 @@ fn help_tip(lang: Lang, desc_key: &'static str, cx: &App) -> impl IntoElement {
                     .w(px(300.))
                     .max_w(px(300.))
                     .whitespace_normal()
-                    .text_xs()
-                    .line_height(px(18.))
+                    .type_style(style::NOTE)
                     .py_0p5()
                     .child(tr(lang, desc_key))
             })

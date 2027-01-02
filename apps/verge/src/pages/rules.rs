@@ -18,8 +18,8 @@ use cell_ui::{
     SurfaceExt as _, Tone, TwExt as _, motion,
 };
 use gpui_kit::component::{
-    WindowExt as _, h_flex, notification::Notification, scroll::Scrollbar, tooltip::Tooltip,
-    v_flex, v_virtual_list,
+    VirtualListScrollHandle, WindowExt as _, h_flex, notification::Notification,
+    scroll::Scrollbar, tooltip::Tooltip, v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::{borrow::Cow, collections::HashSet, rc::Rc};
@@ -487,9 +487,88 @@ fn segment_tooltip(lang: Lang, segment: &SpectrumSegment, total: usize) -> Strin
     format!("{label} · {} ({pct}%)", segment.count)
 }
 
+struct VirtualListRims {
+    child: AnyElement,
+    handle: VirtualListScrollHandle,
+    tone: Hsla,
+}
+
+impl IntoElement for VirtualListRims {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for VirtualListRims {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let base = self.handle.base_handle();
+        let scrolled = (-f32::from(base.offset().y)).max(0.);
+        let rest = (f32::from(base.max_offset().y) - scrolled).max(0.);
+        let mut overlay = div()
+            .size_full()
+            .child(cell_bridge::top_frost(self.tone, scrolled, cx))
+            .child(cell_bridge::list_rims(self.tone, 0., rest, cx))
+            .into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
 pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let hairline = ink(c::HAIRLINE, cx);
+    let hairline = ink(c::HAIRLINE_SUBTLE, cx);
+    let card_tone = ink(c::CARD, cx);
     let refreshing = view.is_pending(&["rules", "providers", "rule_sets"]);
     view.rule_layout.sync(&view.state, &view.filters.rules);
     let active_tab = view.rule_layout.active_tab;
@@ -566,6 +645,15 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
     let body = if empty {
         render_empty_or_loading(view, active_tab, refreshing, lang, cx)
     } else {
+        let rimmed_list = VirtualListRims {
+            child: div()
+                .size_full()
+                .pb(px(RULE_LIST_BOTTOM_PAD))
+                .child(list)
+                .into_any_element(),
+            handle: view.rule_scroll.clone(),
+            tone: card_tone,
+        };
         div()
             .debug_selector(|| "rule-list".into())
             .relative()
@@ -573,7 +661,8 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .child(div().size_full().pb(px(RULE_LIST_BOTTOM_PAD)).child(list))
+            .bg_card(cx)
+            .child(rimmed_list)
             .child(Scrollbar::vertical(&view.rule_scroll))
             .into_any_element()
     };
@@ -1187,11 +1276,7 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                 .cursor_pointer()
                 .role(Role::Button)
                 .aria_label(tooltip.clone())
-                .type_style(if active {
-                    style::CAPTION_MEDIUM.tabular()
-                } else {
-                    style::CAPTION.tabular()
-                })
+                .type_style(style::CAPTION.tabular())
                 .whitespace_nowrap()
                 .text_color(if active {
                     color
@@ -1217,7 +1302,7 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                             .debug_selector(move || {
                                 format!("rules-spectrum-legend-count-{seg_key}")
                             })
-                            .type_style(style::CAPTION_MEDIUM.tabular())
+                            .type_style(style::CAPTION.tabular())
                             .text_color(color)
                             .child(segment.count.to_string()),
                     )
@@ -1324,7 +1409,7 @@ fn render_column_header(
         .bg_pane(cx)
         .border_b_1()
         .border_color(hairline)
-        .type_style(style::CAPTION_MEDIUM)
+        .type_style(style::CAPTION)
         .muted_fg(cx);
 
     match active_tab {
@@ -1360,7 +1445,7 @@ fn render_column_header(
             .bg_pane(cx)
             .border_b_1()
             .border_color(hairline)
-            .type_style(style::CAPTION_MEDIUM)
+            .type_style(style::CAPTION)
             .muted_fg(cx)
             .child(
                 div()
@@ -1410,7 +1495,6 @@ fn render_rule_row(
     lang: Lang,
     cx: &Context<MainView>,
 ) -> AnyElement {
-    let row_border = ink(c::HAIRLINE, cx);
     let order_label = format!("#{:03}", rule_ix + 1);
     let kind_tip = rule.kind.clone();
     let is_match_rule = rule.kind.eq_ignore_ascii_case("MATCH");
@@ -1422,6 +1506,11 @@ fn render_rule_row(
         rule.payload.clone()
     };
     let payload_empty = rule.payload.is_empty() && rule.size == 0;
+    let payload_color = if payload_empty {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
     let payload_tip = payload_display.clone();
     let target_tip = rule.proxy.clone();
     let target_tone = classify_target(&rule.proxy).tone();
@@ -1430,6 +1519,7 @@ fn render_rule_row(
 
     h_flex()
         .debug_selector(move || format!("rule-row-{rule_ix}"))
+        .relative()
         .h_n(RULE_ROW_HEIGHT)
         .w_full()
         .px_n(metrics::PAGE_INSET)
@@ -1437,9 +1527,7 @@ fn render_rule_row(
         .items_center()
         .overflow_hidden()
         .type_style(style::CHAT)
-        .border_b_1()
-        .border_color(row_border)
-        .hover(|row| row.bg(ink(c::ACCENT, cx)))
+        .hover(|row| row.bg(ink_alpha(c::ACCENT, 0.72, cx)))
         .child(
             div()
                 .w_n(52.)
@@ -1458,7 +1546,7 @@ fn render_rule_row(
                 .overflow_hidden()
                 .flex()
                 .items_center()
-                .child(rule_kind_badge(&rule.kind, is_match_rule)),
+                .child(rule_kind_badge(&rule.kind, is_match_rule, cx)),
         )
         .child(
             div()
@@ -1466,11 +1554,16 @@ fn render_rule_row(
                 .tooltip(move |window, cx| Tooltip::new(payload_tip.clone()).build(window, cx))
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .type_style(style::NOTE.tabular())
-                .mono()
-                .when(payload_empty, |el| el.muted_fg(cx))
-                .child(payload_display),
+                .child(
+                    cell_bridge::fade_text(
+                        payload_display,
+                        style::NOTE.tabular(),
+                        true,
+                        payload_color,
+                        cx,
+                    )
+                    .w_full(),
+                ),
         )
         .child(
             div()
@@ -1506,6 +1599,14 @@ fn render_rule_row(
                         }),
                 ),
         )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(cell_bridge::cell_list_divider(cx)),
+        )
         .into_any_element()
 }
 
@@ -1518,7 +1619,6 @@ fn render_provider_row(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let row_border = ink(c::HAIRLINE, cx);
     let name = provider.name.clone();
     let name_tip = name.clone();
     let kind = provider.kind;
@@ -1553,6 +1653,7 @@ fn render_provider_row(
 
     h_flex()
         .debug_selector(move || format!("provider-row-{provider_ix}"))
+        .relative()
         .h_n(PROVIDER_ROW_HEIGHT)
         .w_full()
         .px_n(metrics::PAGE_INSET)
@@ -1560,9 +1661,7 @@ fn render_provider_row(
         .items_center()
         .overflow_hidden()
         .type_style(style::CHAT)
-        .border_b_1()
-        .border_color(row_border)
-        .hover(|row| row.bg(ink(c::ACCENT, cx)))
+        .hover(|row| row.bg(ink_alpha(c::ACCENT, 0.72, cx)))
         .child(
             h_flex()
                 .flex_1()
@@ -1574,10 +1673,14 @@ fn render_provider_row(
                         .id(("provider-name", provider_ix))
                         .tooltip(move |window, cx| Tooltip::new(name_tip.clone()).build(window, cx))
                         .min_w_0()
-                        .truncate()
-                        .type_style(style::BASE_MEDIUM)
-                        .fg(cx)
-                        .child(name.clone()),
+                        .flex_shrink(1.)
+                        .child(cell_bridge::fade_text(
+                            name.clone(),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        )),
                 )
                 .child(Badge::new(kind_label).variant(kind_variant)),
         )
@@ -1585,11 +1688,13 @@ fn render_provider_row(
             div()
                 .w_n(catalog::COL_SOURCE_WIDTH)
                 .flex_shrink_0()
-                .truncate()
-                .type_style(style::CAPTION)
-                .mono()
-                .muted_fg(cx)
-                .child(vehicle),
+                .child(cell_bridge::fade_text(
+                    vehicle,
+                    style::CAPTION,
+                    true,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
             div()
@@ -1604,7 +1709,7 @@ fn render_provider_row(
                 .w_n(catalog::COL_COUNT_WIDTH)
                 .flex_shrink_0()
                 .text_right()
-                .type_style(style::CAPTION_MEDIUM.tabular())
+                .type_style(style::CAPTION.tabular())
                 .when(!core_running, |el| el.muted_fg(cx))
                 .child(item_count),
         )
@@ -1612,10 +1717,13 @@ fn render_provider_row(
             div()
                 .w_n(catalog::COL_UPDATED_WIDTH)
                 .flex_shrink_0()
-                .truncate()
-                .type_style(style::CAPTION.tabular())
-                .muted_fg(cx)
-                .child(updated),
+                .child(cell_bridge::fade_text(
+                    updated,
+                    style::CAPTION.tabular(),
+                    false,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
             div()
@@ -1654,41 +1762,66 @@ fn render_provider_row(
                         }),
                 ),
         )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(cell_bridge::cell_list_divider(cx)),
+        )
         .into_any_element()
 }
 
-fn rule_kind_badge(kind: &str, accented: bool) -> AnyElement {
-    let variant = if accented {
-        BadgeVariant::Tinted
-    } else {
-        BadgeVariant::Secondary
-    };
-    div()
+fn fade_pill(label: String, fg: Hsla, bg: Hsla, dot: bool, cx: &App) -> AnyElement {
+    let pad_l = if dot { space::_6 } else { space::_8 };
+    h_flex()
         .max_w_full()
+        .min_w_0()
         .overflow_hidden()
-        .child(Badge::new(kind.to_owned()).variant(variant))
+        .items_center()
+        .gap_n(space::_4)
+        .py_n(space::_2)
+        .pl_n(pad_l)
+        .pr_n(space::_8)
+        .when(dot, |row| {
+            row.child(div().size(px(6.)).flex_none().rounded_full().bg(fg))
+        })
+        .child(cell_bridge::fade_text(label, style::CAPTION, false, fg, cx))
+        .surface(Rounding::capsule(), Look::new().fill(bg))
         .into_any_element()
 }
 
-pub(super) fn target_badge(label: &str, tone: Tone, _cx: &App) -> AnyElement {
-    let (variant, dot) = if tone == c::SUCCESS {
-        (BadgeVariant::Success, true)
+fn rule_kind_badge(kind: &str, accented: bool, cx: &App) -> AnyElement {
+    let wash = if cell_theme::is_dark(cx) { 0.16 } else { 0.11 };
+    let (fg, bg) = if accented {
+        (ink(c::PRIMARY, cx), ink_alpha(c::PRIMARY, wash, cx))
+    } else {
+        (ink(c::MUTED_FOREGROUND, cx), ink(c::MUTED, cx))
+    };
+    fade_pill(kind.to_owned(), fg, bg, false, cx)
+}
+
+pub(super) fn target_badge(label: &str, tone: Tone, cx: &App) -> AnyElement {
+    let wash = if cell_theme::is_dark(cx) { 0.16 } else { 0.11 };
+    let (fg, bg, dot) = if tone == c::SUCCESS {
+        (ink(c::SUCCESS, cx), ink_alpha(c::SUCCESS, wash, cx), true)
     } else if tone == c::INFO {
-        (BadgeVariant::Info, true)
+        (ink(c::INFO, cx), ink_alpha(c::INFO, wash, cx), true)
     } else if tone == c::WARNING {
-        (BadgeVariant::Warning, true)
+        (ink(c::WARNING, cx), ink_alpha(c::WARNING, wash, cx), true)
     } else if tone == c::DESTRUCTIVE {
-        (BadgeVariant::Danger, false)
+        (
+            ink(c::DESTRUCTIVE_TEXT, cx),
+            ink_alpha(c::DESTRUCTIVE, wash, cx),
+            false,
+        )
     } else if tone == c::PRIMARY {
-        (BadgeVariant::Tinted, false)
+        (ink(c::PRIMARY, cx), ink_alpha(c::PRIMARY, wash, cx), false)
     } else {
-        (BadgeVariant::Secondary, false)
+        (ink(c::MUTED_FOREGROUND, cx), ink(c::MUTED, cx), false)
     };
-    div()
-        .max_w_full()
-        .overflow_hidden()
-        .child(Badge::new(label.to_owned()).variant(variant).dot(dot))
-        .into_any_element()
+    fade_pill(label.to_owned(), fg, bg, dot, cx)
 }
 
 fn render_empty_or_loading(

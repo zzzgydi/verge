@@ -4,8 +4,9 @@ use crate::{
     ui::{UiAction, UiResponseEnvelope},
     view::MainView,
 };
-use cell_ui::prelude::TwExt as _;
-use cell_ui::tokens::{space, style};
+use cell_ui::palette as c;
+use cell_ui::prelude::{Look, TwExt as _, TwSurfaceExt as _, ink};
+use cell_ui::tokens::{radius, role::line, space, style};
 use cell_ui::{
     Button as CellButton, ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
 };
@@ -479,16 +480,17 @@ impl MainView {
                                     v_flex()
                                         .debug_selector(|| "import-profile-yaml".into())
                                         .w_full()
-                                        .gap_1p5()
+                                        .gap_n(space::_8)
                                         .child(
                                             h_flex()
                                                 .w_full()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap_2()
+                                                .flex_wrap()
+                                                .gap_n(space::_8)
                                                 .child(
                                                     div()
-                                                        .type_style(style::BASE_MEDIUM)
+                                                        .type_style(style::BASE)
                                                         .child(tr(lang, "dialog.import.yaml")),
                                                 )
                                                 .child(
@@ -521,12 +523,24 @@ impl MainView {
                                         .child(
                                             div()
                                                 .w_full()
+                                                .overflow_hidden()
                                                 .mono()
                                                 .type_style(style::LABEL)
                                                 .child(
                                                     Editor::new(&yaml_input)
+                                                        .bordered(false)
                                                         .readonly(busy)
                                                         .h(px(180.)),
+                                                )
+                                                .squircle_look(
+                                                    radius::CARD,
+                                                    Look::new()
+                                                        .fill(ink(c::CARD, cx))
+                                                        .border(
+                                                            line::HAIRLINE,
+                                                            ink(c::HAIRLINE_SUBTLE, cx),
+                                                        )
+                                                        .clip(),
                                                 ),
                                         ),
                                 ),
@@ -555,7 +569,7 @@ impl MainView {
                             footer.child(
                                 div()
                                     .debug_selector(|| "profile-import-feedback".into())
-                                    .text_sm()
+                                    .type_style(style::BODY)
                                     .child(tr(lang, "dialog.import.pending")),
                             )
                         })

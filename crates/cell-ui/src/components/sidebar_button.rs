@@ -179,11 +179,7 @@ impl RenderOnce for SidebarButton {
             .fixed_box()
             .w_full()
             .h_n(space::_32)
-            .type_style(if self.active {
-                style::LABEL_MEDIUM
-            } else {
-                style::LABEL
-            })
+            .type_style(style::LABEL)
             .text_color(text_color);
 
         if has_structured {
@@ -203,7 +199,97 @@ impl RenderOnce for SidebarButton {
         }
 
         if let Some(text) = self.label {
-            el = el.child(div().grow().truncate().child(text));
+            let text_font = Font {
+                family: crate::foundation::typeface::family(cx),
+                features: crate::foundation::typeface::features(
+                    style::LABEL.small,
+                    style::LABEL.digits,
+                ),
+                weight: FontWeight(style::LABEL.weight),
+                ..Default::default()
+            };
+            let fade_span = crate::foundation::tokens::edge::EDGE_BLUR_TEXT;
+            let text_px = px(style::LABEL.size);
+            let line_px = px(style::LABEL.line);
+            let ghost = div()
+                .whitespace_nowrap()
+                .font(text_font.clone())
+                .text_size(text_px)
+                .line_height(line_px)
+                .text_color(text_color.opacity(0.))
+                .child(text.clone());
+            let paint = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    let room = f32::from(bounds.size.width);
+                    if text.is_empty() || room <= 0.0 {
+                        return;
+                    }
+                    let mk = |len: usize, col: Hsla| TextRun {
+                        len,
+                        font: text_font.clone(),
+                        color: col,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let base = window
+                        .text_system()
+                        .shape_line(text.clone(), text_px, &[mk(text.len(), text_color)], None);
+                    let shaped = if f32::from(base.width) <= room + 0.5 {
+                        base
+                    } else {
+                        let span = fade_span.min(room * 0.5).max(1.);
+                        let mut glyphs: Vec<(usize, f32)> = base
+                            .runs
+                            .iter()
+                            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x))))
+                            .collect();
+                        if glyphs.windows(2).any(|w| w[0].0 > w[1].0) {
+                            glyphs.sort_by_key(|g| g.0);
+                        }
+                        glyphs.dedup_by_key(|g| g.0);
+                        let len = base.text.len();
+                        let mut runs: Vec<TextRun> = Vec::with_capacity(12);
+                        for (i, &(at, x)) in glyphs.iter().enumerate() {
+                            let (end, right) = glyphs
+                                .get(i + 1)
+                                .map_or((len, f32::from(base.width)), |&(next, nx)| (next, nx.max(x)));
+                            let t = ((room - right) / span).clamp(0., 1.);
+                            let col = text_color.opacity(t * t * (3. - 2. * t));
+                            if let Some(last) = runs.last_mut()
+                                && last.color == col
+                            {
+                                last.len += end.saturating_sub(at);
+                            } else if end > at {
+                                runs.push(mk(end - at, col));
+                            }
+                        }
+                        window.text_system().shape_line(text.clone(), text_px, &runs, None)
+                    };
+                    let top = bounds.origin.y + (bounds.size.height - line_px) * 0.5;
+                    let _ = shaped.paint(
+                        point(bounds.origin.x, top),
+                        line_px,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .absolute()
+            .inset_0();
+            el = el.child(
+                div()
+                    .relative()
+                    .grow()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(ghost)
+                    .child(paint),
+            );
         }
 
         if let Some(trailing) = self.trailing {

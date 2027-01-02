@@ -13,8 +13,8 @@ use crate::pages::filters::contains_ignore_case;
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
 use cell_ui::palette as c;
-use cell_ui::prelude::{TwExt as _, ink, ink_alpha};
-use cell_ui::tokens::{icon as I, space, style};
+use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::{
     Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
     ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
@@ -24,14 +24,13 @@ use cell_ui::{
     SwitchSize as CellSwitchSize,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     form::{field, v_form},
     h_flex,
     input::{Editor, EditorState, InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
-    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -387,7 +386,7 @@ pub(crate) fn open_import_node_dialog(
                     .gap_3()
                     .child(
                         div()
-                            .text_xs()
+                            .type_style(style::NOTE)
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "profiles.nodepool.import.hint")),
                     )
@@ -575,8 +574,6 @@ pub(crate) fn open_node_detail_dialog(
 
     window.open_dialog(cx, move |dialog, window, cx| {
         let mono = cx.theme().mono_font_family.clone();
-        let border = cx.theme().border;
-        let well_bg = appearance::well_background(cx);
         let (origin_label, origin_variant) = match node.origin.as_str() {
             "manual" => (
                 tr(lang, "profiles.nodepool.origin.manual"),
@@ -604,39 +601,33 @@ pub(crate) fn open_node_detail_dialog(
         let view_secrets = view_entity.clone();
         let yaml_for_copy = redacted_yaml.clone();
 
-        let mut identity_card = v_flex()
-            .w_full()
-            .rounded(px(8.))
-            .bg(well_bg)
-            .border_1()
-            .border_color(border)
-            .px_3()
-            .py_2()
-            .gap_1p5()
-            .child(detail_meta_row(
+        let mut identity_rows: Vec<AnyElement> = vec![
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.source"),
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().foreground)
-                    .child(source_display)
-                    .into_any_element(),
+                crate::cell_bridge::fade_text(
+                    source_display,
+                    style::LABEL,
+                    false,
+                    ink(c::FOREGROUND, cx),
+                    cx,
+                )
+                .into_any_element(),
                 cx,
-            ))
-            .child(detail_meta_row(
+            )
+            .into_any_element(),
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.node_id"),
                 h_flex()
                     .min_w_0()
                     .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(short_id.clone()),
-                    )
+                    .gap_n(space::_6)
+                    .child(crate::cell_bridge::fade_text_tail(
+                        short_id.clone(),
+                        style::LABEL,
+                        true,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("nodepool-detail-copy-id-wrap")
@@ -663,22 +654,21 @@ pub(crate) fn open_node_detail_dialog(
                     )
                     .into_any_element(),
                 cx,
-            ))
-            .child(detail_meta_row(
+            )
+            .into_any_element(),
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.node_ref"),
                 h_flex()
                     .min_w_0()
                     .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(node.node_ref.clone()),
-                    )
+                    .gap_n(space::_6)
+                    .child(crate::cell_bridge::fade_text_tail(
+                        node.node_ref.clone(),
+                        style::LABEL,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("nodepool-detail-copy-ref-wrap")
@@ -704,117 +694,133 @@ pub(crate) fn open_node_detail_dialog(
                     )
                     .into_any_element(),
                 cx,
-            ))
-            .child(detail_meta_row(
+            )
+            .into_any_element(),
+            detail_meta_row(
                 tr(lang, "profiles.nodepool.detail.protocol"),
                 div()
                     .font_family(mono.clone())
-                    .text_xs()
+                    .type_style(style::LABEL)
                     .text_color(cx.theme().foreground)
                     .child(node.protocol.to_ascii_uppercase())
                     .into_any_element(),
                 cx,
-            ));
+            )
+            .into_any_element(),
+        ];
 
         if let Some(addr) = &address {
-            identity_card = identity_card.child(detail_meta_row(
-                tr(lang, "profiles.nodepool.detail.address"),
-                div()
-                    .font_family(mono.clone())
-                    .font_features(appearance::tabular_nums())
-                    .text_xs()
-                    .text_color(cx.theme().foreground)
-                    .child(addr.clone())
+            identity_rows.push(
+                detail_meta_row(
+                    tr(lang, "profiles.nodepool.detail.address"),
+                    crate::cell_bridge::fade_text_tail(
+                        addr.clone(),
+                        style::LABEL.tabular(),
+                        true,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    )
                     .into_any_element(),
-                cx,
-            ));
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
 
         if let Some(fp) = &node.content_fp {
-            identity_card = identity_card.child(detail_meta_row(
-                tr(lang, "profiles.nodepool.detail.content_fp"),
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(mono.clone())
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(fp.clone())
+            identity_rows.push(
+                detail_meta_row(
+                    tr(lang, "profiles.nodepool.detail.content_fp"),
+                    crate::cell_bridge::fade_text_tail(
+                        fp.clone(),
+                        style::LABEL,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )
                     .into_any_element(),
-                cx,
-            ));
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
 
         if let Some(ts) = node.updated_at {
             let formatted = format::updated_at(lang, ts);
             if !formatted.is_empty() {
-                identity_card = identity_card.child(detail_meta_row(
-                    tr(lang, "profiles.nodepool.detail.updated_at"),
-                    div()
-                        .font_features(appearance::tabular_nums())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(formatted)
-                        .into_any_element(),
-                    cx,
-                ));
+                identity_rows.push(
+                    detail_meta_row(
+                        tr(lang, "profiles.nodepool.detail.updated_at"),
+                        div()
+                            .type_style(style::LABEL.tabular())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(formatted)
+                            .into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
             }
         }
+        let identity_card = crate::cell_bridge::cell_list_group(
+            Some(SharedString::from(tr(
+                lang,
+                "profiles.nodepool.detail.section_identity",
+            ))),
+            None,
+            identity_rows,
+            cx,
+        );
 
-        let metrics_section = if readonly {
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(
-                    lang,
-                    "profiles.nodepool.detail.metrics_provider_readonly",
-                ))
-                .into_any_element()
+        let metrics_rows: Vec<AnyElement> = if readonly {
+            vec![
+                div()
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .type_style(style::NOTE)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(
+                        lang,
+                        "profiles.nodepool.detail.metrics_provider_readonly",
+                    ))
+                    .into_any_element(),
+            ]
         } else if let Some(metrics) = &node.metrics {
-            let mut box_el = v_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .gap_1p5();
+            let mut rows: Vec<AnyElement> = Vec::new();
             if let Some(v4) = &metrics.ipv4 {
-                box_el = box_el.child(render_detail_observation("IPv4", v4, lang, &mono, cx));
+                rows.push(
+                    div()
+                        .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .child(render_detail_observation("IPv4", v4, lang, &mono, cx))
+                        .into_any_element(),
+                );
             }
             if let Some(v6) = &metrics.ipv6 {
-                box_el = box_el.child(render_detail_observation("IPv6", v6, lang, &mono, cx));
+                rows.push(
+                    div()
+                        .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .child(render_detail_observation("IPv6", v6, lang, &mono, cx))
+                        .into_any_element(),
+                );
             }
             if let Some(delay_ms) = metrics.delay_ms.filter(|&ms| ms > 0) {
-                box_el = box_el.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Delay"),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .font_features(appearance::tabular_nums())
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(appearance::delay_color(delay_ms, cx))
-                                .child(format!("{delay_ms} ms")),
-                        ),
+                rows.push(
+                    detail_meta_row(
+                        "Delay",
+                        div()
+                            .font_family(mono.clone())
+                            .type_style(style::LABEL.tabular())
+                            .text_color(appearance::delay_color(delay_ms, cx))
+                            .child(format!("{delay_ms} ms"))
+                            .into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
                 );
             }
             if !metrics.dialers.is_empty() {
@@ -828,39 +834,35 @@ pub(crate) fn open_node_detail_dialog(
                     })
                     .collect::<Vec<_>>()
                     .join(" → ");
-                box_el = box_el.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Dialers"),
+                rows.push(
+                    detail_meta_row(
+                        "Dialers",
+                        crate::cell_bridge::fade_text_tail(
+                            chain_label,
+                            style::CAPTION,
+                            true,
+                            ink(c::FOREGROUND, cx),
+                            cx,
                         )
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_size(px(11.))
-                                .text_color(cx.theme().foreground)
-                                .child(chain_label),
-                        ),
+                        .into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
                 );
             }
             let probed_str = format::updated_at(lang, metrics.probed_at);
             if !probed_str.is_empty() || metrics.revision_stale {
-                box_el = box_el.child(
+                rows.push(
                     h_flex()
                         .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_10)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_8)
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .font_features(appearance::tabular_nums())
+                                .type_style(style::CAPTION.tabular())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(probed_str),
                         )
@@ -869,112 +871,125 @@ pub(crate) fn open_node_detail_dialog(
                                 CellBadge::new(tr(lang, "profiles.nodepool.metrics_stale"))
                                     .variant(CellBadgeVariant::Warning),
                             )
-                        }),
+                        })
+                        .into_any_element(),
                 );
             }
-            box_el.into_any_element()
+            rows
         } else {
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "profiles.nodepool.detail.metrics_none"))
-                .into_any_element()
+            vec![
+                div()
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .type_style(style::NOTE)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "profiles.nodepool.detail.metrics_none"))
+                    .into_any_element(),
+            ]
         };
+        let metrics_section = crate::cell_bridge::cell_list_group(
+            Some(SharedString::from(tr(
+                lang,
+                "profiles.nodepool.detail.section_metrics",
+            ))),
+            None,
+            metrics_rows,
+            cx,
+        );
 
-        let references_section = if node.references.is_empty() {
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "profiles.nodepool.unreferenced"))
-                .into_any_element()
+        let ref_rows: Vec<AnyElement> = if node.references.is_empty() {
+            vec![
+                div()
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .type_style(style::NOTE)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "profiles.nodepool.unreferenced"))
+                    .into_any_element(),
+            ]
         } else {
-            v_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .bg(well_bg)
-                .border_1()
-                .border_color(border)
-                .gap_1()
-                .children(node.references.iter().map(|r| {
+            node.references
+                .iter()
+                .map(|r| {
                     let scope = r.profile_name.as_deref().unwrap_or(r.scope.as_str());
                     h_flex()
                         .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_n(space::_12)
                         .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(format!("{scope} · {}", r.step_name)),
+                            crate::cell_bridge::fade_text(
+                                format!("{scope} · {}", r.step_name),
+                                style::LABEL,
+                                false,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            )
+                            .flex_1(),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .font_family(mono.clone())
-                                .text_size(px(11.))
+                                .type_style(style::CAPTION)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(r.step_id.clone()),
                         )
-                }))
-                .into_any_element()
+                        .into_any_element()
+                })
+                .collect()
         };
+        let references_section = crate::cell_bridge::cell_list_group(
+            Some(SharedString::from(tr(
+                lang,
+                "profiles.nodepool.detail.section_references",
+            ))),
+            None,
+            ref_rows,
+            cx,
+        );
 
         let yaml_section = if readonly {
-            v_flex()
-                .w_full()
-                .gap_1p5()
-                .child(detail_section_label(
-                    tr(lang, "profiles.nodepool.detail.section_yaml"),
-                    cx,
-                ))
-                .child(
+            crate::cell_bridge::cell_list_group(
+                Some(SharedString::from(tr(
+                    lang,
+                    "profiles.nodepool.detail.section_yaml",
+                ))),
+                None,
+                vec![
                     div()
                         .debug_selector(|| "nodepool-detail-provider-notice".into())
                         .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(well_bg)
-                        .border_1()
-                        .border_color(border)
-                        .text_xs()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .type_style(style::NOTE)
                         .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "profiles.nodepool.detail.provider_no_yaml")),
-                )
-                .into_any_element()
+                        .child(tr(lang, "profiles.nodepool.detail.provider_no_yaml"))
+                        .into_any_element(),
+                ],
+                cx,
+            )
+            .into_any_element()
         } else {
             v_flex()
                 .w_full()
-                .gap_1p5()
+                .gap_n(space::_10)
                 .child(
                     h_flex()
                         .w_full()
+                        .px_n(space::_4)
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .flex_wrap()
+                        .gap_n(space::_8)
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .child(detail_section_label(
                                     tr(lang, "profiles.nodepool.detail.section_yaml"),
                                     cx,
@@ -990,7 +1005,7 @@ pub(crate) fn open_node_detail_dialog(
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_n(space::_6)
                                 .when_some(yaml_for_copy, |row, yaml_text| {
                                     row.child(
                                         div()
@@ -1051,28 +1066,36 @@ pub(crate) fn open_node_detail_dialog(
                         .debug_selector(|| "nodepool-detail-yaml".into())
                         .w_full()
                         .h(px(220.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border)
                         .overflow_hidden()
                         .font_family(mono.clone())
-                        .text_xs()
-                        .child(Editor::new(editor).readonly(true).h_full())
+                        .type_style(style::LABEL)
+                        .child(Editor::new(editor).bordered(false).readonly(true).h_full())
+                        .squircle_look(
+                            radius::CARD,
+                            Look::new()
+                                .fill(ink(c::CARD, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                .clip(),
+                        )
                         .into_any_element()
                 } else {
-                    div()
-                        .debug_selector(|| "nodepool-detail-yaml-empty".into())
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(well_bg)
-                        .border_1()
-                        .border_color(border)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "profiles.nodepool.detail.yaml_unavailable"))
-                        .into_any_element()
+                    crate::cell_bridge::cell_list_group(
+                        None,
+                        None,
+                        vec![
+                            div()
+                                .debug_selector(|| "nodepool-detail-yaml-empty".into())
+                                .w_full()
+                                .px_n(space::_20)
+                                .py_n(space::_12)
+                                .type_style(style::NOTE)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "profiles.nodepool.detail.yaml_unavailable"))
+                                .into_any_element(),
+                        ],
+                        cx,
+                    )
+                    .into_any_element()
                 })
                 .into_any_element()
         };
@@ -1084,12 +1107,12 @@ pub(crate) fn open_node_detail_dialog(
                 v_flex()
                     .debug_selector(|| "nodepool-detail-dialog".into())
                     .w_full()
-                    .gap_3()
+                    .gap_n(space::_16)
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
-                            .gap_1p5()
+                            .gap_n(space::_6)
                             .flex_wrap()
                             .child(CellBadge::new(origin_label).variant(origin_variant))
                             .child(
@@ -1117,36 +1140,9 @@ pub(crate) fn open_node_detail_dialog(
                                 CellBadge::new(tag.clone()).variant(CellBadgeVariant::Secondary)
                             })),
                     )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "profiles.nodepool.detail.section_identity"),
-                                cx,
-                            ))
-                            .child(identity_card),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "profiles.nodepool.detail.section_metrics"),
-                                cx,
-                            ))
-                            .child(metrics_section),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(detail_section_label(
-                                tr(lang, "profiles.nodepool.detail.section_references"),
-                                cx,
-                            ))
-                            .child(references_section),
-                    )
+                    .child(identity_card)
+                    .child(metrics_section)
+                    .child(references_section)
                     .child(yaml_section),
             )
             .on_ok(|_, _, _| false)
@@ -1162,7 +1158,7 @@ pub(crate) fn open_node_detail_dialog(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .type_style(style::CAPTION)
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "profiles.nodepool.detail.redacted_note"))
                             .into_any_element()
@@ -1183,8 +1179,7 @@ pub(crate) fn open_node_detail_dialog(
 
 fn detail_section_label(label: &'static str, cx: &App) -> Div {
     div()
-        .text_xs()
-        .font_semibold()
+        .type_style(style::LABEL)
         .text_color(cx.theme().foreground)
         .child(label)
 }
@@ -1193,13 +1188,16 @@ fn detail_meta_row(label: &'static str, value: AnyElement, cx: &App) -> Div {
     h_flex()
         .w_full()
         .min_w_0()
+        .px_n(space::_20)
+        .py_n(space::_12)
         .items_center()
         .justify_between()
-        .gap_3()
+        .gap_n(space::_12)
+        .flex_wrap()
         .child(
             div()
                 .flex_shrink_0()
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
@@ -1253,8 +1251,7 @@ fn render_detail_observation(
                 .child(
                     div()
                         .font_family(mono.clone())
-                        .font_features(appearance::tabular_nums())
-                        .text_xs()
+                        .type_style(style::LABEL.tabular())
                         .text_color(cx.theme().foreground)
                         .child(obs.ip.clone()),
                 )
@@ -1268,7 +1265,7 @@ fn render_detail_observation(
         .when(!meta_parts.is_empty(), |col| {
             col.child(
                 div()
-                    .text_size(px(11.))
+                    .type_style(style::CAPTION)
                     .text_color(cx.theme().muted_foreground)
                     .child(meta_parts.join(" · ")),
             )
@@ -2428,16 +2425,20 @@ fn open_route_comparison(view: &mut MainView, window: &mut Window, cx: &mut Cont
             .title(tr(lang, "profiles.routes.pick_exit"))
             .child(
                 div()
-                    .text_sm()
+                    .type_style(style::BODY)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(lang, "profiles.routes.hint")),
             )
             .child(
-                v_flex()
-                    .max_h(px(318.))
-                    .overflow_y_scrollbar()
-                    .gap_1()
-                    .children(choices.iter().enumerate().map(|(index, (id, name))| {
+                super::FrostedScroll::max_height(
+                    "nodepool-route-exit-scroll",
+                    px(318.),
+                    ink(c::BACKGROUND, cx),
+                    super::FrostedEdgeMode::ListRims,
+                )
+                .scrollbar(true)
+                .gap_n(space::_4)
+                .children(choices.iter().enumerate().map(|(index, (id, name))| {
                         let owner = owner.clone();
                         let exit = id.clone();
                         let relays: Vec<_> = choices
@@ -2494,12 +2495,14 @@ fn render_route_comparison(
         .left(px(metrics::PAGE_INSET))
         .right(px(metrics::PAGE_INSET))
         .occlude()
-        .rounded(px(metrics::PANEL_RADIUS))
-        .bg(cx.theme().background)
-        .border_1()
-        .border_color(hairline)
+        .squircle_look(
+            radius::CARD,
+            Look::new()
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                .clip(),
+        )
         .shadow(appearance::panel_shadows(cx))
-        .overflow_hidden()
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2507,22 +2510,22 @@ fn render_route_comparison(
         .child(
             h_flex()
                 .w_full()
-                .px_4()
-                .py_2()
-                .gap_2()
+                .px_n(space::_20)
+                .py_n(space::_12)
+                .gap_n(space::_8)
                 .justify_between()
                 .items_center()
-                .bg(cx.theme().group_box)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_semibold()
-                        .text_sm()
-                        .child(format!("{} · {exit}", tr(lang, "profiles.routes.compare"))),
+                    crate::cell_bridge::fade_text(
+                        format!("{} · {exit}", tr(lang, "profiles.routes.compare")),
+                        style::BASE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    )
+                    .flex_1(),
                 )
                 .child(
                     div()
@@ -2541,13 +2544,17 @@ fn render_route_comparison(
                 ),
         )
         .child(
-            v_flex()
-                .max_h(px(220.))
-                .overflow_y_scrollbar()
-                .px_4()
-                .py_2()
-                .gap_1p5()
-                .children(rows.iter().map(|row| {
+            super::FrostedScroll::max_height(
+                "nodepool-route-comparison-scroll",
+                px(220.),
+                ink(c::CARD, cx),
+                super::FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_8)
+            .children(rows.iter().map(|row| {
                     let relay = row
                         .dialers
                         .first()
@@ -2568,7 +2575,7 @@ fn render_route_comparison(
                         .collect();
                     h_flex()
                         .w_full()
-                        .text_xs()
+                        .type_style(style::LABEL)
                         .gap_3()
                         .items_start()
                         .child(div().flex_1().min_w_0().child(relay))
@@ -2650,7 +2657,7 @@ fn render_selection_bar(
                 .gap_n(space::_8)
                 .child(
                     div()
-                        .type_style(style::LABEL_MEDIUM.tabular())
+                        .type_style(style::LABEL.tabular())
                         .fg(cx)
                         .child(count_text),
                 )
@@ -2773,8 +2780,7 @@ fn render_table_header(
         .bg(cx.theme().table_head)
         .border_b_1()
         .border_color(hairline)
-        .text_size(px(11.))
-        .font_medium()
+        .type_style(style::CAPTION)
         .text_color(cx.theme().muted_foreground)
         .child(
             h_flex()
@@ -2814,10 +2820,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-id".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.id")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.id"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when(layout.name, |row| {
@@ -2826,8 +2835,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-name".into())
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .child(tr(lang, "profiles.nodepool.col.name")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.name"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.protocol, |row, width| {
@@ -2836,8 +2850,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-protocol".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .truncate()
-                    .child(tr(lang, "profiles.nodepool.col.protocol")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.protocol"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.source, |row, width| {
@@ -2846,10 +2865,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-source".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.source")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.source"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.exit, |row, width| {
@@ -2858,10 +2880,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-exit".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.exit")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.exit"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.refs, |row, width| {
@@ -2870,10 +2895,13 @@ fn render_table_header(
                     .debug_selector(|| "nodepool-col-header-references".into())
                     .w(px(width))
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(tr(lang, "profiles.nodepool.col.references")),
+                    .child(crate::cell_bridge::fade_text(
+                        tr(lang, "profiles.nodepool.col.references"),
+                        style::CAPTION,
+                        false,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when(!layout.name, |row| row.child(div().flex_1()))
@@ -3006,23 +3034,21 @@ fn render_table_body(
 
     let mut rows = v_flex().w_full();
     for (idx, &index) in filtered_nodes.iter().enumerate() {
+        if idx > 0 {
+            rows = rows.child(crate::cell_bridge::cell_list_divider(cx));
+        }
         let node = &view.state.nodes[index];
         rows = rows.child(render_node_row(idx, node, view, layout, hairline, window, cx));
     }
 
-    div()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_hidden()
-        .child(
-            v_flex()
-                .id("nodepool-table-scroll")
-                .size_full()
-                .overflow_y_scrollbar()
-                .child(rows),
-        )
-        .into_any_element()
+    super::FrostedScroll::vertical(
+        "nodepool-table-scroll",
+        ink(c::BACKGROUND, cx),
+        super::FrostedEdgeMode::ListRims,
+    )
+    .scrollbar(true)
+    .child(rows)
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3065,18 +3091,17 @@ fn render_node_row(
         cx,
     );
 
+    let _ = hairline;
     h_flex()
         .id(SharedString::from(row_selector.clone()))
         .debug_selector(move || row_selector)
         .relative()
         .w_full()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(8.))
+        .px_n(space::_20)
+        .py_n(space::_10)
         .gap(px(layout.gap))
         .items_center()
         .cursor_pointer()
-        .border_b_1()
-        .border_color(hairline.opacity(0.65))
         .when(selected, |row| row.bg(cx.theme().list_active))
         .when(!selected, |row| {
             row.bg(cx.theme().background)
@@ -3119,18 +3144,21 @@ fn render_node_row(
             } else {
                 protocol
             };
+            let tip_label = label.clone();
             row.child(
                 div()
                     .id(("nodepool-protocol", idx))
                     .debug_selector(move || format!("nodepool-protocol-{idx}"))
                     .w(px(width))
                     .flex_shrink_0()
-                    .truncate()
-                    .font_family(mono.clone())
-                    .text_size(px(11.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.clone())
-                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+                    .tooltip(move |window, cx| Tooltip::new(tip_label.clone()).build(window, cx))
+                    .child(crate::cell_bridge::fade_text(
+                        label,
+                        style::CAPTION,
+                        true,
+                        ink(c::MUTED_FOREGROUND, cx),
+                        cx,
+                    )),
             )
         })
         .when_some(layout.source, |row, width| {
@@ -3179,28 +3207,25 @@ fn render_id_column(
             .id(SharedString::from(format!("nodepool-id-{idx}")))
             .debug_selector(move || format!("nodepool-id-{idx}"))
             .max_w_full()
-            .truncate()
-            .whitespace_nowrap()
             .px(px(5.))
             .py(px(1.))
             .rounded(px(4.))
             .bg(cx.theme().muted.opacity(if dark { 0.72 } else { 0.75 }))
-            .font_family(mono.clone())
-            .font_features(appearance::tabular_nums())
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .text_color(cx.theme().muted_foreground)
             .tooltip(move |window, cx| Tooltip::new(full_ref_tip.clone()).build(window, cx))
-            .child(short_id)
+            .child(crate::cell_bridge::fade_text_tail(
+                short_id,
+                style::CAPTION.tabular(),
+                true,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            ))
     } else {
         div()
             .id(SharedString::from(format!("nodepool-id-{idx}")))
             .debug_selector(move || format!("nodepool-id-{idx}"))
             .whitespace_nowrap()
             .font_family(mono.clone())
-            .font_features(appearance::tabular_nums())
-            .text_size(px(11.5))
-            .line_height(px(16.))
+            .type_style(style::LABEL.tabular())
             .text_color(cx.theme().muted_foreground)
             .tooltip(move |window, cx| Tooltip::new(full_ref_tip.clone()).build(window, cx))
             .child("—")
@@ -3219,6 +3244,11 @@ fn render_id_column(
 fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App) -> AnyElement {
     let dark = cx.theme().is_dark();
     let name = effective_node_name(node).to_owned();
+    let name_fg = if node.hidden {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
     v_flex()
         .debug_selector(move || format!("nodepool-name-cell-{idx}"))
         .flex_1()
@@ -3236,17 +3266,14 @@ fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App)
                         .id(SharedString::from(format!("nodepool-name-{idx}")))
                         .debug_selector(move || format!("nodepool-name-{idx}"))
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .font_medium()
-                        .text_color(if node.hidden {
-                            cx.theme().muted_foreground
-                        } else {
-                            cx.theme().foreground
-                        })
                         .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                        .child(effective_node_name(node).to_owned()),
+                        .child(crate::cell_bridge::fade_text(
+                            effective_node_name(node).to_owned(),
+                            style::CHAT,
+                            false,
+                            name_fg,
+                            cx,
+                        )),
                 )
                 .when(node.hidden, |line| {
                     line.child(
@@ -3269,21 +3296,20 @@ fn render_name_column(idx: usize, node: &McpNodePoolEntry, lang: Lang, cx: &App)
                             .id(SharedString::from(format!("nodepool-tag-{idx}-{tag_idx}")))
                             .debug_selector(move || format!("nodepool-tag-{idx}-{tag_idx}"))
                             .min_w_0()
-                            .truncate()
                             .px(px(6.))
                             .py(px(1.))
                             .rounded(px(5.))
-                            .text_size(px(10.5))
-                            .line_height(px(14.))
-                            .font_medium()
-                            .border_1()
-                            .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.7 }))
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .text_color(cx.theme().muted_foreground)
+                            .bg(ink_alpha(c::MUTED, if dark { 0.85 } else { 0.72 }, cx))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tag_tip.clone()).build(window, cx)
                             })
-                            .child(tag.clone())
+                            .child(crate::cell_bridge::fade_text(
+                                tag.clone(),
+                                style::CAPTION,
+                                false,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            ))
                     })),
             )
         })
@@ -3316,16 +3342,13 @@ fn render_source_column(
             .bg(cx.theme().muted.opacity(if dark { 0.85 } else { 0.8 }))
             .border_1()
             .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.8 }))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            ),
+            .child(crate::cell_bridge::fade_text(
+                label,
+                style::CAPTION,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )),
         NodeSourceBadgeKind::Provider => h_flex()
             .id(SharedString::from(format!("nodepool-source-{idx}")))
             .debug_selector(move || format!("nodepool-source-{idx}"))
@@ -3342,16 +3365,13 @@ fn render_source_column(
             .when_some(tooltip, |pill, tip| {
                 pill.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            ),
+            .child(crate::cell_bridge::fade_text(
+                label,
+                style::CAPTION,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )),
         NodeSourceBadgeKind::Subscription { color_key } => {
             let colors = subscription_pill_colors(&color_key, dark);
             h_flex()
@@ -3378,16 +3398,13 @@ fn render_source_column(
                         .rounded_full()
                         .bg(colors.fg),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .font_medium()
-                        .text_color(colors.fg)
-                        .child(label),
-                )
+                .child(crate::cell_bridge::fade_text(
+                    label,
+                    style::CAPTION,
+                    false,
+                    colors.fg,
+                    cx,
+                ))
         }
     };
 
@@ -3409,6 +3426,7 @@ fn render_exit_column(
     mono: &SharedString,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
+    let _ = mono;
     let lang = view.lang();
 
     if is_provider_readonly(node) {
@@ -3424,11 +3442,14 @@ fn render_exit_column(
             .w(px(col_width))
             .flex_shrink_0()
             .overflow_hidden()
-            .truncate()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
             .tooltip(move |window, cx| Tooltip::new(full_label.clone()).build(window, cx))
-            .child(visible_label)
+            .child(crate::cell_bridge::fade_text(
+                visible_label,
+                style::LABEL,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -3486,23 +3507,26 @@ fn render_exit_column(
                         div()
                             .debug_selector(move || format!("nodepool-ip-{idx}"))
                             .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .font_features(appearance::tabular_nums())
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(cx.theme().foreground)
-                            .child(primary.ip.clone()),
+                            .child(crate::cell_bridge::fade_text_tail(
+                                primary.ip.clone(),
+                                style::NOTE.tabular(),
+                                true,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            )),
                     )
                     .when_some(country, |row, country| {
                         row.child(
                             div()
                                 .max_w(px(36.))
                                 .flex_shrink_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(country.to_owned()),
+                                .child(crate::cell_bridge::fade_text(
+                                    country.to_owned(),
+                                    style::CAPTION,
+                                    false,
+                                    ink(c::MUTED_FOREGROUND, cx),
+                                    cx,
+                                )),
                         )
                     }),
             )
@@ -3517,21 +3541,18 @@ fn render_exit_column(
                         row.child(
                             render_ip_type_pill(kind, lang, cx)
                                 .py_0()
-                                .line_height(px(14.))
-                                .max_w(px(72.))
-                                .truncate(),
+                                .line_height(px(14.)),
                         )
                     })
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .font_features(appearance::tabular_nums())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(meta_line),
+                        crate::cell_bridge::fade_text(
+                            meta_line,
+                            style::CAPTION.tabular(),
+                            false,
+                            ink(c::MUTED_FOREGROUND, cx),
+                            cx,
+                        )
+                        .flex_1(),
                     )
                     .when(metrics.revision_stale, |row| {
                         row.child(
@@ -3564,7 +3585,7 @@ fn render_exit_column(
             render_probe_error_indicator(idx, err, cx)
         } else {
             div()
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child("—")
                 .into_any_element()
@@ -3622,10 +3643,13 @@ fn render_references_column(
             .w(px(col_width))
             .flex_shrink_0()
             .overflow_hidden()
-            .truncate()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(tr(lang, "profiles.nodepool.unreferenced"))
+            .child(crate::cell_bridge::fade_text(
+                tr(lang, "profiles.nodepool.unreferenced"),
+                style::LABEL,
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -3658,14 +3682,13 @@ fn render_references_column(
         .items_center()
         .gap_1()
         .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().foreground)
-                .child(primary_label),
-        )
+        .child(crate::cell_bridge::fade_text(
+            primary_label,
+            style::LABEL,
+            false,
+            ink(c::FOREGROUND, cx),
+            cx,
+        ))
         .when(extra > 0, |row| {
             row.child(
                 div()
@@ -3749,9 +3772,7 @@ fn render_delay_column(
                     row.child(
                         div()
                             .debug_selector(move || format!("nodepool-delay-value-{idx}"))
-                            .font_features(appearance::tabular_nums())
-                            .text_size(px(12.))
-                            .font_semibold()
+                            .type_style(style::LABEL.tabular())
                             .text_color(color)
                             .whitespace_nowrap()
                             .child(label),

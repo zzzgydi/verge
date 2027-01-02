@@ -28,7 +28,7 @@ use cell_ui::palette as c;
 use cell_ui::prelude::{
     Look, Rounding, SurfaceExt as _, TwExt as _, TwSurfaceExt as _, ink, ink_alpha,
 };
-use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::{
     Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
     ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
@@ -36,11 +36,11 @@ use cell_ui::{
     SegmentItem as CellSegmentItem, Segmented as CellSegmented, Side as CellSide,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, WindowExt as _,
     h_flex,
     input::{EditorState, InputEvent},
     notification::Notification,
-    scroll::ScrollableElement as _,
+    scroll::Scrollbar,
     tooltip::Tooltip,
     v_flex,
 };
@@ -109,6 +109,237 @@ impl RenderOnce for CellPillTrigger {
         } else {
             trigger
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FrostedEdgeMode {
+    ListRims,
+    TopFrost,
+    RimsX,
+}
+
+/// Progressive-blur scroll container mounted ONCE per viewport, calling
+/// `cell_bridge::list_rims`, `cell_bridge::top_frost`, or `cell_bridge::icon_rims_x`
+/// from the live `ScrollHandle` immediately after `child.prepaint`.
+#[derive(IntoElement)]
+pub(super) struct FrostedScroll {
+    id: ElementId,
+    outer: Div,
+    inner: Stateful<Div>,
+    tone: Hsla,
+    mode: FrostedEdgeMode,
+    scrollbar: bool,
+}
+
+impl FrostedScroll {
+    pub(super) fn vertical(
+        id: impl Into<ElementId>,
+        tone: Hsla,
+        mode: FrostedEdgeMode,
+    ) -> Self {
+        let id = id.into();
+        Self {
+            inner: v_flex().id(id.clone()).size_full().overflow_y_scroll(),
+            id,
+            outer: div().relative().flex_1().min_h_0().w_full().overflow_hidden(),
+            tone,
+            mode,
+            scrollbar: false,
+        }
+    }
+
+    pub(super) fn max_height(
+        id: impl Into<ElementId>,
+        max_h: Pixels,
+        tone: Hsla,
+        mode: FrostedEdgeMode,
+    ) -> Self {
+        let id = id.into();
+        Self {
+            inner: v_flex()
+                .id(id.clone())
+                .w_full()
+                .max_h(max_h)
+                .overflow_y_scroll(),
+            id,
+            outer: div().relative().w_full().max_h(max_h).overflow_hidden(),
+            tone,
+            mode,
+            scrollbar: false,
+        }
+    }
+
+    pub(super) fn horizontal(id: impl Into<ElementId>, tone: Hsla) -> Self {
+        let id = id.into();
+        Self {
+            inner: h_flex()
+                .id(id.clone())
+                .w_full()
+                .items_center()
+                .overflow_x_scroll(),
+            id,
+            outer: div().relative().w_full().min_w_0().overflow_hidden(),
+            tone,
+            mode: FrostedEdgeMode::RimsX,
+            scrollbar: false,
+        }
+    }
+
+    pub(super) fn scrollbar(mut self, show: bool) -> Self {
+        self.scrollbar = show;
+        self
+    }
+
+    pub(super) fn flex_1_outer(mut self) -> Self {
+        self.outer = self.outer.flex_1().min_w_0();
+        self
+    }
+
+    pub(super) fn flex_shrink_0_outer(mut self) -> Self {
+        self.outer = self.outer.flex_shrink_0();
+        self
+    }
+
+    pub(super) fn outer_bg(mut self, color: Hsla) -> Self {
+        self.outer = self.outer.bg(color);
+        self
+    }
+
+    pub(super) fn outer_border_b(mut self, color: Hsla) -> Self {
+        self.outer = self.outer.border_b_1().border_color(color);
+        self
+    }
+
+    pub(super) fn debug_id(mut self, selector: impl Into<SharedString>) -> Self {
+        let selector = selector.into();
+        self.outer = self.outer.debug_selector(move || selector.to_string());
+        self
+    }
+}
+
+impl Styled for FrostedScroll {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.inner.style()
+    }
+}
+
+impl ParentElement for FrostedScroll {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.inner.extend(elements);
+    }
+}
+
+impl RenderOnce for FrostedScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window
+            .use_keyed_state(
+                ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "scroll-handle".into()),
+                cx,
+                |_, _| ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
+        let horizontal = matches!(self.mode, FrostedEdgeMode::RimsX);
+        let mut outer = self.outer.child(self.inner.track_scroll(&handle));
+        if self.scrollbar && !horizontal {
+            outer = outer.child(Scrollbar::vertical(&handle));
+        }
+        FrostedEdgeHost {
+            child: outer.into_any_element(),
+            handle,
+            tone: self.tone,
+            mode: self.mode,
+        }
+    }
+}
+
+struct FrostedEdgeHost {
+    child: AnyElement,
+    handle: ScrollHandle,
+    tone: Hsla,
+    mode: FrostedEdgeMode,
+}
+
+impl IntoElement for FrostedEdgeHost {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for FrostedEdgeHost {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let (scrolled, rest) = match self.mode {
+            FrostedEdgeMode::RimsX => {
+                let s = (-f32::from(self.handle.offset().x)).max(0.);
+                let m = f32::from(self.handle.max_offset().x).max(0.);
+                (s, (m - s).max(0.))
+            }
+            FrostedEdgeMode::ListRims | FrostedEdgeMode::TopFrost => {
+                let s = (-f32::from(self.handle.offset().y)).max(0.);
+                let m = f32::from(self.handle.max_offset().y).max(0.);
+                (s, (m - s).max(0.))
+            }
+        };
+        let edge = match self.mode {
+            FrostedEdgeMode::ListRims => crate::cell_bridge::list_rims(self.tone, scrolled, rest, cx),
+            FrostedEdgeMode::TopFrost => crate::cell_bridge::top_frost(self.tone, scrolled, cx),
+            FrostedEdgeMode::RimsX => crate::cell_bridge::icon_rims_x(self.tone, scrolled, rest, cx),
+        };
+        let mut overlay = div().size_full().child(edge).into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
     }
 }
 
@@ -911,7 +1142,7 @@ fn render_master_pane(
             div()
                 .px(px(metrics::PAGE_INSET))
                 .py_6()
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "profiles.empty.title"))
                 .into_any_element()
@@ -967,21 +1198,18 @@ fn render_master_pane(
                                     .justify_between()
                                     .gap_n(space::_8)
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .type_style(if is_inspected {
-                                                style::BASE_MEDIUM
-                                            } else {
-                                                style::BASE
-                                            })
-                                            .truncate_line()
-                                            .text_color(if is_inspected {
+                                        crate::cell_bridge::fade_text(
+                                            profile.name.clone(),
+                                            style::BASE,
+                                            false,
+                                            if is_inspected {
                                                 ink(c::FOREGROUND, cx)
                                             } else {
                                                 ink_alpha(c::FOREGROUND, 0.9, cx)
-                                            })
-                                            .child(profile.name.clone()),
+                                            },
+                                            cx,
+                                        )
+                                        .flex_1(),
                                     )
                                     .when(is_active, |line| {
                                         line.child(compact_active_badge(
@@ -1086,17 +1314,18 @@ fn render_master_pane(
                     ),
             )
             .border_b_1()
-            .border_color(cx.theme().border),
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx)),
         )
         .child(
-            v_flex()
-                .id("profiles-list")
-                .flex_1()
-                .min_h_0()
-                .p_n(space::_8)
-                .gap_n(space::_2)
-                .overflow_y_scrollbar()
-                .child(rows),
+            FrostedScroll::vertical(
+                "profiles-list",
+                ink(c::BACKGROUND, cx),
+                FrostedEdgeMode::ListRims,
+            )
+            .scrollbar(true)
+            .p_n(space::_8)
+            .gap_n(space::_2)
+            .child(rows),
         )
         .child(
             v_flex()
@@ -1168,8 +1397,7 @@ fn master_section_header(selector: &'static str, label: &'static str, cx: &App) 
         .flex_shrink_0()
         .items_center()
         .px(px(metrics::PAGE_INSET))
-        .text_size(px(11.))
-        .font_medium()
+        .type_style(style::CAPTION)
         .text_color(cx.theme().muted_foreground)
         .child(label)
 }
@@ -1204,6 +1432,7 @@ fn global_nav_row(
                 .gap_n(space::_8)
                 .child(
                     h_flex()
+                        .flex_1()
                         .min_w_0()
                         .items_center()
                         .gap_n(space::_8)
@@ -1216,19 +1445,18 @@ fn global_nav_row(
                             },
                         ))
                         .child(
-                            div()
-                                .type_style(if selected {
-                                    style::CHAT_MEDIUM
-                                } else {
-                                    style::CHAT
-                                })
-                                .text_color(if selected {
+                            crate::cell_bridge::fade_text(
+                                label,
+                                style::CHAT,
+                                false,
+                                if selected {
                                     ink(c::FOREGROUND, cx)
                                 } else {
                                     ink_alpha(c::FOREGROUND, 0.9, cx)
-                                })
-                                .truncate_line()
-                                .child(label),
+                                },
+                                cx,
+                            )
+                            .flex_1(),
                         ),
                 )
                 .child(
@@ -1269,19 +1497,15 @@ fn render_narrow_selector(
         .is_some_and(|settings| settings.enabled);
     let system_inject_active = ts_enabled || view.state.tap_status.running;
 
-    let mut strip = h_flex()
-        .id("profiles-narrow-strip")
-        .debug_selector(|| "profiles-master-pane".into())
-        .w_full()
-        .flex_shrink_0()
-        .overflow_x_scroll()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(8.))
-        .gap_1p5()
-        .items_center()
-        .border_b_1()
-        .border_color(hairline)
-        .bg(cx.theme().group_box.opacity(0.65));
+    let strip_bg = ink(c::BACKGROUND, cx);
+    let mut strip = FrostedScroll::horizontal("profiles-narrow-strip", strip_bg)
+        .debug_id("profiles-master-pane")
+        .flex_shrink_0_outer()
+        .outer_bg(strip_bg)
+        .outer_border_b(hairline)
+        .px_n(space::_20)
+        .py_n(space::_8)
+        .gap_n(space::_6);
 
     for profile in &view.state.profiles {
         let id = profile.id.clone();
@@ -1357,40 +1581,47 @@ fn narrow_chip(
     cx: &App,
 ) -> impl IntoElement {
     let selector = id.clone();
+    let chip_fg = if selected {
+        ink(c::FOREGROUND, cx)
+    } else {
+        ink(c::MUTED_FOREGROUND, cx)
+    };
     h_flex()
         .id(SharedString::from(id))
         .debug_selector(move || selector)
         .flex_shrink_0()
+        .max_w(px(184.))
         .h_n(space::_28)
         .px_n(space::_10)
         .gap_n(space::_6)
         .items_center()
         .cursor_pointer()
-        .type_style(if selected {
-            style::LABEL_MEDIUM
-        } else {
-            style::LABEL
-        })
-        .text_color(if selected {
-            ink(c::FOREGROUND, cx)
-        } else {
-            ink(c::MUTED_FOREGROUND, cx)
-        })
         .on_click(on_click)
         .when(active_dot, |chip| {
-            chip.child(div().size(px(6.)).rounded_full().bg(ink(c::SUCCESS, cx)))
+            chip.child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(ink(c::SUCCESS, cx)),
+            )
         })
-        .child(label)
+        .child(crate::cell_bridge::fade_text(
+            label,
+            style::LABEL,
+            false,
+            chip_fg,
+            cx,
+        ))
         .squircle_look(
             radius::MD,
             if selected {
                 Look::new()
                     .fill(ink(c::SIDEBAR_SELECTED, cx))
-                    .border(1., ink(c::HAIRLINE_STRONG, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
             } else {
                 Look::new()
                     .fill(ink(c::CARD, cx))
-                    .border(1., ink(c::HAIRLINE, cx))
                     .hover(ink(c::ACCENT, cx))
             },
         )
@@ -1665,11 +1896,14 @@ fn render_profile_overview(
                         .id("profile-overview-name")
                         .flex_1()
                         .min_w_0()
-                        .text_lg()
-                        .font_semibold()
-                        .truncate()
                         .tooltip(move |window, cx| Tooltip::new(name_tip.clone()).build(window, cx))
-                        .child(profile.name.clone()),
+                        .child(crate::cell_bridge::fade_text(
+                            profile.name.clone(),
+                            style::PROSE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        )),
                 )
                 .child(select)
                 .child(more),
@@ -1691,7 +1925,12 @@ fn render_profile_overview(
                     }
                     notice.push_str(format_profile_last_error(lang, error));
                 }
-                panel.child(div().text_xs().text_color(cx.theme().warning).child(notice))
+                panel.child(
+                    div()
+                        .type_style(style::NOTE)
+                        .text_color(cx.theme().warning)
+                        .child(notice),
+                )
             },
         );
 
@@ -1759,8 +1998,7 @@ fn render_profile_overview(
         ink(c::MUTED_FOREGROUND, cx),
         on_open_yaml,
         cx,
-    )
-    .pl(px(metrics::PAGE_INSET));
+    );
     let merge_tile = action_cell(
         "profile-action-merge",
         CellIcon::Sliders,
@@ -1787,19 +2025,22 @@ fn render_profile_overview(
         ink(c::MUTED_FOREGROUND, cx),
         on_open_merged,
         cx,
-    )
-    .pr(px(metrics::PAGE_INSET));
+    );
+    let tile_divider = ink(c::HAIRLINE_SUBTLE, cx);
+    let action_card_look = Look::new()
+        .fill(ink(c::CARD, cx))
+        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+        .clip();
     let action_band = if detail_width >= ACTION_BAND_SINGLE_ROW_MIN_WIDTH {
         h_flex()
             .debug_selector(|| "profiles-action-band".into())
             .w_full()
             .flex_shrink_0()
             .items_stretch()
-            .border_b_1()
-            .border_color(hairline)
-            .child(yaml_tile.border_r_1().border_color(hairline))
-            .child(merge_tile.border_r_1().border_color(hairline))
-            .child(script_tile.border_r_1().border_color(hairline))
+            .squircle_look(radius::CARD, action_card_look)
+            .child(yaml_tile.border_r_1().border_color(tile_divider))
+            .child(merge_tile.border_r_1().border_color(tile_divider))
+            .child(script_tile.border_r_1().border_color(tile_divider))
             .child(merged_tile)
             .into_any_element()
     } else {
@@ -1807,27 +2048,21 @@ fn render_profile_overview(
             .debug_selector(|| "profiles-action-band".into())
             .w_full()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(hairline)
+            .squircle_look(radius::CARD, action_card_look)
             .child(
                 h_flex()
                     .w_full()
                     .items_stretch()
                     .border_b_1()
-                    .border_color(hairline)
-                    .child(yaml_tile.border_r_1().border_color(hairline))
-                    .child(merge_tile.pr(px(metrics::PAGE_INSET))),
+                    .border_color(tile_divider)
+                    .child(yaml_tile.border_r_1().border_color(tile_divider))
+                    .child(merge_tile),
             )
             .child(
                 h_flex()
                     .w_full()
                     .items_stretch()
-                    .child(
-                        script_tile
-                            .pl(px(metrics::PAGE_INSET))
-                            .border_r_1()
-                            .border_color(hairline),
-                    )
+                    .child(script_tile.border_r_1().border_color(tile_divider))
                     .child(merged_tile),
             )
             .into_any_element()
@@ -1867,13 +2102,15 @@ fn render_profile_overview(
                 )))
                 .debug_selector(|| "profile-source-value".into())
                 .min_w_0()
-                .max_w(px(210.))
-                .type_style(style::BASE)
-                .truncate_line()
-                .text_right()
-                .muted_fg(cx)
+                .max_w(px(280.))
                 .tooltip(move |window, cx| Tooltip::new(source_tip.clone()).build(window, cx))
-                .child(source_display)
+                .child(crate::cell_bridge::fade_text_tail(
+                    source_display,
+                    style::BASE,
+                    false,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                ))
                 .into_any_element();
             let copy_button = source_button(
                 "copy-profile-source",
@@ -1916,17 +2153,19 @@ fn render_profile_overview(
             div()
                 .debug_selector(|| "profile-source-value".into())
                 .min_w_0()
-                .truncate_line()
-                .text_right()
-                .type_style(style::BASE)
-                .muted_fg(cx)
-                .child(tr(
-                    lang,
-                    if is_composed {
-                        "profiles.composed_badge"
-                    } else {
-                        "profiles.source.local_cfg"
-                    },
+                .child(crate::cell_bridge::fade_text(
+                    tr(
+                        lang,
+                        if is_composed {
+                            "profiles.composed_badge"
+                        } else {
+                            "profiles.source.local_cfg"
+                        },
+                    ),
+                    style::BASE,
+                    false,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
                 ))
                 .into_any_element(),
             is_composed.then(|| {
@@ -2010,81 +2249,78 @@ fn render_profile_overview(
     let delete_id = id.clone();
     let delete_name = profile.name.clone();
 
-    let properties = v_flex()
-        .debug_selector(|| "profiles-property-list".into())
-        .w_full()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(6.))
-        .child(property_row(
+    let _ = mono;
+    let mut prop_rows: Vec<AnyElement> = vec![
+        property_row(
             "profile-prop-id",
             tr(lang, "profiles.prop.id"),
-            div()
-                .min_w_0()
-                .truncate()
-                .text_right()
-                .text_xs()
-                .font_family(mono)
-                .text_color(cx.theme().muted_foreground)
-                .child(id.as_str().to_owned())
-                .into_any_element(),
+            crate::cell_bridge::fade_text_tail(
+                id.as_str().to_owned(),
+                style::LABEL,
+                true,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )
+            .into_any_element(),
             None,
-            hairline,
             cx,
-        ))
-        .child(property_row(
+        )
+        .into_any_element(),
+        property_row(
             "profile-prop-source",
             tr(lang, "profiles.prop.source"),
             source_element,
             source_action,
-            hairline,
             cx,
-        ))
-        .child(property_row(
+        )
+        .into_any_element(),
+        property_row(
             "profile-prop-updated",
             tr(lang, "profiles.updated_at"),
-            div()
-                .min_w_0()
-                .truncate()
-                .text_right()
-                .text_sm()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
-                .child(updated_value)
-                .into_any_element(),
+            crate::cell_bridge::fade_text(
+                updated_value,
+                style::BASE.tabular(),
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )
+            .into_any_element(),
             None,
-            hairline,
             cx,
-        ))
-        .when_some(next_update_value, |list, next_value| {
-            list.child(property_row(
+        )
+        .into_any_element(),
+    ];
+    if let Some(next_value) = next_update_value {
+        prop_rows.push(
+            property_row(
                 "profile-prop-next-update",
                 tr(lang, "profiles.next_update"),
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_right()
-                    .text_sm()
-                    .font_features(appearance::tabular_nums())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(next_value)
-                    .into_any_element(),
+                crate::cell_bridge::fade_text(
+                    next_value,
+                    style::BASE.tabular(),
+                    false,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )
+                .into_any_element(),
                 None,
-                hairline,
                 cx,
-            ))
-        })
-        .child(property_row(
+            )
+            .into_any_element(),
+        );
+    }
+    prop_rows.push(
+        property_row(
             "profile-prop-interval",
             tr(lang, "profiles.prop.interval"),
-            div()
-                .min_w_0()
-                .truncate()
-                .text_right()
-                .text_sm()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
-                .child(interval_value)
-                .into_any_element(),
+            crate::cell_bridge::fade_text(
+                interval_value,
+                style::BASE.tabular(),
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )
+            .into_any_element(),
             remote.then(|| {
                 div()
                     .flex_none()
@@ -2104,90 +2340,103 @@ fn render_profile_overview(
                     )
                     .into_any_element()
             }),
-            hairline,
             cx,
-        ))
-        .child(property_row(
+        )
+        .into_any_element(),
+    );
+    prop_rows.push(
+        property_row(
             "profile-prop-scale",
             tr(lang, "profiles.prop.scale"),
-            div()
-                .min_w_0()
-                .truncate()
-                .text_right()
-                .text_sm()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
-                .child(scale_value)
-                .into_any_element(),
+            crate::cell_bridge::fade_text(
+                scale_value,
+                style::BASE.tabular(),
+                false,
+                ink(c::MUTED_FOREGROUND, cx),
+                cx,
+            )
+            .into_any_element(),
             None,
-            hairline,
             cx,
-        ))
+        )
+        .into_any_element(),
+    );
+
+    let danger_row = h_flex()
+        .w_full()
+        .px_n(space::_20)
+        .py_n(space::_12)
+        .gap_n(space::_16)
+        .items_center()
+        .justify_between()
+        .flex_wrap()
         .child(
-            h_flex()
-                .w_full()
-                .py(px(14.))
-                .gap_4()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
+            div()
+                .flex_1()
+                .min_w(px(180.))
+                .type_style(style::NOTE)
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(
+                    lang,
+                    if is_active {
+                        "profiles.delete_active_guard"
+                    } else {
+                        "profiles.delete_hint"
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex_none()
+                .debug_selector(|| "delete-profile-button".into())
                 .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(180.))
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(cx.theme().danger)
-                                .child(tr(lang, "profiles.prop.danger")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(
-                                    lang,
-                                    if is_active {
-                                        "profiles.delete_active_guard"
-                                    } else {
-                                        "profiles.delete_hint"
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .debug_selector(|| "delete-profile-button".into())
-                        .child(
-                            CellButton::new(format!("delete-profile-{}", id.as_str()))
-                                .variant(CellButtonVariant::Danger)
-                                .label(tr(lang, "common.delete"))
-                                .disabled(is_active)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_delete_profile(
-                                        delete_id.clone(),
-                                        delete_name.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
+                    CellButton::new(format!("delete-profile-{}", id.as_str()))
+                        .variant(CellButtonVariant::Danger)
+                        .label(tr(lang, "common.delete"))
+                        .disabled(is_active)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm_delete_profile(
+                                delete_id.clone(),
+                                delete_name.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
                 ),
-        );
+        )
+        .into_any_element();
+
+    let properties = v_flex()
+        .debug_selector(|| "profiles-property-list".into())
+        .w_full()
+        .gap_n(space::_16)
+        .child(crate::cell_bridge::cell_list_group(None, None, prop_rows, cx))
+        .child(crate::cell_bridge::cell_list_group(
+            Some(SharedString::from(tr(lang, "profiles.prop.danger"))),
+            None,
+            vec![danger_row],
+            cx,
+        ));
 
     v_flex()
-        .id("profiles-detail-body")
         .debug_selector(|| "profiles-overview".into())
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scrollbar()
         .child(nameplate)
-        .child(action_band)
-        .child(properties)
+        .child(
+            FrostedScroll::vertical(
+                "profiles-detail-body",
+                ink(c::BACKGROUND, cx),
+                FrostedEdgeMode::TopFrost,
+            )
+            .scrollbar(true)
+            .px_n(space::_20)
+            .py_n(space::_16)
+            .gap_n(space::_16)
+            .child(action_band)
+            .child(properties),
+        )
         .into_any_element()
 }
 
@@ -2205,7 +2454,7 @@ fn action_cell(
         .debug_selector(move || id.into())
         .flex_1()
         .min_w_0()
-        .pxy(space::_14, space::_12)
+        .pxy(space::_16, space::_12)
         .cursor_pointer()
         .hover(|style| style.bg(ink(c::ACCENT, cx)))
         .on_click(on_click)
@@ -2220,7 +2469,7 @@ fn action_cell(
                         .min_w_0()
                         .items_center()
                         .justify_between()
-                        .gap_n(space::_4)
+                        .gap_n(space::_6)
                         .child(
                             h_flex()
                                 .flex_1()
@@ -2229,24 +2478,25 @@ fn action_cell(
                                 .gap_n(space::_6)
                                 .child(icon.el(I::SM, ink(c::FOREGROUND, cx)))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .type_style(style::CHAT_MEDIUM)
-                                        .fg(cx)
-                                        .truncate_line()
-                                        .child(title),
+                                    crate::cell_bridge::fade_text(
+                                        title,
+                                        style::CHAT,
+                                        false,
+                                        ink(c::FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .flex_1(),
                                 ),
                         )
                         .child(CellIcon::ChevronRight.el(I::XS, ink(c::FAINT_FOREGROUND, cx))),
                 )
-                .child(
-                    div()
-                        .type_style(style::CAPTION)
-                        .truncate_line()
-                        .text_color(subtitle_color)
-                        .child(subtitle),
-                ),
+                .child(crate::cell_bridge::fade_text(
+                    subtitle,
+                    style::CAPTION,
+                    false,
+                    subtitle_color,
+                    cx,
+                )),
         )
 }
 
@@ -2255,25 +2505,24 @@ fn property_row(
     label: &'static str,
     value: AnyElement,
     action: Option<AnyElement>,
-    hairline: Hsla,
     cx: &App,
 ) -> impl IntoElement {
     h_flex()
         .debug_selector(move || selector.into())
         .w_full()
-        .h(px(48.))
+        .min_h(px(50.))
         .flex_shrink_0()
-        .gap_4()
+        .px_n(space::_20)
+        .py_n(space::_12)
+        .gap_n(space::_16)
         .items_center()
         .justify_between()
-        .border_b_1()
-        .border_color(hairline.opacity(0.65))
+        .flex_wrap()
         .child(
             div()
                 .min_w(px(120.))
                 .flex_shrink_0()
-                .text_sm()
-                .font_medium()
+                .type_style(style::BASE)
                 .text_color(cx.theme().foreground)
                 .child(label),
         )
@@ -2283,7 +2532,7 @@ fn property_row(
                 .min_w_0()
                 .items_center()
                 .justify_end()
-                .gap_2()
+                .gap_n(space::_8)
                 .child(value)
                 .when_some(action, |row, button| row.child(button)),
         )
@@ -2381,26 +2630,24 @@ fn render_active_chain_footer(
     let on_chain_system_inject = cx.listener(|this, _, _, cx| this.open_inline_system_inject(cx));
     let on_chain_runtime = cx.listener(|this, _, window, cx| this.open_inline_runtime(window, cx));
 
+    let footer_bg = ink(c::CARD, cx);
     h_flex()
         .debug_selector(|| "profiles-active-chain".into())
         .w_full()
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .py(px(8.))
-        .gap_1p5()
+        .px_n(space::_20)
+        .py_n(space::_8)
+        .gap_n(space::_8)
         .items_center()
         .justify_between()
         .border_t_1()
         .border_color(hairline)
         .rounded_b(px(metrics::CONTENT_RADIUS - 1.))
-        .bg(cx.theme().group_box.opacity(0.65))
+        .bg(footer_bg)
         .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .items_center()
-                .gap(px(2.))
+            FrostedScroll::horizontal("profiles-active-chain-scroll", footer_bg)
+                .flex_1_outer()
+                .gap_n(space::_2)
                 .child(chain_node_with_bounds(
                     "chain-node-profile",
                     active_name.clone(),
@@ -2557,6 +2804,11 @@ fn chain_node_with_bounds(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
+    let node_fg = if highlighted || (enabled && !muted) {
+        ink(c::FOREGROUND, cx)
+    } else {
+        ink(c::MUTED_FOREGROUND, cx)
+    };
     h_flex()
         .id(id)
         .debug_selector(move || id.into())
@@ -2568,19 +2820,9 @@ fn chain_node_with_bounds(
         })
         .when(max_width.is_none(), |node| node.flex_shrink_0())
         .h_n(space::_24)
-        .px_n(space::_6)
+        .px_n(space::_8)
         .gap_n(space::_4)
         .items_center()
-        .type_style(if highlighted {
-            style::CAPTION_MEDIUM
-        } else {
-            style::CAPTION
-        })
-        .text_color(if highlighted || (enabled && !muted) {
-            ink(c::FOREGROUND, cx)
-        } else {
-            ink(c::MUTED_FOREGROUND, cx)
-        })
         .when(enabled, |node| node.cursor_pointer().on_click(on_click))
         .when_some(tooltip, |node, tip| {
             node.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -2596,20 +2838,22 @@ fn chain_node_with_bounds(
             )
         })
         .child(if max_width.is_some() {
-            div().min_w_0().overflow_hidden().truncate().child(label)
+            crate::cell_bridge::fade_text(label, style::CAPTION, false, node_fg, cx)
         } else {
-            div().whitespace_nowrap().child(label)
+            div()
+                .whitespace_nowrap()
+                .type_style(style::CAPTION)
+                .text_color(node_fg)
+                .child(label)
         })
         .squircle_look(
             radius::SM,
             if highlighted {
                 Look::new()
                     .fill(ink(c::SIDEBAR_SELECTED, cx))
-                    .border(1., ink(c::HAIRLINE_STRONG, cx))
+                    .border(line::HAIRLINE, ink(c::HAIRLINE_STRONG, cx))
             } else {
-                let look = Look::new()
-                    .fill(ink(c::CARD, cx))
-                    .border(1., ink(c::HAIRLINE, cx));
+                let look = Look::new().fill(ink(c::BACKGROUND, cx));
                 if enabled {
                     look.hover(ink(c::ACCENT, cx))
                 } else {
@@ -2818,7 +3062,7 @@ fn render_inline_system_inject(
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .bg(cx.theme().group_box)
+                .bg_card(cx)
                 .border_b_1()
                 .border_color(hairline)
                 .child(
@@ -2826,13 +3070,13 @@ fn render_inline_system_inject(
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .type_style(style::BASE_MEDIUM)
-                                .fg(cx)
-                                .truncate_line()
-                                .child(tr(lang, "profiles.system_inject.title")),
-                        )
+                        .child(crate::cell_bridge::fade_text(
+                            tr(lang, "profiles.system_inject.title"),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
                         .child(
                             CellBadge::new(tr(lang, "profiles.readonly"))
                                 .variant(CellBadgeVariant::Outline),
@@ -2858,72 +3102,71 @@ fn render_inline_system_inject(
                 ),
         )
         .child(
-            div()
-                .id("profiles-system-inject-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .child(render_system_inject_section(
-                            "system-inject-card-tailscale",
-                            tr(lang, "profiles.system_inject.tailscale_title"),
-                            ts_status_label,
-                            ts_status_variant,
-                            None,
-                            &ts_lines,
-                            tr(lang, "profiles.system_inject.tailscale_inactive_desc"),
-                            div()
-                                .flex_none()
-                                .debug_selector(|| "system-inject-open-tailscale".into())
-                                .child(
-                                    CellButton::new("system-inject-open-tailscale")
-                                        .variant(CellButtonVariant::Secondary)
-                                        .leading(CellIcon::Sliders)
-                                        .label(tr(lang, "profiles.system_inject.open_tailscale"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.navigate_to_settings_category(
-                                                crate::pages::settings::SettingsCategory::Network,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .into_any_element(),
-                            &mono,
-                            cx,
-                        ))
-                        .child(render_system_inject_section(
-                            "system-inject-card-tap",
-                            tr(lang, "profiles.system_inject.tap_title"),
-                            tap_status_label,
-                            tap_status_variant,
-                            (!tap_running && tap_configured)
-                                .then(|| tr(lang, "profiles.system_inject.tap_standby_note")),
-                            &tap_lines,
-                            tr(lang, "profiles.system_inject.tap_inactive_desc"),
-                            div()
-                                .flex_none()
-                                .debug_selector(|| "system-inject-open-mitm".into())
-                                .child(
-                                    CellButton::new("system-inject-open-mitm")
-                                        .variant(CellButtonVariant::Secondary)
-                                        .leading(CellIcon::Inspect)
-                                        .label(tr(lang, "profiles.system_inject.open_mitm"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mitm_page.update(cx, |page, cx| {
-                                                page.active_tab = MitmTab::Routing;
-                                                cx.notify();
-                                            });
-                                            this.navigate(Page::Mitm, cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                            &mono,
-                            cx,
-                        )),
-                ),
+            FrostedScroll::vertical(
+                "profiles-system-inject-scroll",
+                ink(c::BACKGROUND, cx),
+                FrostedEdgeMode::TopFrost,
+            )
+            .scrollbar(true)
+            .px_n(space::_20)
+            .py_n(space::_16)
+            .gap_n(space::_20)
+            .child(render_system_inject_section(
+                "system-inject-card-tailscale",
+                tr(lang, "profiles.system_inject.tailscale_title"),
+                ts_status_label,
+                ts_status_variant,
+                None,
+                &ts_lines,
+                tr(lang, "profiles.system_inject.tailscale_inactive_desc"),
+                div()
+                    .flex_none()
+                    .debug_selector(|| "system-inject-open-tailscale".into())
+                    .child(
+                        CellButton::new("system-inject-open-tailscale")
+                            .variant(CellButtonVariant::Secondary)
+                            .leading(CellIcon::Sliders)
+                            .label(tr(lang, "profiles.system_inject.open_tailscale"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_to_settings_category(
+                                    crate::pages::settings::SettingsCategory::Network,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element(),
+                &mono,
+                cx,
+            ))
+            .child(render_system_inject_section(
+                "system-inject-card-tap",
+                tr(lang, "profiles.system_inject.tap_title"),
+                tap_status_label,
+                tap_status_variant,
+                (!tap_running && tap_configured)
+                    .then(|| tr(lang, "profiles.system_inject.tap_standby_note")),
+                &tap_lines,
+                tr(lang, "profiles.system_inject.tap_inactive_desc"),
+                div()
+                    .flex_none()
+                    .debug_selector(|| "system-inject-open-mitm".into())
+                    .child(
+                        CellButton::new("system-inject-open-mitm")
+                            .variant(CellButtonVariant::Secondary)
+                            .leading(CellIcon::Inspect)
+                            .label(tr(lang, "profiles.system_inject.open_mitm"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.active_tab = MitmTab::Routing;
+                                    cx.notify();
+                                });
+                                this.navigate(Page::Mitm, cx);
+                            })),
+                    )
+                    .into_any_element(),
+                &mono,
+                cx,
+            )),
         )
         .into_any_element()
 }
@@ -2941,126 +3184,115 @@ fn render_system_inject_section(
     mono: &SharedString,
     cx: &App,
 ) -> impl IntoElement {
-    let border = cx.theme().border;
-    let row_border = border.opacity(0.65);
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if let Some(note) = standby_note {
+        rows.push(
+            div()
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_10)
+                .type_style(style::NOTE)
+                .text_color(cx.theme().muted_foreground)
+                .child(note)
+                .into_any_element(),
+        );
+    }
+    if lines.is_empty() {
+        rows.push(
+            div()
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_14)
+                .type_style(style::NOTE)
+                .text_color(cx.theme().muted_foreground)
+                .child(empty_desc)
+                .into_any_element(),
+        );
+    } else {
+        let mut seen: HashMap<(&'static str, &str), usize> = HashMap::new();
+        for line in lines {
+            let directive_color = match line.directive {
+                "LISTENER" => cx.theme().success,
+                "OUTBOUND" => cx.theme().primary,
+                "UPSTREAM" => cx.theme().chart_2,
+                "RULE #1" => cx.theme().warning,
+                _ => cx.theme().chart_2,
+            };
+            let occ = *seen
+                .entry((line.directive, line.body.as_str()))
+                .and_modify(|count| *count += 1)
+                .or_insert(0);
+            let text_id = SharedString::from(format!(
+                "{selector}-line-{}-{}-{occ}",
+                line.directive, line.body
+            ));
+            rows.push(
+                h_flex()
+                    .w_full()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .gap_n(space::_12)
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(directive_color.opacity(if cx.theme().is_dark() {
+                                0.16
+                            } else {
+                                0.11
+                            }))
+                            .font_family(mono.clone())
+                            .type_style(style::CAPTION)
+                            .text_color(directive_color)
+                            .child(line.directive),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            crate::pages::selectable_text(text_id, line.body.clone())
+                                .font_family(mono.clone())
+                                .type_style(style::LABEL)
+                                .text_color(cx.theme().foreground),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let header = h_flex()
+        .w_full()
+        .px_n(space::_4)
+        .gap_n(space::_12)
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_n(space::_8)
+                .child(crate::cell_bridge::fade_text(
+                    title,
+                    style::BASE,
+                    false,
+                    ink(c::FOREGROUND, cx),
+                    cx,
+                ))
+                .child(
+                    CellBadge::new(status_label)
+                        .variant(status_variant)
+                        .dot(true),
+                ),
+        )
+        .child(action);
 
     v_flex()
         .debug_selector(move || selector.into())
         .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .px(px(20.))
-                .py(px(10.))
-                .gap_3()
-                .items_center()
-                .justify_between()
-                .bg(cx.theme().table_head)
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .line_height(px(20.))
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(title),
-                        )
-                        .child(
-                            CellBadge::new(status_label)
-                                .variant(status_variant)
-                                .dot(true),
-                        ),
-                )
-                .child(action),
-        )
-        .when_some(standby_note, |section, note| {
-            section.child(
-                div()
-                    .w_full()
-                    .px(px(20.))
-                    .py(px(9.))
-                    .bg(appearance::well_background(cx))
-                    .border_b_1()
-                    .border_color(row_border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(note),
-            )
-        })
-        .child(if lines.is_empty() {
-            div()
-                .w_full()
-                .px(px(20.))
-                .py(px(14.))
-                .bg(cx.theme().background)
-                .border_b_1()
-                .border_color(row_border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(empty_desc)
-                .into_any_element()
-        } else {
-            let mut rows = v_flex().w_full();
-            let mut seen: HashMap<(&'static str, &str), usize> = HashMap::new();
-            for line in lines {
-                let directive_color = match line.directive {
-                    "LISTENER" => cx.theme().success,
-                    "OUTBOUND" => cx.theme().primary,
-                    "UPSTREAM" => cx.theme().chart_2,
-                    "RULE #1" => cx.theme().warning,
-                    _ => cx.theme().chart_2,
-                };
-                let occ = *seen
-                    .entry((line.directive, line.body.as_str()))
-                    .and_modify(|count| *count += 1)
-                    .or_insert(0);
-                let text_id = SharedString::from(format!(
-                    "{selector}-line-{}-{}-{occ}",
-                    line.directive, line.body
-                ));
-                rows = rows.child(
-                    h_flex()
-                        .w_full()
-                        .px(px(20.))
-                        .py(px(10.))
-                        .gap_3()
-                        .items_center()
-                        .bg(cx.theme().background)
-                        .border_b_1()
-                        .border_color(row_border)
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(directive_color.opacity(if cx.theme().is_dark() {
-                                    0.16
-                                } else {
-                                    0.11
-                                }))
-                                .font_family(mono.clone())
-                                .text_size(px(10.5))
-                                .font_semibold()
-                                .text_color(directive_color)
-                                .child(line.directive),
-                        )
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                crate::pages::selectable_text(text_id, line.body.clone())
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground),
-                            ),
-                        ),
-                );
-            }
-            rows.into_any_element()
-        })
+        .gap_n(space::_10)
+        .child(header)
+        .child(crate::cell_bridge::cell_list_group(None, None, rows, cx))
 }

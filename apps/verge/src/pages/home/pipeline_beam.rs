@@ -392,7 +392,8 @@ fn paint_horizontal_streak(
         90.,
         linear_color_stop(color.opacity(0.0), 0.0),
         linear_color_stop(color.opacity(peak_alpha), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(tail_bounds, tail_gradient));
 
     let nose_bounds = Bounds::new(
@@ -403,7 +404,8 @@ fn paint_horizontal_streak(
         90.,
         linear_color_stop(color.opacity(peak_alpha), 0.0),
         linear_color_stop(color.opacity(0.0), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(nose_bounds, nose_gradient));
 }
 
@@ -428,7 +430,8 @@ fn paint_vertical_glow(
         180.,
         linear_color_stop(color.opacity(0.0), 0.0),
         linear_color_stop(color.opacity(peak_alpha), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(upper_bounds, upper_gradient));
 
     let lower_bounds = Bounds::new(
@@ -439,6 +442,7 @@ fn paint_vertical_glow(
         180.,
         linear_color_stop(color.opacity(peak_alpha), 0.0),
         linear_color_stop(color.opacity(0.0), 1.0),
-    );
+    )
+    .color_space(gpui_kit::ColorSpace::Oklab);
     window.paint_quad(fill(lower_bounds, lower_gradient));
 }

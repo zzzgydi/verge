@@ -344,7 +344,7 @@ pub(super) fn render_pillar(
         .map(|(_, count, color)| (count, color))
         .collect();
     let seg_count = active_segments.len();
-    let idle_border = ink(c::HAIRLINE, cx);
+    let idle_border = ink(c::HAIRLINE_SUBTLE, cx);
     let active_border = ink_alpha(c::PRIMARY, if is_dark(cx) { 0.46 } else { 0.44 }, cx);
 
     let bounds_cell = view.home_overlay.trigger_bounds(HomePopoverKind::Latency);
@@ -538,7 +538,13 @@ fn render_popover(
                                             .rounded(px(3.5))
                                             .bg(color),
                                     )
-                                    .child(div().muted_fg(cx).child(tr(lang, label_key))),
+                                    .child(cell_bridge::fade_text(
+                                        tr(lang, label_key),
+                                        style::LABEL,
+                                        false,
+                                        ink(c::MUTED_FOREGROUND, cx),
+                                        cx,
+                                    )),
                             )
                             .child(
                                 h_flex()
@@ -547,7 +553,7 @@ fn render_popover(
                                     .gap_n(space::_8)
                                     .child(
                                         div()
-                                            .type_style(style::LABEL_MEDIUM.tabular())
+                                            .type_style(style::LABEL.tabular())
                                             .fg(cx)
                                             .child(count.to_string()),
                                     )
@@ -586,6 +592,9 @@ fn render_popover(
         .home_overlay
         .allows_popover_hover(HomePopoverKind::Latency);
     let glyph_fg = ink(c::GLYPH, cx);
+    let fg_ink = ink(c::FOREGROUND, cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+    let card_tone = ink(c::CARD, cx);
     let view_nodes_btn = click_row("home-view-nodes", space::_4)
         .debug_selector(|| "home-view-nodes".into())
         .h_n(24.)
@@ -594,7 +603,13 @@ fn render_popover(
         .muted_fg(cx)
         .aria_label(tr(lang, "proxies.title"))
         .tooltip(tip(tr(lang, "proxies.title")))
-        .child(tr(lang, "home.all_proxies"))
+        .child(cell_bridge::fade_text(
+            tr(lang, "home.all_proxies"),
+            style::LABEL,
+            false,
+            muted_fg,
+            cx,
+        ))
         .child(Icon::ChevronRight.el(I::XS, glyph_fg))
         .on_click(cx.listener(|this, _, _, cx| {
             this.home_overlay.dismiss_all();
@@ -638,11 +653,13 @@ fn render_popover(
                 .left(px(popover_frame.slide_x_px))
                 .opacity(popover_frame.opacity)
                 .w_n(308.)
-                .p_n(space::_14)
+                .px_n(0.)
+                .py_n(space::_14)
                 .gap_n(space::_10)
                 .squircle_look(radius::CARD, skin::floating(cx))
                 .child(
                     h_flex()
+                        .px_n(space::_14)
                         .items_center()
                         .justify_between()
                         .gap_n(space::_8)
@@ -651,24 +668,42 @@ fn render_popover(
                                 .min_w_0()
                                 .items_center()
                                 .gap_n(space::_6)
-                                .child(
-                                    div()
-                                        .type_style(style::BASE_MEDIUM)
-                                        .fg(cx)
-                                        .child(tr(lang, "home.latency_gradient")),
-                                )
+                                .child(cell_bridge::fade_text(
+                                    tr(lang, "home.latency_gradient"),
+                                    style::BASE,
+                                    false,
+                                    fg_ink,
+                                    cx,
+                                ))
                                 .child(
                                     Badge::new(total.to_string()).variant(BadgeVariant::Secondary),
                                 ),
                         )
                         .child(view_nodes_btn),
                 )
-                .child(gradient_bar)
-                .child(tier_rows)
+                .child(div().w_full().px_n(space::_14).child(gradient_bar))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(super::ScrollEdgeOverlay::list_rims(
+                            tier_rows
+                                .id("home-latency-tiers")
+                                .w_full()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .track_scroll(&view.home_overlay.latency_scroll)
+                                .px_n(space::_14),
+                            view.home_overlay.latency_scroll.clone(),
+                            card_tone,
+                        )),
+                )
+                .child(cell_bridge::cell_list_divider(cx))
                 .child(
                     h_flex()
-                        .pt_n(space::_10)
-                        .hairline_t(cx)
+                        .px_n(space::_14)
                         .items_center()
                         .justify_between()
                         .gap_n(space::_8)
@@ -694,12 +729,13 @@ fn render_popover(
                             )
                         })
                         .when(!pinned, |row| {
-                            row.child(
-                                div()
-                                    .type_style(style::CAPTION)
-                                    .muted_fg(cx)
-                                    .child(tr(lang, "home.pillar_pin_hint")),
-                            )
+                            row.child(cell_bridge::fade_text(
+                                tr(lang, "home.pillar_pin_hint"),
+                                style::CAPTION,
+                                false,
+                                muted_fg,
+                                cx,
+                            ))
                         }),
                 ),
         )

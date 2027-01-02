@@ -23,8 +23,8 @@ use crate::appearance::metrics;
 use crate::domain::{ApplicationSettings, HelperStatus, SettingsScope, ThemePreference};
 use crate::ui::{Page, UiAction};
 use components::{
-    SettingsSearch, SettingsSection, cell_button_box, cell_button_tip, cell_notice_banner,
-    cell_segmented_box, cell_switch_box, field,
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSearch, SettingsSection, cell_button_box,
+    cell_button_tip, cell_notice_banner, cell_segmented_box, cell_switch_box, field,
 };
 use gpui_kit::component::{
     WindowExt as _, h_flex, notification::Notification, scroll::ScrollableElement as _, v_flex,
@@ -243,7 +243,8 @@ const CATEGORIES: [(SettingsCategory, &str, &str, Icon); 9] = [
 
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let hairline = ink(c::HAIRLINE, cx);
+    let hairline_subtle = ink(c::HAIRLINE_SUBTLE, cx);
+    let content_bg = ink(c::BACKGROUND, cx);
     let sidebar_width = if view.sidebar_collapsed() {
         metrics::SIDEBAR_COLLAPSED_WIDTH
     } else {
@@ -252,7 +253,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let chrome_inset = metrics::WINDOW_INSET + 2.;
     let content_width = f32::from(window.bounds().size.width) - sidebar_width - chrome_inset;
     let narrow = content_width < SETTINGS_NARROW_BREAKPOINT;
-    let topbar = render_topbar(view, narrow, hairline, lang);
+    let topbar = render_topbar(view, narrow, hairline_subtle, lang);
 
     let Some(snapshot) = view.state.application_settings.clone() else {
         return v_flex()
@@ -348,9 +349,18 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     } else {
         format!("settings-body-{:?}", view.settings_category)
     };
-    let scroll_pane = div()
+    let scroll_handle = window
+        .use_keyed_state(
+            SharedString::from(format!("{scroll_key}-handle")),
+            cx,
+            |_, _| ScrollHandle::new(),
+        )
+        .read(cx)
+        .clone();
+    let scroll_viewport = div()
         .id(SharedString::from(scroll_key.clone()))
         .debug_selector(|| "settings-scroll-pane".into())
+        .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
@@ -358,9 +368,10 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .overflow_hidden()
         .child(
             v_flex()
-                .size_full()
-                .overflow_y_scrollbar()
                 .id(SharedString::from(format!("{scroll_key}-scroll")))
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
                 .child(if rendered_sections.is_empty() {
                     v_flex()
                         .w_full()
@@ -393,14 +404,28 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                         .child(SettingsPage::new().children(rendered_sections))
                         .into_any_element()
                 }),
-        );
+        )
+        .vertical_scrollbar(&scroll_handle);
+    let scroll_pane = ScrollEdgeOverlay::new(
+        scroll_viewport,
+        scroll_handle,
+        ScrollEdgeMode::HeaderAndBottomRim(content_bg),
+    );
 
     let body: AnyElement = if narrow {
         v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(render_nav_strip(view, search_active, hairline, lang, cx))
+            .child(render_nav_strip(
+                view,
+                search_active,
+                hairline_subtle,
+                content_bg,
+                lang,
+                window,
+                cx,
+            ))
             .child(scroll_pane)
             .into_any_element()
     } else {
@@ -409,7 +434,13 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .min_h_0()
             .w_full()
             .items_stretch()
-            .child(render_nav_rail(view, search_active, hairline, lang, cx))
+            .child(render_nav_rail(
+                view,
+                search_active,
+                hairline_subtle,
+                lang,
+                cx,
+            ))
             .child(scroll_pane)
             .into_any_element()
     };
@@ -504,16 +535,26 @@ fn render_nav_strip(
     view: &MainView,
     search_active: bool,
     hairline: Hsla,
+    content_bg: Hsla,
     lang: Lang,
+    window: &mut Window,
     cx: &mut Context<MainView>,
-) -> Stateful<Div> {
-    h_flex()
+) -> ScrollEdgeOverlay {
+    let strip_scroll = window
+        .use_keyed_state("settings-nav-strip-scroll-handle", cx, |_, _| {
+            ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
+    let strip = h_flex()
         .id("settings-nav-strip")
         .debug_selector(|| "settings-nav-strip".into())
+        .relative()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
         .overflow_x_scroll()
+        .track_scroll(&strip_scroll)
         .px_n(space::_12)
         .py_n(space::_8)
         .gap_n(space::_4)
@@ -550,7 +591,8 @@ fn render_nav_strip(
                             cx.notify();
                         })),
                 )
-        }))
+        }));
+    ScrollEdgeOverlay::new(strip, strip_scroll, ScrollEdgeMode::StripRimsX(content_bg))
 }
 
 fn theme_preference_id(theme: ThemePreference) -> &'static str {
@@ -650,6 +692,8 @@ fn build_general_section(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(accent::picker(
                             view,
@@ -728,6 +772,8 @@ fn build_general_section(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(
                             div()
@@ -939,6 +985,7 @@ fn build_system_section(
                     h_flex()
                         .justify_end()
                         .items_center()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(cell_button_box(
                             "open-data-dir",
@@ -998,6 +1045,8 @@ fn build_system_section(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(Badge::new(helper).variant(helper_variant).dot(helper_dot))
                         .when_some(helper_action_label_key, |row, label_key| {

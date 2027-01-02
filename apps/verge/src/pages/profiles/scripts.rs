@@ -6,7 +6,7 @@ use crate::{
 };
 use cell_ui::palette as c;
 use cell_ui::prelude::{TwExt as _, ink};
-use cell_ui::tokens::{space, style};
+use cell_ui::tokens::{role::line, space, style};
 use cell_ui::{
     Align as CellAlign, Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
     ButtonVariant as CellButtonVariant, Empty as CellEmpty, EmptySize as CellEmptySize,
@@ -14,7 +14,7 @@ use cell_ui::{
     Side as CellSide, Switch as CellSwitch, SwitchSize as CellSwitchSize,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, WindowExt as _,
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
     notification::Notification,
@@ -317,11 +317,11 @@ impl MainView {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "script.desc")),
                         )
-                        .child(div().text_xs().child(tr(
+                        .child(div().type_style(style::LABEL).child(tr(
                             lang,
                             if enabled {
                                 "script.enabled"
@@ -331,7 +331,11 @@ impl MainView {
                         )))
                         .child(preview_selector)
                         .when(!has_profile, |col| {
-                            col.child(div().text_xs().child(tr(lang, "script.no_profile")))
+                            col.child(
+                                div()
+                                    .type_style(style::NOTE)
+                                    .child(tr(lang, "script.no_profile")),
+                            )
                         })
                         .child(
                             div()
@@ -678,7 +682,7 @@ pub(super) fn render_inline_script(
             .py(px(16.))
             .child(
                 div()
-                    .text_sm()
+                    .type_style(style::BASE)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(
                         lang,
@@ -812,14 +816,13 @@ pub(super) fn render_inline_script(
             row.child(super::sheets::inline_back_button(lang, cx))
                 .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
         })
-        .child(
-            div()
-                .min_w_0()
-                .text_sm()
-                .font_semibold()
-                .truncate()
-                .child(title),
-        )
+        .child(crate::cell_bridge::fade_text(
+            title,
+            style::BASE,
+            false,
+            ink(c::FOREGROUND, cx),
+            cx,
+        ))
         .when_some(inline_status_badges.take(), |row, badges| row.child(badges))
         .child(
             div()
@@ -831,15 +834,14 @@ pub(super) fn render_inline_script(
                 .justify_center()
                 .size(px(18.))
                 .rounded_full()
-                .border_1()
-                .border_color(cx.theme().border)
-                .text_size(px(11.))
-                .font_medium()
+                .border(px(line::HAIRLINE))
+                .border_color(ink(c::HAIRLINE_STRONG, cx))
+                .type_style(style::CAPTION)
                 .text_color(cx.theme().muted_foreground)
                 .hover(|style| {
                     style
                         .text_color(cx.theme().foreground)
-                        .border_color(cx.theme().muted_foreground)
+                        .border_color(ink(c::PRIMARY, cx))
                 })
                 .tooltip(move |window, cx| {
                     Tooltip::element(move |_, _| {
@@ -848,8 +850,7 @@ pub(super) fn render_inline_script(
                             .w(px(300.))
                             .max_w(px(300.))
                             .whitespace_normal()
-                            .text_xs()
-                            .line_height(px(18.))
+                            .type_style(style::NOTE)
                             .py_0p5()
                             .child(tr(lang, "script.desc"))
                     })
@@ -1067,14 +1068,15 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(10.))
-            .gap_2()
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_12)
             .items_center()
             .justify_between()
+            .flex_wrap()
             .bg_card(cx)
             .border_b_1()
-            .border_color(hairline)
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx))
             .child(identity_group)
             .child(
                 h_flex()
@@ -1090,19 +1092,20 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(10.))
-            .gap(px(8.))
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_8)
             .bg_card(cx)
             .border_b_1()
-            .border_color(hairline)
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx))
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_n(space::_8)
                     .child(identity_group)
                     .child(action_group),
             )
@@ -1122,19 +1125,20 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(crate::appearance::metrics::PAGE_INSET))
-            .py(px(10.))
-            .gap(px(8.))
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .gap_n(space::_8)
             .bg_card(cx)
             .border_b_1()
-            .border_color(hairline)
+            .border_color(ink(c::HAIRLINE_SUBTLE, cx))
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_n(space::_8)
                     .child(identity_group)
                     .when_some(preview_target, |row, target| row.child(target)),
             )
@@ -1163,16 +1167,16 @@ pub(super) fn render_inline_script(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(crate::appearance::metrics::PAGE_INSET))
-                    .py(px(6.))
-                    .gap_1()
+                    .px_n(space::_20)
+                    .py_n(space::_8)
+                    .gap_n(space::_4)
                     .border_b_1()
-                    .border_color(hairline)
+                    .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                     .when(dirty, |col| {
                         col.child(
                             div()
                                 .debug_selector(|| "script-dirty-hint".into())
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().warning)
                                 .child(tr(lang, "script.dirty_hint")),
                         )
@@ -1180,7 +1184,7 @@ pub(super) fn render_inline_script(
                     .when(!has_profile, |col| {
                         col.child(
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().warning)
                                 .child(tr(lang, "script.no_profile")),
                         )

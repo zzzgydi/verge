@@ -14,8 +14,8 @@ use cell_ui::prelude::{
     TwSurfaceExt as _, ink, ink_alpha,
 };
 use cell_ui::theme::is_dark;
-use cell_ui::tokens::{icon as I, radius, role::line, space, style};
-use cell_ui::{motion, tip};
+use cell_ui::tokens::{icon as I, radius, space, style};
+use cell_ui::{motion, skin, tip};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -226,7 +226,7 @@ pub(super) fn render_group_nav_row(
             .items_center()
             .justify_end()
             .mono()
-            .type_style(style::CAPTION_MEDIUM.tabular())
+            .type_style(style::CAPTION.tabular())
             .text_color(color)
             .whitespace_nowrap()
             .child(pill_text)
@@ -241,11 +241,9 @@ pub(super) fn render_group_nav_row(
     };
 
     let row_look = if active {
-        let primary = cx.theme().primary;
-        let dark = is_dark(cx);
         Look::new()
-            .fill(primary.opacity(if dark { 0.14 } else { 0.08 }))
-            .border(line::HAIRLINE, primary.opacity(if dark { 0.42 } else { 0.30 }))
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .shadows(skin::selected(cx))
     } else {
         Look::new()
             .hover(ink(c::ACCENT, cx))
@@ -263,6 +261,24 @@ pub(super) fn render_group_nav_row(
         .pxy(if compact { space::_10 } else { space::_12 }, space::_8)
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| this.select_group(ix, cx)))
+        .when(active, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(3.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .h(px(14.))
+                            .round_full()
+                            .bg(cx.theme().primary),
+                    ),
+            )
+        })
         .child(
             v_flex()
                 .w_full()
@@ -273,21 +289,23 @@ pub(super) fn render_group_nav_row(
                         .w_full()
                         .min_w_0()
                         .items_center()
-                        .gap_n(space::_6)
+                        .gap_n(space::_8)
                         .child(
                             div()
                                 .id(SharedString::from(format!("group-nav-name-{ix}")))
                                 .debug_selector(move || format!("group-nav-name-{ix}"))
                                 .grow()
-                                .truncate_line()
-                                .type_style(if active {
-                                    style::LABEL_MEDIUM
-                                } else {
-                                    style::LABEL
-                                })
-                                .fg(cx)
                                 .tooltip(tip(group_name_tip))
-                                .child(group_name),
+                                .child(
+                                    cell_bridge::fade_text(
+                                        group_name,
+                                        style::LABEL,
+                                        false,
+                                        ink(c::FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .w_full(),
+                                ),
                         )
                         .child(
                             div()
@@ -310,16 +328,22 @@ pub(super) fn render_group_nav_row(
                         .min_w_0()
                         .items_center()
                         .justify_between()
-                        .gap_n(space::_6)
+                        .gap_n(space::_8)
                         .child(
                             div()
                                 .id(SharedString::from(format!("group-nav-sel-{ix}")))
                                 .grow()
-                                .truncate_line()
-                                .type_style(style::CAPTION)
-                                .muted_fg(cx)
                                 .tooltip(tip(selected_tip))
-                                .child(selected_label),
+                                .child(
+                                    cell_bridge::fade_text(
+                                        selected_label,
+                                        style::CAPTION,
+                                        false,
+                                        ink(c::MUTED_FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .w_full(),
+                                ),
                         )
                         .child(right_pill),
                 ),
@@ -355,15 +379,12 @@ pub(super) fn render_group_strip_pill(
     };
     let label_id = format!("proxy-group-{ix}");
     let pill_look = if active {
-        let primary = cx.theme().primary;
-        let dark = is_dark(cx);
         Look::new()
-            .fill(primary.opacity(if dark { 0.14 } else { 0.08 }))
-            .border(line::HAIRLINE, primary.opacity(if dark { 0.42 } else { 0.30 }))
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .shadows(skin::selected(cx))
     } else {
         Look::new()
             .fill(ink(c::CARD, cx))
-            .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
             .hover(ink(c::ACCENT, cx))
             .press(ink(c::ACCENT_PRESSED, cx))
     };
@@ -379,15 +400,14 @@ pub(super) fn render_group_strip_pill(
         .on_click(cx.listener(move |this, _, _, cx| this.select_group(ix, cx)))
         .child(div().sq(6.).round_full().bg(dot_color))
         .child(
-            div()
-                .type_style(if active {
-                    style::LABEL_MEDIUM
-                } else {
-                    style::LABEL
-                })
-                .fg(cx)
-                .whitespace_nowrap()
-                .child(group.name.clone()),
+            cell_bridge::fade_text(
+                group.name.clone(),
+                style::LABEL,
+                false,
+                ink(c::FOREGROUND, cx),
+                cx,
+            )
+            .max_w_n(180.),
         )
         .squircle_look(radius::CONTROL, pill_look)
         .into_any_element()
@@ -568,11 +588,9 @@ fn card(
     let test_label = tr(page.lang, "proxies.test_delay");
     let jump_label = tr(page.lang, "proxies.jump_to_group");
     let card_look = if selected {
-        let primary = cx.theme().primary;
-        let dark = is_dark(cx);
         Look::new()
-            .fill(primary.opacity(if dark { 0.13 } else { 0.07 }))
-            .border(line::HAIRLINE, primary.opacity(if dark { 0.48 } else { 0.34 }))
+            .fill(ink(c::SIDEBAR_SELECTED, cx))
+            .shadows(skin::selected(cx))
             .clip()
     } else if located {
         Look::new()
@@ -582,15 +600,18 @@ fn card(
     } else if selectable {
         Look::new()
             .fill(ink(c::CARD, cx))
-            .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
             .hover(ink(c::ACCENT, cx))
             .press(ink(c::ACCENT_PRESSED, cx))
             .clip()
     } else {
         Look::new()
             .fill(ink(c::MUTED, cx))
-            .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
             .clip()
+    };
+    let name_color = if failed && !selected {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
     };
     let surface_id = format!("{id}-surface");
     let ctx_id = format!("{id}-ctx");
@@ -631,8 +652,9 @@ fn card(
         .overflow_hidden()
         .size_full()
         .min_w_0()
-        .px_n(space::_12)
-        .gap_n(space::_8)
+        .pl_n(space::_14)
+        .pr_n(space::_12)
+        .gap_n(space::_10)
         .when(selectable, |this| this.cursor_pointer())
         .on_click(cx.listener(move |this, _, window, cx| {
             if selectable {
@@ -648,6 +670,24 @@ fn card(
                 );
             }
         }))
+        .when(selected, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .h(px(20.))
+                            .round_full()
+                            .bg(cx.theme().primary),
+                    ),
+            )
+        })
         .child(
             v_flex()
                 .grow()
@@ -656,18 +696,17 @@ fn card(
                     div()
                         .debug_selector(move || format!("proxy-name-{group}-{member}"))
                         .w_full()
-                        .truncate_line()
-                        .type_style(if selected {
-                            style::BASE_MEDIUM
-                        } else {
-                            style::BASE
-                        })
-                        .text_color(if failed && !selected {
-                            ink(c::MUTED_FOREGROUND, cx)
-                        } else {
-                            ink(c::FOREGROUND, cx)
-                        })
-                        .child(proxy.clone()),
+                        .min_w_0()
+                        .child(
+                            cell_bridge::fade_text(
+                                proxy.clone(),
+                                style::BASE,
+                                false,
+                                name_color,
+                                cx,
+                            )
+                            .w_full(),
+                        ),
                 )
                 .child(metadata),
         )
@@ -816,7 +855,11 @@ fn card(
 
 pub(super) const DELAY_BUTTON_HEIGHT: f32 = 22.0;
 const DELAY_BUTTON_PADDING_X: f32 = space::_8;
-const DELAY_TEXT_SIZE: f32 = 11.0;
+const DELAY_TEXT_STYLE: style::TypeStyle = style::CAPTION.tabular().in_line(14.);
+const DELAY_COMPACT_TEXT_STYLE: style::TypeStyle = style::TypeStyle {
+    size: 10.0,
+    ..DELAY_TEXT_STYLE
+};
 
 pub(super) fn delay_button_hover_bg(cx: &App) -> Hsla {
     ink(c::ACCENT, cx)
@@ -831,7 +874,7 @@ pub(super) struct DelayPresentation {
     pub(super) label: String,
     pub(super) color: Hsla,
     pill_bg: Hsla,
-    text_size: f32,
+    text_style: style::TypeStyle,
 }
 
 impl DelayPresentation {
@@ -889,7 +932,7 @@ impl DelayPresentation {
                         label: format!("{ms} ms"),
                         color,
                         pill_bg,
-                        text_size: DELAY_TEXT_SIZE,
+                        text_style: DELAY_TEXT_STYLE,
                     };
                 }
                 None => ("proxies.test_delay", neutral, transparent_black()),
@@ -900,10 +943,10 @@ impl DelayPresentation {
             label: label.into(),
             color,
             pill_bg,
-            text_size: if label.is_ascii() && label.len() > 6 {
-                10.
+            text_style: if label.is_ascii() && label.len() > 6 {
+                DELAY_COMPACT_TEXT_STYLE
             } else {
-                DELAY_TEXT_SIZE
+                DELAY_TEXT_STYLE
             },
         }
     }
@@ -914,8 +957,7 @@ impl DelayPresentation {
             .flex_shrink_0()
             .whitespace_nowrap()
             .mono()
-            .type_style(style::CAPTION_MEDIUM.tabular().in_line(14.))
-            .text_size(px(self.text_size))
+            .type_style(self.text_style)
             .text_color(self.color)
             .child(self.label.clone())
     }
@@ -1010,12 +1052,12 @@ mod tests {
                 crate::appearance::apply(mode, cx);
                 let normal = DelayPresentation::new(false, Some(76), None, Lang::En, cx);
                 assert_eq!(normal.label, "76 ms");
-                assert_eq!(normal.text_size, DELAY_TEXT_SIZE);
+                assert_eq!(normal.text_style, DELAY_TEXT_STYLE);
                 let timeout = DelayPresentation::new(false, Some(0), None, Lang::ZhCn, cx);
-                assert_eq!(timeout.text_size, normal.text_size);
+                assert_eq!(timeout.text_style, normal.text_style);
                 assert_eq!(timeout.color, ink(c::DESTRUCTIVE, cx));
                 let english = DelayPresentation::new(false, Some(0), None, Lang::En, cx);
-                assert!(english.text_size < normal.text_size);
+                assert!(english.text_style.size < normal.text_style.size);
 
                 let failed_err = AppError::new(
                     crate::domain::ErrorCode::ProxyDelayFailed,

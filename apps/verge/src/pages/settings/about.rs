@@ -2,10 +2,7 @@ use super::updates::{check_button, controls};
 use crate::domain::UpdateTarget;
 
 use cell_ui::tokens::{space, style as ts};
-use cell_ui::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, SettingsCard, SettingsTone,
-    TwExt as _, muted_label,
-};
+use cell_ui::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, TwExt as _, muted_label};
 use gpui_kit::component::{WindowExt as _, h_flex, notification::Notification};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -99,6 +96,7 @@ fn github_row(
         .icon(Icon::Github)
         .label(tr(lang, "settings.about.github"))
         .description(url.trim_start_matches("https://"))
+        .description_mono(true)
         .keywords(keywords)
         .child(cell_button_box(
             button_id,
@@ -214,10 +212,10 @@ fn build_app_update_section(
         section
     };
 
-    let ds_card = SettingsCard::new("settings-about-design-system-card")
-        .tone(SettingsTone::Card)
+    let ds_row = field()
+        .debug_id("settings-about-design-system-card")
         .icon(Icon::Palette)
-        .title(if lang == Lang::ZhCn {
+        .label(if lang == Lang::ZhCn {
             "设计系统展台"
         } else {
             "Design System Showcase"
@@ -227,9 +225,34 @@ fn build_app_update_section(
         } else {
             "Explore Verge's Cell GPUI semantic tokens, typography scale, 3D switches, and live components"
         })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.navigate(Page::DesignSystem, cx);
-        }));
+        .keywords(&[
+            "design",
+            "system",
+            "cell",
+            "ui",
+            "tokens",
+            "palette",
+            "components",
+            "showcase",
+            "设计系统",
+            "组件",
+            "规范",
+        ])
+        .child(cell_button_box(
+            "open-about-design-system",
+            Button::new("open-about-design-system")
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Small)
+                .leading(Icon::ArrowUpRight)
+                .label(if lang == Lang::ZhCn {
+                    "打开"
+                } else {
+                    "Open"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Page::DesignSystem, cx);
+                })),
+        ));
 
     controls(section, UpdateTarget::App, view, lang, cx)
         .when_some_row(view.state.app_update_installed.clone(), |version| {
@@ -241,6 +264,8 @@ fn build_app_update_section(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(pending_label)
                         .child(cell_button_box(
@@ -265,7 +290,7 @@ fn build_app_update_section(
             ],
             lang,
         ))
-        .notice(ds_card)
+        .row(ds_row)
 }
 
 fn build_mihomo_core_section(
@@ -328,7 +353,7 @@ fn build_mihomo_core_section(
                 ))
                 .keywords(&["geo", "geoip", "geosite", "mmdb", "country", "规则库"])
                 .child(
-                    h_flex().gap_n(space::_8).children(
+                    h_flex().flex_wrap().justify_end().gap_n(space::_8).children(
                         [
                             ("GeoIP", crate::domain::GeoDataKind::GeoIp),
                             ("GeoSite", crate::domain::GeoDataKind::GeoSite),

@@ -1,5 +1,6 @@
 use super::ProxyPage;
 use crate::{
+    cell_bridge,
     domain::{AppError, ProxySnapshot, TailscaleSettings},
     i18n::tr,
     pages::home::nodes::{NodeSummary, horizontal_segment_radii, lerp_hsla},
@@ -642,7 +643,7 @@ fn render_spectrum(
         .filter(|(count, _)| *count > 0)
         .collect();
     let seg_count = active_segments.len();
-    let idle_border = ink(c::HAIRLINE, cx);
+    let idle_border = ink(c::HAIRLINE_SUBTLE, cx);
     let active_border = ink(c::HAIRLINE_STRONG, cx);
 
     let bounds_cell = page.rail_overlay.trigger_bounds.clone();
@@ -809,7 +810,7 @@ fn render_popover(
                                 .gap_n(space::_8)
                                 .child(
                                     div()
-                                        .type_style(style::LABEL_MEDIUM.tabular())
+                                        .type_style(style::LABEL.tabular())
                                         .mono()
                                         .fg(cx)
                                         .child(count.to_string()),
@@ -889,18 +890,20 @@ fn render_popover(
                                 .items_center()
                                 .gap_n(space::_6)
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate_line()
-                                        .type_style(style::BASE_MEDIUM)
-                                        .fg(cx)
-                                        .child(tr(lang, "proxies.group_latency_gradient")),
+                                    cell_bridge::fade_text(
+                                        tr(lang, "proxies.group_latency_gradient"),
+                                        style::BASE,
+                                        false,
+                                        ink(c::FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .min_w_0(),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .pxy(space::_6, space::_2)
-                                        .type_style(style::CAPTION_MEDIUM.tabular())
+                                        .type_style(style::CAPTION.tabular())
                                         .mono()
                                         .muted_fg(cx)
                                         .child(total.to_string())
@@ -908,12 +911,14 @@ fn render_popover(
                                 ),
                         )
                         .child(
-                            div()
-                                .max_w_n(110.)
-                                .truncate_line()
-                                .type_style(style::LABEL)
-                                .muted_fg(cx)
-                                .child(group_name),
+                            cell_bridge::fade_text(
+                                group_name,
+                                style::LABEL,
+                                false,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )
+                            .max_w_n(110.),
                         ),
                 )
                 .child(tier_rows)

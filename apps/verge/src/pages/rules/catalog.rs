@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::appearance::metrics;
+use crate::cell_bridge;
 use crate::domain::{ProviderKind, ProviderSummary, RuleSet};
 use crate::format;
 use crate::i18n::{self, Lang, tr};
@@ -11,11 +12,11 @@ use crate::pages::{filters, selectable_text};
 use crate::ui::{CoreStatus, UiAction, UiResponse, UiResponseEnvelope};
 use crate::view::MainView;
 use cell_ui::palette as c;
-use cell_ui::theme::ink;
+use cell_ui::theme::{ink, ink_alpha};
 use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::{
     Badge, BadgeVariant, Button as CellButton, ButtonVariant, Icon as CellIcon, Input as CellInput,
-    Look, Rounding, SurfaceExt as _, TwExt as _, motion, typeface,
+    Look, Rounding, ScrollBody, SurfaceExt as _, TwExt as _, motion, typeface,
 };
 use gpui_kit::component::{
     WindowExt as _,
@@ -24,7 +25,6 @@ use gpui_kit::component::{
     h_flex,
     input::{InputState, Textarea, TextareaState},
     notification::Notification,
-    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -306,7 +306,6 @@ pub(super) fn render_rule_set_row(
     row: RuleSetRowContext<'_>,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let row_border = ink(c::HAIRLINE, cx);
     let lang = row.lang;
     let ix = row.index;
     let rs = row.rule_set;
@@ -317,6 +316,12 @@ pub(super) fn render_rule_set_row(
         title.clone()
     };
     let source = RuleSetSource::from_str_lossy(&rs.source);
+    let source_loc = match source {
+        RuleSetSource::Http => rs.url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        RuleSetSource::File => rs.path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        RuleSetSource::Inline => None,
+    }
+    .map(str::to_owned);
     let source_tip = match source {
         RuleSetSource::Http => rs.url.clone().unwrap_or_else(|| "HTTP".into()),
         RuleSetSource::File => rs.path.clone().unwrap_or_else(|| "File".into()),
@@ -422,6 +427,7 @@ pub(super) fn render_rule_set_row(
 
     h_flex()
         .debug_selector(move || format!("ruleset-row-{ix}"))
+        .relative()
         .h_n(RULESET_ROW_HEIGHT)
         .w_full()
         .px_n(metrics::PAGE_INSET)
@@ -429,9 +435,7 @@ pub(super) fn render_rule_set_row(
         .items_center()
         .overflow_hidden()
         .type_style(style::CHAT)
-        .border_b_1()
-        .border_color(row_border)
-        .hover(|el| el.bg(ink(c::ACCENT, cx)))
+        .hover(|el| el.bg(ink_alpha(c::ACCENT, 0.72, cx)))
         .child(
             v_flex()
                 .flex_1()
@@ -449,15 +453,19 @@ pub(super) fn render_rule_set_row(
                                     Tooltip::new(title_tip.clone()).build(window, cx)
                                 })
                                 .min_w_0()
-                                .truncate()
-                                .type_style(style::BASE_MEDIUM)
-                                .fg(cx)
+                                .flex_shrink(1.)
                                 .cursor_pointer()
-                                .hover(|el| el.text_color(ink(c::PRIMARY, cx)))
+                                .hover(|el| el.opacity(0.75))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     open_rule_set_detail_by_id(this, &detail_id, window, cx);
                                 }))
-                                .child(title),
+                                .child(cell_bridge::fade_text(
+                                    title,
+                                    style::BASE,
+                                    false,
+                                    ink(c::FOREGROUND, cx),
+                                    cx,
+                                )),
                         )
                         .child(
                             Badge::new(tr(
@@ -475,17 +483,48 @@ pub(super) fn render_rule_set_row(
                             }),
                         )
                         .when(!category.is_empty(), |el| {
-                            el.child(Badge::new(category).variant(BadgeVariant::Outline))
+                            el.child(Badge::new(category).variant(BadgeVariant::Secondary))
                         }),
                 )
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_n(space::_8)
+                        .gap_n(space::_6)
                         .type_style(style::CAPTION)
                         .muted_fg(cx)
-                        .child(div().min_w_0().truncate().mono().child(meta_summary))
+                        .child(
+                            cell_bridge::fade_text(
+                                meta_summary,
+                                style::CAPTION,
+                                true,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )
+                            .flex_shrink(1.),
+                        )
+                        .when_some(source_loc, |el, loc| {
+                            let tip = loc.clone();
+                            el.child(div().flex_shrink_0().child("·")).child(
+                                div()
+                                    .id(("ruleset-loc", ix))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        cell_bridge::fade_text_tail(
+                                            loc,
+                                            style::CAPTION,
+                                            true,
+                                            ink(c::MUTED_FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    ),
+                            )
+                        })
                         .when_some(refs_label, |el, label| {
                             let tip = refs_tip.unwrap_or_default();
                             el.child(
@@ -509,14 +548,13 @@ pub(super) fn render_rule_set_row(
                 .flex_shrink_0()
                 .overflow_hidden()
                 .tooltip(move |window, cx| Tooltip::new(source_tip.clone()).build(window, cx))
-                .child(
-                    div()
-                        .truncate()
-                        .type_style(style::CAPTION)
-                        .mono()
-                        .muted_fg(cx)
-                        .child(source.label()),
-                ),
+                .child(cell_bridge::fade_text(
+                    source.label(),
+                    style::CAPTION,
+                    true,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
             div()
@@ -535,7 +573,7 @@ pub(super) fn render_rule_set_row(
                 .w_n(COL_COUNT_WIDTH)
                 .flex_shrink_0()
                 .text_right()
-                .type_style(style::CAPTION_MEDIUM.tabular())
+                .type_style(style::CAPTION.tabular())
                 .when(count_muted, |el| el.muted_fg(cx))
                 .when_some(count_tip, |el, tip| {
                     el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -546,10 +584,13 @@ pub(super) fn render_rule_set_row(
             div()
                 .w_n(COL_UPDATED_WIDTH)
                 .flex_shrink_0()
-                .truncate()
-                .type_style(style::CAPTION.tabular())
-                .muted_fg(cx)
-                .child(updated_text),
+                .child(cell_bridge::fade_text(
+                    updated_text,
+                    style::CAPTION.tabular(),
+                    false,
+                    ink(c::MUTED_FOREGROUND, cx),
+                    cx,
+                )),
         )
         .child(
             h_flex()
@@ -659,6 +700,14 @@ pub(super) fn render_rule_set_row(
                         )
                 }),
         )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(cell_bridge::cell_list_divider(cx)),
+        )
         .into_any_element()
 }
 
@@ -718,28 +767,14 @@ pub(super) fn open_delete_rule_set_by_id(
     open_delete_rule_set_dialog(view, rule_set, references, window, cx);
 }
 
-fn detail_section_label(text: &'static str, cx: &App) -> Div {
-    div()
-        .type_style(style::CAPTION_MEDIUM)
-        .muted_fg(cx)
-        .child(text)
-}
-
-fn detail_kv_row(
-    label: &'static str,
-    value: AnyElement,
-    hairline: Hsla,
-    first: bool,
-    cx: &App,
-) -> Div {
+fn detail_kv_row(label: &'static str, value: AnyElement, cx: &App) -> AnyElement {
     h_flex()
         .w_full()
         .items_center()
         .justify_between()
         .gap_n(space::_12)
-        .px_n(space::_12)
-        .py_n(7.)
-        .when(!first, |row| row.border_t_1().border_color(hairline))
+        .px_n(space::_20)
+        .py_n(space::_8)
         .child(
             div()
                 .flex_shrink_0()
@@ -747,7 +782,8 @@ fn detail_kv_row(
                 .muted_fg(cx)
                 .child(label),
         )
-        .child(div().min_w_0().child(value))
+        .child(div().min_w_0().flex_1().flex().justify_end().child(value))
+        .into_any_element()
 }
 
 fn open_rule_set_detail_dialog(
@@ -769,12 +805,8 @@ fn open_rule_set_detail_dialog(
     );
 
     window.open_dialog(cx, move |dialog, window, cx| {
-        let border = ink(c::HAIRLINE, cx);
-        let row_hairline = ink(c::HAIRLINE, cx);
-        let well_look = Look::new()
-            .fill(ink(c::MUTED, cx))
-            .border(line::HAIRLINE, border)
-            .clip();
+        let dialog_bg = ink(c::BACKGROUND, cx);
+        let card_bg = ink(c::CARD, cx);
 
         let source = RuleSetSource::from_str_lossy(&rule_set.source);
         let runtime_loaded = runtime.is_some();
@@ -809,14 +841,21 @@ fn open_rule_set_detail_dialog(
         let id_copy = rule_set.id.clone();
         let copy_tip = tr(lang, "common.copy");
         let id_value = h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
+            .justify_end()
             .gap_n(space::_4)
             .child(
-                div()
-                    .type_style(style::CAPTION.tabular())
-                    .mono()
-                    .fg(cx)
-                    .child(rule_set.id.clone()),
+                div().min_w_0().flex_shrink(1.).child(
+                    cell_bridge::fade_text_tail(
+                        rule_set.id.clone(),
+                        style::CAPTION.tabular(),
+                        true,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ),
+                ),
             )
             .child(
                 div()
@@ -840,186 +879,149 @@ fn open_rule_set_detail_dialog(
             .into_any_element();
 
         let mono_text = |value: String| {
-            div()
-                .type_style(style::CAPTION)
-                .mono()
-                .fg(cx)
-                .child(value)
+            cell_bridge::fade_text_tail(value, style::CAPTION, true, ink(c::FOREGROUND, cx), cx)
                 .into_any_element()
         };
         let plain_text = |value: String| {
-            div()
-                .type_style(style::CAPTION.tabular())
-                .fg(cx)
-                .child(value)
-                .into_any_element()
+            cell_bridge::fade_text(
+                value,
+                style::CAPTION.tabular(),
+                false,
+                ink(c::FOREGROUND, cx),
+                cx,
+            )
+            .into_any_element()
         };
 
-        let meta_card = v_flex()
-            .w_full()
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.id"),
-                id_value,
-                row_hairline,
-                true,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.category"),
-                plain_text(if rule_set.category.trim().is_empty() {
-                    "—".into()
-                } else {
-                    rule_set.category.clone()
-                }),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.behavior"),
-                mono_text(if rule_set.behavior.trim().is_empty() {
-                    "—".into()
-                } else {
-                    rule_set.behavior.clone()
-                }),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.format"),
-                mono_text(if rule_set.format.trim().is_empty() {
-                    "—".into()
-                } else {
-                    rule_set.format.clone()
-                }),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.detail.interval"),
-                plain_text(interval_display),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.column.count"),
-                plain_text(count_display),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .child(detail_kv_row(
-                tr(lang, "rules.ruleset.column.updated"),
-                plain_text(updated_display),
-                row_hairline,
-                false,
-                cx,
-            ))
-            .surface(Rounding::squircle(radius::CARD), well_look.clone());
+        let meta_group = cell_bridge::cell_list_group(
+            Some(tr(lang, "rules.ruleset.detail.section_meta").into()),
+            None,
+            vec![
+                detail_kv_row(tr(lang, "rules.ruleset.detail.id"), id_value, cx),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.category"),
+                    plain_text(if rule_set.category.trim().is_empty() {
+                        "—".into()
+                    } else {
+                        rule_set.category.clone()
+                    }),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.behavior"),
+                    mono_text(if rule_set.behavior.trim().is_empty() {
+                        "—".into()
+                    } else {
+                        rule_set.behavior.clone()
+                    }),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.format"),
+                    mono_text(if rule_set.format.trim().is_empty() {
+                        "—".into()
+                    } else {
+                        rule_set.format.clone()
+                    }),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.detail.interval"),
+                    plain_text(interval_display),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.column.count"),
+                    plain_text(count_display),
+                    cx,
+                ),
+                detail_kv_row(
+                    tr(lang, "rules.ruleset.column.updated"),
+                    plain_text(updated_display),
+                    cx,
+                ),
+            ],
+            cx,
+        );
 
         let source_section = match source {
             RuleSetSource::Http => {
                 let url = rule_set.url.clone().unwrap_or_default();
                 let copy_url = url.clone();
                 let display = if url.is_empty() { "—".into() } else { url };
-                v_flex()
-                    .w_full()
-                    .gap_n(space::_6)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.url"),
+                let action = (!copy_url.is_empty()).then(|| {
+                    CellButton::new("ruleset-detail-copy-source")
+                        .variant(ButtonVariant::Ghost)
+                        .leading(CellIcon::Copy)
+                        .icon_size(I::SM)
+                        .label(tr(lang, "common.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
                                 cx,
-                            ))
-                            .when(!copy_url.is_empty(), |row| {
-                                row.child(
-                                    CellButton::new("ruleset-detail-copy-source")
-                                        .variant(ButtonVariant::Ghost)
-                                        .leading(CellIcon::Copy)
-                                        .icon_size(I::SM)
-                                        .label(tr(lang, "common.copy"))
-                                        .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_url.clone(),
-                                            ));
-                                            window.push_notification(
-                                                Notification::success(tr(lang, "common.copied")),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
+                            );
+                        })
+                        .into_any_element()
+                });
+                cell_bridge::cell_list_group(
+                    Some(tr(lang, "rules.ruleset.detail.url").into()),
+                    action,
+                    vec![
                         div()
                             .w_full()
-                            .px_n(space::_12)
-                            .py_n(space::_8)
+                            .px_n(space::_20)
+                            .py_n(space::_12)
                             .type_style(style::CAPTION)
                             .mono()
                             .child(selectable_text(
                                 format!("ruleset-detail-url-{}", rule_set.id),
                                 display,
                             ))
-                            .surface(Rounding::squircle(radius::CARD), well_look.clone()),
-                    )
-                    .into_any_element()
+                            .into_any_element(),
+                    ],
+                    cx,
+                )
+                .into_any_element()
             }
             RuleSetSource::File => {
                 let path = rule_set.path.clone().unwrap_or_default();
                 let copy_path = path.clone();
                 let display = if path.is_empty() { "—".into() } else { path };
-                v_flex()
-                    .w_full()
-                    .gap_n(space::_6)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.path"),
+                let action = (!copy_path.is_empty()).then(|| {
+                    CellButton::new("ruleset-detail-copy-source")
+                        .variant(ButtonVariant::Ghost)
+                        .leading(CellIcon::Copy)
+                        .icon_size(I::SM)
+                        .label(tr(lang, "common.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
                                 cx,
-                            ))
-                            .when(!copy_path.is_empty(), |row| {
-                                row.child(
-                                    CellButton::new("ruleset-detail-copy-source")
-                                        .variant(ButtonVariant::Ghost)
-                                        .leading(CellIcon::Copy)
-                                        .icon_size(I::SM)
-                                        .label(tr(lang, "common.copy"))
-                                        .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_path.clone(),
-                                            ));
-                                            window.push_notification(
-                                                Notification::success(tr(lang, "common.copied")),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
+                            );
+                        })
+                        .into_any_element()
+                });
+                cell_bridge::cell_list_group(
+                    Some(tr(lang, "rules.ruleset.detail.path").into()),
+                    action,
+                    vec![
                         div()
                             .w_full()
-                            .px_n(space::_12)
-                            .py_n(space::_8)
+                            .px_n(space::_20)
+                            .py_n(space::_12)
                             .type_style(style::CAPTION)
                             .mono()
                             .child(selectable_text(
                                 format!("ruleset-detail-path-{}", rule_set.id),
                                 display,
                             ))
-                            .surface(Rounding::squircle(radius::CARD), well_look.clone()),
-                    )
-                    .into_any_element()
+                            .into_any_element(),
+                    ],
+                    cx,
+                )
+                .into_any_element()
             }
             RuleSetSource::Inline => {
                 let payload_text = rule_set.payload.join("\n");
@@ -1029,63 +1031,67 @@ fn open_rule_set_detail_dialog(
                     "rules.ruleset.detail.payload",
                     &[("count", &rule_set.payload.len().to_string())],
                 );
-                v_flex()
-                    .w_full()
-                    .gap_n(space::_6)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(div().type_style(style::CAPTION_MEDIUM).muted_fg(cx).child(heading))
-                            .when(!copy_payload.is_empty(), |row| {
-                                row.child(
-                                    CellButton::new("ruleset-detail-copy-source")
-                                        .variant(ButtonVariant::Ghost)
-                                        .leading(CellIcon::Copy)
-                                        .icon_size(I::SM)
-                                        .label(tr(lang, "common.copy"))
-                                        .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_payload.clone(),
-                                            ));
-                                            window.push_notification(
-                                                Notification::success(tr(lang, "common.copied")),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
+                let action = (!copy_payload.is_empty()).then(|| {
+                    CellButton::new("ruleset-detail-copy-source")
+                        .variant(ButtonVariant::Ghost)
+                        .leading(CellIcon::Copy)
+                        .icon_size(I::SM)
+                        .label(tr(lang, "common.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
+                            window.push_notification(
+                                Notification::success(tr(lang, "common.copied")),
+                                cx,
+                            );
+                        })
+                        .into_any_element()
+                });
+                cell_bridge::cell_list_group(
+                    Some(heading.into()),
+                    action,
+                    vec![
                         div()
                             .w_full()
+                            .max_h_n(180.)
                             .child(
-                                div()
-                                    .w_full()
-                                    .max_h_n(180.)
-                                    .overflow_y_scrollbar()
-                                    .px_n(space::_12)
-                                    .py_n(space::_8)
-                                    .type_style(style::CAPTION)
-                                    .mono()
-                                    .child(selectable_text(
-                                        format!("ruleset-detail-payload-{}", rule_set.id),
-                                        if payload_text.is_empty() {
-                                            "—".into()
-                                        } else {
-                                            payload_text
-                                        },
-                                    )),
+                                ScrollBody::new(SharedString::from(format!(
+                                    "ruleset-detail-payload-scroll-{}",
+                                    rule_set.id
+                                )))
+                                .rims(card_bg)
+                                .bar()
+                                .max_h_n(180.)
+                                .w_full()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_n(space::_20)
+                                        .py_n(space::_12)
+                                        .type_style(style::CAPTION)
+                                        .mono()
+                                        .child(selectable_text(
+                                            format!("ruleset-detail-payload-{}", rule_set.id),
+                                            if payload_text.is_empty() {
+                                                "—".into()
+                                            } else {
+                                                payload_text
+                                            },
+                                        )),
+                                ),
                             )
-                            .surface(Rounding::squircle(radius::CARD), well_look),
-                    )
-                    .into_any_element()
+                            .into_any_element(),
+                    ],
+                    cx,
+                )
+                .into_any_element()
             }
         };
 
-        let refs_section = if references.is_empty() {
+        let refs_content = if references.is_empty() {
             div()
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_12)
                 .type_style(style::CAPTION)
                 .muted_fg(cx)
                 .child(tr(lang, "rules.ruleset.refs_none"))
@@ -1093,6 +1099,8 @@ fn open_rule_set_detail_dialog(
         } else {
             h_flex()
                 .w_full()
+                .px_n(space::_20)
+                .py_n(space::_12)
                 .flex_wrap()
                 .gap_n(space::_6)
                 .children(
@@ -1102,6 +1110,12 @@ fn open_rule_set_detail_dialog(
                 )
                 .into_any_element()
         };
+        let refs_group = cell_bridge::cell_list_group(
+            Some(tr(lang, "rules.ruleset.detail.section_references").into()),
+            None,
+            vec![refs_content],
+            cx,
+        );
 
         let can_update =
             runtime.as_ref().is_some_and(ProviderSummary::is_updatable) && !disconnected;
@@ -1117,75 +1131,73 @@ fn open_rule_set_detail_dialog(
             .title(title.clone())
             .width(rems(36.).to_pixels(window.rem_size()))
             .child(
-                v_flex()
+                div()
                     .debug_selector(|| "ruleset-detail-dialog".into())
                     .w_full()
                     .max_h_n(460.)
-                    .overflow_y_scrollbar()
-                    .gap_n(space::_12)
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_n(space::_6)
-                            .flex_wrap()
-                            .child(
-                                Badge::new(tr(
-                                    lang,
-                                    if rule_set.builtin {
-                                        "rules.ruleset.badge.builtin"
-                                    } else {
-                                        "rules.ruleset.badge.custom"
+                        ScrollBody::new(SharedString::from(format!(
+                            "ruleset-detail-scroll-{}",
+                            rule_set.id
+                        )))
+                        .rims(dialog_bg)
+                        .bar()
+                        .w_full()
+                        .max_h_n(460.)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_n(space::_16)
+                                .pb_n(space::_8)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_n(space::_6)
+                                        .flex_wrap()
+                                        .child(
+                                            Badge::new(tr(
+                                                lang,
+                                                if rule_set.builtin {
+                                                    "rules.ruleset.badge.builtin"
+                                                } else {
+                                                    "rules.ruleset.badge.custom"
+                                                },
+                                            ))
+                                            .variant(if rule_set.builtin {
+                                                BadgeVariant::Secondary
+                                            } else {
+                                                BadgeVariant::Tinted
+                                            }),
+                                        )
+                                        .child(
+                                            Badge::new(source.label()).variant(BadgeVariant::Info),
+                                        )
+                                        .child(target_badge(status_label, status_tone, cx)),
+                                )
+                                .when(
+                                    !runtime_loaded && core_status != CoreStatus::Running,
+                                    |col| {
+                                        col.child(
+                                            div()
+                                                .type_style(style::CAPTION)
+                                                .muted_fg(cx)
+                                                .child(tr(lang, "rules.ruleset.core_offline_hint")),
+                                        )
                                     },
-                                ))
-                                .variant(if rule_set.builtin {
-                                    BadgeVariant::Secondary
-                                } else {
-                                    BadgeVariant::Tinted
-                                }),
-                            )
-                            .child(Badge::new(source.label()).variant(BadgeVariant::Info))
-                            .child(target_badge(status_label, status_tone, cx)),
-                    )
-                    .when(
-                        !runtime_loaded && core_status != CoreStatus::Running,
-                        |col| {
-                            col.child(
-                                div()
-                                    .type_style(style::CAPTION)
-                                    .muted_fg(cx)
-                                    .child(tr(lang, "rules.ruleset.core_offline_hint")),
-                            )
-                        },
-                    )
-                    .when(rule_set.builtin, |col| {
-                        col.child(
-                            div()
-                                .type_style(style::CAPTION)
-                                .muted_fg(cx)
-                                .child(tr(lang, "rules.ruleset.detail.builtin_readonly")),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_n(space::_6)
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.section_meta"),
-                                cx,
-                            ))
-                            .child(meta_card),
-                    )
-                    .child(source_section)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_n(space::_6)
-                            .child(detail_section_label(
-                                tr(lang, "rules.ruleset.detail.section_references"),
-                                cx,
-                            ))
-                            .child(refs_section),
+                                )
+                                .when(rule_set.builtin, |col| {
+                                    col.child(
+                                        div()
+                                            .type_style(style::CAPTION)
+                                            .muted_fg(cx)
+                                            .child(tr(lang, "rules.ruleset.detail.builtin_readonly")),
+                                    )
+                                })
+                                .child(meta_group)
+                                .child(source_section)
+                                .child(refs_group),
+                        ),
                     ),
             )
             .on_ok(|_, _, _| false)
@@ -1561,15 +1573,19 @@ pub(super) fn open_rule_set_editor_dialog(
                         .px_n(space::_10)
                         .flex()
                         .items_center()
-                        .type_style(style::CAPTION)
-                        .mono()
-                        .muted_fg(cx)
-                        .child(fixed_id)
+                        .min_w_0()
+                        .child(cell_bridge::fade_text_tail(
+                            fixed_id,
+                            style::CAPTION,
+                            true,
+                            ink(c::MUTED_FOREGROUND, cx),
+                            cx,
+                        ))
                         .surface(
                             Rounding::squircle(radius::MD),
                             Look::new()
-                                .fill(ink(c::MUTED, cx))
-                                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
+                                .fill(ink(c::CARD, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx)),
                         ),
                 )
         } else {

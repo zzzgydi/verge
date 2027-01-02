@@ -1,5 +1,6 @@
 use super::components::{
-    SettingRow, cell_button_box, cell_button_tip, cell_mono_chip, cell_switch_box, field, v_form,
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingRow, cell_button_box, cell_button_tip,
+    cell_mono_chip, cell_mono_path_chip, cell_switch_box, field, v_form,
 };
 use crate::{
     domain::{HelperStatus, SystemProxySettings},
@@ -12,7 +13,7 @@ use cell_ui::theme::{ink, ink_alpha, is_dark};
 use cell_ui::tokens::{radius, role::line, space, style as ts};
 use cell_ui::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Look,
-    SettingsDivider, Switch, SwitchSize, TwExt as _, TwSurfaceExt as _,
+    Switch, SwitchSize, TwExt as _, TwSurfaceExt as _,
 };
 use gpui_kit::component::{
     WindowExt as _, h_flex,
@@ -224,7 +225,7 @@ pub(super) fn render_unsupported_desktop_card(
         .child(
             v_flex()
                 .gap_n(space::_4)
-                .child(div().type_style(ts::LABEL_MEDIUM).fg(cx).child(summary))
+                .child(div().type_style(ts::LABEL).fg(cx).child(summary))
                 .child(
                     div()
                         .type_style(ts::NOTE)
@@ -237,17 +238,21 @@ pub(super) fn render_unsupported_desktop_card(
                 .w_full()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap_n(space::_8)
                 .child(
                     div()
                         .flex_shrink_0()
-                        .type_style(ts::LABEL_MEDIUM)
+                        .type_style(ts::LABEL)
                         .muted_fg(cx)
                         .child(tr(lang, "proxy.unsupported_desktop.address_label")),
                 )
                 .child(
                     h_flex()
                         .min_w_0()
+                        .max_w_full()
+                        .flex_wrap()
+                        .justify_end()
                         .items_center()
                         .gap_n(space::_8)
                         .child(cell_mono_chip(
@@ -285,11 +290,12 @@ pub(super) fn render_unsupported_desktop_card(
                 .w_full()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap_n(space::_8)
                 .child(
                     div()
                         .flex_shrink_0()
-                        .type_style(ts::LABEL_MEDIUM)
+                        .type_style(ts::LABEL)
                         .muted_fg(cx)
                         .child(tr(lang, "proxy.unsupported_desktop.command_label")),
                 )
@@ -297,22 +303,21 @@ pub(super) fn render_unsupported_desktop_card(
                     h_flex()
                         .flex_1()
                         .min_w_0()
+                        .max_w_full()
+                        .flex_wrap()
                         .justify_end()
                         .items_center()
                         .gap_n(space::_8)
-                        .child(
-                            div().min_w_0().max_w(px(360.)).truncate().child(
-                                cell_mono_chip(
-                                    None,
-                                    "settings-unsupported-command-text",
-                                    proxy_env.clone().unwrap_or_else(|| {
-                                        tr(lang, "proxy_env.unavailable").into()
-                                    }),
-                                    proxy_env.is_none(),
-                                    cx,
-                                ),
-                            ),
-                        )
+                        .child(cell_mono_path_chip(
+                            None,
+                            "settings-unsupported-command-text",
+                            proxy_env
+                                .clone()
+                                .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").into()),
+                            proxy_env.is_none(),
+                            360.,
+                            cx,
+                        ))
                         .child(cell_button_box(
                             "settings-unsupported-copy-env",
                             Button::new("settings-unsupported-copy-env")
@@ -333,12 +338,19 @@ pub(super) fn render_unsupported_desktop_card(
                         )),
                 ),
         )
-        .child(SettingsDivider::new(cx))
+        .child(
+            div()
+                .w_full()
+                .h(px(line::HAIRLINE))
+                .bg(ink_alpha(c::WARNING, if dark { 0.22 } else { 0.16 }, cx))
+                .flex_shrink_0(),
+        )
         .child(
             h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap_n(space::_8)
                 .child(
                     div()
@@ -352,12 +364,7 @@ pub(super) fn render_unsupported_desktop_card(
         )
         .squircle_look(
             radius::CARD,
-            Look::new()
-                .fill(ink_alpha(c::WARNING, if dark { 0.12 } else { 0.08 }, cx))
-                .border(
-                    line::HAIRLINE,
-                    ink_alpha(c::WARNING, if dark { 0.34 } else { 0.28 }, cx),
-                ),
+            Look::new().fill(ink_alpha(c::WARNING, if dark { 0.12 } else { 0.08 }, cx)),
         )
         .into_any_element()
 }
@@ -474,8 +481,22 @@ impl MainView {
         });
         let owner = cx.entity();
         let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let _observation = &observation;
+            let scroll_handle = window
+                .use_keyed_state("system-proxy-dialog-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
+            let muted_bg = ink(c::MUTED, cx);
+            let status_fg = ink(c::FOREGROUND, cx);
+            let status_text = if status.starts_with("PAC") {
+                crate::cell_bridge::fade_text_tail(status.clone(), ts::BASE, false, status_fg, cx)
+            } else {
+                crate::cell_bridge::fade_text(status.clone(), ts::BASE, false, status_fg, cx)
+            };
             let state = draft.read(cx);
             let mut content = v_form()
                 .pl(px(4.))
@@ -494,12 +515,14 @@ impl MainView {
                         .mb_n(space::_8)
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .min_w_0()
-                                .type_style(ts::BASE_MEDIUM)
-                                .fg(cx)
-                                .truncate()
-                                .child(status.clone()),
+                                .overflow_hidden()
+                                .child(status_text)
+                                .when(copy_address.is_some(), |slot| {
+                                    slot.child(crate::cell_bridge::fade_end(muted_bg))
+                                }),
                         )
                         .when_some(copy_address.clone(), |row, address| {
                             row.child(cell_button_tip(
@@ -520,12 +543,7 @@ impl MainView {
                                     }),
                             ))
                         })
-                        .squircle_look(
-                            radius::CARD,
-                            Look::new()
-                                .fill(ink(c::MUTED, cx))
-                                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-                        ),
+                        .squircle_look(radius::CARD, Look::new().fill(muted_bg)),
                 )
                 .child(
                     field()
@@ -605,21 +623,16 @@ impl MainView {
                             .mb_n(space::_4)
                             .child(
                                 div()
-                                    .type_style(ts::LABEL_MEDIUM)
+                                    .type_style(ts::LABEL)
                                     .muted_fg(cx)
                                     .child(tr(lang, "proxy.default_bypass.caption")),
                             )
                             .child(h_flex().gap_n(space::_6).flex_wrap().children(
                                 crate::domain::DEFAULT_PROXY_BYPASS.iter().map(|domain| {
-                                    Badge::new(*domain).variant(BadgeVariant::Outline)
+                                    Badge::new(*domain).variant(BadgeVariant::Secondary)
                                 }),
                             ))
-                            .squircle_look(
-                                radius::CARD,
-                                Look::new()
-                                    .fill(ink(c::MUTED, cx))
-                                    .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-                            ),
+                            .squircle_look(radius::CARD, Look::new().fill(ink(c::MUTED, cx))),
                     );
                 }
                 let validate_bypass_draft = draft.clone();
@@ -642,7 +655,7 @@ impl MainView {
                     .child(
                         div()
                             .py_n(space::_8)
-                            .type_style(ts::BASE_MEDIUM)
+                            .type_style(ts::BASE)
                             .fg(cx)
                             .child(tr(lang, "proxy.bypass")),
                     )
@@ -663,7 +676,7 @@ impl MainView {
                     .child(
                         div()
                             .py_n(space::_8)
-                            .type_style(ts::BASE_MEDIUM)
+                            .type_style(ts::BASE)
                             .fg(cx)
                             .child(tr(lang, "proxy.pac_script")),
                     )
@@ -686,15 +699,26 @@ impl MainView {
                 })
                 .title(tr(lang, "proxy.title"))
                 .width(px(640.))
-                .child(
+                .child(ScrollEdgeOverlay::new(
                     div()
-                        .id("system-proxy-dialog-scroll")
-                        .debug_selector(|| "system-proxy-dialog-scroll".into())
+                        .relative()
+                        .w_full()
                         .h(px(420.))
                         .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(content),
-                )
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("system-proxy-dialog-scroll")
+                                .debug_selector(|| "system-proxy-dialog-scroll".into())
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll_handle)
+                                .child(content),
+                        )
+                        .vertical_scrollbar(&scroll_handle),
+                    scroll_handle,
+                    ScrollEdgeMode::ListRims(popover_bg),
+                ))
                 .footer(
                     h_flex()
                         .justify_end()

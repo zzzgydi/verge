@@ -4,9 +4,9 @@ use cell_ui::palette as c;
 use cell_ui::theme::{ink, ink_alpha};
 use cell_ui::tokens::{icon as I, radius, role::line, space, style as ts};
 use cell_ui::{
-    Badge, BadgeVariant, Button as CellButton, Icon as CellIcon, Look, Segmented,
-    SettingsDivider, Surface, Switch as CellSwitch, Tone, TwExt as _, TwSurfaceExt as _, center_sq,
-    col_full, hstack, tip, vstack_full,
+    Badge, BadgeVariant, Button as CellButton, Icon as CellIcon, Look, Segmented, Surface,
+    Switch as CellSwitch, Tone, TwExt as _, TwSurfaceExt as _, center_sq, col_full, hstack, tip,
+    vstack_full,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -142,7 +142,6 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
     let style = HighlightStyle {
         color: Some(ink(c::PRIMARY, cx)),
         background_color: Some(ink(c::SELECTION, cx)),
-        font_weight: Some(FontWeight::MEDIUM),
         ..Default::default()
     };
     div()
@@ -202,7 +201,132 @@ pub(super) fn cell_segmented_box(debug_id: impl Into<SharedString>, seg: Segment
         .child(seg.glass(true))
 }
 
-/// Cell squircle monospace value chip (`c::CARD` fill + `c::HAIRLINE` border + tabular `Google Sans Code`).
+/// Dynamic progressive blur edge modes backed by `cell_bridge` (`top_frost`, `list_rims`, `icon_rims_x`).
+/// Reads live `ScrollHandle` offsets immediately after child prepaint (zero idle GPU cost at edges).
+#[derive(Clone, Copy)]
+pub(super) enum ScrollEdgeMode {
+    /// Sticky header frost (`top_frost`) at top seam + dynamic bottom `list_rims` (no duplicate top blur).
+    HeaderAndBottomRim(Hsla),
+    /// Dynamic top + bottom progressive blur rims (`list_rims`) for scrollable lists and dialogs.
+    ListRims(Hsla),
+    /// Dynamic left + right progressive blur rims (`icon_rims_x`) for horizontal scrollable strips.
+    StripRimsX(Hsla),
+}
+
+/// Non-intrusive scroll overlay element mirroring `cell_ui::ScrollBody`'s post-prepaint edge reader.
+pub(super) struct ScrollEdgeOverlay {
+    child: AnyElement,
+    handle: ScrollHandle,
+    mode: ScrollEdgeMode,
+}
+
+impl ScrollEdgeOverlay {
+    pub(super) fn new(
+        child: impl IntoElement,
+        handle: ScrollHandle,
+        mode: ScrollEdgeMode,
+    ) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            mode,
+        }
+    }
+}
+
+impl IntoElement for ScrollEdgeOverlay {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ScrollEdgeOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let overlay_div = match self.mode {
+            ScrollEdgeMode::HeaderAndBottomRim(tone) => {
+                let above = (-f32::from(self.handle.offset().y)).max(0.);
+                let max = f32::from(self.handle.max_offset().y);
+                let rest = (max - above).max(0.);
+                div()
+                    .size_full()
+                    .child(crate::cell_bridge::top_frost(tone, above, cx))
+                    .child(crate::cell_bridge::list_rims(tone, 0., rest, cx))
+            }
+            ScrollEdgeMode::ListRims(tone) => {
+                let above = (-f32::from(self.handle.offset().y)).max(0.);
+                let max = f32::from(self.handle.max_offset().y);
+                let rest = (max - above).max(0.);
+                div()
+                    .size_full()
+                    .child(crate::cell_bridge::list_rims(tone, above, rest, cx))
+            }
+            ScrollEdgeMode::StripRimsX(tone) => {
+                let scrolled = (-f32::from(self.handle.offset().x)).max(0.);
+                let max = f32::from(self.handle.max_offset().x);
+                let rest = (max - scrolled).max(0.);
+                div()
+                    .size_full()
+                    .child(crate::cell_bridge::icon_rims_x(tone, scrolled, rest, cx))
+            }
+        };
+        let mut overlay = overlay_div.into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
+/// Borderless tonal monospace value chip (`c::MUTED` well + smoothstep `fade_text`, zero nested border).
 pub(super) fn cell_mono_chip(
     debug_id: Option<&'static str>,
     text_id: impl Into<ElementId>,
@@ -218,22 +342,58 @@ pub(super) fn cell_mono_chip(
     div()
         .when_some(debug_id, |d, dbg| d.debug_selector(move || dbg.into()))
         .min_w_0()
+        .max_w(px(260.))
         .pxy(space::_10, space::_4)
         .child(
-            crate::pages::selectable_text(text_id, text)
-                .type_style(ts::LABEL.tabular())
-                .mono()
-                .text_color(fg),
+            div()
+                .id(text_id)
+                .min_w_0()
+                .child(crate::cell_bridge::fade_text(
+                    text,
+                    ts::LABEL.tabular(),
+                    true,
+                    fg,
+                    cx,
+                )),
         )
-        .squircle_look(
-            radius::CONTROL,
-            Look::new()
-                .fill(ink(c::CARD, cx))
-                .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-        )
+        .squircle_look(radius::SM, Look::new().fill(ink(c::MUTED, cx)))
 }
 
-/// Cell tonal status/error/warning notice surface (`radius::CARD` squircle + soft semantic wash).
+/// Borderless tonal monospace path/URL chip preserving the right-hand tail via `fade_text_tail`.
+pub(super) fn cell_mono_path_chip(
+    debug_id: Option<&'static str>,
+    text_id: impl Into<ElementId>,
+    text: String,
+    muted: bool,
+    max_width_px: f32,
+    cx: &App,
+) -> Surface<Div> {
+    let fg = if muted {
+        ink(c::MUTED_FOREGROUND, cx)
+    } else {
+        ink(c::FOREGROUND, cx)
+    };
+    div()
+        .when_some(debug_id, |d, dbg| d.debug_selector(move || dbg.into()))
+        .min_w_0()
+        .max_w(px(max_width_px))
+        .pxy(space::_10, space::_4)
+        .child(
+            div()
+                .id(text_id)
+                .min_w_0()
+                .child(crate::cell_bridge::fade_text_tail(
+                    text,
+                    ts::LABEL.tabular(),
+                    true,
+                    fg,
+                    cx,
+                )),
+        )
+        .squircle_look(radius::SM, Look::new().fill(ink(c::MUTED, cx)))
+}
+
+/// Borderless tonal status/error/warning notice surface (`radius::CARD` squircle + soft semantic wash).
 pub(super) fn cell_notice_banner(
     debug_id: &'static str,
     tone: Tone,
@@ -246,11 +406,6 @@ pub(super) fn cell_notice_banner(
         0.14
     } else {
         0.09
-    };
-    let border_alpha = if cell_ui::theme::is_dark(cx) {
-        0.34
-    } else {
-        0.26
     };
     hstack(space::_8)
         .debug_selector(move || debug_id.into())
@@ -268,12 +423,7 @@ pub(super) fn cell_notice_banner(
                 .whitespace_normal()
                 .child(text.into()),
         )
-        .squircle_look(
-            radius::CARD,
-            Look::new()
-                .fill(ink_alpha(tone, bg_alpha, cx))
-                .border(line::HAIRLINE, ink_alpha(tone, border_alpha, cx)),
-        )
+        .squircle_look(radius::CARD, Look::new().fill(ink_alpha(tone, bg_alpha, cx)))
 }
 
 /// A settings row owns presentation only; input state stays in retained entities.
@@ -359,26 +509,37 @@ impl RenderOnce for SettingRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let description_color = secondary_text_color(cx);
         let icon_color = ink(c::FOREGROUND, cx);
+        let fg_color = ink(c::FOREGROUND, cx);
+        let label_el = if self.highlight_terms.is_empty() {
+            crate::cell_bridge::fade_text(self.label, ts::BASE, false, fg_color, cx)
+        } else {
+            div()
+                .min_w_0()
+                .type_style(ts::BASE)
+                .text_color(fg_color)
+                .child(render_highlighted_text(
+                    &self.label,
+                    &self.highlight_terms,
+                    cx,
+                ))
+        };
         let label_column = v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(140.))
             .gap_n(space::_4)
-            .child(
-                div()
-                    .type_style(ts::BASE_MEDIUM)
-                    .fg(cx)
-                    .child(render_highlighted_text(
-                        &self.label,
-                        &self.highlight_terms,
-                        cx,
-                    )),
-            )
+            .child(label_el)
             .children(self.description.map(|text| {
-                div()
-                    .type_style(ts::NOTE)
-                    .text_color(description_color)
-                    .when(self.description_mono, |desc| desc.mono())
-                    .child(render_highlighted_text(&text, &self.highlight_terms, cx))
+                if self.description_mono && self.highlight_terms.is_empty() {
+                    crate::cell_bridge::fade_text_tail(text, ts::NOTE, true, description_color, cx)
+                } else {
+                    div()
+                        .min_w_0()
+                        .type_style(ts::NOTE)
+                        .text_color(description_color)
+                        .when(self.description_mono, |desc| desc.mono())
+                        .whitespace_normal()
+                        .child(render_highlighted_text(&text, &self.highlight_terms, cx))
+                }
             }));
 
         if self.in_dialog {
@@ -387,23 +548,25 @@ impl RenderOnce for SettingRow {
                     row.debug_selector(move || id.to_string())
                 })
                 .w_full()
-                .min_h_n(space::_48)
+                .min_h(px(52.))
                 .gap_n(space::_16)
-                .py_n(space::_10)
+                .py_n(space::_12)
                 .items_center()
+                .flex_wrap()
                 .border_b_1()
-                .border_color(ink(c::HAIRLINE, cx))
+                .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                 .when_some(self.icon, |row, glyph| {
                     row.child(center_sq(space::_20).child(glyph.el(I::XL, icon_color)))
                 })
                 .child(label_column)
                 .child(
                     h_flex()
-                        .min_w(px(200.))
+                        .min_w(px(160.))
                         .max_w(px(320.))
                         .flex_shrink_0()
                         .items_center()
                         .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .children(self.children),
                 );
@@ -414,19 +577,23 @@ impl RenderOnce for SettingRow {
                 row.debug_selector(move || id.to_string())
             })
             .w_full()
-            .min_h_n(space::_48)
-            .pxy(space::_20, space::_14)
+            .min_h(px(54.))
+            .pxy(space::_20, space::_12)
             .gap_n(space::_16)
             .items_center()
+            .flex_wrap()
             .when_some(self.icon, |row, glyph| {
                 row.child(center_sq(space::_20).child(glyph.el(I::XL, icon_color)))
             })
             .child(label_column)
             .child(
                 h_flex()
+                    .min_w_0()
+                    .max_w_full()
                     .flex_shrink_0()
                     .items_center()
                     .justify_end()
+                    .flex_wrap()
                     .gap_n(space::_8)
                     .children(self.children),
             )
@@ -579,7 +746,7 @@ impl RenderOnce for SettingsSection {
         let section_debug_id = section_id.clone();
         let badge_debug_id: SharedString = format!("{section_id}-category-badge").into();
 
-        // Editorial Cell SettingsSection header (style::TITLE + optional Badge + style::NOTE subtitle)
+        // Editorial Cell SettingsSection header (style::PROSE + optional Badge + style::NOTE subtitle)
         let header = v_flex()
             .w_full()
             .px_n(space::_4)
@@ -590,7 +757,7 @@ impl RenderOnce for SettingsSection {
                     .gap_n(space::_8)
                     .child(
                         div()
-                            .type_style(ts::TITLE)
+                            .type_style(ts::PROSE)
                             .fg(cx)
                             .child(render_highlighted_text(
                                 &self.title,
@@ -623,11 +790,12 @@ impl RenderOnce for SettingsSection {
                 )
             });
 
-        // Cell tonal squircle card (c::MUTED + radius::SURFACE + SettingsDivider::inset between entries)
+        // Unified rounded list group (`radius::CARD`, `c::CARD`, single outer `HAIRLINE_SUBTLE`,
+        // inset `mx(20px)` hairline dividers between adjacent entries — zero nested border soup).
         let mut card_body = col_full();
         for (idx, entry) in self.entries.into_iter().enumerate() {
             if idx > 0 {
-                card_body = card_body.child(SettingsDivider::inset(cx));
+                card_body = card_body.child(crate::cell_bridge::cell_list_divider(cx));
             }
             match entry {
                 SectionEntry::Row(row) => {
@@ -644,14 +812,14 @@ impl RenderOnce for SettingsSection {
             }
         }
         let card = card_body.squircle_look(
-            radius::SURFACE,
+            radius::CARD,
             Look::new()
-                .fill(ink(c::MUTED, cx))
-                .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                .fill(ink(c::CARD, cx))
+                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
                 .clip(),
         );
 
-        vstack_full(space::_12)
+        vstack_full(space::_10)
             .id(section_id)
             .debug_selector(move || section_debug_id.to_string())
             .child(header)

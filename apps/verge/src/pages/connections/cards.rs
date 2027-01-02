@@ -3,19 +3,18 @@ use std::rc::Rc;
 use cell_ui::{
     Badge, BadgeVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _,
     palette as c,
-    theme::{ink, is_dark},
+    theme::{ink, ink_alpha, is_dark},
     tip,
     tokens::{icon as I, role::line, space, style},
 };
 use gpui_kit::component::{
-    h_flex,
-    scroll::Scrollbar,
-    v_flex, v_virtual_list,
+    VirtualListScrollHandle, h_flex, scroll::Scrollbar, v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
     appearance::metrics,
+    cell_bridge,
     domain::{Connection, ProxySnapshot},
     format,
     i18n::{Lang, tr},
@@ -273,8 +272,87 @@ pub fn is_direct_chain(connection: &Connection, proxies: Option<&ProxySnapshot>)
     is_direct_connection(connection, proxies)
 }
 
+struct CardListRims {
+    child: AnyElement,
+    handle: VirtualListScrollHandle,
+    tone: Hsla,
+}
+
+impl IntoElement for CardListRims {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for CardListRims {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let base = self.handle.base_handle();
+        let scrolled = (-f32::from(base.offset().y)).max(0.);
+        let rest = (f32::from(base.max_offset().y) - scrolled).max(0.);
+        let mut overlay = div()
+            .size_full()
+            .child(cell_bridge::top_frost(self.tone, scrolled, cx))
+            .child(cell_bridge::list_rims(self.tone, 0., rest, cx))
+            .into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
 pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
+    let card_tone = ink(c::CARD, cx);
     let (items, sizes, tab, layout) = {
         let table = view.connections_table.read(cx);
         let delegate = table.delegate();
@@ -445,14 +523,20 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     )
     .track_scroll(&view.connections_scroll);
 
+    let rimmed_list = CardListRims {
+        child: list.into_any_element(),
+        handle: view.connections_scroll.clone(),
+        tone: card_tone,
+    };
+
     div()
         .debug_selector(|| "connections-card-list".into())
         .relative()
         .flex_1()
         .min_h_0()
         .overflow_hidden()
-        .bg_canvas(cx)
-        .child(list)
+        .bg_card(cx)
+        .child(rimmed_list)
         .child(Scrollbar::vertical(&view.connections_scroll))
         .into_any_element()
 }
@@ -538,15 +622,14 @@ fn render_connection_row(
         .pr_n(metrics::PAGE_INSET)
         .when(selected, |el| el.bg_tone(c::SIDEBAR_SELECTED, cx))
         .when(!selected && nested, |el| {
-            el.bg_tone_alpha(c::MUTED, 0.55, cx)
+            el.bg_tone_alpha(c::MUTED, 0.34, cx)
         })
         .when(!selected && !nested, |el| el.bg_card(cx))
-        .when(!nested || is_last_child, |el| el.hairline_b(cx))
         .hover(|style| {
             if selected {
                 style.bg(ink(c::SIDEBAR_SELECTED, cx))
             } else {
-                style.bg(ink(c::ACCENT, cx))
+                style.bg(ink_alpha(c::ACCENT, 0.65, cx))
             }
         })
         .cursor_pointer()
@@ -585,17 +668,37 @@ fn render_connection_row(
                             div()
                                 .id(target_id)
                                 .flex_1()
-                                .truncate_line()
-                                .type_style(style::LABEL_MEDIUM)
-                                .fg(cx)
-                                .child(host_port)
-                                .tooltip(tip(target_tooltip)),
+                                .min_w_0()
+                                .tooltip(tip(target_tooltip))
+                                .child(
+                                    cell_bridge::fade_text(
+                                        host_port,
+                                        style::LABEL,
+                                        false,
+                                        ink(c::FOREGROUND, cx),
+                                        cx,
+                                    )
+                                    .w_full(),
+                                ),
                         )
                         .when(!nested, |el| el.child(outbound_badge(outbound, lang, cx)))
                         .when(!connection.process.is_empty(), |el| {
+                            let proc_name = connection.process.clone();
                             el.child(
-                                Badge::new(connection.process.clone())
-                                    .variant(BadgeVariant::Outline),
+                                div()
+                                    .flex_none()
+                                    .max_w_n(124.)
+                                    .overflow_hidden()
+                                    .px_n(space::_8)
+                                    .py_n(space::_2)
+                                    .child(cell_bridge::fade_text(
+                                        proc_name,
+                                        style::CAPTION,
+                                        false,
+                                        ink(c::MUTED_FOREGROUND, cx),
+                                        cx,
+                                    ))
+                                    .capsule_look(Look::new().fill(ink(c::MUTED, cx))),
                             )
                         }),
                 )
@@ -673,11 +776,19 @@ fn render_connection_row(
                             el.child(
                                 div()
                                     .id(rule_id)
-                                    .truncate_line()
-                                    .type_style(style::CAPTION)
-                                    .muted_fg(cx)
-                                    .child(rule)
-                                    .tooltip(tip(rule_tip)),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .tooltip(tip(rule_tip))
+                                    .child(
+                                        cell_bridge::fade_text(
+                                            rule,
+                                            style::CAPTION,
+                                            false,
+                                            ink(c::MUTED_FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    ),
                             )
                         }),
                 )
@@ -707,8 +818,19 @@ fn render_connection_row(
                     .left_0()
                     .top_0()
                     .bottom_0()
-                    .w_n(2.5)
-                    .bg(accent),
+                    .w_n(2.)
+                    .bg(accent.opacity(if selected { 0.95 } else { 0.72 })),
+            )
+        })
+        .when(!nested || is_last_child, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(metrics::PAGE_INSET))
+                    .right(px(metrics::PAGE_INSET))
+                    .bottom_0()
+                    .h_n(line::HAIRLINE)
+                    .bg_tone(c::HAIRLINE_SUBTLE, cx),
             )
         })
         .when(nested, |el| {
@@ -719,10 +841,10 @@ fn render_connection_row(
                     })
                     .absolute()
                     .left(px(GROUP_CHILD_INDENT))
-                    .right_0()
+                    .right(px(metrics::PAGE_INSET))
                     .top_0()
                     .h_n(line::HAIRLINE)
-                    .bg_tone(c::HAIRLINE, cx),
+                    .bg_tone(c::HAIRLINE_SUBTLE, cx),
             )
         })
         .into_any_element()
@@ -767,15 +889,14 @@ fn render_group_header(
         .justify_between()
         .when(selected, |el| el.bg_tone(c::SIDEBAR_SELECTED, cx))
         .when(!selected && expanded, |el| {
-            el.bg_tone_alpha(c::MUTED, 0.72, cx)
+            el.bg_tone_alpha(c::MUTED, 0.40, cx)
         })
         .when(!selected && !expanded, |el| el.bg_card(cx))
-        .when(!expanded || count == 0, |el| el.hairline_b(cx))
         .hover(|style| {
             if selected {
                 style.bg(ink(c::SIDEBAR_SELECTED, cx))
             } else {
-                style.bg(ink(c::ACCENT, cx))
+                style.bg(ink_alpha(c::ACCENT, 0.65, cx))
             }
         })
         .cursor_pointer()
@@ -812,11 +933,16 @@ fn render_group_header(
                                         .id(SharedString::from(format!(
                                             "conn-group-title-{group_ix}"
                                         )))
-                                        .truncate_line()
-                                        .type_style(style::CHAT_MEDIUM)
-                                        .fg(cx)
-                                        .child(title)
-                                        .tooltip(tip(title_tip)),
+                                        .min_w_0()
+                                        .flex_shrink(1.)
+                                        .tooltip(tip(title_tip))
+                                        .child(cell_bridge::fade_text(
+                                            title,
+                                            style::CHAT,
+                                            false,
+                                            ink(c::FOREGROUND, cx),
+                                            cx,
+                                        )),
                                 )
                                 .child(outbound_badge(outbound, lang, cx))
                                 .child(
@@ -825,22 +951,27 @@ fn render_group_header(
                                 )
                                 .when(!radar && !subtitle.is_empty(), |el| {
                                     el.child(
-                                        div()
-                                            .truncate_line()
-                                            .type_style(style::CAPTION)
-                                            .muted_fg(cx)
-                                            .child(subtitle.clone()),
+                                        cell_bridge::fade_text(
+                                            subtitle.clone(),
+                                            style::CAPTION,
+                                            false,
+                                            ink(c::MUTED_FOREGROUND, cx),
+                                            cx,
+                                        )
+                                        .flex_1(),
                                     )
                                 }),
                         )
                         .when(radar && !subtitle.is_empty(), |col| {
                             col.child(
-                                div()
-                                    .w_full()
-                                    .truncate_line()
-                                    .type_style(style::CAPTION)
-                                    .muted_fg(cx)
-                                    .child(subtitle),
+                                cell_bridge::fade_text(
+                                    subtitle,
+                                    style::CAPTION,
+                                    false,
+                                    ink(c::MUTED_FOREGROUND, cx),
+                                    cx,
+                                )
+                                .w_full(),
                             )
                         }),
                 ),
@@ -895,7 +1026,7 @@ fn render_group_header(
                                     })
                                     .whitespace_nowrap()
                                     .text_center()
-                                    .type_style(style::CAPTION_MEDIUM.tabular().in_line(12.))
+                                    .type_style(style::CAPTION.tabular().in_line(12.))
                                     .mono()
                                     .muted_fg(cx)
                                     .child(format!("{pct}%")),
@@ -944,14 +1075,25 @@ fn render_group_header(
         .w_full()
         .h(height)
         .child(row)
+        .when(!expanded || count == 0, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(metrics::PAGE_INSET))
+                    .right(px(metrics::PAGE_INSET))
+                    .bottom_0()
+                    .h_n(line::HAIRLINE)
+                    .bg_tone(c::HAIRLINE_SUBTLE, cx),
+            )
+        })
         .child(
             div()
                 .absolute()
                 .left_0()
                 .top_0()
                 .bottom_0()
-                .w_n(2.5)
-                .bg(accent),
+                .w_n(2.)
+                .bg(accent.opacity(if selected { 0.95 } else { 0.72 })),
         )
         .into_any_element()
 }
@@ -969,23 +1111,42 @@ pub fn chain_pill(
     id: SharedString,
     label: String,
     outbound: ConnectionOutboundKind,
-    _cx: &App,
+    cx: &App,
 ) -> impl IntoElement {
+    let wash = if is_dark(cx) { 0.16 } else { 0.11 };
+    let tone = match outbound {
+        ConnectionOutboundKind::Proxy => c::PRIMARY,
+        ConnectionOutboundKind::Direct => c::SUCCESS,
+        ConnectionOutboundKind::Tailscale => c::WARNING,
+    };
+    let fg = ink(tone, cx);
+    let bg = ink_alpha(tone, wash, cx);
     let tip_text = label.clone();
     div()
         .id(id)
         .flex_none()
         .max_w_n(220.)
+        .min_w_0()
         .overflow_hidden()
         .tooltip(tip(tip_text))
-        .child(Badge::new(label).variant(outbound_badge_variant(outbound)))
+        .child(
+            h_flex()
+                .max_w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .px_n(space::_8)
+                .py_n(space::_2)
+                .child(cell_bridge::fade_text(label, style::CAPTION, false, fg, cx))
+                .capsule_look(Look::new().fill(bg)),
+        )
 }
 
 pub fn live_rate_group(up_rate: u64, down_rate: u64, cx: &App) -> Div {
     h_flex()
         .shrink0()
         .gap_n(space::_6)
-        .type_style(style::CAPTION_MEDIUM.tabular())
+        .type_style(style::CAPTION.tabular())
         .mono()
         .when(up_rate > 0, |el| {
             el.child(

@@ -15,6 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::assets::Assets;
+use cell_ui::{TwExt as _, tokens::style};
 
 use crate::domain::{
     AppCommand, AppCommandOutput, CommandActor, CommandApproval, CommandContext, CommandRisk,
@@ -279,23 +280,20 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_semibold()
+                                    .type_style(style::HEAD)
                                     .text_color(cx.theme().foreground)
                                     .child(app_name),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .font_features(crate::appearance::tabular_nums())
+                                    .type_style(style::LABEL.tabular())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(version_text),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_style(style::NOTE)
                             .text_center()
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "about.tagline")),
@@ -313,7 +311,7 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(tr(lang, "about.author")),
                             )
@@ -326,8 +324,7 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                                         h_flex()
                                             .items_center()
                                             .gap_1()
-                                            .text_xs()
-                                            .font_medium()
+                                            .type_style(style::LABEL)
                                             .child("zzzgydi")
                                             .child(Icon::new(IconName::ExternalLink).xsmall()),
                                     )
@@ -343,13 +340,13 @@ pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(tr(lang, "about.license")),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().foreground)
                                     .child(tr(lang, "about.license_value")),
                             ),

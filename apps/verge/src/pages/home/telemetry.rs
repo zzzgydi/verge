@@ -912,7 +912,7 @@ impl Render for TrafficChartView {
                             .text_system()
                             .shape_line(
                                 SharedString::from(label.to_owned()),
-                                px(12.),
+                                px(style::LABEL.size),
                                 &[run],
                                 None,
                             )
@@ -1552,8 +1552,8 @@ impl Render for TelemetryKpiStrip {
             render_number_flow(
                 &self.download_flow,
                 mono_font.clone(),
-                px(28.),
-                px(36.),
+                px(style::PAGE.size),
+                px(style::PAGE.line),
                 download_color,
                 window,
             ),
@@ -1569,8 +1569,8 @@ impl Render for TelemetryKpiStrip {
             render_number_flow(
                 &self.upload_flow,
                 mono_font.clone(),
-                px(28.),
-                px(36.),
+                px(style::PAGE.size),
+                px(style::PAGE.line),
                 upload_color,
                 window,
             ),
@@ -1585,8 +1585,8 @@ impl Render for TelemetryKpiStrip {
             render_number_flow(
                 &self.latency_flow,
                 mono_font.clone(),
-                px(28.),
-                px(36.),
+                px(style::PAGE.size),
+                px(style::PAGE.line),
                 latency_color,
                 window,
             ),
@@ -1605,8 +1605,8 @@ impl Render for TelemetryKpiStrip {
             render_number_flow(
                 &self.connections_flow,
                 mono_font,
-                px(28.),
-                px(36.),
+                px(style::PAGE.size),
+                px(style::PAGE.line),
                 ink(c::FOREGROUND, cx),
                 window,
             ),
@@ -1695,6 +1695,7 @@ fn kpi_cell(
 ) -> Stateful<Div> {
     let tooltip_subtitle = subtitle.clone();
     let aria_text = format!("{label}: {value_text} ({subtitle})");
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
     v_flex()
         .id(id)
         .debug_selector(move || id.into())
@@ -1709,21 +1710,19 @@ fn kpi_cell(
         .child(
             h_flex()
                 .h(px(16.))
+                .min_w_0()
                 .gap_n(space::_4)
                 .items_center()
-                .type_style(style::CAPTION_MEDIUM)
-                .muted_fg(cx)
                 .when_some(icon, |row, element| row.child(element))
-                .child(label),
+                .child(
+                    cell_bridge::fade_text(label, style::CAPTION, false, muted_fg, cx).flex_1(),
+                ),
         )
         .child(value_element)
         .child(
-            div()
+            cell_bridge::fade_text(subtitle, style::CAPTION.tabular(), false, muted_fg, cx)
                 .id((id, 1usize))
-                .type_style(style::CAPTION.tabular())
-                .muted_fg(cx)
-                .truncate()
-                .child(subtitle)
+                .w_full()
                 .tooltip(tip(tooltip_subtitle.clone())),
         )
 }

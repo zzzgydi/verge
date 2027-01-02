@@ -23,12 +23,15 @@ component builds 1:1 on the locally vendored **Cell Desktop GPUI Design System**
 Embedded fonts live under `crates/cell-ui/fonts/ttf/` and are registered via
 `cell_ui::install_fonts(cx)`:
 
-- **UI Face**: `Cell Sans` (Regular 400 & Medium 500 only — two-weight discipline;
+- **UI Face**: `Cell Sans` (thin-editorial **Regular 400** default across every page, header,
+  row, metric, badge, and label; Medium 500 reserved solely for minimal showcase anchors;
   Latin variant `Cell Sans Latin` for `ja` / `zh-Hant` fallbacks).
 - **Monospace Face**: `Google Sans Code` for rates, latencies, ports, versions, rule
   payloads, logs, and token symbols.
 - **OpenType Tabular Numerals**: Apply `.tabular()` (`tnum`) to every live metric so
-  digits stay rock-steady during 1 Hz updates.
+  digits stay rock-steady during 1 Hz / 120Hz updates.
+- **Zero Hardcoded Sizes/Weights**: All production UI text flows strictly through
+  `cell_ui::TwExt::type_style(style::*)` (enforced by Shackles Gate 11).
 
 | Token (`cell_ui::tokens::style`) | Size / Line (px) | Weight | Usage |
 | --- | --- | --- | --- |
@@ -82,9 +85,18 @@ render time by `cell_ui::theme::ink(tone, cx)`. Never hard-code RGB literals in 
 - **Liquid Glass (`cell_ui::frosted`)**: Single-pass GPU refraction, `blur(8px)`,
   `saturate(150%)`, bevel speculars, and cutout shadows — automatically falling back
   to opaque `skin::floating(cx)` when Reduce Transparency is enabled or on Linux.
-- **Progressive Blur Edges (`FrostEdge`)**: `DashboardPanel` mounts `HeaderFrost` and
-  `FooterFrost` (`cell_ui::primitives::soft_edge`) behind floating 48px headers so
-  scrolled content dissolves smoothly without hard clipping borders.
+- **Progressive Blur Edges & Text Fade (`cell_bridge::*`)**: Sticky headers wear
+  `top_frost`, scrollable lists wear `list_rims` (once per outer viewport, zero per-row
+  blur cost), horizontal strips wear `icon_rims_x`, and overflowing single-line labels
+  replace blunt `...` ellipsis cliffs with smoothstep per-glyph `fade_text` /
+  `fade_text_tail` and 5-stop Oklab `fade_start` / `fade_end` flanking icons.
+- **Zero-Hard-Edge Optical Blur Count (`number_flow.rs`)**: 17-tap normalized anisotropic
+  Gaussian glyph painter via `ShapedLine::paint` + `with_element_opacity` in a single
+  unclipped canvas (zero screen-space framebuffer blur cuts, zero neighbor bleed;
+  enforced by Shackles Gate 12).
+- **120Hz ProMotion Telemetry & MitM Flows**: `TrafficChartView` and MitM `flows.rs`
+  bind directly to GPUI `window.request_animation_frame()` with `O(1)` lookup indices,
+  `SharedString` `RowDisplay` caching, and 120Hz animated flow insertions.
 - **Core Controls**:
   - **Buttons**: Cream capsule `Button` (`Primary`, `Secondary`, `Danger`, `Photon`,
     `Glass`, `Muted`, `Ghost`, `Selected`, `Dashed`, `Icon` 36×36 circle).

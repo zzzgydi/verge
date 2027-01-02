@@ -158,4 +158,22 @@ else
   printf '%s\n' "$SPARKLES_HITS" | head -n 20 >&2
 fi
 
+# Gate 11: Zero hardcoded text sizes or heavy font weights in production UI files (Cell Desktop thin-editorial scale only).
+RAW_TYPE_HITS="$(grep -rnE "text_size\(|text_(2xs|xs|sm|base|lg|xl|2xl|3xl)\(|font_(semibold|bold|extrabold|black)|FontWeight::(BOLD|SEMIBOLD|EXTRA_BOLD|BLACK)" apps/verge/src/ --exclude='tests.rs' --exclude='dialog_mechanism_tests.rs' --exclude='cell_bridge.rs' 2>/dev/null || true)"
+if [[ -z "$RAW_TYPE_HITS" ]]; then
+  pass "Zero hardcoded text sizes or bold/semibold weights in apps/verge/src/ (Cell thin-editorial scale)"
+else
+  fail "Found hardcoded typography in apps/verge/src/ (use cell_ui::TwExt::type_style(style::*)):"
+  printf '%s\n' "$RAW_TYPE_HITS" | head -n 40 >&2
+fi
+
+# Gate 12: Zero screen-space backdrop blur inside number_flow.rs (isolated ShapedLine Gaussian painter only).
+NF_BLUR_HITS="$(grep -rnE "paint_smooth_backdrop_blur|paint_backdrop_blur|optical_blur_overlay" apps/verge/src/pages/home/number_flow.rs 2>/dev/null || true)"
+if [[ -z "$NF_BLUR_HITS" ]]; then
+  pass "Zero screen-space backdrop blur hard cuts in number_flow.rs"
+else
+  fail "Found screen-space backdrop blur in number_flow.rs:"
+  printf '%s\n' "$NF_BLUR_HITS" >&2
+fi
+
 exit "$FAILED"

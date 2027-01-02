@@ -7,13 +7,19 @@ use crate::{
 };
 use cell_ui::palette as c;
 use cell_ui::prelude::{
-    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Icon as CellIcon,
-    Menu as CellMenu, MenuItem, Placement, SearchField, Side, TwExt as _, TwSurfaceExt as _, ink,
+    Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Icon as CellIcon, Look,
+    Menu as CellMenu, MenuItem, Placement, SearchField, Side, TwExt as _, TwSurfaceExt as _,
+    click_row, ink,
 };
-use cell_ui::tip;
-use cell_ui::tokens::{icon as I, role::line, space, style};
+use cell_ui::theme::is_dark;
+use cell_ui::tokens::{
+    icon as I,
+    role::{control, line},
+    space, style,
+};
+use cell_ui::{skin, tip};
 use gpui_kit::component::{
-    h_flex,
+    ActiveTheme as _, h_flex,
     input::{InputEvent, InputState},
     v_flex,
 };
@@ -284,27 +290,67 @@ struct PillTrigger {
 
 impl RenderOnce for PillTrigger {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let dark = is_dark(cx);
+        let primary = cx.theme().primary;
+        let (fg, glyph, look) = if self.is_open {
+            (
+                ink(c::FOREGROUND, cx),
+                if self.active { primary } else { ink(c::GLYPH, cx) },
+                Look::new()
+                    .fill(ink(c::SIDEBAR_SELECTED, cx))
+                    .shadows(skin::selected(cx)),
+            )
+        } else if self.active {
+            (
+                primary,
+                primary,
+                Look::new()
+                    .fill(primary.opacity(if dark { 0.16 } else { 0.10 }))
+                    .hover(primary.opacity(if dark { 0.22 } else { 0.15 }))
+                    .press(primary.opacity(if dark { 0.26 } else { 0.18 })),
+            )
+        } else {
+            (
+                ink(c::MUTED_FOREGROUND, cx),
+                ink(c::GLYPH, cx),
+                Look::new()
+                    .fill(ink(c::MUTED, cx))
+                    .hover(ink(c::ACCENT_PRESSED, cx))
+                    .press(ink(c::ACCENT_PRESSED, cx)),
+            )
+        };
+        let on_click = self.on_click;
         div()
             .id(self.id)
             .debug_selector(move || self.debug_id.to_string())
             .flex_shrink_0()
             .tooltip(tip(self.tooltip_text))
-            .child(cell_bridge::cell_menu_pill_trigger(
-                self.btn_id,
-                self.label,
-                Some(self.icon),
-                self.active,
-                self.is_open,
-                self.on_click,
-                cx,
-            ))
+            .child(
+                click_row(self.btn_id, space::_6)
+                    .h_n(control::SMALL)
+                    .px_n(space::_12)
+                    .cursor_pointer()
+                    .type_style(style::LABEL)
+                    .text_color(fg)
+                    .child(self.icon.el(I::SM, glyph))
+                    .child(cell_bridge::fade_text(
+                        self.label,
+                        style::LABEL,
+                        false,
+                        fg,
+                        cx,
+                    ))
+                    .child(CellIcon::ChevronDown.el(I::XS, ink(c::MUTED_FOREGROUND, cx)))
+                    .on_click(move |ev, window, cx| on_click(ev, window, cx))
+                    .capsule_look(look),
+            )
     }
 }
 
 pub(super) fn render(
     group: usize,
     page: &mut ProxyPage,
-    hairline: Hsla,
+    _hairline: Hsla,
     window: &mut Window,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
@@ -370,18 +416,18 @@ pub(super) fn render(
         .w_full()
         .min_w_0()
         .items_center()
-        .gap_n(space::_6)
+        .gap_n(space::_8)
         .child(
             div()
                 .id(SharedString::from(format!("proxy-group-title-{group}")))
                 .debug_selector(move || format!("proxy-group-title-{group}"))
                 .grow()
-                .mr_n(space::_4)
-                .truncate_line()
-                .type_style(style::BASE_MEDIUM)
-                .fg(cx)
+                .mr_n(space::_6)
                 .tooltip(tip(title_tip))
-                .child(name),
+                .child(
+                    cell_bridge::fade_text(name, style::BASE, false, ink(c::FOREGROUND, cx), cx)
+                        .w_full(),
+                ),
         )
         .child(super::rail::render_inline(
             group,
@@ -494,11 +540,11 @@ pub(super) fn render(
         .w_full()
         .pl_n(MIDDLE_PANE_LEFT_INSET)
         .pr_n(MIDDLE_PANE_RIGHT_INSET)
-        .py_n(space::_10)
-        .gap_n(space::_8)
+        .py_n(space::_12)
+        .gap_n(space::_10)
         .bg_canvas(cx)
         .border_b_1()
-        .border_color(hairline)
+        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
         .child(identity_row)
         .when(page.filters_expanded, |band| {
             band.child(render_filters(group, page, window, cx))
@@ -551,7 +597,7 @@ fn render_filters(
     };
     let filter_label: SharedString =
         fmt(lang, "proxies.filter_trigger", &[("value", &filter_value)]).into();
-    let divider_color = ink(c::HAIRLINE, cx);
+    let divider_color = ink(c::HAIRLINE_SUBTLE, cx);
 
     let sort_dropdown = {
         let sort_label_tip = sort_label.clone();
@@ -697,7 +743,7 @@ fn render_filters(
         .w_full()
         .min_w_0()
         .items_center()
-        .gap_n(space::_6)
+        .gap_n(space::_8)
         .child(
             div()
                 .debug_selector(move || format!("group-search-{group}"))

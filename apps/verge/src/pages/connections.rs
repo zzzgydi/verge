@@ -8,13 +8,15 @@ use std::{
 };
 
 use crate::appearance::metrics;
-use crate::cell_bridge::{cell_dropdown, cell_menu_pill_trigger};
+use crate::cell_bridge::{
+    cell_dropdown, cell_list_group, cell_menu_pill_trigger, fade_text,
+};
 use crate::domain::{Connection, ConnectionPinCandidates, ConnectionSnapshot, ProxySnapshot};
 use crate::ui::UiAction;
 use cell_ui::{
     Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, Empty, Icon as CellIcon,
-    Look, Menu, MenuItem, Placement, SearchField, SegmentItem, Segmented, Shown, Side, TwExt as _,
-    TwSurfaceExt as _, motion as cell_motion, palette as c, popup, skin,
+    Look, Menu, MenuItem, Placement, ScrollBody, SearchField, SegmentItem, Segmented, Shown, Side,
+    TwExt as _, TwSurfaceExt as _, motion as cell_motion, palette as c, popup, skin,
     theme::{ink, ink_alpha, is_dark},
     tip,
     tokens::{
@@ -29,7 +31,6 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     dialog::DialogButtonProps,
     h_flex,
-    scroll::ScrollableElement as _,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
     v_flex,
 };
@@ -1318,7 +1319,7 @@ impl TableDelegate for ConnectionsDelegate {
             .flex()
             .items_center()
             .when((4..=7).contains(&col_ix), |el| el.justify_end())
-            .type_style(style::CAPTION_MEDIUM)
+            .type_style(style::CAPTION)
             .muted_fg(cx)
             .child(self.columns[col_ix].name.clone())
     }
@@ -1369,11 +1370,8 @@ impl TableDelegate for ConnectionsDelegate {
         };
         let is_active = self.tab == ConnectionTab::Active;
         let text = |content: String| {
-            div()
-                .type_style(style::LABEL)
-                .truncate_line()
-                .fg(cx)
-                .child(content)
+            fade_text(content, style::LABEL, false, ink(c::FOREGROUND, cx), cx)
+                .w_full()
                 .into_any_element()
         };
         match col_ix {
@@ -1386,13 +1384,12 @@ impl TableDelegate for ConnectionsDelegate {
                 let target = connection_target(connection);
                 div()
                     .id(SharedString::from(format!("conn-target-{}", connection.id)))
-                    .type_style(style::LABEL_MEDIUM)
-                    .truncate_line()
-                    .tone_fg(c::PRIMARY, cx)
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
-                    .hover(|style| style.underline())
-                    .child(target.clone())
-                    .tooltip(tip(target))
+                    .hover(|style| style.opacity(0.75))
+                    .tooltip(tip(target.clone()))
+                    .child(fade_text(target, style::LABEL, false, ink(c::PRIMARY, cx), cx).w_full())
                     .into_any_element()
             }
             2 => text(if connection.rule_payload.is_empty() {
@@ -1428,11 +1425,7 @@ impl TableDelegate for ConnectionsDelegate {
                     c::PRIMARY
                 };
                 div()
-                    .type_style(if value > 0 {
-                        style::LABEL_MEDIUM.tabular()
-                    } else {
-                        style::LABEL.tabular()
-                    })
+                    .type_style(style::LABEL.tabular())
                     .mono()
                     .when(value > 0, |el| el.tone_fg(active_tone, cx))
                     .when(value == 0, |el| el.muted_fg(cx))
@@ -1458,7 +1451,7 @@ impl TableDelegate for ConnectionsDelegate {
                             .px_n(space::_8)
                             .centered()
                             .cursor_pointer()
-                            .type_style(style::CAPTION_MEDIUM)
+                            .type_style(style::CAPTION)
                             .destructive_fg(cx)
                             .child(tr(self.language, "connections.close"))
                             .on_click(move |_, _, cx| {
@@ -1512,7 +1505,7 @@ impl TableDelegate for ConnectionsDelegate {
 
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let hairline = ink(c::HAIRLINE, cx);
+    let hairline = ink(c::HAIRLINE_SUBTLE, cx);
     let content_width = available_content_width(view, window);
     let narrow = content_width < metrics::CONNECTIONS_NARROW_BREAKPOINT;
     let compact_topbar = content_width < 1040.0;
@@ -1581,7 +1574,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .px_n(space::_10)
             .centered()
             .gap_n(space::_6)
-            .type_style(style::LABEL_MEDIUM)
+            .type_style(style::LABEL)
             .text_color(ink(c::DESTRUCTIVE, cx))
             .when(close_all_disabled, |el| el.opacity(0.45).cursor_not_allowed())
             .when(!close_all_disabled, |el| {
@@ -1611,7 +1604,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .px_n(space::_10)
             .centered()
             .gap_n(space::_6)
-            .type_style(style::LABEL_MEDIUM)
+            .type_style(style::LABEL)
             .fg(cx)
             .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
             .when(!disabled, |el| {
@@ -1980,7 +1973,7 @@ fn render_summary_strip(
                         .child(
                             div()
                                 .shrink0()
-                                .type_style(style::TITLE.tabular())
+                                .type_style(style::PROSE.tabular().in_line(22.))
                                 .mono()
                                 .fg(cx)
                                 .child(format::bytes(up_total.saturating_add(down_total))),
@@ -1989,7 +1982,7 @@ fn render_summary_strip(
                             h_flex()
                                 .min_w_0()
                                 .gap_n(space::_6)
-                                .type_style(style::CAPTION_MEDIUM.tabular())
+                                .type_style(style::CAPTION.tabular())
                                 .mono()
                                 .child(
                                     div()
@@ -1999,10 +1992,13 @@ fn render_summary_strip(
                                 )
                                 .child(div().whisper_fg(cx).child("·"))
                                 .child(
-                                    div()
-                                        .truncate_line()
-                                        .tone_fg(c::PRIMARY, cx)
-                                        .child(format!("↓ {}", format::bytes(down_total))),
+                                    fade_text(
+                                        format!("↓ {}", format::bytes(down_total)),
+                                        style::CAPTION.tabular(),
+                                        true,
+                                        ink(c::PRIMARY, cx),
+                                        cx,
+                                    ),
                                 ),
                         ),
                 ),
@@ -2083,7 +2079,7 @@ fn outbound_split_chip(
         )
         .child(
             div()
-                .type_style(style::TITLE.tabular())
+                .type_style(style::PROSE.tabular().in_line(22.))
                 .mono()
                 .fg(cx)
                 .child(count.to_string()),
@@ -2463,7 +2459,7 @@ fn pause_button(
         .gap_n(space::_6)
         .cursor_pointer()
         .tooltip(tip(label))
-        .type_style(style::LABEL_MEDIUM)
+        .type_style(style::LABEL)
         .text_color(fg)
         .child(icon.el(I::SM, if paused { fg } else { ink(c::GLYPH, cx) }))
         .when(!compact, |el| el.child(label))
@@ -2686,11 +2682,7 @@ fn inspector_toggle_button(
         .centered()
         .gap_n(space::_6)
         .tooltip(tip(tip_text))
-        .type_style(if open {
-            style::LABEL_MEDIUM
-        } else {
-            style::LABEL
-        })
+        .type_style(style::LABEL)
         .text_color(if open {
             ink(c::FOREGROUND, cx)
         } else {
@@ -3194,149 +3186,174 @@ impl MainView {
             let pin_connection = pin_connection.clone();
             let view_for_pin = view_entity.clone();
             let view_entity = view_entity.clone();
+            let sheet_bg = ink(c::BACKGROUND, cx);
+            let route_card = cell_list_group(
+                Some(tr(lang, "connections.route").into()),
+                None,
+                vec![
+                    h_flex()
+                        .w_full()
+                        .px_n(space::_20)
+                        .py_n(space::_12)
+                        .gap_n(space::_6)
+                        .flex_wrap()
+                        .items_center()
+                        .children(route_nodes.iter().enumerate().flat_map(|(ix, node)| {
+                            let mut parts: Vec<AnyElement> = Vec::new();
+                            if ix > 0 {
+                                parts.push(
+                                    CellIcon::ArrowRight
+                                        .el(I::XS, ink(c::GLYPH, cx))
+                                        .into_any_element(),
+                                );
+                            }
+                            let is_last = ix + 1 == route_nodes.len();
+                            parts.push(if is_last {
+                                chain_pill(
+                                    SharedString::from(format!("detail-route-{ix}")),
+                                    node.clone(),
+                                    outbound,
+                                    cx,
+                                )
+                                .into_any_element()
+                            } else {
+                                Badge::new(node.clone())
+                                    .variant(BadgeVariant::Secondary)
+                                    .into_any_element()
+                            });
+                            parts
+                        }))
+                        .into_any_element(),
+                ],
+                cx,
+            );
+            let detail_group = cell_list_group(
+                None,
+                None,
+                rows.iter()
+                    .map(|(label, value)| {
+                        v_flex()
+                            .w_full()
+                            .px_n(space::_20)
+                            .py_n(space::_10)
+                            .gap_n(space::_2)
+                            .child(
+                                div()
+                                    .type_style(style::CAPTION)
+                                    .muted_fg(cx)
+                                    .child(*label),
+                            )
+                            .child(super::selectable_text(
+                                SharedString::from(format!("connection-detail-{label}")),
+                                if value.trim().is_empty() {
+                                    "—".into()
+                                } else {
+                                    value.clone()
+                                },
+                            ))
+                            .into_any_element()
+                    })
+                    .collect(),
+                cx,
+            );
             sheet
                 .title(tr(lang, "connections.details"))
                 .size(rems(30.))
                 .child(
-                    v_flex()
+                    ScrollBody::new("connection-details-scroll")
+                        .rims(sheet_bg)
+                        .bar()
                         .flex_1()
                         .min_h_0()
-                        .gap_n(space::_14)
-                        .overflow_y_scrollbar()
-                        .child(
-                            h_flex()
-                                .gap_n(space::_8)
-                                .flex_wrap()
-                                .when(!target_for_btn.is_empty(), |el| {
-                                    el.child(
-                                        CellButton::new("detail-copy-target")
-                                            .variant(ButtonVariant::Secondary)
-                                            .leading(CellIcon::Copy)
-                                            .label(tr(lang, "connections.copy_target"))
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    target_for_btn.clone(),
-                                                ));
-                                            }),
-                                    )
-                                })
-                                .when(!rule_for_btn.is_empty(), |el| {
-                                    el.child(
-                                        CellButton::new("detail-copy-rule")
-                                            .variant(ButtonVariant::Secondary)
-                                            .leading(CellIcon::Copy)
-                                            .label(tr(lang, "connections.copy_rule"))
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    rule_for_btn.clone(),
-                                                ));
-                                            }),
-                                    )
-                                })
-                                .when(can_pin, |el| {
-                                    el.child(
-                                        div()
-                                            .debug_selector(|| "detail-pin-route".into())
-                                            .child(
-                                                CellButton::new("detail-pin-route")
-                                                    .variant(ButtonVariant::Primary)
-                                                    .leading(CellIcon::Plus)
-                                                    .label(tr(lang, "connections.pin_route"))
-                                                    .on_click(move |_, window, cx| {
-                                                        let conn = pin_connection.clone();
-                                                        window.close_sheet(cx);
-                                                        view_for_pin.update(cx, |view, cx| {
-                                                            view.open_pin_route_dialog(
-                                                                conn, window, cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            ),
-                                    )
-                                })
-                                .when(is_active && !close_id.is_empty(), |el| {
-                                    el.child(
-                                        CellButton::new("detail-close-connection")
-                                            .variant(ButtonVariant::Danger)
-                                            .leading(CellIcon::Close)
-                                            .label(tr(lang, "connections.close_menu"))
-                                            .on_click(move |_, window, cx| {
-                                                view_entity.update(cx, |view, cx| {
-                                                    view.dispatch(
-                                                        UiAction::CloseConnection(close_id.clone()),
-                                                        cx,
-                                                    );
-                                                });
-                                                window.close_sheet(cx);
-                                            }),
-                                    )
-                                }),
-                        )
                         .child(
                             v_flex()
-                                .gap_n(space::_6)
-                                .p_n(space::_12)
-                                .child(
-                                    div()
-                                        .type_style(style::CAPTION_MEDIUM)
-                                        .muted_fg(cx)
-                                        .child(tr(lang, "connections.route")),
-                                )
+                                .w_full()
+                                .gap_n(space::_16)
+                                .pb_n(space::_16)
                                 .child(
                                     h_flex()
-                                        .gap_n(space::_6)
+                                        .gap_n(space::_8)
                                         .flex_wrap()
-                                        .items_center()
-                                        .children(route_nodes.iter().enumerate().flat_map(
-                                            |(ix, node)| {
-                                                let mut parts: Vec<AnyElement> = Vec::new();
-                                                if ix > 0 {
-                                                    parts.push(
-                                                        CellIcon::ArrowRight
-                                                            .el(I::XS, ink(c::GLYPH, cx))
-                                                            .into_any_element(),
-                                                    );
-                                                }
-                                                let is_last = ix + 1 == route_nodes.len();
-                                                parts.push(if is_last {
-                                                    chain_pill(
-                                                        SharedString::from(format!(
-                                                            "detail-route-{ix}"
-                                                        )),
-                                                        node.clone(),
-                                                        outbound,
-                                                        cx,
-                                                    )
-                                                    .into_any_element()
-                                                } else {
-                                                    Badge::new(node.clone())
-                                                        .variant(BadgeVariant::Outline)
-                                                        .into_any_element()
-                                                });
-                                                parts
-                                            },
-                                        )),
+                                        .when(!target_for_btn.is_empty(), |el| {
+                                            el.child(
+                                                CellButton::new("detail-copy-target")
+                                                    .variant(ButtonVariant::Secondary)
+                                                    .leading(CellIcon::Copy)
+                                                    .label(tr(lang, "connections.copy_target"))
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                target_for_btn.clone(),
+                                                            ),
+                                                        );
+                                                    }),
+                                            )
+                                        })
+                                        .when(!rule_for_btn.is_empty(), |el| {
+                                            el.child(
+                                                CellButton::new("detail-copy-rule")
+                                                    .variant(ButtonVariant::Secondary)
+                                                    .leading(CellIcon::Copy)
+                                                    .label(tr(lang, "connections.copy_rule"))
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                rule_for_btn.clone(),
+                                                            ),
+                                                        );
+                                                    }),
+                                            )
+                                        })
+                                        .when(can_pin, |el| {
+                                            el.child(
+                                                div()
+                                                    .debug_selector(|| "detail-pin-route".into())
+                                                    .child(
+                                                        CellButton::new("detail-pin-route")
+                                                            .variant(ButtonVariant::Primary)
+                                                            .leading(CellIcon::Plus)
+                                                            .label(tr(
+                                                                lang,
+                                                                "connections.pin_route",
+                                                            ))
+                                                            .on_click(move |_, window, cx| {
+                                                                let conn = pin_connection.clone();
+                                                                window.close_sheet(cx);
+                                                                view_for_pin.update(
+                                                                    cx,
+                                                                    |view, cx| {
+                                                                        view.open_pin_route_dialog(
+                                                                            conn, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    ),
+                                            )
+                                        })
+                                        .when(is_active && !close_id.is_empty(), |el| {
+                                            el.child(
+                                                CellButton::new("detail-close-connection")
+                                                    .variant(ButtonVariant::Danger)
+                                                    .leading(CellIcon::Close)
+                                                    .label(tr(lang, "connections.close_menu"))
+                                                    .on_click(move |_, window, cx| {
+                                                        view_entity.update(cx, |view, cx| {
+                                                            view.dispatch(
+                                                                UiAction::CloseConnection(
+                                                                    close_id.clone(),
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        });
+                                                        window.close_sheet(cx);
+                                                    }),
+                                            )
+                                        }),
                                 )
-                                .hairline_card(radius::CARD, c::MUTED, cx),
-                        )
-                        .children(rows.iter().map(|(label, value)| {
-                            v_flex()
-                                .gap_n(space::_4)
-                                .child(
-                                    div()
-                                        .type_style(style::CAPTION)
-                                        .muted_fg(cx)
-                                        .child(*label),
-                                )
-                                .child(super::selectable_text(
-                                    SharedString::from(format!("connection-detail-{label}")),
-                                    if value.trim().is_empty() {
-                                        "—".into()
-                                    } else {
-                                        value.clone()
-                                    },
-                                ))
-                        })),
+                                .child(route_card)
+                                .child(detail_group),
+                        ),
                 )
         });
     }

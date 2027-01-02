@@ -10,22 +10,22 @@ use std::time::Instant;
 use cell_ui::palette as c;
 use cell_ui::theme::{ink, ink_alpha, is_dark};
 use cell_ui::tokens::{icon as I, radius, role::line, space, style};
-use cell_ui::typeface;
 use cell_ui::{
     Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
     Icon as CellIcon, Look, Rounding, SearchField, SegmentItem, Segmented, SurfaceExt, TwExt,
     TwSurfaceExt,
 };
 use gpui_kit::component::{
-    WindowExt as _, h_flex,
+    VirtualListScrollHandle, WindowExt as _, h_flex,
     notification::Notification,
-    scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
+    scroll::{Scrollbar, ScrollbarHandle as _, ScrollbarMode},
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
     appearance::{self, metrics},
+    cell_bridge::{cell_list_group, fade_text, fade_text_tail, icon_rims_x, list_rims},
     domain::LogEvent,
     i18n::{self, Lang, tr},
     ui::{Page, UiAction, UiState},
@@ -39,7 +39,7 @@ pub use crate::domain::LogSource;
 
 /// 日志行高。虚拟列表要求渲染行高与 item_sizes 逐像素一致。
 const LOG_ROW_HEIGHT: f32 = 24.;
-const LOG_FONT_SIZE: f32 = 12.;
+const LOG_FONT_SIZE: f32 = style::LABEL.size;
 const LOG_ROW_PAD_X: f32 = metrics::PAGE_INSET;
 const LOG_LINE_NUM_WIDTH: f32 = 34.;
 const LOG_LEVEL_BADGE_WIDTH: f32 = 54.;
@@ -604,6 +604,170 @@ fn render_level_badge(level: &str) -> impl IntoElement {
     Badge::new(level_badge_label(level)).variant(level_badge_variant(level))
 }
 
+/// Outer progressive blur overlay for the virtualized log stream: mounted ONCE so 10,000-line
+/// scrolling keeps zero per-row blur allocations.
+struct LogViewportEdges {
+    child: AnyElement,
+    handle: VirtualListScrollHandle,
+    tone: Hsla,
+}
+
+impl IntoElement for LogViewportEdges {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for LogViewportEdges {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let offset = self.handle.offset();
+        let content = self.handle.content_size();
+        let view_size = self.handle.bounds().size;
+        let scrolled_y = (-f32::from(offset.y)).max(0.0);
+        let rest_y =
+            (f32::from(content.height) - f32::from(view_size.height) - scrolled_y).max(0.0);
+        let scrolled_x = (-f32::from(offset.x)).max(0.0);
+        let rest_x =
+            (f32::from(content.width) - f32::from(view_size.width) - scrolled_x).max(0.0);
+        let mut overlay = div()
+            .size_full()
+            .child(list_rims(self.tone, scrolled_y, rest_y, cx))
+            .child(icon_rims_x(self.tone, scrolled_x, rest_x, cx))
+            .into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
+/// Live-prepaint progressive blur overlay for the log detail drawer scroll area.
+struct LogDetailScrollEdges {
+    child: AnyElement,
+    handle: ScrollHandle,
+    tone: Hsla,
+}
+
+impl IntoElement for LogDetailScrollEdges {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for LogDetailScrollEdges {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let above = (-f32::from(self.handle.offset().y)).max(0.0);
+        let max = f32::from(self.handle.max_offset().y).max(0.0);
+        let rest = (max - above).max(0.0);
+        let mut overlay = div()
+            .size_full()
+            .child(list_rims(self.tone, above, rest, cx))
+            .into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
+    }
+}
+
 fn render_log_row(
     source_index: usize,
     row: &LogEvent,
@@ -614,7 +778,7 @@ fn render_log_row(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let dark = is_dark(cx);
-    let hairline = ink(c::HAIRLINE, cx);
+    let hairline = ink(c::HAIRLINE_SUBTLE, cx);
     let selected =
         selected_log.is_some_and(|item| item.matches_row(source_index, row, first, epoch));
     let norm_level = normalized_level(&row.level);
@@ -642,7 +806,6 @@ fn render_log_row(
     };
 
     let hover_bg = ink(c::HOVER, cx);
-    let mono = SharedString::new_static(typeface::MONO);
     let line_number = source_index + 1;
     let click_snapshot = SelectedLog {
         seq_id: first + source_index as u64,
@@ -674,15 +837,15 @@ fn render_log_row(
                     .left_0()
                     .top_0()
                     .bottom_0()
-                    .w(px(2.5))
+                    .w(px(2.))
                     .bg(bar_color),
             )
         })
         .child(
             div()
                 .absolute()
-                .left_0()
-                .right(px(0.))
+                .left(px(LOG_ROW_PAD_X))
+                .right(px(LOG_ROW_PAD_X))
                 .bottom_0()
                 .h(px(line::HAIRLINE))
                 .bg(hairline),
@@ -702,9 +865,8 @@ fn render_log_row(
                         .items_center()
                         .justify_start()
                         .text_left()
-                        .font_family(mono.clone())
-                        .font_features(appearance::tabular_nums())
-                        .text_size(px(11.))
+                        .type_style(style::CAPTION.tabular())
+                        .mono()
                         .text_color(if selected {
                             ink(c::FOREGROUND, cx)
                         } else {
@@ -727,9 +889,8 @@ fn render_log_row(
                         .debug_selector(move || format!("log-text-{source_index}"))
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .line_height(px(LOG_ROW_HEIGHT))
-                        .text_size(px(LOG_FONT_SIZE))
-                        .font_family(mono)
+                        .type_style(style::LABEL.in_line(LOG_ROW_HEIGHT))
+                        .mono()
                         .text_color(ink(c::FOREGROUND, cx))
                         .child(display_payload(row)),
                 ),
@@ -893,7 +1054,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             .child(clear_logs_btn),
     );
 
-    let level_band = level_filter_band(view, &level_counts, hairline, cx);
+    let level_band = level_filter_band(view, &level_counts, ink(c::HAIRLINE_SUBTLE, cx), cx);
 
     let stream_area: AnyElement = if rows.is_empty() {
         let empty_state: AnyElement = if view.filters.active(Page::Logs) {
@@ -960,6 +1121,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     } else {
         let view_entity = cx.entity();
         let row_sizes = item_sizes.clone();
+        let canvas_tone = ink(c::BACKGROUND, cx);
         div()
             .debug_selector(|| "log-viewport".into())
             .relative()
@@ -967,8 +1129,8 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(
-                v_virtual_list(
+            .child(LogViewportEdges {
+                child: v_virtual_list(
                     view_entity,
                     "log-list",
                     item_sizes,
@@ -995,8 +1157,11 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
                 )
                 .track_scroll(&view.log_scroll)
                 .pb(px(LOG_LIST_BOTTOM_PAD))
-                .pr(px(LOG_LIST_RIGHT_PAD)),
-            )
+                .pr(px(LOG_LIST_RIGHT_PAD))
+                .into_any_element(),
+                handle: view.log_scroll.clone(),
+                tone: canvas_tone,
+            })
             .child(Scrollbar::new(&view.log_scroll).mode(ScrollbarMode::Always))
             .into_any_element()
     };
@@ -1021,7 +1186,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             drawer_visible_width,
             drawer_frame.progress,
             narrow,
-            hairline,
+            window,
             cx,
         );
         body = body.child(drawer);
@@ -1191,9 +1356,15 @@ fn render_detail_drawer(
     visible_width: f32,
     progress: f32,
     overlay: bool,
-    hairline: Hsla,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
+    let subtle_hairline = ink(c::HAIRLINE_SUBTLE, cx);
+    let canvas_tone = ink(c::BACKGROUND, cx);
+    let detail_scroll = window
+        .use_keyed_state("log-detail-scroll", cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
     let metadata = extract_log_metadata(&item.event.payload);
     let mut meta_rows: Vec<(&'static str, String)> = Vec::new();
     if let Some(module) = metadata.module {
@@ -1215,22 +1386,20 @@ fn render_detail_drawer(
     let copy_text = display_text(&item.event);
     let copy_seq = item.seq_id;
     let copy_epoch = item.epoch;
-    let mono = SharedString::new_static(typeface::MONO);
 
     let raw_content: AnyElement = if raw_payload.len() <= SELECTABLE_RAW_LIMIT_BYTES {
         super::selectable_text(
             SharedString::from(format!("log-detail-raw-{}-{}", item.epoch, item.seq_id)),
             raw_payload,
         )
-        .font_family(mono.clone())
-        .text_xs()
+        .type_style(style::NOTE)
+        .mono()
         .into_any_element()
     } else {
         v_flex()
             .w_full()
-            .font_family(mono.clone())
-            .text_size(px(12.))
-            .line_height(px(19.))
+            .type_style(style::NOTE)
+            .mono()
             .text_color(ink(c::FOREGROUND, cx))
             .children(raw_payload.split('\n').map(|line| {
                 div()
@@ -1242,6 +1411,50 @@ fn render_detail_drawer(
             .into_any_element()
     };
 
+    let meta_group: Option<Div> = (!meta_rows.is_empty()).then(|| {
+        let fg_ink = ink(c::FOREGROUND, cx);
+        let row_els: Vec<AnyElement> = meta_rows
+            .into_iter()
+            .map(|(label_key, value)| {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .gap_n(space::_4)
+                    .child(
+                        div()
+                            .type_style(style::CAPTION)
+                            .muted_fg(cx)
+                            .child(tr(lang, label_key)),
+                    )
+                    .child(
+                        fade_text_tail(value, style::LABEL, true, fg_ink, cx).w_full(),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        cell_list_group(None, None, row_els, cx)
+    });
+
+    let raw_group = cell_list_group(
+        Some(SharedString::from(tr(lang, "logs.detail.raw"))),
+        None,
+        vec![
+            div()
+                .debug_selector(|| "log-detail-raw".into())
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_14)
+                .type_style(style::NOTE)
+                .mono()
+                .fg(cx)
+                .child(raw_content)
+                .into_any_element(),
+        ],
+        cx,
+    );
+
     let close_entity = cx.entity();
     let copy_entity = cx.entity();
 
@@ -1249,26 +1462,42 @@ fn render_detail_drawer(
         .debug_selector(|| "log-detail-drawer".into())
         .w(px(target_width))
         .h_full()
-        .when(overlay, |panel| panel.bg_canvas(cx))
-        .when(!overlay, |panel| panel.bg_panel(cx))
+        .bg_canvas(cx)
         .opacity(progress.clamp(0.0, 1.0))
         .child(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px_n(space::_14)
-                .py_n(space::_8)
+                .px_n(space::_20)
+                .py_n(space::_12)
                 .gap_n(space::_8)
                 .items_center()
                 .border_b_1()
-                .border_color(hairline)
+                .border_color(subtle_hairline)
                 .child(render_level_badge(&item.event.level))
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
-                        .truncate_line()
-                        .child(Badge::new(line_label).variant(BadgeVariant::Outline)),
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .min_w_0()
+                                .h(px(20.))
+                                .px_n(space::_8)
+                                .flex()
+                                .items_center()
+                                .pill_surface(c::MUTED, cx)
+                                .child(fade_text(
+                                    line_label,
+                                    style::CAPTION,
+                                    true,
+                                    ink(c::MUTED_FOREGROUND, cx),
+                                    cx,
+                                )),
+                        ),
                 )
                 .child(
                     div()
@@ -1289,84 +1518,40 @@ fn render_detail_drawer(
                 ),
         )
         .child(
-            v_flex()
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scrollbar()
-                .id("log-detail-body")
-                .child(
-                    v_flex()
-                        .w_full()
-                        .p_n(space::_14)
-                        .gap_n(space::_12)
-                        .when(!meta_rows.is_empty(), |col| {
-                            col.child(
-                                v_flex()
-                                    .w_full()
-                                    .children(meta_rows.into_iter().enumerate().map(
-                                        |(ix, (label_key, value))| {
-                                            v_flex()
-                                                .w_full()
-                                                .px_n(space::_12)
-                                                .py_n(space::_8)
-                                                .gap_n(space::_2)
-                                                .when(ix > 0, |row| {
-                                                    row.border_t_1().border_color(hairline)
-                                                })
-                                                .child(
-                                                    div()
-                                                        .type_style(style::CAPTION)
-                                                        .muted_fg(cx)
-                                                        .child(tr(lang, label_key)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .whitespace_normal()
-                                                        .font_family(mono.clone())
-                                                        .type_style(style::LABEL)
-                                                        .fg(cx)
-                                                        .child(value),
-                                                )
-                                        },
-                                    ))
-                                    .hairline_card(radius::CARD, c::CARD, cx),
-                            )
-                        })
+                .overflow_hidden()
+                .child(LogDetailScrollEdges {
+                    child: v_flex()
+                        .id("log-detail-body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&detail_scroll)
                         .child(
                             v_flex()
                                 .w_full()
-                                .gap_n(space::_6)
-                                .child(
-                                    div()
-                                        .type_style(style::LABEL_MEDIUM)
-                                        .muted_fg(cx)
-                                        .child(tr(lang, "logs.detail.raw")),
-                                )
-                                .child(
-                                    div()
-                                        .debug_selector(|| "log-detail-raw".into())
-                                        .w_full()
-                                        .p_n(space::_12)
-                                        .font_family(mono)
-                                        .text_size(px(12.))
-                                        .line_height(px(19.))
-                                        .fg(cx)
-                                        .hairline_card(radius::CARD, c::CARD, cx)
-                                        .child(raw_content),
-                                ),
-                        ),
-                ),
+                                .p_n(space::_16)
+                                .gap_n(space::_16)
+                                .children(meta_group)
+                                .child(raw_group),
+                        )
+                        .into_any_element(),
+                    handle: detail_scroll.clone(),
+                    tone: canvas_tone,
+                })
+                .child(Scrollbar::vertical(&detail_scroll)),
         )
         .child(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px_n(space::_14)
+                .px_n(space::_20)
                 .py_n(space::_12)
                 .border_t_1()
-                .border_color(hairline)
+                .border_color(subtle_hairline)
                 .child(
                     div()
                         .debug_selector(|| "log-detail-copy".into())
@@ -1410,7 +1595,7 @@ fn render_detail_drawer(
         .h_full()
         .overflow_hidden()
         .border_l_1()
-        .border_color(hairline)
+        .border_color(subtle_hairline)
         .surface(Rounding::squircle(radius::CARD), Look::new().clip())
         .child(inner);
 

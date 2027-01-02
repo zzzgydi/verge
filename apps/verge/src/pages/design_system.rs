@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 cell_ui（showcase、palette、tokens、theme、typeface、frosted、skin、push_toast、SearchField、Input、Select、Menu、Button、Switch、Segmented、Badge、ScrollBody、Icon、TwExt、TwSurfaceExt），gpui_kit，crate::cell_bridge（cell_dropdown、cell_menu_pill_trigger、delay_tone）与 crate::view::MainView。
-// [OUTPUT]: 导出 DesignSystemState 状态结构体与 render(view, window, cx) 渲染入口，承载 12 分区 Cell UI ShowcaseView 与 Verge × Cell 暮紫品牌体系（#796295 / #C9ABE6）、交互控件展台与 64 枚 Hugeicons Stroke Rounded 图库。
+// [INPUT]: 依赖 cell_ui（showcase、palette、tokens、theme、typeface、frosted、skin、push_toast、SearchField、Input、Select、Menu、Button、Switch、Segmented、Badge、ScrollBody、Icon、TwExt、TwSurfaceExt），gpui_kit，crate::cell_bridge（cell_dropdown、cell_list_group、delay_tone、fade_end、fade_start、fade_text、fade_text_tail、icon_rims_x、list_rims、top_frost）与 crate::view::MainView。
+// [OUTPUT]: 导出 DesignSystemState 状态结构体与 render(view, window, cx) 渲染入口，承载 12 分区 Cell UI ShowcaseView 与 Verge × Cell 暮紫品牌体系（#796295 / #C9ABE6）、渐进模糊与文字渐隐范式展台、统一分组卡片与 64 枚 Hugeicons Stroke Rounded 图库。
 // [POS]: apps/verge/src/pages 的实时交互式设计系统展台页，与 MainView 仅通过 DesignSystemState 和 render 接缝耦合。
 // [PROTOCOL]: 变更时更新此头部，然后检查 GEMINI.md
 
@@ -13,17 +13,22 @@ use cell_ui::{
     Align, Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Look,
     Menu, MenuItem, Placement, ScrollBody, SearchField, SegmentItem, Segmented, Select, SelectItem,
     SelectVariant, Side, Switch, SwitchSize, ToastKind, Tone, TwExt as _, TwSurfaceExt as _,
-    TypeStyle, center_sq, click_col, click_row, frosted, hstack, label, push_toast,
+    TypeStyle, center_sq, click_col, click_row, frosted, hstack, push_toast,
     row_between_gap, style, typeface, vstack, vstack_full, wrap_row,
 };
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, Hsla, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, rgba,
+    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, Div, Element, ElementId,
+    Entity, GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _, IntoElement,
+    LayoutId, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, point,
+    prelude::FluentBuilder as _, px, rgba,
 };
 
-use crate::cell_bridge::{cell_dropdown, cell_menu_pill_trigger, delay_tone};
+use crate::cell_bridge::{
+    cell_dropdown, cell_list_group, delay_tone, fade_end, fade_start, fade_text, fade_text_tail,
+    icon_rims_x, list_rims, top_frost,
+};
 use crate::view::MainView;
 
 /// Stored on `MainView` as the single cross-module seam for the Design System page.
@@ -75,6 +80,7 @@ struct VergeDemoState {
     routing_mode: SharedString,
     protocol: SharedString,
     menu_action: SharedString,
+    fade_width: SharedString,
     sys_proxy: bool,
     tun_mode: bool,
     ipv6_enabled: bool,
@@ -87,10 +93,110 @@ impl Default for VergeDemoState {
             routing_mode: "rule".into(),
             protocol: "mixed".into(),
             menu_action: "Ping All".into(),
+            fade_width: "medium".into(),
             sys_proxy: true,
             tun_mode: false,
             ipv6_enabled: true,
         }
+    }
+}
+
+/// Post-prepaint scroll viewport wrapper painting progressive `top_frost` and/or `list_rims`
+/// (or horizontal `icon_rims_x`) directly over the live scroll offset with zero stale frames.
+struct ScrollFrostFrame {
+    child: AnyElement,
+    handle: ScrollHandle,
+    tone: Hsla,
+    mode: FrostFrameMode,
+}
+
+#[derive(Clone, Copy)]
+enum FrostFrameMode {
+    VerticalTopAndBottom,
+    HorizontalRims,
+}
+
+impl IntoElement for ScrollFrostFrame {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ScrollFrostFrame {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.child.prepaint(window, cx);
+        let overlay_inner = match self.mode {
+            FrostFrameMode::VerticalTopAndBottom => {
+                let above = (-f32::from(self.handle.offset().y)).max(0.);
+                let rest = (f32::from(self.handle.max_offset().y) - above).max(0.);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(top_frost(self.tone, above, cx))
+                    .child(list_rims(self.tone, 0., rest, cx))
+            }
+            FrostFrameMode::HorizontalRims => {
+                let left = (-f32::from(self.handle.offset().x)).max(0.);
+                let rest = (f32::from(self.handle.max_offset().x) - left).max(0.);
+                icon_rims_x(self.tone, left, rest, cx)
+            }
+        };
+        let mut overlay = div()
+            .size_full()
+            .child(overlay_inner)
+            .into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        overlay
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        overlay.paint(window, cx);
     }
 }
 
@@ -136,7 +242,7 @@ fn section_head(
         .child(
             vstack(space::_2)
                 .min_w_0()
-                .child(div().type_style(style::TITLE).text_color(fg).child(title))
+                .child(div().type_style(style::PROSE).text_color(fg).child(title))
                 .child(
                     div()
                         .type_style(style::NOTE)
@@ -428,6 +534,7 @@ pub fn render(
         });
 
     let top_bar = row_between_gap(space::_12)
+        .relative()
         .fixed_box()
         .w_full()
         .pxy(space::_16, space::_10)
@@ -436,8 +543,18 @@ pub fn render(
         .child(
             hstack(space::_10)
                 .min_w_0()
+                .flex_1()
                 .child(Icon::Palette.el(I::LG, ink(c::FOREGROUND, cx)))
-                .child(label("Verge Design System", style::BASE_MEDIUM, cx).shrink0())
+                .child(
+                    fade_text(
+                        "Verge Design System",
+                        style::BASE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    )
+                    .flex_shrink_1(),
+                )
                 .child(
                     Badge::new(if system_dark { "Dark" } else { "Light" })
                         .variant(BadgeVariant::Outline)
@@ -450,10 +567,21 @@ pub fn render(
         )
         .child(mode_switch);
 
+    let card_tone = ink(c::CARD, cx);
     let body: AnyElement = if verge_tab {
         render_verge_system(entity, use_glass, system_dark, window, cx)
     } else {
-        render_cell_showcase(view, entity)
+        // Wrap ShowcaseView with subtle top_frost + list_rims boundary seams seated inside its padding.
+        div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(render_cell_showcase(view, entity))
+            .child(top_frost(card_tone, space::_10, cx))
+            .child(list_rims(card_tone, 0., space::_10, cx))
+            .into_any_element()
     };
 
     vstack(0.0)
@@ -587,9 +715,32 @@ fn render_verge_system(
     let form_input = window.use_keyed_state("verge-ds-form-input", cx, |window, cx| {
         InputState::new(window, cx).placeholder("127.0.0.1:7897")
     });
+    let scroll_handle = window
+        .use_keyed_state("verge-ds-scroll-handle", cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    let rims_x_handle = window
+        .use_keyed_state("verge-ds-rims-x-handle", cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
 
-    let palette_section = render_palette_and_telemetry(preview_dark, bg_muted, bg_card, line_color, fg, muted_fg);
-    let type_section = render_typography_section(preview_dark, bg_card, line_color, fg, muted_fg);
+    let palette_section =
+        render_palette_and_telemetry(preview_dark, bg_muted, bg_card, line_color, fg, muted_fg, cx);
+    let type_section = render_typography_section(preview_dark, bg_card, line_color, fg, muted_fg, cx);
+    let fade_section = render_fade_and_frost_section(
+        &demo,
+        &demo_handle,
+        &rims_x_handle,
+        &entity,
+        use_glass,
+        preview_dark,
+        bg_card,
+        bg_muted,
+        line_color,
+        fg,
+        muted_fg,
+        cx,
+    );
     let controls_section = render_controls_and_radii(
         &demo,
         &demo_handle,
@@ -607,13 +758,14 @@ fn render_verge_system(
         window,
         cx,
     );
-    let icons_section = render_hugeicons_gallery(preview_dark, bg_card, bg_muted, line_color, fg, muted_fg);
+    let icons_section =
+        render_hugeicons_gallery(preview_dark, bg_card, bg_muted, line_color, fg, muted_fg, cx);
 
-    ScrollBody::new("verge-ds-scroll")
+    let scroll_body = ScrollBody::new("verge-ds-scroll")
+        .track_scroll(&scroll_handle)
         .flex()
         .flex_col()
-        .flex_1()
-        .w_full()
+        .size_full()
         .min_h_0()
         .bar()
         .child(
@@ -626,10 +778,18 @@ fn render_verge_system(
                 .child(hero)
                 .child(palette_section)
                 .child(type_section)
+                .child(fade_section)
                 .child(controls_section)
                 .child(icons_section),
-        )
-        .into_any_element()
+        );
+
+    ScrollFrostFrame {
+        child: scroll_body.into_any_element(),
+        handle: scroll_handle,
+        tone: ink(c::CARD, cx),
+        mode: FrostFrameMode::VerticalTopAndBottom,
+    }
+    .into_any_element()
 }
 
 fn render_palette_and_telemetry(
@@ -639,6 +799,7 @@ fn render_palette_and_telemetry(
     line_color: Hsla,
     fg: Hsla,
     muted_fg: Hsla,
+    cx: &App,
 ) -> Div {
     let swatch_cards = PALETTE_SWATCHES
         .iter()
@@ -670,7 +831,7 @@ fn render_palette_and_telemetry(
                         )
                         .child(
                             div()
-                                .type_style(style::LABEL_MEDIUM)
+                                .type_style(style::LABEL)
                                 .text_color(tone_color(sample_ink, dark))
                                 .child(name),
                         ),
@@ -678,14 +839,7 @@ fn render_palette_and_telemetry(
                 .child(
                     vstack(space::_2)
                         .min_w_0()
-                        .child(
-                            div()
-                                .mono()
-                                .type_style(style::CAPTION)
-                                .text_color(fg)
-                                .truncate_line()
-                                .child(symbol),
-                        )
+                        .child(fade_text(symbol, style::CAPTION, true, fg, cx).w_full())
                         .child(
                             div()
                                 .type_style(style::CAPTION)
@@ -729,7 +883,7 @@ fn render_palette_and_telemetry(
                                 )
                                 .child(
                                     div()
-                                        .type_style(style::LABEL_MEDIUM)
+                                        .type_style(style::LABEL)
                                         .text_color(fg)
                                         .child(range_label),
                                 ),
@@ -737,7 +891,7 @@ fn render_palette_and_telemetry(
                         .child(
                             div()
                                 .mono()
-                                .type_style(style::LABEL_MEDIUM.tabular())
+                                .type_style(style::LABEL.tabular())
                                 .text_color(tone_color(tone, dark))
                                 .child(sample_text),
                         ),
@@ -783,35 +937,39 @@ fn render_palette_and_telemetry(
 
 fn render_typography_section(
     dark: bool,
-    bg_card: Hsla,
+    _bg_card: Hsla,
     line_color: Hsla,
     fg: Hsla,
     muted_fg: Hsla,
+    cx: &App,
 ) -> Div {
-    let rows = TYPE_TIERS.iter().enumerate().map(|(i, &(name, spec, ts, sample))| {
-        vstack_full(space::_4)
-            .pxy(space::_16, space::_12)
-            .when(i > 0, |d| d.border_t_1().border_color(line_color))
-            .child(
-                row_between_gap(space::_12)
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .mono()
-                            .type_style(style::CAPTION)
-                            .text_color(muted_fg)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .mono()
-                            .type_style(style::CAPTION.tabular())
-                            .text_color(muted_fg)
-                            .child(spec),
-                    ),
-            )
-            .child(div().type_style(ts).text_color(fg).child(sample))
-    });
+    let rows: Vec<AnyElement> = TYPE_TIERS
+        .iter()
+        .map(|&(name, spec, ts, sample)| {
+            vstack_full(space::_4)
+                .pxy(space::_20, space::_12)
+                .child(
+                    row_between_gap(space::_12)
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .mono()
+                                .type_style(style::CAPTION)
+                                .text_color(muted_fg)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .mono()
+                                .type_style(style::CAPTION.tabular())
+                                .text_color(muted_fg)
+                                .child(spec),
+                        ),
+                )
+                .child(div().type_style(ts).text_color(fg).child(sample))
+                .into_any_element()
+        })
+        .collect();
 
     let metrics_strip = wrap_row(space::_16)
         .w_full()
@@ -853,23 +1011,326 @@ fn render_typography_section(
     vstack_full(space::_16)
         .child(section_head(
             "Cell Sans 11 档字阶与 Google Sans Code 等宽遥测",
-            "全部字号为整数像素 · 遥测速率/延迟/计数强制启用 tnum 等宽数字",
+            "全部字号为整数像素 · 400 Regular 为主梯度，500 Medium 仅作极克制锚点 · 遥测强制启用 tnum",
             "cell_ui::tokens::style",
             "verge-ds-copy-type",
             dark,
         ))
         .child(metrics_strip)
+        .child(cell_list_group(
+            Some("字阶标本 · Type Scale".into()),
+            None,
+            rows,
+            cx,
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_fade_and_frost_section(
+    demo: &VergeDemoState,
+    demo_handle: &Entity<VergeDemoState>,
+    rims_x_handle: &ScrollHandle,
+    entity: &WeakEntity<MainView>,
+    use_glass: bool,
+    dark: bool,
+    _bg_card: Hsla,
+    bg_muted: Hsla,
+    line_color: Hsla,
+    fg: Hsla,
+    muted_fg: Hsla,
+    cx: &App,
+) -> Div {
+    let width_px = match demo.fade_width.as_ref() {
+        "narrow" => 180.0,
+        "wide" => 440.0,
+        _ => 280.0,
+    };
+    let width_h = demo_handle.clone();
+    let width_e = entity.clone();
+    let width_switch = Segmented::new(
+        "verge-ds-fade-width",
+        vec![
+            SegmentItem::new("narrow", "Narrow 180"),
+            SegmentItem::new("medium", "Medium 280"),
+            SegmentItem::new("wide", "Wide 440"),
+        ],
+        demo.fade_width.clone(),
+    )
+    .glass(use_glass)
+    .tone(ink(c::CARD, cx))
+    .on_change(move |val, _, cx| {
+        let next = val.clone();
+        width_h.update(cx, |s, _| s.fade_width = next);
+        let _ = width_e.update(cx, |_, cx| cx.notify());
+    });
+
+    let leading_row = row_between_gap(space::_16)
+        .flex_wrap()
+        .pxy(space::_20, space::_14)
         .child(
-            vstack_full(0.0)
-                .squircle_look(
-                    radius::SURFACE,
-                    Look::new()
-                        .fill(bg_card)
-                        .border(role::line::HAIRLINE, line_color)
-                        .clip(),
+            vstack(space::_2)
+                .min_w_0()
+                .child(
+                    div()
+                        .mono()
+                        .type_style(style::CAPTION)
+                        .text_color(fg)
+                        .child("fade_text"),
                 )
-                .children(rows),
+                .child(
+                    div()
+                        .type_style(style::NOTE)
+                        .text_color(muted_fg)
+                        .child("背景无关逐字 smoothstep 渐隐，零省略号断崖与色块补丁"),
+                ),
         )
+        .child(
+            hstack(space::_8)
+                .w(px(width_px))
+                .max_w_full()
+                .pxy(space::_12, space::_8)
+                .squircle_look(radius::LG, Look::new().fill(bg_muted))
+                .child(
+                    fade_text(
+                        "HK-01 · IPLC · Low Latency · Streaming Optimized · Hong Kong BGP",
+                        style::BASE,
+                        false,
+                        fg,
+                        cx,
+                    )
+                    .flex_1(),
+                )
+                .child(div().flex_shrink_0().child(Icon::ChevronRight.el(I::SM, muted_fg))),
+        )
+        .into_any_element();
+
+    let tail_row = row_between_gap(space::_16)
+        .flex_wrap()
+        .pxy(space::_20, space::_14)
+        .child(
+            vstack(space::_2)
+                .min_w_0()
+                .child(
+                    div()
+                        .mono()
+                        .type_style(style::CAPTION)
+                        .text_color(fg)
+                        .child("fade_text_tail"),
+                )
+                .child(
+                    div()
+                        .type_style(style::NOTE)
+                        .text_color(muted_fg)
+                        .child("保留右侧路径与文件名尾部语义，左侧前缀平滑淡出"),
+                ),
+        )
+        .child(
+            hstack(space::_8)
+                .w(px(width_px))
+                .max_w_full()
+                .pxy(space::_12, space::_8)
+                .squircle_look(radius::LG, Look::new().fill(bg_muted))
+                .child(div().flex_shrink_0().child(Icon::FileText.el(I::SM, muted_fg)))
+                .child(
+                    fade_text_tail(
+                        "/Users/verge/Library/Application Support/verge/profiles/prod-hk-bgp-2027.yaml",
+                        style::CAPTION,
+                        true,
+                        fg,
+                        cx,
+                    )
+                    .flex_1(),
+                ),
+        )
+        .into_any_element();
+
+    let band_row = row_between_gap(space::_16)
+        .flex_wrap()
+        .pxy(space::_20, space::_14)
+        .child(
+            vstack(space::_2)
+                .min_w_0()
+                .child(
+                    div()
+                        .mono()
+                        .type_style(style::CAPTION)
+                        .text_color(fg)
+                        .child("fade_start / fade_end"),
+                )
+                .child(
+                    div()
+                        .type_style(style::NOTE)
+                        .text_color(muted_fg)
+                        .child("实底 5 停点 Oklab 渐隐带，零模糊 Pass 开销保护两侧图标"),
+                ),
+        )
+        .child(
+            hstack(space::_8)
+                .w(px(width_px))
+                .max_w_full()
+                .pxy(space::_12, space::_8)
+                .squircle_look(radius::LG, Look::new().fill(bg_muted).clip())
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .type_style(style::CAPTION)
+                                .text_color(fg)
+                                .child("Oklab 5-stop solid gradient · zero blur pass · flanking icon safe edge"),
+                        )
+                        .child(fade_start(bg_muted))
+                        .child(fade_end(bg_muted)),
+                )
+                .child(
+                    Button::new("verge-ds-copy-fade-end")
+                        .variant(ButtonVariant::Icon)
+                        .size(ControlSize::Small)
+                        .icon(Icon::Copy)
+                        .on_click(|_, _, cx| copy_and_toast("cell_bridge::fade_end", cx)),
+                ),
+        )
+        .into_any_element();
+
+    let left_nudge_h = rims_x_handle.clone();
+    let left_nudge_e = entity.clone();
+    let right_nudge_h = rims_x_handle.clone();
+    let right_nudge_e = entity.clone();
+
+    let strip_chips: Vec<AnyElement> = [
+        ("Overview", Icon::Dashboard),
+        ("Proxies", Icon::Globe),
+        ("Profiles", Icon::FileText),
+        ("Rules", Icon::BookOpen),
+        ("Connections", Icon::Network),
+        ("Test", Icon::Bolt),
+        ("MitM", Icon::Inspect),
+        ("Logs", Icon::SquareTerminal),
+        ("Settings", Icon::Settings),
+        ("Design", Icon::Palette),
+        ("TUN", Icon::Shield),
+        ("TLS", Icon::Lock),
+        ("DNS", Icon::Compass),
+        ("MCP", Icon::Cpu),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(ix, (label_text, icon))| {
+        click_row(("verge-ds-rim-chip", ix), space::_6)
+            .flex_shrink_0()
+            .h_n(space::_32)
+            .px_n(space::_12)
+            .on_click(move |_, _, cx| {
+                push_toast(ToastKind::Info, format!("已点选 {label_text}"), cx);
+            })
+            .child(icon.el(I::SM, muted_fg))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .type_style(style::LABEL)
+                    .text_color(fg)
+                    .child(label_text),
+            )
+            .capsule_look(
+                Look::new()
+                    .fill(bg_muted)
+                    .border(role::line::HAIRLINE, line_color)
+                    .hover(tone_color(c::ACCENT, dark)),
+            )
+            .into_any_element()
+    })
+    .collect();
+
+    let rims_x_strip = ScrollFrostFrame {
+        child: div()
+            .id("verge-ds-rims-x-scroll")
+            .w_full()
+            .overflow_x_scroll()
+            .track_scroll(rims_x_handle)
+            .child(
+                hstack(space::_8)
+                    .py_n(space::_4)
+                    .px_n(space::_4)
+                    .children(strip_chips),
+            )
+            .into_any_element(),
+        handle: rims_x_handle.clone(),
+        tone: ink(c::CARD, cx),
+        mode: FrostFrameMode::HorizontalRims,
+    };
+
+    let rims_x_row = vstack_full(space::_10)
+        .pxy(space::_20, space::_14)
+        .child(
+            row_between_gap(space::_12)
+                .flex_wrap()
+                .child(
+                    vstack(space::_2)
+                        .min_w_0()
+                        .child(
+                            div()
+                                .mono()
+                                .type_style(style::CAPTION)
+                                .text_color(fg)
+                                .child("icon_rims_x"),
+                        )
+                        .child(
+                            div()
+                                .type_style(style::NOTE)
+                                .text_color(muted_fg)
+                                .child("横向滚动图标/胶囊条，左右渐进模糊边缘随滚动量实时生长与消退"),
+                        ),
+                )
+                .child(
+                    hstack(space::_6)
+                        .child(
+                            Button::new("verge-ds-rims-x-left")
+                                .variant(ButtonVariant::Icon)
+                                .size(ControlSize::Small)
+                                .icon(Icon::Back)
+                                .on_click(move |_, _, cx| {
+                                    let cur = -f32::from(left_nudge_h.offset().x);
+                                    let next = (cur - 180.0).max(0.0);
+                                    left_nudge_h.set_offset(point(px(-next), px(0.)));
+                                    let _ = left_nudge_e.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                        .child(
+                            Button::new("verge-ds-rims-x-right")
+                                .variant(ButtonVariant::Icon)
+                                .size(ControlSize::Small)
+                                .icon(Icon::ChevronRight)
+                                .on_click(move |_, _, cx| {
+                                    let cur = -f32::from(right_nudge_h.offset().x);
+                                    let max = f32::from(right_nudge_h.max_offset().x).max(0.0);
+                                    let next = (cur + 180.0).min(max);
+                                    right_nudge_h.set_offset(point(px(-next), px(0.)));
+                                    let _ = right_nudge_e.update(cx, |_, cx| cx.notify());
+                                }),
+                        ),
+                ),
+        )
+        .child(div().w_full().min_w_0().child(rims_x_strip))
+        .into_any_element();
+
+    vstack_full(space::_16)
+        .child(section_head(
+            "Progressive Blur & Fade Text Paradigm",
+            "渐进模糊视口边缘（top_frost / list_rims / icon_rims_x）与平滑逐字文字渐隐原语（fade_text / fade_text_tail / fade_end）",
+            "cell_bridge::fade_text",
+            "verge-ds-copy-fade",
+            dark,
+        ))
+        .child(cell_list_group(
+            Some("实时交互展台 · Live Optics & Text Fade".into()),
+            Some(width_switch.into_any_element()),
+            vec![leading_row, tail_row, band_row, rims_x_row],
+            cx,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -897,24 +1358,12 @@ fn render_controls_and_radii(
     let sw_ipv6_h = demo_handle.clone();
     let sw_ipv6_e = entity.clone();
 
-    let switches_card = vstack(space::_12)
-        .flex_1()
-        .min_w_n(width::_240)
-        .p_n(space::_20)
-        .squircle_look(
-            radius::SURFACE,
-            Look::new()
-                .fill(bg_card)
-                .border(role::line::HAIRLINE, line_color),
-        )
-        .child(
-            div()
-                .type_style(style::LABEL_MEDIUM)
-                .text_color(fg)
-                .child("3D 硬件拟物开关 · Switch"),
-        )
-        .child(
+    let switches_card = cell_list_group(
+        Some("3D 硬件拟物开关 · Switch".into()),
+        None,
+        vec![
             row_between_gap(space::_12)
+                .pxy(space::_20, space::_14)
                 .child(div().type_style(style::BASE).text_color(fg).child("System Proxy (Small 36×20)"))
                 .child(
                     Switch::new("verge-ds-sw-sys", demo.sys_proxy)
@@ -928,10 +1377,10 @@ fn render_controls_and_radii(
                                 cx,
                             );
                         }),
-                ),
-        )
-        .child(
+                )
+                .into_any_element(),
             row_between_gap(space::_12)
+                .pxy(space::_20, space::_14)
                 .child(div().type_style(style::BASE).text_color(fg).child("TUN Mode (Medium 44×24)"))
                 .child(
                     Switch::new("verge-ds-sw-tun", demo.tun_mode)
@@ -945,10 +1394,10 @@ fn render_controls_and_radii(
                                 cx,
                             );
                         }),
-                ),
-        )
-        .child(
+                )
+                .into_any_element(),
             row_between_gap(space::_12)
+                .pxy(space::_20, space::_14)
                 .child(div().type_style(style::BASE).text_color(fg).child("IPv6 Routing (Large 52×28)"))
                 .child(
                     Switch::new("verge-ds-sw-ipv6", demo.ipv6_enabled)
@@ -962,8 +1411,13 @@ fn render_controls_and_radii(
                                 cx,
                             );
                         }),
-                ),
-        );
+                )
+                .into_any_element(),
+        ],
+        cx,
+    )
+    .flex_1()
+    .min_w_n(width::_240);
 
     let seg_h = demo_handle.clone();
     let seg_e = entity.clone();
@@ -985,24 +1439,12 @@ fn render_controls_and_radii(
         push_toast(ToastKind::Success, format!("路由模式切换为 {next}"), cx);
     });
 
-    let buttons_card = vstack(space::_14)
-        .flex_1()
-        .min_w_n(width::_280)
-        .p_n(space::_20)
-        .squircle_look(
-            radius::SURFACE,
-            Look::new()
-                .fill(bg_card)
-                .border(role::line::HAIRLINE, line_color),
-        )
-        .child(
-            div()
-                .type_style(style::LABEL_MEDIUM)
-                .text_color(fg)
-                .child("奶油胶囊按钮 · 液态玻璃分段 · 状态徽章"),
-        )
-        .child(
+    let buttons_card = cell_list_group(
+        Some("奶油胶囊按钮 · 液态玻璃分段 · 状态徽章".into()),
+        None,
+        vec![
             wrap_row(space::_8)
+                .pxy(space::_20, space::_14)
                 .child(
                     Button::new("verge-ds-btn-primary")
                         .variant(ButtonVariant::Primary)
@@ -1047,11 +1489,11 @@ fn render_controls_and_radii(
                         .variant(ButtonVariant::Icon)
                         .icon(Icon::Settings)
                         .on_click(|_, _, cx| copy_and_toast("ButtonVariant::Icon", cx)),
-                ),
-        )
-        .child(routing_seg)
-        .child(
+                )
+                .into_any_element(),
+            div().pxy(space::_20, space::_14).child(routing_seg).into_any_element(),
             wrap_row(space::_8)
+                .pxy(space::_20, space::_14)
                 .child(Badge::new("Running").variant(BadgeVariant::Success).dot(true))
                 .child(Badge::new("Upgrade").variant(BadgeVariant::Warning).dot(true))
                 .child(Badge::new("Error").variant(BadgeVariant::Danger).dot(true))
@@ -1059,8 +1501,13 @@ fn render_controls_and_radii(
                 .child(Badge::new("Primary").variant(BadgeVariant::Primary).icon(Icon::CheckOk))
                 .child(Badge::new("Tinted").variant(BadgeVariant::Tinted).icon(Icon::Shield))
                 .child(Badge::new("Secondary").variant(BadgeVariant::Secondary).icon(Icon::Cpu))
-                .child(Badge::new("Outline").variant(BadgeVariant::Outline).icon(Icon::Wifi)),
-        );
+                .child(Badge::new("Outline").variant(BadgeVariant::Outline).icon(Icon::Wifi))
+                .into_any_element(),
+        ],
+        cx,
+    )
+    .flex_1()
+    .min_w_n(width::_280);
 
     let sel_h = demo_handle.clone();
     let sel_e = entity.clone();
@@ -1137,30 +1584,39 @@ fn render_controls_and_radii(
         },
     );
 
-    let inputs_card = vstack(space::_12)
-        .w_full()
-        .p_n(space::_20)
-        .squircle_look(
-            radius::SURFACE,
-            Look::new()
-                .fill(bg_card)
-                .border(role::line::HAIRLINE, line_color),
-        )
-        .child(
-            div()
-                .type_style(style::LABEL_MEDIUM)
-                .text_color(fg)
-                .child("输入原语与浮层菜单 · SearchField / Input / Select (Pill) / Menu"),
-        )
-        .child(
+    let inputs_card = cell_list_group(
+        Some("输入原语与浮层菜单 · SearchField / Input / Select (Pill) / Menu".into()),
+        None,
+        vec![
             wrap_row(space::_12)
                 .w_full()
+                .pxy(space::_20, space::_16)
                 .items_center()
                 .child(div().flex_1().min_w_n(width::_240).child(SearchField::new(search_input).hint("⌘K")))
                 .child(div().w_n(width::_240).child(CellInput::new(form_input).size(ControlSize::Small)))
                 .child(protocol_select)
-                .child(dropdown_demo),
-        );
+                .child(dropdown_demo)
+                .into_any_element(),
+            row_between_gap(space::_12)
+                .pxy(space::_20, space::_12)
+                .child(
+                    div()
+                        .type_style(style::NOTE)
+                        .text_color(muted_fg)
+                        .child("统一分组卡外置标题 + 内缩 20px 分隔线（cell_list_divider）"),
+                )
+                .child(
+                    div()
+                        .mono()
+                        .type_style(style::CAPTION)
+                        .text_color(fg)
+                        .child("mx(20px) · 1px HAIRLINE_SUBTLE"),
+                )
+                .into_any_element(),
+        ],
+        cx,
+    );
+    let _ = bg_card;
 
     let radii_cards = RADII_SPECS.iter().enumerate().map(|(i, &(name, r, desc))| {
         click_col(("verge-ds-radius", i), space::_8)
@@ -1231,6 +1687,7 @@ fn render_hugeicons_gallery(
     line_color: Hsla,
     fg: Hsla,
     muted_fg: Hsla,
+    cx: &App,
 ) -> Div {
     let groups = ICON_GROUPS.iter().enumerate().map(|(gi, &(title, entries))| {
         let tiles = entries.iter().enumerate().map(|(ii, entry)| {
@@ -1250,22 +1707,18 @@ fn render_hugeicons_gallery(
                 .child(
                     vstack(space::_2)
                         .min_w_0()
+                        .flex_1()
                         .child(
-                            div()
-                                .mono()
-                                .type_style(style::CAPTION)
-                                .text_color(fg)
-                                .truncate_line()
-                                .child(symbol.strip_prefix("Icon::").unwrap_or(symbol)),
+                            fade_text(
+                                symbol.strip_prefix("Icon::").unwrap_or(symbol),
+                                style::CAPTION,
+                                true,
+                                fg,
+                                cx,
+                            )
+                            .w_full(),
                         )
-                        .child(
-                            div()
-                                .mono()
-                                .type_style(style::CAPTION)
-                                .text_color(muted_fg)
-                                .truncate_line()
-                                .child(slug),
-                        ),
+                        .child(fade_text(slug, style::CAPTION, true, muted_fg, cx).w_full()),
                 )
                 .squircle_look(
                     radius::LG,
@@ -1279,7 +1732,7 @@ fn render_hugeicons_gallery(
         vstack_full(space::_10)
             .child(
                 div()
-                    .type_style(style::LABEL_MEDIUM)
+                    .type_style(style::LABEL)
                     .text_color(muted_fg)
                     .child(title),
             )

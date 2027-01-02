@@ -17,8 +17,9 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::components::{
-    SettingsSearch, SettingsSection, cell_button_box, cell_button_tip, cell_mono_chip,
-    cell_segmented_box, field, secondary_text_color,
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSearch, SettingsSection, cell_button_box,
+    cell_button_tip, cell_mono_chip, cell_mono_path_chip, cell_segmented_box, field,
+    secondary_text_color,
 };
 use super::qr::{QrCode, render_qr_canvas};
 use crate::domain::TapScopeMode;
@@ -191,6 +192,8 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(Badge::new(status_label).variant(status_variant).dot(true))
                         .child(cell_mono_chip(
@@ -243,6 +246,8 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(
                             Badge::new(tr(lang, trust_key))
@@ -275,6 +280,8 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .child(cell_button_box(
                             "mitm-export-ca-btn",
@@ -337,12 +344,14 @@ pub(super) fn render(
                 h_flex()
                     .justify_end()
                     .items_center()
+                    .flex_wrap()
                     .gap_n(space::_8)
-                    .child(cell_mono_chip(
+                    .child(cell_mono_path_chip(
                         None,
                         "mitm-mobile-cert-url",
                         cert_download_url,
                         false,
+                        260.,
                         cx,
                     ))
                     .child(cell_button_box(
@@ -693,7 +702,14 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
     });
 
     let owner = cx.entity();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let rules_scroll = window
+            .use_keyed_state("mitm-scope-rules-dialog-scroll-handle", cx, |_, _| {
+                ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        let popover_bg = ink(c::POPOVER, cx);
         let fg = ink(c::FOREGROUND, cx);
         let secondary = secondary_text_color(cx);
         let busy = owner.read(cx).state.tap_busy;
@@ -712,7 +728,7 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                         .gap_n(space::_2)
                         .child(
                             div()
-                                .type_style(ts::BASE_MEDIUM)
+                                .type_style(ts::BASE)
                                 .text_color(fg)
                                 .child(tr(lang, label_key)),
                         )
@@ -726,41 +742,55 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                 .child(Textarea::new(textarea).mono().disabled(busy).h(height))
         };
 
-        let body = div()
-            .id("mitm-scope-rules-dialog-scroll")
-            .debug_selector(|| "mitm-scope-rules-dialog-scroll".into())
-            .w_full()
-            .max_h(px(440.))
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_n(space::_16)
-                    .px(px(2.))
-                    .py(px(2.))
-                    .child(rule_field(
-                        "settings-mitm-domains",
-                        "mitm.scope.domains_label",
-                        "mitm.scope.domains_desc",
-                        &domains_input,
-                        px(96.),
-                    ))
-                    .child(rule_field(
-                        "settings-mitm-processes",
-                        "mitm.scope.processes_label",
-                        "mitm.scope.processes_desc",
-                        &processes_input,
-                        px(80.),
-                    ))
-                    .child(rule_field(
-                        "settings-mitm-bypass",
-                        "mitm.scope.bypass_label",
-                        "mitm.scope.bypass_desc",
-                        &bypass_input,
-                        px(80.),
-                    )),
-            );
+        let body = ScrollEdgeOverlay::new(
+            div()
+                .relative()
+                .w_full()
+                .max_h(px(440.))
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("mitm-scope-rules-dialog-scroll")
+                        .debug_selector(|| "mitm-scope-rules-dialog-scroll".into())
+                        .w_full()
+                        .max_h(px(440.))
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&rules_scroll)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_n(space::_16)
+                                .px(px(2.))
+                                .py(px(2.))
+                                .child(rule_field(
+                                    "settings-mitm-domains",
+                                    "mitm.scope.domains_label",
+                                    "mitm.scope.domains_desc",
+                                    &domains_input,
+                                    px(96.),
+                                ))
+                                .child(rule_field(
+                                    "settings-mitm-processes",
+                                    "mitm.scope.processes_label",
+                                    "mitm.scope.processes_desc",
+                                    &processes_input,
+                                    px(80.),
+                                ))
+                                .child(rule_field(
+                                    "settings-mitm-bypass",
+                                    "mitm.scope.bypass_label",
+                                    "mitm.scope.bypass_desc",
+                                    &bypass_input,
+                                    px(80.),
+                                )),
+                        ),
+                )
+                .vertical_scrollbar(&rules_scroll),
+            rules_scroll,
+            ScrollEdgeMode::ListRims(popover_bg),
+        );
 
         let reset_owner = owner.clone();
         let reset_domains = domains_input.clone();
@@ -921,7 +951,7 @@ fn open_cert_qr_dialog(
                         radius::CARD,
                         Look::new()
                             .fill(ink(c::INVERSE, cx))
-                            .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                            .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
                             .clip(),
                     ),
             );
@@ -931,11 +961,12 @@ fn open_cert_qr_dialog(
                 .w_full()
                 .flex()
                 .justify_center()
-                .child(cell_mono_chip(
+                .child(cell_mono_path_chip(
                     None,
                     "mitm-qr-dialog-url",
                     url_display,
                     false,
+                    300.,
                     cx,
                 )),
         );

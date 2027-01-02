@@ -9,10 +9,16 @@ use crate::domain::{
     ThemePreference,
 };
 use crate::ui::{Page, UiAction, UiRequestEnvelope, UiState};
+use crate::cell_bridge;
+use cell_ui::{
+    Icon as CellIcon, Look, Rounding, SurfaceExt as _, TwExt as _, TwSurfaceExt as _,
+    palette as c,
+    theme::{ink, ink_alpha, mix},
+    tokens::{icon as cell_icon, radius as cell_radius, role::line, space, style},
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar,
     VirtualListScrollHandle,
-    alert::Alert,
     button::{Button, ButtonVariants as _},
     color_picker::{ColorPickerEvent, ColorPickerState},
     h_flex,
@@ -2139,38 +2145,70 @@ fn compact_overlay_text(raw: &str, max_chars: usize) -> Option<String> {
     }
 }
 
+/// Calm single-layer opaque tonal banner surface (zero double borders, soft semantic wash).
+fn calm_banner_surface<E: Element + Styled>(
+    content: E,
+    accent: cell_ui::Tone,
+    wash_amount: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let fill = mix(ink(c::CARD, cx), ink(accent, cx), wash_amount);
+    let border = ink_alpha(accent, 0.20, cx);
+    content.squircle_look(
+        cell_radius::CARD,
+        Look::new()
+            .fill(fill)
+            .border(line::HAIRLINE, border)
+            .shadows(cell_ui::skin::card(cx))
+            .clip(),
+    )
+}
+
 impl MainView {
     /// Floating bottom-right runtime notices (Linux Helper auth, Daemon disconnected, TUN failure)
     /// rendered inside `floating-bottom-right-overlays` with zero layout shift.
     fn render_runtime_notices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut notices = Vec::new();
+        let fg = ink(c::FOREGROUND, cx);
         #[cfg(target_os = "linux")]
         if self.is_pending(&["helper_write"]) {
-            notices.push(
-                div()
-                    .debug_selector(|| "helper-authorization-notice".into())
-                    .block_mouse_except_scroll()
-                    .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
-                    .bg(cx.theme().background)
-                    .shadow(crate::appearance::panel_shadows(cx))
-                    .child(Alert::info(
-                        "helper-authorization",
+            let notice = h_flex()
+                .id("helper-authorization")
+                .debug_selector(|| "helper-authorization-notice".into())
+                .block_mouse_except_scroll()
+                .w_full()
+                .items_center()
+                .gap(px(space::_10))
+                .px(px(space::_14))
+                .py(px(space::_12))
+                .child(CellIcon::Info.el(cell_icon::MD, ink(c::INFO, cx)))
+                .child(
+                    cell_bridge::fade_text(
                         tr(self.lang(), "settings.system.helper.wait_linux"),
-                    ))
-                    .into_any_element(),
-            );
+                        style::NOTE,
+                        false,
+                        fg,
+                        cx,
+                    )
+                    .flex_1(),
+                );
+            notices.push(calm_banner_surface(notice, c::INFO, 0.08, cx).into_any_element());
         }
         if let Some(message) = &self.state.connection_notice {
-            notices.push(
-                div()
-                    .debug_selector(|| "daemon-connection-notice".into())
-                    .block_mouse_except_scroll()
-                    .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
-                    .bg(cx.theme().background)
-                    .shadow(crate::appearance::panel_shadows(cx))
-                    .child(Alert::warning("daemon-connection", message.clone()))
-                    .into_any_element(),
-            );
+            let notice = h_flex()
+                .id("daemon-connection")
+                .debug_selector(|| "daemon-connection-notice".into())
+                .block_mouse_except_scroll()
+                .w_full()
+                .items_center()
+                .gap(px(space::_10))
+                .px(px(space::_14))
+                .py(px(space::_12))
+                .child(CellIcon::TriangleAlert.el(cell_icon::MD, ink(c::WARNING, cx)))
+                .child(
+                    cell_bridge::fade_text(message.clone(), style::NOTE, false, fg, cx).flex_1(),
+                );
+            notices.push(calm_banner_surface(notice, c::WARNING, 0.08, cx).into_any_element());
         }
         if let Some(alert) = &self.state.tun_failure_alert {
             notices.push(self.render_tun_failure_banner(alert, cx).into_any_element());
@@ -2185,124 +2223,130 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.lang();
-        let warning = cx.theme().warning;
+        let fg = ink(c::FOREGROUND, cx);
+        let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+        let warning = ink(c::WARNING, cx);
         let backup_dir = notice.backup_dir.clone();
         let files_text = format_quarantined_files_summary(lang, &notice.files);
 
-        div()
+        let inner = v_flex()
             .id("startup-config-quarantine-toast")
             .debug_selector(|| "startup-config-quarantine-toast".into())
             .block_mouse_except_scroll()
-            .px(px(14.))
-            .py(px(12.))
-            .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
-            .border_1()
-            .border_color(warning.opacity(0.4))
-            .bg(cx.theme().background)
-            .shadow(crate::appearance::panel_shadows(cx))
+            .w_full()
+            .px(px(space::_14))
+            .py(px(space::_12))
+            .gap(px(space::_8))
             .child(
-                v_flex()
-                    .gap(px(8.))
+                h_flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(space::_8))
                     .child(
                         h_flex()
                             .items_start()
-                            .justify_between()
-                            .gap(px(8.))
+                            .gap(px(space::_10))
+                            .min_w_0()
+                            .flex_1()
                             .child(
-                                h_flex()
-                                    .items_start()
-                                    .gap(px(8.))
+                                div()
+                                    .flex_shrink_0()
+                                    .mt(px(space::_2))
+                                    .child(CellIcon::TriangleAlert.el(cell_icon::MD, warning)),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap(px(space::_4))
                                     .min_w_0()
                                     .flex_1()
                                     .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .size(px(15.))
-                                            .mt(px(2.))
-                                            .text_color(warning)
-                                            .flex_shrink_0(),
+                                        cell_bridge::fade_text(
+                                            tr(lang, "startup.quarantine.banner"),
+                                            style::BASE,
+                                            false,
+                                            fg,
+                                            cx,
+                                        )
+                                        .w_full(),
                                     )
-                                    .child(
-                                        v_flex()
-                                            .gap(px(4.))
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(tr(lang, "startup.quarantine.banner")),
+                                    .when_some(files_text, |col, text| {
+                                        col.child(
+                                            cell_bridge::fade_text(
+                                                text,
+                                                style::NOTE,
+                                                false,
+                                                muted_fg,
+                                                cx,
                                             )
-                                            .when_some(files_text, |col, text| {
-                                                col.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(text),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                Button::new("startup-quarantine-dismiss")
-                                    .debug_selector(|| "startup-quarantine-dismiss".into())
-                                    .accessibility_label(tr(lang, "startup.quarantine.dismiss"))
-                                    .tooltip(tr(lang, "startup.quarantine.dismiss"))
-                                    .icon(IconName::Close)
-                                    .xsmall()
-                                    .ghost()
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.startup_config_quarantine = None;
-                                        this.dispatch(UiAction::DismissStartupConfigQuarantine, cx);
-                                        cx.notify();
-                                    })),
+                                            .w_full(),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
-                        h_flex().items_center().justify_end().gap(px(8.)).child(
-                            Button::new("startup-quarantine-open-backup")
-                                .debug_selector(|| "startup-quarantine-open-backup".into())
-                                .icon(IconName::ExternalLink)
-                                .label(tr(lang, "startup.quarantine.open_backup"))
-                                .xsmall()
-                                .outline()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let data_dir = this
-                                        .state
-                                        .application_settings
-                                        .as_ref()
-                                        .map(|s| s.data_directory.as_str())
-                                        .filter(|s| !s.is_empty())
-                                        .map(std::path::PathBuf::from)
-                                        .or_else(|| crate::daemon::data_directory().ok());
-                                    let result = match data_dir {
-                                        Some(dir) => crate::gui::open_quarantine_backup_directory(
-                                            &dir,
-                                            std::path::Path::new(&backup_dir),
-                                        ),
-                                        None => Err("data directory unavailable".into()),
-                                    };
-                                    if let Err(error) = result {
-                                        let message = i18n::fmt(
-                                            this.lang(),
-                                            "startup.quarantine.open_failed",
-                                            &[("error", &error)],
-                                        );
-                                        gpui_kit::component::WindowExt::push_notification(
-                                            window,
-                                            gpui_kit::component::notification::Notification::error(
-                                                message,
-                                            ),
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        ),
+                        Button::new("startup-quarantine-dismiss")
+                            .debug_selector(|| "startup-quarantine-dismiss".into())
+                            .accessibility_label(tr(lang, "startup.quarantine.dismiss"))
+                            .tooltip(tr(lang, "startup.quarantine.dismiss"))
+                            .icon(IconName::Close)
+                            .xsmall()
+                            .ghost()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.startup_config_quarantine = None;
+                                this.dispatch(UiAction::DismissStartupConfigQuarantine, cx);
+                                cx.notify();
+                            })),
                     ),
             )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(space::_8))
+                    .child(
+                        Button::new("startup-quarantine-open-backup")
+                            .debug_selector(|| "startup-quarantine-open-backup".into())
+                            .icon(IconName::ExternalLink)
+                            .label(tr(lang, "startup.quarantine.open_backup"))
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let data_dir = this
+                                    .state
+                                    .application_settings
+                                    .as_ref()
+                                    .map(|s| s.data_directory.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(std::path::PathBuf::from)
+                                    .or_else(|| crate::daemon::data_directory().ok());
+                                let result = match data_dir {
+                                    Some(dir) => crate::gui::open_quarantine_backup_directory(
+                                        &dir,
+                                        std::path::Path::new(&backup_dir),
+                                    ),
+                                    None => Err("data directory unavailable".into()),
+                                };
+                                if let Err(error) = result {
+                                    let message = i18n::fmt(
+                                        this.lang(),
+                                        "startup.quarantine.open_failed",
+                                        &[("error", &error)],
+                                    );
+                                    gpui_kit::component::WindowExt::push_notification(
+                                        window,
+                                        gpui_kit::component::notification::Notification::error(
+                                            message,
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            );
+        calm_banner_surface(inner, c::WARNING, 0.08, cx)
     }
 
     /// Floating bottom-right card for persistent TUN failure (zero layout shift).
@@ -2312,6 +2356,10 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.lang();
+        let fg = ink(c::FOREGROUND, cx);
+        let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+        let danger = ink(c::DESTRUCTIVE, cx);
+        let danger_text = ink(c::DESTRUCTIVE_TEXT, cx);
         let summary = format_tun_alert_summary(lang, alert);
         let suggestion = tr(lang, alert.reason.suggestion_key()).to_owned();
         let detail = compact_overlay_text(&alert.last_error, MAX_TUN_ALERT_DETAIL_CHARS)
@@ -2327,158 +2375,157 @@ impl MainView {
                         | crate::domain::HelperStatus::Incompatible { .. }
                 )
             );
-        let danger = cx.theme().danger;
 
-        div()
+        let inner = v_flex()
             .id("tun-failure-banner")
             .debug_selector(|| "tun-failure-banner".into())
             .block_mouse_except_scroll()
-            .px(px(14.))
-            .py(px(12.))
-            .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
-            .border_1()
-            .border_color(danger.opacity(0.4))
-            .bg(cx.theme().background)
-            .shadow(crate::appearance::panel_shadows(cx))
+            .w_full()
+            .px(px(space::_14))
+            .py(px(space::_12))
+            .gap(px(space::_8))
             .child(
-                v_flex()
-                    .gap(px(8.))
+                h_flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(space::_8))
                     .child(
                         h_flex()
                             .items_start()
-                            .justify_between()
-                            .gap(px(8.))
+                            .gap(px(space::_10))
+                            .min_w_0()
+                            .flex_1()
                             .child(
-                                h_flex()
-                                    .items_start()
-                                    .gap(px(8.))
+                                div()
+                                    .flex_shrink_0()
+                                    .mt(px(space::_2))
+                                    .child(CellIcon::TriangleAlert.el(cell_icon::MD, danger)),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap(px(space::_4))
                                     .min_w_0()
                                     .flex_1()
                                     .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .size(px(15.))
-                                            .mt(px(2.))
-                                            .text_color(danger)
-                                            .flex_shrink_0(),
+                                        cell_bridge::fade_text(
+                                            tr(lang, "tun.alert.title"),
+                                            style::BASE,
+                                            false,
+                                            danger_text,
+                                            cx,
+                                        )
+                                        .w_full(),
                                     )
                                     .child(
-                                        v_flex()
-                                            .gap(px(4.))
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(danger)
-                                                    .child(tr(lang, "tun.alert.title")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(summary),
-                                            )
-                                            .when_some(detail, |col, detail| {
-                                                col.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(detail),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(suggestion),
-                                            ),
+                                        cell_bridge::fade_text(
+                                            summary,
+                                            style::NOTE,
+                                            false,
+                                            fg,
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    )
+                                    .when_some(detail, |col, detail| {
+                                        col.child(
+                                            div()
+                                                .type_style(style::NOTE)
+                                                .text_color(muted_fg)
+                                                .child(detail),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .type_style(style::NOTE)
+                                            .text_color(muted_fg)
+                                            .child(suggestion),
                                     ),
-                            )
-                            .child(
-                                Button::new("tun-alert-dismiss")
-                                    .debug_selector(|| "tun-alert-dismiss".into())
-                                    .accessibility_label(tr(lang, "tun.alert.action.dismiss"))
-                                    .tooltip(tr(lang, "tun.alert.action.dismiss"))
-                                    .icon(IconName::Close)
-                                    .xsmall()
-                                    .ghost()
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.tun_failure_alert = None;
-                                        this.dispatch(UiAction::DismissTunFailureAlert, cx);
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("tun-alert-copy-diagnostics")
-                                    .debug_selector(|| "tun-alert-copy-diagnostics".into())
-                                    .icon(IconName::Copy)
-                                    .label(tr(lang, "tun.alert.action.copy_diagnostics"))
-                                    .xsmall()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            diagnostics.clone(),
-                                        ));
-                                        gpui_kit::component::WindowExt::push_notification(
-                                            window,
-                                            gpui_kit::component::notification::Notification::info(
-                                                tr(this.lang(), "tun.alert.diagnostics_copied"),
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .when(can_retry_directly, |row| {
-                                row.child(
-                                    Button::new("tun-alert-retry")
-                                        .debug_selector(|| "tun-alert-retry".into())
-                                        .icon(IconName::RotateCw)
-                                        .label(tr(lang, "tun.alert.action.retry"))
-                                        .xsmall()
-                                        .outline()
-                                        .loading(tun_busy)
-                                        .disabled(tun_busy)
-                                        .when(!tun_busy, |b| b.cursor_pointer())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(mut settings) =
-                                                this.state.network_settings.clone()
-                                            {
-                                                settings.tun_enabled = true;
-                                                this.dispatch(
-                                                    UiAction::UpdateNetworkSettings(settings),
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("tun-alert-open-settings")
-                                    .debug_selector(|| "tun-alert-open-settings".into())
-                                    .label(tr(lang, "tun.alert.action.open_settings"))
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.navigate_to_settings_category(
-                                            pages::settings::SettingsCategory::Network,
-                                            cx,
-                                        );
-                                    })),
-                            ),
+                        Button::new("tun-alert-dismiss")
+                            .debug_selector(|| "tun-alert-dismiss".into())
+                            .accessibility_label(tr(lang, "tun.alert.action.dismiss"))
+                            .tooltip(tr(lang, "tun.alert.action.dismiss"))
+                            .icon(IconName::Close)
+                            .xsmall()
+                            .ghost()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.tun_failure_alert = None;
+                                this.dispatch(UiAction::DismissTunFailureAlert, cx);
+                                cx.notify();
+                            })),
                     ),
             )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(space::_6))
+                    .child(
+                        Button::new("tun-alert-copy-diagnostics")
+                            .debug_selector(|| "tun-alert-copy-diagnostics".into())
+                            .icon(IconName::Copy)
+                            .label(tr(lang, "tun.alert.action.copy_diagnostics"))
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    diagnostics.clone(),
+                                ));
+                                gpui_kit::component::WindowExt::push_notification(
+                                    window,
+                                    gpui_kit::component::notification::Notification::info(
+                                        tr(this.lang(), "tun.alert.diagnostics_copied"),
+                                    ),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .when(can_retry_directly, |row| {
+                        row.child(
+                            Button::new("tun-alert-retry")
+                                .debug_selector(|| "tun-alert-retry".into())
+                                .icon(IconName::RotateCw)
+                                .label(tr(lang, "tun.alert.action.retry"))
+                                .xsmall()
+                                .ghost()
+                                .loading(tun_busy)
+                                .disabled(tun_busy)
+                                .when(!tun_busy, |b| b.cursor_pointer())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(mut settings) =
+                                        this.state.network_settings.clone()
+                                    {
+                                        settings.tun_enabled = true;
+                                        this.dispatch(
+                                            UiAction::UpdateNetworkSettings(settings),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("tun-alert-open-settings")
+                            .debug_selector(|| "tun-alert-open-settings".into())
+                            .label(tr(lang, "tun.alert.action.open_settings"))
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_to_settings_category(
+                                    pages::settings::SettingsCategory::Network,
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
+        calm_banner_surface(inner, c::DESTRUCTIVE, 0.07, cx)
     }
 }
 
@@ -2616,13 +2663,13 @@ impl Render for MainView {
                 .h(px(window_inset))
                 .flex_shrink_0()
         });
-        let cell_window_bg = cell_ui::theme::ink(cell_ui::palette::WINDOW, cx);
-        let cell_content_bg = cell_ui::theme::ink(cell_ui::palette::BACKGROUND, cx);
-        let cell_hairline = cell_ui::theme::ink(cell_ui::palette::HAIRLINE, cx);
-        let cell_fg = cell_ui::theme::ink(cell_ui::palette::FOREGROUND, cx);
-        let content_pane_look = cell_ui::Look::new()
+        let cell_window_bg = ink(c::WINDOW, cx);
+        let cell_content_bg = ink(c::BACKGROUND, cx);
+        let cell_hairline = ink(c::HAIRLINE, cx);
+        let cell_fg = ink(c::FOREGROUND, cx);
+        let content_pane_look = Look::new()
             .fill(cell_content_bg)
-            .border(cell_ui::tokens::role::line::HAIRLINE, cell_hairline)
+            .border(line::HAIRLINE, cell_hairline)
             .clip();
         let content_column = v_flex()
             .flex_1()
@@ -2691,44 +2738,84 @@ impl Render for MainView {
                                                                 MAX_OPERATION_ERROR_CHARS,
                                                             )
                                                             .unwrap_or_else(|| detail.to_owned());
-                                                            stack.child(
-                                                                div()
-                                                                    .debug_selector(|| {
-                                                                        "global-operation-error-overlay"
-                                                                            .into()
-                                                                    })
-                                                                    .block_mouse_except_scroll()
-                                                                    .rounded(px(
-                                                                        crate::appearance::metrics::PANEL_RADIUS,
-                                                                    ))
-                                                                    .bg(cx.theme().background)
-                                                                    .shadow(
-                                                                        crate::appearance::panel_shadows(
-                                                                            cx,
-                                                                        ),
-                                                                    )
-                                                                    .child(
-                                                                        Alert::error(
-                                                                            "global-operation-error",
-                                                                            message,
+                                                            let title = i18n::fmt_alert_title(
+                                                                self.lang(),
+                                                                &format!("{:?}", error.code),
+                                                            );
+                                                            let inner = v_flex()
+                                                                .id("global-operation-error")
+                                                                .debug_selector(|| {
+                                                                    "global-operation-error-overlay"
+                                                                        .into()
+                                                                })
+                                                                .block_mouse_except_scroll()
+                                                                .w_full()
+                                                                .px(px(space::_14))
+                                                                .py(px(space::_12))
+                                                                .gap(px(space::_6))
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_start()
+                                                                        .justify_between()
+                                                                        .gap(px(space::_8))
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .items_start()
+                                                                                .gap(px(space::_10))
+                                                                                .min_w_0()
+                                                                                .flex_1()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_shrink_0()
+                                                                                        .mt(px(space::_2))
+                                                                                        .child(
+                                                                                            CellIcon::CrossCircle.el(
+                                                                                                cell_icon::MD,
+                                                                                                ink(c::DESTRUCTIVE, cx),
+                                                                                            ),
+                                                                                        ),
+                                                                                )
+                                                                                .child(
+                                                                                    cell_bridge::fade_text(
+                                                                                        title,
+                                                                                        style::BASE,
+                                                                                        false,
+                                                                                        ink(c::DESTRUCTIVE_TEXT, cx),
+                                                                                        cx,
+                                                                                    )
+                                                                                    .flex_1(),
+                                                                                ),
                                                                         )
-                                                                        .title(i18n::fmt_alert_title(
-                                                                            self.lang(),
-                                                                            &format!(
-                                                                                "{:?}",
-                                                                                error.code
-                                                                            ),
-                                                                        ))
-                                                                        .on_close(cx.listener(
-                                                                            |this, _, _, cx| {
-                                                                                this.state
-                                                                                    .clear_error();
-                                                                                this.suppressed_error_overlay = None;
-                                                                                cx.notify();
-                                                                            },
-                                                                        )),
-                                                                    ),
-                                                            )
+                                                                        .child(
+                                                                            Button::new("global-operation-error-close")
+                                                                                .icon(IconName::Close)
+                                                                                .xsmall()
+                                                                                .ghost()
+                                                                                .flex_shrink_0()
+                                                                                .cursor_pointer()
+                                                                                .on_click(cx.listener(
+                                                                                    |this, _, _, cx| {
+                                                                                        this.state
+                                                                                            .clear_error();
+                                                                                        this.suppressed_error_overlay = None;
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .pl(px(cell_icon::MD + space::_10))
+                                                                        .type_style(style::NOTE)
+                                                                        .text_color(ink(c::FOREGROUND, cx))
+                                                                        .child(message),
+                                                                );
+                                                            stack.child(calm_banner_surface(
+                                                                inner,
+                                                                c::DESTRUCTIVE,
+                                                                0.07,
+                                                                cx,
+                                                            ))
                                                         }),
                                                 ),
                                         ),
@@ -2739,7 +2826,7 @@ impl Render for MainView {
                             cell_window_bg,
                             px(crate::appearance::metrics::CONTENT_RADIUS),
                         )),
-                    cell_ui::Rounding::squircle(cell_ui::tokens::radius::SURFACE),
+                    Rounding::squircle(cell_radius::SURFACE),
                     content_pane_look,
                 ),
             );
@@ -2802,7 +2889,7 @@ impl Render for MainView {
                     this
                 }
             })
-            .text_size(px(crate::appearance::metrics::BODY))
+            .type_style(style::BASE)
             .text_color(cell_fg)
             .when(desktop_titlebar, |this| {
                 this.child(

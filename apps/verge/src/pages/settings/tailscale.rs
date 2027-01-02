@@ -457,9 +457,12 @@ pub(super) fn render(
             field()
                 .label(target.name.clone())
                 .description(display_addr)
+                .description_mono(true)
                 .keywords(&["tailremote", "device", "remote"])
                 .child(
                     h_flex()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_6)
                         .items_center()
                         .child(
@@ -518,6 +521,8 @@ pub(super) fn render(
             .keywords(&["tailremote", "quick", "desktop", "远程"])
             .child(
                 h_flex()
+                    .justify_end()
+                    .flex_wrap()
                     .gap_n(space::_8)
                     .items_center()
                     .child(

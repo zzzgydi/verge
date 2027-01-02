@@ -8,6 +8,7 @@ mod tools;
 use super::components::{PageHeader, full_bleed_topbar, mode_selector};
 use crate::{
     appearance::{self, metrics},
+    cell_bridge,
     domain::{
         AppError, ProfileId, ProxySnapshot, RunMode, TailscaleOutboundMode, TailscaleSettings,
         TailscaleStatus, tailscale_outbound_mode,
@@ -26,7 +27,7 @@ use cell_ui::{motion, skin, tip};
 use gpui_kit::component::{
     VirtualListScrollHandle, h_flex,
     input::{InputEvent, InputState},
-    scroll::{ScrollableElement as _, Scrollbar},
+    scroll::Scrollbar,
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -119,6 +120,8 @@ pub struct ProxyPage {
     pub search: Entity<InputState>,
     query: String,
     pub scroll: VirtualListScrollHandle,
+    nav_scroll: ScrollHandle,
+    strip_scroll: ScrollHandle,
     rows: Rc<Vec<NodeRow>>,
     sizes: Rc<Vec<Size<Pixels>>>,
     content_width: f32,
@@ -192,6 +195,8 @@ impl ProxyPage {
             search,
             query: String::new(),
             scroll: VirtualListScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
+            strip_scroll: ScrollHandle::new(),
             rows: Rc::default(),
             sizes: Rc::default(),
             content_width: initial_content,
@@ -1157,6 +1162,32 @@ impl Render for ProxyPage {
                         .into_any_element()
                 } else {
                     let rows = self.rows.clone();
+                    let list_viewport = ScrollRims::matrix(
+                        v_virtual_list(
+                            cx.entity(),
+                            "proxy-list",
+                            self.sizes.clone(),
+                            move |this, range, window, cx| {
+                                let hairline = skin::hairline(cx);
+                                let cursor = this.keyboard_cursor();
+                                range
+                                    .filter_map(|ix| rows.get(ix))
+                                    .map(|row| {
+                                        rows::render_node_row(
+                                            row, this, cursor, hairline, window, cx,
+                                        )
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .pt_n(space::_8)
+                        .pb_n(space::_12)
+                        .pl_n(MIDDLE_PANE_LEFT_INSET - space::_4)
+                        .pr_n(NODE_CELL_RIGHT_INSET.max(space::_8))
+                        .track_scroll(&self.scroll),
+                        self.scroll.base_handle().clone(),
+                        ink(c::BACKGROUND, cx),
+                    );
                     div()
                         .debug_selector(|| "proxy-list".into())
                         .relative()
@@ -1164,30 +1195,7 @@ impl Render for ProxyPage {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(
-                            v_virtual_list(
-                                cx.entity(),
-                                "proxy-list",
-                                self.sizes.clone(),
-                                move |this, range, window, cx| {
-                                    let hairline = skin::hairline(cx);
-                                    let cursor = this.keyboard_cursor();
-                                    range
-                                        .filter_map(|ix| rows.get(ix))
-                                        .map(|row| {
-                                            rows::render_node_row(
-                                                row, this, cursor, hairline, window, cx,
-                                            )
-                                        })
-                                        .collect()
-                                },
-                            )
-                            .pt_n(space::_8)
-                            .pb_n(space::_12)
-                            .pl_n(MIDDLE_PANE_LEFT_INSET - space::_4)
-                            .pr_n(NODE_CELL_RIGHT_INSET.max(space::_8))
-                            .track_scroll(&self.scroll),
-                        )
+                        .child(list_viewport)
                         .child(Scrollbar::vertical(&self.scroll))
                         .into_any_element()
                 };
@@ -1241,25 +1249,38 @@ impl Render for ProxyPage {
                     .child(middle_pane)
                     .into_any_element()
             } else if narrow_nav {
-                let strip = h_flex()
-                    .id("proxy-group-strip")
-                    .debug_selector(|| "proxy-group-strip".into())
-                    .flex_shrink_0()
-                    .w_full()
-                    .pxy(metrics::PAGE_INSET, space::_8)
-                    .gap_n(space::_6)
-                    .bg_pane(cx)
-                    .hairline_b(cx)
-                    .overflow_x_scroll()
-                    .children(nav_entries.iter().map(|&(ix, _)| {
-                        let active = active_group == Some(ix);
-                        rows::render_group_strip_pill(ix, active, self, cx)
-                    }));
+                let strip = ScrollRims::horizontal(
+                    h_flex()
+                        .id("proxy-group-strip")
+                        .debug_selector(|| "proxy-group-strip".into())
+                        .flex_shrink_0()
+                        .w_full()
+                        .pxy(metrics::PAGE_INSET, space::_8)
+                        .gap_n(space::_6)
+                        .bg_pane(cx)
+                        .border_b_1()
+                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
+                        .overflow_x_scroll()
+                        .track_scroll(&self.strip_scroll)
+                        .children(nav_entries.iter().map(|&(ix, _)| {
+                            let active = active_group == Some(ix);
+                            rows::render_group_strip_pill(ix, active, self, cx)
+                        })),
+                    self.strip_scroll.clone(),
+                    ink(c::PANE, cx),
+                );
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(strip)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(strip),
+                    )
                     .child(h_flex().flex_1().min_h_0().w_full().child(middle_pane))
                     .into_any_element()
             } else {
@@ -1268,6 +1289,35 @@ impl Render for ProxyPage {
                 } else {
                     metrics::PROXIES_GROUP_RAIL_WIDTH
                 };
+                let nav_viewport = ScrollRims::vertical(
+                    v_flex()
+                        .id("proxy-group-nav-scroll")
+                        .size_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.nav_scroll)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .px_n(space::_8)
+                                .pt_n(space::_4)
+                                .pb_n(space::_12)
+                                .gap_n(space::_2)
+                                .children(nav_entries.iter().map(|&(ix, _)| {
+                                    let active = active_group == Some(ix);
+                                    rows::render_group_nav_row(
+                                        ix,
+                                        active,
+                                        compact_nav,
+                                        self,
+                                        hairline,
+                                        cx,
+                                    )
+                                })),
+                        ),
+                    self.nav_scroll.clone(),
+                    ink(c::PANE, cx),
+                );
                 let left_nav =
                     v_flex()
                         .debug_selector(|| "proxy-group-nav".into())
@@ -1276,7 +1326,8 @@ impl Render for ProxyPage {
                         .h_full()
                         .min_h_0()
                         .bg_pane(cx)
-                        .hairline_r(cx)
+                        .border_r_1()
+                        .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                         .child(
                             h_flex()
                                 .debug_selector(|| "proxy-group-nav-header".into())
@@ -1284,15 +1335,14 @@ impl Render for ProxyPage {
                                 .flex_shrink_0()
                                 .pl_n(space::_16)
                                 .pr_n(if compact_nav { space::_12 } else { space::_14 })
-                                .ptb(space::_10, space::_8)
+                                .ptb(space::_12, space::_8)
                                 .items_center()
                                 .justify_between()
                                 .gap_n(space::_8)
-                                .hairline_b(cx)
                                 .child(
                                     div()
                                         .debug_selector(|| "proxy-group-nav-header-title".into())
-                                        .type_style(style::LABEL_MEDIUM)
+                                        .type_style(style::LABEL)
                                         .muted_fg(cx)
                                         .child(tr(self.lang, "proxies.section.groups")),
                                 )
@@ -1306,31 +1356,14 @@ impl Render for ProxyPage {
                                 ),
                         )
                         .child(
-                            v_flex()
-                                .id("proxy-group-nav-scroll")
+                            div()
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
-                                .overflow_y_scrollbar()
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .px_n(space::_8)
-                                        .pt_n(space::_8)
-                                        .pb_n(space::_12)
-                                        .gap_n(space::_2)
-                                        .children(nav_entries.iter().map(|&(ix, _)| {
-                                            let active = active_group == Some(ix);
-                                            rows::render_group_nav_row(
-                                                ix,
-                                                active,
-                                                compact_nav,
-                                                self,
-                                                hairline,
-                                                cx,
-                                            )
-                                        })),
-                                ),
+                                .overflow_hidden()
+                                .child(nav_viewport)
+                                .child(Scrollbar::vertical(&self.nav_scroll)),
                         );
                 h_flex()
                     .flex_1()
@@ -1527,4 +1560,148 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .child(topbar)
         .child(view.proxy_page.clone())
         .into_any_element()
+}
+
+/// Outer-viewport progressive blur rim wrapper mirroring `cell_ui::ScrollBody`'s post-prepaint
+/// `Edged` pass so `list_rims`, `top_frost`, and `icon_rims_x` track live scroll offsets in the
+/// same frame with zero per-row overhead and zero interference with `VirtualListScrollHandle`.
+enum ScrollRimsKind {
+    Vertical(Hsla),
+    Matrix(Hsla),
+    Horizontal(Hsla),
+}
+
+struct ScrollRims {
+    child: AnyElement,
+    handle: ScrollHandle,
+    kind: ScrollRimsKind,
+}
+
+impl ScrollRims {
+    fn vertical(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            kind: ScrollRimsKind::Vertical(tone),
+        }
+    }
+
+    fn matrix(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            kind: ScrollRimsKind::Matrix(tone),
+        }
+    }
+
+    fn horizontal(child: impl IntoElement, handle: ScrollHandle, tone: Hsla) -> Self {
+        Self {
+            child: child.into_any_element(),
+            handle,
+            kind: ScrollRimsKind::Horizontal(tone),
+        }
+    }
+
+    fn edges(&self) -> (f32, f32) {
+        let offset = self.handle.offset();
+        let max_offset = self.handle.max_offset();
+        match self.kind {
+            ScrollRimsKind::Horizontal(_) => {
+                let scrolled = (-f32::from(offset.x)).max(0.);
+                let max = f32::from(max_offset.x).max(0.);
+                (scrolled, (max - scrolled).max(0.))
+            }
+            ScrollRimsKind::Vertical(_) | ScrollRimsKind::Matrix(_) => {
+                let scrolled = (-f32::from(offset.y)).max(0.);
+                let max = f32::from(max_offset.y).max(0.);
+                (scrolled, (max - scrolled).max(0.))
+            }
+        }
+    }
+}
+
+impl IntoElement for ScrollRims {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ScrollRims {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.child.prepaint(window, cx);
+        let (scrolled, rest) = self.edges();
+        if scrolled <= 0.5 && rest <= 0.5 {
+            return None;
+        }
+        let edge = match self.kind {
+            ScrollRimsKind::Vertical(tone) => cell_bridge::list_rims(tone, scrolled, rest, cx),
+            ScrollRimsKind::Matrix(tone) => div()
+                .absolute()
+                .inset_0()
+                .when(scrolled > 0.5, |d| {
+                    d.child(cell_bridge::top_frost(tone, scrolled, cx))
+                })
+                .when(rest > 0.5, |d| {
+                    d.child(cell_bridge::list_rims(tone, 0., rest, cx))
+                }),
+            ScrollRimsKind::Horizontal(tone) => {
+                cell_bridge::icon_rims_x(tone, scrolled, rest, cx)
+            }
+        };
+        let mut overlay = div().size_full().child(edge).into_any_element();
+        overlay.prepaint_as_root(
+            bounds.origin,
+            bounds.size.map(AvailableSpace::Definite),
+            window,
+            cx,
+        );
+        Some(overlay)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        overlay: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        if let Some(overlay) = overlay {
+            overlay.paint(window, cx);
+        }
+    }
 }

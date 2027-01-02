@@ -10,6 +10,7 @@ use crate::{
 };
 use cell_ui::motion;
 use cell_ui::palette as c;
+use cell_ui::theme::ink;
 use cell_ui::tokens::{space, style as ts};
 use cell_ui::{
     Align, Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, Input as CellInput, Menu,
@@ -22,7 +23,8 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::components::{
-    SettingsSection, cell_button_box, cell_button_tip, cell_notice_banner, cell_switch_box, field,
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSection, cell_button_box, cell_button_tip,
+    cell_notice_banner, cell_switch_box, field,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -558,6 +560,8 @@ pub(super) fn render(
                 .keywords(&["scene", "wifi", "ssid", "network", "场景"])
                 .child(
                     h_flex()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_n(space::_8)
                         .items_center()
                         .child(
@@ -779,7 +783,20 @@ impl MainView {
             groups,
         });
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let groups_scroll = window
+                .use_keyed_state("scene-dialog-groups-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let nodes_scroll = window
+                .use_keyed_state("scene-dialog-nodes-scroll-handle", cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            let popover_bg = ink(c::POPOVER, cx);
             let state = draft.read(cx);
             let name_input = state.name_input.clone();
             let match_input = state.match_input.clone();
@@ -816,7 +833,7 @@ impl MainView {
                                 .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .type_style(ts::LABEL_MEDIUM)
+                                        .type_style(ts::LABEL)
                                         .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.name")),
                                 )
@@ -827,7 +844,7 @@ impl MainView {
                                 .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .type_style(ts::LABEL_MEDIUM)
+                                        .type_style(ts::LABEL)
                                         .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.matcher")),
                                 )
@@ -875,7 +892,7 @@ impl MainView {
                                 .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .type_style(ts::LABEL_MEDIUM)
+                                        .type_style(ts::LABEL)
                                         .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.mode_action")),
                                 )
@@ -914,7 +931,7 @@ impl MainView {
                                 .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .type_style(ts::LABEL_MEDIUM)
+                                        .type_style(ts::LABEL)
                                         .fg(cx)
                                         .child(tr(lang, "settings.automation.scenes.proxy_action")),
                                 )
@@ -952,97 +969,63 @@ impl MainView {
                                 v_flex()
                                     .gap_n(space::_6)
                                     .child(
-                                        div().type_style(ts::LABEL_MEDIUM).fg(cx).child(tr(
+                                        div().type_style(ts::LABEL).fg(cx).child(tr(
                                             lang,
                                             "settings.automation.scenes.node_action",
                                         )),
                                     )
-                                    .child(
+                                    .child(ScrollEdgeOverlay::new(
                                         div()
-                                            .id("scene-dialog-groups-scroll")
+                                            .relative()
+                                            .w_full()
                                             .max_h(px(110.))
-                                            .overflow_y_scrollbar()
+                                            .min_h_0()
+                                            .overflow_hidden()
                                             .child(
-                                                h_flex()
-                                                    .pl(px(2.))
-                                                    .pr(px(16.))
-                                                    .py(px(2.))
-                                                    .gap_n(space::_6)
-                                                    .flex_wrap()
-                                                    .child({
-                                                        let draft_ref = draft_group.clone();
-                                                        Button::new("scene-group-none")
-                                                            .variant(if sel_group.is_none() {
-                                                                ButtonVariant::Primary
-                                                            } else {
-                                                                ButtonVariant::Secondary
+                                                div()
+                                                    .id("scene-dialog-groups-scroll")
+                                                    .w_full()
+                                                    .max_h(px(110.))
+                                                    .overflow_y_scroll()
+                                                    .track_scroll(&groups_scroll)
+                                                    .child(
+                                                        h_flex()
+                                                            .pl(px(2.))
+                                                            .pr(px(16.))
+                                                            .py(px(2.))
+                                                            .gap_n(space::_6)
+                                                            .flex_wrap()
+                                                            .child({
+                                                                let draft_ref = draft_group.clone();
+                                                                Button::new("scene-group-none")
+                                                                    .variant(if sel_group.is_none() {
+                                                                        ButtonVariant::Primary
+                                                                    } else {
+                                                                        ButtonVariant::Secondary
+                                                                    })
+                                                                    .size(ControlSize::Small)
+                                                                    .label(tr(
+                                                                        lang,
+                                                                        "settings.automation.unchanged",
+                                                                    ))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        draft_ref.update(cx, |s, cx| {
+                                                                            s.select_group = None;
+                                                                            s.select_node = None;
+                                                                            cx.notify();
+                                                                        });
+                                                                    })
                                                             })
-                                                            .size(ControlSize::Small)
-                                                            .label(tr(
-                                                                lang,
-                                                                "settings.automation.unchanged",
-                                                            ))
-                                                            .on_click(move |_, _, cx| {
-                                                                draft_ref.update(cx, |s, cx| {
-                                                                    s.select_group = None;
-                                                                    s.select_node = None;
-                                                                    cx.notify();
-                                                                });
-                                                            })
-                                                    })
-                                                    .children(groups.iter().map(|(g, members)| {
-                                                        let draft_ref = draft_group.clone();
-                                                        let g_name = g.clone();
-                                                        let first_member = members.first().cloned();
-                                                        Button::new(SharedString::from(format!(
-                                                            "scene-group-{g}"
-                                                        )))
-                                                        .variant(
-                                                            if sel_group.as_deref()
-                                                                == Some(g.as_str())
-                                                            {
-                                                                ButtonVariant::Primary
-                                                            } else {
-                                                                ButtonVariant::Secondary
-                                                            },
-                                                        )
-                                                        .size(ControlSize::Small)
-                                                        .label(g.clone())
-                                                        .on_click(move |_, _, cx| {
-                                                            draft_ref.update(cx, |s, cx| {
-                                                                s.select_group =
-                                                                    Some(g_name.clone());
-                                                                s.select_node =
-                                                                    first_member.clone();
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                    })),
-                                            ),
-                                    )
-                                    .when(!active_members.is_empty(), |box_el| {
-                                        box_el.child(
-                                            div()
-                                                .id("scene-dialog-nodes-scroll")
-                                                .max_h(px(140.))
-                                                .overflow_y_scrollbar()
-                                                .child(
-                                                    h_flex()
-                                                        .pl(px(2.))
-                                                        .pr(px(16.))
-                                                        .py(px(2.))
-                                                        .gap_n(space::_6)
-                                                        .flex_wrap()
-                                                        .children(active_members.into_iter().map(
-                                                            |node| {
-                                                                let draft_ref = draft_node.clone();
-                                                                let n = node.clone();
-                                                                Button::new(SharedString::from(
-                                                                    format!("scene-node-{node}"),
-                                                                ))
+                                                            .children(groups.iter().map(|(g, members)| {
+                                                                let draft_ref = draft_group.clone();
+                                                                let g_name = g.clone();
+                                                                let first_member = members.first().cloned();
+                                                                Button::new(SharedString::from(format!(
+                                                                    "scene-group-{g}"
+                                                                )))
                                                                 .variant(
-                                                                    if sel_node.as_deref()
-                                                                        == Some(n.as_str())
+                                                                    if sel_group.as_deref()
+                                                                        == Some(g.as_str())
                                                                     {
                                                                         ButtonVariant::Primary
                                                                     } else {
@@ -1050,21 +1033,81 @@ impl MainView {
                                                                     },
                                                                 )
                                                                 .size(ControlSize::Small)
-                                                                .label(node)
+                                                                .label(g.clone())
                                                                 .on_click(move |_, _, cx| {
-                                                                    draft_ref.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.select_node =
-                                                                                Some(n.clone());
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
+                                                                    draft_ref.update(cx, |s, cx| {
+                                                                        s.select_group =
+                                                                            Some(g_name.clone());
+                                                                        s.select_node =
+                                                                            first_member.clone();
+                                                                        cx.notify();
+                                                                    });
                                                                 })
-                                                            },
-                                                        )),
-                                                ),
-                                        )
+                                                            })),
+                                                    ),
+                                            )
+                                            .vertical_scrollbar(&groups_scroll),
+                                        groups_scroll,
+                                        ScrollEdgeMode::ListRims(popover_bg),
+                                    ))
+                                    .when(!active_members.is_empty(), |box_el| {
+                                        box_el.child(ScrollEdgeOverlay::new(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .max_h(px(140.))
+                                                .min_h_0()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .id("scene-dialog-nodes-scroll")
+                                                        .w_full()
+                                                        .max_h(px(140.))
+                                                        .overflow_y_scroll()
+                                                        .track_scroll(&nodes_scroll)
+                                                        .child(
+                                                            h_flex()
+                                                                .pl(px(2.))
+                                                                .pr(px(16.))
+                                                                .py(px(2.))
+                                                                .gap_n(space::_6)
+                                                                .flex_wrap()
+                                                                .children(active_members.into_iter().map(
+                                                                    |node| {
+                                                                        let draft_ref = draft_node.clone();
+                                                                        let n = node.clone();
+                                                                        Button::new(SharedString::from(
+                                                                            format!("scene-node-{node}"),
+                                                                        ))
+                                                                        .variant(
+                                                                            if sel_node.as_deref()
+                                                                                == Some(n.as_str())
+                                                                            {
+                                                                                ButtonVariant::Primary
+                                                                            } else {
+                                                                                ButtonVariant::Secondary
+                                                                            },
+                                                                        )
+                                                                        .size(ControlSize::Small)
+                                                                        .label(node)
+                                                                        .on_click(move |_, _, cx| {
+                                                                            draft_ref.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    s.select_node =
+                                                                                        Some(n.clone());
+                                                                                    cx.notify();
+                                                                                },
+                                                                            );
+                                                                        })
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .vertical_scrollbar(&nodes_scroll),
+                                            nodes_scroll,
+                                            ScrollEdgeMode::ListRims(popover_bg),
+                                        ))
                                     }),
                             )
                         }),

@@ -1,10 +1,14 @@
-use super::components::{SettingsSection, cell_button_box, cell_switch_box, field};
+use super::components::{
+    ScrollEdgeMode, ScrollEdgeOverlay, SettingsSection, cell_button_box, cell_switch_box, field,
+};
 use crate::{
     domain::UpdateTarget,
     i18n::{self, Lang, tr},
     ui::UiAction,
     view::MainView,
 };
+use cell_ui::palette as c;
+use cell_ui::theme::ink;
 use cell_ui::tokens::{space, style as ts};
 use cell_ui::{Button, ButtonVariant, ControlSize, Switch, SwitchSize, TwExt as _};
 use gpui_kit::component::{
@@ -308,9 +312,33 @@ impl MainView {
                     }),
             );
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let owner = view.clone();
             let expected = version.clone();
+            let notes_scroll = window
+                .use_keyed_state("release-notes-scroll-handle", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
+            let notes_viewport = div()
+                .relative()
+                .w_full()
+                .max_h(px(240.))
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("release-notes-scroll")
+                        .w_full()
+                        .max_h(px(240.))
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&notes_scroll)
+                        .pr_n(space::_12)
+                        .type_style(ts::BASE)
+                        .child(notes.clone()),
+                )
+                .vertical_scrollbar(&notes_scroll);
             dialog
                 .title(title.clone())
                 .width(px(488.))
@@ -338,20 +366,15 @@ impl MainView {
                         })
                         .child(
                             div()
-                                .type_style(ts::BASE_MEDIUM)
+                                .type_style(ts::BASE)
                                 .fg(cx)
                                 .child(tr(lang, "updates.notes")),
                         )
-                        .child(
-                            div()
-                                .id("release-notes-scroll")
-                                .max_h(px(240.))
-                                .min_w_0()
-                                .overflow_y_scrollbar()
-                                .pr_n(space::_12)
-                                .type_style(ts::BASE)
-                                .child(notes.clone()),
-                        ),
+                        .child(ScrollEdgeOverlay::new(
+                            notes_viewport,
+                            notes_scroll,
+                            ScrollEdgeMode::ListRims(ink(c::POPOVER, cx)),
+                        )),
                 )
                 .footer(
                     h_flex()

@@ -139,6 +139,7 @@ impl MainView {
                 .width(rems(32.).to_pixels(window.rem_size()))
                 .child(
                     v_form()
+                        .gap_n(space::_12)
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.name"))

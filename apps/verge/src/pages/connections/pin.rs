@@ -1,4 +1,5 @@
 use crate::{
+    cell_bridge,
     domain::{Connection, ConnectionPinCandidates, PinMatchKind, PinRuleRequest},
     i18n::{self, tr},
     ui::UiAction,
@@ -8,6 +9,7 @@ use cell_ui::{
     Button as CellButton, ButtonVariant, Icon as CellIcon, Look, TwExt as _, TwSurfaceExt as _,
     palette as c,
     theme::{ink, ink_alpha, is_dark},
+    tip,
     tokens::{icon as I, radius, role::line, space, style},
 };
 use gpui_kit::component::{WindowExt as _, h_flex, notification::Notification, v_flex};
@@ -149,16 +151,26 @@ impl MainView {
                                     .gap_n(space::_2)
                                     .child(
                                         div()
-                                            .type_style(style::LABEL_MEDIUM)
+                                            .type_style(style::LABEL)
                                             .fg(cx)
                                             .child(title),
                                     )
                                     .child(
                                         div()
-                                            .type_style(style::CAPTION)
-                                            .muted_fg(cx)
-                                            .whitespace_normal()
-                                            .child(message.clone()),
+                                            .id("pin-toast-msg")
+                                            .w_full()
+                                            .min_w_0()
+                                            .tooltip(tip(message.clone()))
+                                            .child(
+                                                cell_bridge::fade_text_tail(
+                                                    message.clone(),
+                                                    style::CAPTION,
+                                                    true,
+                                                    ink(c::MUTED_FOREGROUND, cx),
+                                                    cx,
+                                                )
+                                                .w_full(),
+                                            ),
                                     ),
                             ),
                     )
@@ -289,7 +301,7 @@ impl MainView {
                                 .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .type_style(style::LABEL_MEDIUM)
+                                        .type_style(style::LABEL)
                                         .fg(cx)
                                         .child(tr(lang, "connections.pin_route.match_type")),
                                 )
@@ -307,30 +319,35 @@ impl MainView {
                                                 .border(line::HAIRLINE, ink(c::PRIMARY, cx))
                                         } else {
                                             Look::new()
-                                                .fill(ink(c::MUTED, cx))
-                                                .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                                                .fill(ink(c::CARD, cx))
+                                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
                                                 .hover(ink(c::ACCENT, cx))
                                                 .press(ink(c::ACCENT_PRESSED, cx))
                                         };
+                                        let fg = if active {
+                                            ink(c::PRIMARY, cx)
+                                        } else {
+                                            ink(c::FOREGROUND, cx)
+                                        };
+                                        let chip_label =
+                                            format!("{}: {pattern}", tr(lang, label_key));
                                         div()
                                             .id(id)
                                             .debug_selector(move || id.into())
-                                            .fixed_box()
+                                            .max_w_full()
+                                            .min_w_0()
                                             .h_n(space::_28)
                                             .px_n(space::_10)
                                             .centered()
                                             .cursor_pointer()
-                                            .type_style(if active {
-                                                style::LABEL_MEDIUM
-                                            } else {
-                                                style::LABEL
-                                            })
-                                            .text_color(if active {
-                                                ink(c::PRIMARY, cx)
-                                            } else {
-                                                ink(c::FOREGROUND, cx)
-                                            })
-                                            .child(format!("{}: {pattern}", tr(lang, label_key)))
+                                            .tooltip(tip(chip_label.clone()))
+                                            .child(cell_bridge::fade_text_tail(
+                                                chip_label,
+                                                style::LABEL,
+                                                false,
+                                                fg,
+                                                cx,
+                                            ))
                                             .on_click(move |_, _, cx| {
                                                 state_handle.update(cx, |state, cx| {
                                                     state.selected_kind = kind;
@@ -346,7 +363,7 @@ impl MainView {
                                 .gap_n(space::_6)
                                 .child(
                                     div()
-                                        .type_style(style::LABEL_MEDIUM)
+                                        .type_style(style::LABEL)
                                         .fg(cx)
                                         .child(tr(lang, "connections.pin_route.target")),
                                 )
@@ -365,11 +382,17 @@ impl MainView {
                                                 .border(line::HAIRLINE, ink(c::PRIMARY, cx))
                                         } else {
                                             Look::new()
-                                                .fill(ink(c::MUTED, cx))
-                                                .border(line::HAIRLINE, ink(c::HAIRLINE, cx))
+                                                .fill(ink(c::CARD, cx))
+                                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
                                                 .hover(ink(c::ACCENT, cx))
                                                 .press(ink(c::ACCENT_PRESSED, cx))
                                         };
+                                        let fg = if active {
+                                            ink(c::PRIMARY, cx)
+                                        } else {
+                                            ink(c::FOREGROUND, cx)
+                                        };
+                                        let target_tip = target.clone();
                                         div()
                                             .id(SharedString::from(format!(
                                                 "pin-route-target-{ix}"
@@ -377,22 +400,20 @@ impl MainView {
                                             .debug_selector(move || {
                                                 format!("pin-route-target-{ix}")
                                             })
-                                            .fixed_box()
+                                            .max_w_full()
+                                            .min_w_0()
                                             .h_n(space::_28)
                                             .px_n(space::_10)
                                             .centered()
                                             .cursor_pointer()
-                                            .type_style(if active {
-                                                style::LABEL_MEDIUM
-                                            } else {
-                                                style::LABEL
-                                            })
-                                            .text_color(if active {
-                                                ink(c::PRIMARY, cx)
-                                            } else {
-                                                ink(c::FOREGROUND, cx)
-                                            })
-                                            .child(target)
+                                            .tooltip(tip(target_tip))
+                                            .child(cell_bridge::fade_text(
+                                                target,
+                                                style::LABEL,
+                                                false,
+                                                fg,
+                                                cx,
+                                            ))
                                             .on_click(move |_, _, cx| {
                                                 state_handle.update(cx, |state, cx| {
                                                     state.selected_target = target_click.clone();
@@ -405,8 +426,8 @@ impl MainView {
                         )
                         .child(
                             v_flex()
-                                .p_n(space::_12)
-                                .gap_n(space::_4)
+                                .p_n(space::_14)
+                                .gap_n(space::_6)
                                 .child(
                                     div()
                                         .type_style(style::CAPTION)
@@ -415,11 +436,21 @@ impl MainView {
                                 )
                                 .child(
                                     div()
+                                        .id("pin-route-preview-wrap")
                                         .debug_selector(|| "pin-route-preview".into())
-                                        .type_style(style::LABEL_MEDIUM)
-                                        .mono()
-                                        .fg(cx)
-                                        .child(preview),
+                                        .w_full()
+                                        .min_w_0()
+                                        .tooltip(tip(preview.clone()))
+                                        .child(
+                                            cell_bridge::fade_text_tail(
+                                                preview,
+                                                style::LABEL,
+                                                true,
+                                                ink(c::FOREGROUND, cx),
+                                                cx,
+                                            )
+                                            .w_full(),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -429,7 +460,13 @@ impl MainView {
                                         .whitespace_normal()
                                         .child(tr(lang, scope_hint_key)),
                                 )
-                                .hairline_card(radius::CARD, c::MUTED, cx),
+                                .squircle_look(
+                                    radius::CARD,
+                                    Look::new()
+                                        .fill(ink(c::CARD, cx))
+                                        .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                        .clip(),
+                                ),
                         ),
                 )
                 .footer({

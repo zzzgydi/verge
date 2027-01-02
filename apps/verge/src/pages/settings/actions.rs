@@ -4,6 +4,7 @@ use crate::{
     ui::UiAction,
     view::MainView,
 };
+use cell_ui::{TwExt as _, tokens::style as ts};
 use gpui_kit::component::{
     WindowExt as _,
     dialog::DialogButtonProps,
@@ -214,17 +215,14 @@ impl MainView {
             if preview.changes.is_empty() {
                 changes = changes.child(
                     div()
-                        .text_sm()
+                        .type_style(ts::BASE)
                         .child(tr(lang, "dialog.import_settings.no_changes")),
                 );
             } else {
                 for change in &preview.changes {
-                    changes = changes.child(div().text_sm().child(i18n::fmt_field_change(
-                        lang,
-                        &change.field,
-                        &change.old,
-                        &change.new,
-                    )));
+                    changes = changes.child(div().type_style(ts::BASE).child(
+                        i18n::fmt_field_change(lang, &change.field, &change.old, &change.new),
+                    ));
                 }
             }
             dialog

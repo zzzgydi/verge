@@ -182,6 +182,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 h_flex()
                     .justify_end()
                     .items_center()
+                    .flex_wrap()
                     .gap_n(space::_8)
                     .child(cell_button_tip(
                         "copy-proxy-env-tip",
@@ -314,8 +315,13 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 ),
             }
         };
-        let mut control = h_flex().justify_end().items_center().gap_n(space::_8).child(
-            cell_button_tip(
+        let mut control = h_flex()
+            .justify_end()
+            .items_center()
+            .flex_wrap()
+            .gap_n(space::_8)
+            .child(
+                cell_button_tip(
                 "settings-tun-configure-tip",
                 Some("settings-tun-configure"),
                 tr(lang, "settings.network.tun.settings.title"),
@@ -419,7 +425,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             cx,
         ));
     }
-    let mut lan_controls = h_flex().justify_end().items_center().gap_n(space::_8);
+    let mut lan_controls = h_flex()
+        .justify_end()
+        .items_center()
+        .flex_wrap()
+        .gap_n(space::_8);
     if settings.allow_lan {
         let lan_address = format_lan_proxy_address(detect_local_lan_ipv4(), settings.mixed_port);
         let copy_lan_address = lan_address.clone();
@@ -633,7 +643,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
 
 mod tun_dialog {
     use super::super::components::{
-        cell_button_box, cell_segmented_box, cell_switch_box, field, v_form,
+        ScrollEdgeMode, ScrollEdgeOverlay, cell_button_box, cell_segmented_box, cell_switch_box,
+        field, v_form,
     };
     use crate::{
         domain::{CoreNetworkSettings, HelperStatus},
@@ -643,7 +654,7 @@ mod tun_dialog {
     };
     use cell_ui::palette as c;
     use cell_ui::theme::ink;
-    use cell_ui::tokens::{radius, role::line, space, style as ts};
+    use cell_ui::tokens::{radius, space, style as ts};
     use cell_ui::{
         Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Input as CellInput, Look,
         SegmentItem, Segmented, Switch, SwitchSize, TwExt as _, TwSurfaceExt as _,
@@ -744,8 +755,15 @@ mod tun_dialog {
             });
             let owner = cx.entity();
             let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
-            window.open_dialog(cx, move |dialog, _, cx| {
+            window.open_dialog(cx, move |dialog, window, cx| {
                 let _observation = &observation;
+                let scroll_handle = window
+                    .use_keyed_state("tun-settings-dialog-scroll-handle", cx, |_, _| {
+                        ScrollHandle::new()
+                    })
+                    .read(cx)
+                    .clone();
+                let popover_bg = ink(c::POPOVER, cx);
                 let (dev, helper_platform_supported, helper_status, helper_busy, save_busy) = {
                     let view = owner.read(cx);
                     (
@@ -849,7 +867,7 @@ mod tun_dialog {
                                     .gap_n(space::_8)
                                     .child(
                                         div()
-                                            .type_style(ts::BASE_MEDIUM)
+                                            .type_style(ts::BASE)
                                             .fg(cx)
                                             .child(tr(lang, "settings.system.helper")),
                                     )
@@ -907,12 +925,7 @@ mod tun_dialog {
                             .muted_fg(cx)
                             .child(helper_note),
                     )
-                    .squircle_look(
-                        radius::CARD,
-                        Look::new()
-                            .fill(ink(c::MUTED, cx))
-                            .border(line::HAIRLINE, ink(c::HAIRLINE, cx)),
-                    );
+                    .squircle_look(radius::CARD, Look::new().fill(ink(c::MUTED, cx)));
 
                 let stack_draft = draft.clone();
                 let stack_control = cell_segmented_box(
@@ -1061,7 +1074,7 @@ mod tun_dialog {
                         div()
                             .pt_n(space::_10)
                             .pb_n(space::_4)
-                            .type_style(ts::BASE_MEDIUM)
+                            .type_style(ts::BASE)
                             .fg(cx)
                             .child(tr(lang, "settings.network.tun.dns_hijack")),
                     )
@@ -1088,21 +1101,27 @@ mod tun_dialog {
                     })
                     .title(tr(lang, "settings.network.tun.settings.title"))
                     .width(px(640.))
-                    .child(
+                    .child(ScrollEdgeOverlay::new(
                         div()
                             .id("tun-settings-dialog-scroll")
                             .debug_selector(|| "tun-settings-dialog-scroll".into())
+                            .relative()
+                            .w_full()
                             .h(px(480.))
                             .min_h_0()
                             .overflow_hidden()
                             .child(
                                 v_flex()
-                                    .size_full()
-                                    .overflow_y_scrollbar()
                                     .id("tun-settings-dialog-scroll-body")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll_handle)
                                     .child(content),
-                            ),
-                    )
+                            )
+                            .vertical_scrollbar(&scroll_handle),
+                        scroll_handle,
+                        ScrollEdgeMode::ListRims(popover_bg),
+                    ))
                     .footer(
                         h_flex()
                             .justify_end()

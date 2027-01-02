@@ -14,10 +14,7 @@ use cell_ui::palette as c;
 use cell_ui::prelude::*;
 use cell_ui::theme::is_dark;
 use cell_ui::tokens::{icon as I, radius, role::line, space};
-use cell_ui::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, FooterFrost, FrostEdge, FrostEdgeSize,
-    FrostSide, Icon, skin, style,
-};
+use cell_ui::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Icon, skin, style};
 use gpui_kit::component::{
     ActiveTheme as _, FocusTrapElement as _, StyledExt as _, WindowExt as _, h_flex,
     notification::Notification, scroll::ScrollableElement as _, v_flex,
@@ -709,22 +706,22 @@ fn hero_surface(state: VisualState, cx: &App) -> Hsla {
 fn hero_border(state: VisualState, cx: &App) -> Hsla {
     let dark = is_dark(cx);
     match state {
-        VisualState::Healthy => ink_alpha(c::SUCCESS, if dark { 0.30 } else { 0.24 }, cx),
-        VisualState::Attention => ink_alpha(c::WARNING, if dark { 0.32 } else { 0.26 }, cx),
-        VisualState::Fault => ink_alpha(c::DESTRUCTIVE, if dark { 0.32 } else { 0.25 }, cx),
-        VisualState::Running => ink_alpha(c::PRIMARY, if dark { 0.30 } else { 0.24 }, cx),
-        VisualState::Ready => skin::hairline(cx),
+        VisualState::Healthy => ink_alpha(c::SUCCESS, if dark { 0.22 } else { 0.17 }, cx),
+        VisualState::Attention => ink_alpha(c::WARNING, if dark { 0.24 } else { 0.19 }, cx),
+        VisualState::Fault => ink_alpha(c::DESTRUCTIVE, if dark { 0.24 } else { 0.18 }, cx),
+        VisualState::Running => ink_alpha(c::PRIMARY, if dark { 0.22 } else { 0.17 }, cx),
+        VisualState::Ready => ink(c::HAIRLINE_SUBTLE, cx),
     }
 }
 
-fn card_shell(cx: &App) -> Div {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .rounded(px(CARD_SHELL_RADIUS_PX))
-        .bg_card(cx)
-        .hairline_border(cx)
-        .overflow_hidden()
+fn card_shell(cx: &App) -> cell_ui::Surface<Div> {
+    v_flex().w_full().min_w_0().squircle_look(
+        CARD_SHELL_RADIUS_PX,
+        Look::new()
+            .fill(ink(c::CARD, cx))
+            .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+            .clip(),
+    )
 }
 
 fn note(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -847,7 +844,7 @@ impl Render for Panel {
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(
+                .child(super::ScrollEdgeOverlay::page_frost(
                     v_flex()
                         .size_full()
                         .id(match self.subview {
@@ -858,11 +855,9 @@ impl Render for Panel {
                         .overflow_y_scroll()
                         .track_scroll(scroll)
                         .child(body),
-                )
-                .child(
-                    FrostEdge::new(FrostSide::Top, card_tone).size(FrostEdgeSize::Compact),
-                )
-                .child(FooterFrost::new(card_tone).size(FrostEdgeSize::Compact))
+                    scroll.clone(),
+                    card_tone,
+                ))
                 .vertical_scrollbar(scroll),
         )
         .when_some(self.floating_error_toast(cx), |el, toast| el.child(toast))
@@ -927,12 +922,13 @@ impl Panel {
                     &[("count", history_count.as_str())],
                 );
                 let left = h_flex().min_w_0().items_center().gap_n(space::_8).child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .type_style(style::TITLE)
-                        .fg(cx)
-                        .child(tr(lang, "health.title")),
+                    cell_bridge::fade_text(
+                        tr(lang, "health.title"),
+                        style::PROSE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ),
                 );
 
                 let mut right = h_flex()
@@ -997,14 +993,13 @@ impl Panel {
                             .h_n(14.)
                             .bg(skin::hairline(cx)),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .type_style(style::BASE_MEDIUM)
-                            .fg(cx)
-                            .child(subview_title),
-                    );
+                    .child(cell_bridge::fade_text(
+                        subview_title,
+                        style::BASE,
+                        false,
+                        ink(c::FOREGROUND, cx),
+                        cx,
+                    ));
                 let has_reports =
                     self.snapshot.report.is_some() || !self.snapshot.history.is_empty();
                 let disabled = self.disabled();
@@ -1197,7 +1192,7 @@ impl Panel {
                                 .debug_selector(|| "health-headline-title".into())
                                 .flex_1()
                                 .min_w_0()
-                                .type_style(style::TITLE)
+                                .type_style(style::PROSE)
                                 .whitespace_normal()
                                 .fg(cx)
                                 .child(tr(
@@ -1485,7 +1480,7 @@ impl Panel {
     fn node_results(&self, report: &Report, cx: &App) -> Div {
         let rows = nodes(report);
         let count = rows.len().to_string();
-        let total_rows = rows.len();
+        let fg_ink = ink(c::FOREGROUND, cx);
         let mut body = v_flex().w_full().min_w_0().child(
             h_flex()
                 .px_n(space::_14)
@@ -1493,12 +1488,9 @@ impl Panel {
                 .justify_between()
                 .items_center()
                 .gap_n(space::_8)
-                .rounded_t(px(CARD_SHELL_INNER_RADIUS_PX))
-                .bg_muted(cx)
-                .hairline_b(cx)
                 .child(
                     div()
-                        .type_style(style::LABEL_MEDIUM)
+                        .type_style(style::LABEL)
                         .fg(cx)
                         .child(i18n::fmt(
                             self.lang,
@@ -1513,18 +1505,18 @@ impl Panel {
                         .child(tr(self.lang, "health.latest_probe")),
                 ),
         );
+        body = body.child(cell_bridge::cell_list_divider(cx));
         body = body.child(
             h_flex()
                 .gap_n(space::_8)
                 .px_n(space::_14)
                 .py_n(space::_6)
                 .items_center()
-                .hairline_b(cx)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .type_style(style::CAPTION_MEDIUM)
+                        .type_style(style::CAPTION)
                         .muted_fg(cx)
                         .child(tr(self.lang, "health.col_node")),
                 )
@@ -1533,7 +1525,7 @@ impl Panel {
                         .w_n(74.)
                         .flex_shrink_0()
                         .text_right()
-                        .type_style(style::CAPTION_MEDIUM)
+                        .type_style(style::CAPTION)
                         .muted_fg(cx)
                         .child("Google"),
                 )
@@ -1542,29 +1534,24 @@ impl Panel {
                         .w_n(80.)
                         .flex_shrink_0()
                         .text_right()
-                        .type_style(style::CAPTION_MEDIUM)
+                        .type_style(style::CAPTION)
                         .muted_fg(cx)
                         .child("Cloudflare"),
                 ),
         );
         for (index, (name, samples)) in rows.into_iter().enumerate() {
+            body = body.child(cell_bridge::cell_list_divider(cx));
             let full_name = name.to_owned();
             let mut row = h_flex()
                 .gap_n(space::_8)
                 .items_center()
                 .px_n(space::_14)
                 .py_n(9.)
-                .when(index + 1 < total_rows, |r| r.hairline_b(cx))
                 .child(
-                    div()
+                    cell_bridge::fade_text(name.to_owned(), style::LABEL, false, fg_ink, cx)
                         .id(("health-node-name", index))
                         .flex_1()
-                        .min_w_0()
-                        .type_style(style::LABEL_MEDIUM)
-                        .fg(cx)
-                        .truncate()
-                        .tooltip(tip(full_name.clone()))
-                        .child(name.to_owned()),
+                        .tooltip(tip(full_name.clone())),
                 );
             for (target_idx, sample) in samples.into_iter().enumerate() {
                 let col_w = if target_idx == 0 { 74. } else { 80. };
@@ -1591,7 +1578,7 @@ impl Panel {
                         .w_n(col_w)
                         .flex_shrink_0()
                         .text_right()
-                        .type_style(style::LABEL_MEDIUM.tabular())
+                        .type_style(style::LABEL.tabular())
                         .mono()
                         .text_color(text_color)
                         .child(label),

@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use cell_ui::palette as c;
-use cell_ui::theme::ink;
-use cell_ui::tokens::{icon as I, role::line, space, style};
+use cell_ui::theme::{ink, ink_alpha};
+use cell_ui::tokens::{icon as I, radius, role::line, space, style};
 use cell_ui::typeface;
 use cell_ui::{
     Align, Badge, BadgeVariant, Button as CellButton, ButtonVariant, ControlSize, Empty, EmptySize,
@@ -18,18 +20,18 @@ use gpui_kit::component::{
     h_flex,
     input::Textarea,
     notification::Notification,
-    scroll::{ScrollableElement as _, Scrollbar},
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{
-    FlowKindFilter, InspectorTab, MitmPageState, flow_matches_kind, flow_matches_query,
+    FlowKindFilter, InspectorTab, MitmPageState, ScrollRims, flow_matches_kind, flow_matches_query,
     format_duration_ms, format_headers_for_edit, method_badge_variant, parse_header_lines,
     section_bar, status_color,
 };
 use crate::appearance::{self, metrics};
-use crate::cell_bridge::cell_dropdown;
+use crate::cell_bridge::{self, cell_dropdown};
 use crate::i18n::{self, Lang, tr};
 use crate::pages::selectable_text;
 use crate::tap::{
@@ -56,6 +58,9 @@ const BODY_PAGE_NEWLINE_LOOKBACK: usize = 512;
 const FLOW_ROW_HEIGHT: f32 = 48.0;
 const FLOW_LIST_PAD_LEFT: f32 = 14.0;
 const FLOW_LIST_PAD_RIGHT: f32 = 28.0;
+const ARRIVAL_MOTION_MS: f64 = 280.0;
+const ARRIVAL_TINT_MS: f64 = 680.0;
+const ARRIVAL_MAX_ENTRIES: usize = 64;
 
 const FLOW_KINDS: [FlowKindFilter; 6] = [
     FlowKindFilter::All,
@@ -275,14 +280,14 @@ impl FlowColumn {
 
     pub(crate) const fn fixed_width(self) -> Option<f32> {
         match self {
-            Self::Method => Some(48.0),
-            Self::Status => Some(44.0),
+            Self::Method => Some(74.0),
+            Self::Status => Some(48.0),
             Self::Address => None,
             Self::Protocol => Some(58.0),
             Self::ContentType => Some(58.0),
-            Self::Rules => Some(84.0),
-            Self::Duration => Some(64.0),
-            Self::Size => Some(64.0),
+            Self::Rules => Some(90.0),
+            Self::Duration => Some(70.0),
+            Self::Size => Some(70.0),
             Self::StartedAt => Some(68.0),
         }
     }
@@ -896,6 +901,139 @@ impl SsePreview {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct RowCacheStamp {
+    commit_seq: i64,
+    status: i32,
+    res_size: i64,
+    sse_count: i64,
+    ws_count: i64,
+    capture_active: bool,
+}
+
+impl RowCacheStamp {
+    fn from_flow(flow: &TapFlowSummary) -> Self {
+        Self {
+            commit_seq: flow.commit_seq,
+            status: flow.status,
+            res_size: flow.res_size,
+            sse_count: flow.sse_event_count,
+            ws_count: flow.ws_frame_count,
+            capture_active: flow.diagnostics.capture_active == Some(true),
+        }
+    }
+}
+
+struct RowDisplay {
+    flow_id: i64,
+    row_element_id: SharedString,
+    method: SharedString,
+    method_variant: BadgeVariant,
+    status: i32,
+    status_text: SharedString,
+    host: SharedString,
+    path: SharedString,
+    protocol_short: SharedString,
+    content_type_short: SharedString,
+    rules_badge: Option<SharedString>,
+    duration_text: SharedString,
+    size_text: SharedString,
+    started_at_short: SharedString,
+    sse_badge: Option<SharedString>,
+    ws_badge: Option<SharedString>,
+    is_sse: bool,
+    is_ws: bool,
+    is_matched: bool,
+    is_error: bool,
+    capture_active: bool,
+}
+
+impl RowDisplay {
+    fn from_flow(flow: &TapFlowSummary, lang: Lang) -> Self {
+        let is_sse = flow.is_sse || flow.sse_event_count > 0;
+        let is_ws = flow.is_websocket || flow.ws_frame_count > 0;
+        let is_matched = !flow.matched_rules.is_empty();
+        let is_error = flow.status >= 400 || flow.status == 0;
+        let capture_active = flow.diagnostics.capture_active == Some(true);
+        let status_text = if flow.status > 0 {
+            SharedString::from(flow.status.to_string())
+        } else {
+            SharedString::new_static("—")
+        };
+        let duration_text = if capture_active {
+            SharedString::new_static(tr(lang, "mitm.overview.streaming"))
+        } else {
+            super::timing::total_ms(flow)
+                .map(|ms| SharedString::from(format_duration_ms(ms)))
+                .unwrap_or_else(|| SharedString::new_static("—"))
+        };
+        let first_rule_group = flow.matched_rules.first().map(|r| r.group.as_str());
+        let rules_badge =
+            format_rules_badge(first_rule_group, flow.matched_rules.len()).map(SharedString::from);
+        let sse_badge =
+            is_sse.then(|| SharedString::from(format!("SSE · {}", flow.sse_event_count)));
+        let ws_badge = is_ws.then(|| SharedString::from(format!("WS · {}", flow.ws_frame_count)));
+
+        Self {
+            flow_id: flow.id,
+            row_element_id: SharedString::from(format!("mitm-flow-row-{}", flow.id)),
+            method: SharedString::from(flow.method.clone()),
+            method_variant: method_badge_variant(&flow.method),
+            status: flow.status,
+            status_text,
+            host: SharedString::from(flow.host.clone()),
+            path: SharedString::from(flow.path.clone()),
+            protocol_short: SharedString::new_static(format_protocol_short(
+                &flow.protocol,
+                is_ws,
+                is_sse,
+            )),
+            content_type_short: SharedString::new_static(format_content_type_short(
+                &flow.content_type,
+            )),
+            rules_badge,
+            duration_text,
+            size_text: SharedString::from(crate::format::bytes(flow.res_size.max(0) as u64)),
+            started_at_short: SharedString::from(format_started_at(&flow.created_at)),
+            sse_badge,
+            ws_badge,
+            is_sse,
+            is_ws,
+            is_matched,
+            is_error,
+            capture_active,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RowDisplayCache {
+    lang: Option<Lang>,
+    entries: HashMap<i64, (RowCacheStamp, Rc<RowDisplay>)>,
+}
+
+impl RowDisplayCache {
+    fn get_or_build(&mut self, flow: &TapFlowSummary, lang: Lang) -> Rc<RowDisplay> {
+        if self.lang != Some(lang) {
+            self.entries.clear();
+            self.lang = Some(lang);
+        }
+        let stamp = RowCacheStamp::from_flow(flow);
+        if let Some((cached_stamp, display)) = self.entries.get(&flow.id)
+            && *cached_stamp == stamp
+        {
+            return Rc::clone(display);
+        }
+        let display = Rc::new(RowDisplay::from_flow(flow, lang));
+        self.entries.insert(flow.id, (stamp, Rc::clone(&display)));
+        display
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Persistent UI state and render caches for the MitM Flows workbench.
 ///
 /// Stored as `pub(super) flows_ui: flows::FlowsUiState` on `MitmPageState`.
@@ -910,9 +1048,14 @@ pub(super) struct FlowsUiState {
     prefs_loaded: bool,
     split_ratio_dirty: bool,
     flow_list_scroll: UniformListScrollHandle,
+    pub(super) inspector_scroll: ScrollHandle,
+    pub(super) bp_list_scroll: ScrollHandle,
     cached_key: FlowListCacheKey,
     cached_indices: Rc<Vec<usize>>,
     cached_indices_valid: bool,
+    row_cache: RefCell<RowDisplayCache>,
+    arrival_epoch: Instant,
+    arrival_times: HashMap<i64, f64>,
     req_body_cache: CachedBody,
     res_body_cache: CachedBody,
     // A prefix of the current detail's event queue. Evict both heads together,
@@ -933,9 +1076,14 @@ impl Default for FlowsUiState {
             prefs_loaded: false,
             split_ratio_dirty: false,
             flow_list_scroll: UniformListScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
+            bp_list_scroll: ScrollHandle::new(),
             cached_key: FlowListCacheKey::default(),
             cached_indices: Rc::new(Vec::new()),
             cached_indices_valid: false,
+            row_cache: RefCell::new(RowDisplayCache::default()),
+            arrival_epoch: Instant::now(),
+            arrival_times: HashMap::new(),
             req_body_cache: CachedBody::default(),
             res_body_cache: CachedBody::default(),
             sse_previews: VecDeque::new(),
@@ -1090,10 +1238,57 @@ impl FlowsUiState {
             .extend(pending.iter().map(|ev| SsePreview::new(&ev.data)));
     }
 
+    fn now_ms(&self) -> f64 {
+        self.arrival_epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn prune_arrivals_at(&mut self, now_ms: f64) {
+        self.arrival_times
+            .retain(|_, &mut started_ms| (now_ms - started_ms) < ARRIVAL_TINT_MS);
+    }
+
+    pub(super) fn prune_arrivals(&mut self) {
+        let now_ms = self.now_ms();
+        self.prune_arrivals_at(now_ms);
+    }
+
+    pub(super) fn clear_arrivals(&mut self) {
+        self.arrival_times.clear();
+    }
+
+    pub(super) fn record_arrival(&mut self, flow_id: i64) {
+        let now_ms = self.now_ms();
+        self.prune_arrivals_at(now_ms);
+        if self.arrival_times.len() >= ARRIVAL_MAX_ENTRIES
+            && let Some((&oldest_id, _)) = self
+                .arrival_times
+                .iter()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+        {
+            self.arrival_times.remove(&oldest_id);
+        }
+        self.arrival_times.insert(flow_id, now_ms);
+    }
+
+    pub(super) fn on_bootstrap_flows(&mut self) {
+        self.arrival_times.clear();
+        self.row_cache.get_mut().clear();
+    }
+
+    fn prune_row_cache(&mut self, flows: &[TapFlowSummary]) {
+        let cache = self.row_cache.get_mut();
+        if cache.entries.len() > super::MAX_FLOWS + 64 {
+            let live: HashSet<i64> = flows.iter().map(|flow| flow.id).collect();
+            cache.entries.retain(|id, _| live.contains(id));
+        }
+    }
+
     pub(super) fn reset_for_clear(&mut self) {
         self.inspector_expanded = false;
         self.cached_indices = Rc::new(Vec::new());
         self.cached_indices_valid = false;
+        self.arrival_times.clear();
+        self.row_cache.get_mut().clear();
         self.reset_body_caches();
     }
 
@@ -1408,6 +1603,12 @@ pub(super) fn render(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     view.mitm_page.update(cx, |page, cx| {
+        if cx.reduce_motion() {
+            page.flows_ui.clear_arrivals();
+        } else {
+            page.flows_ui.prune_arrivals();
+        }
+        page.flows_ui.prune_row_cache(&page.flows);
         let query = page.flow_search.read(cx).value();
         let revision = FlowsRevision::from_state(page);
         page.flows_ui
@@ -1680,7 +1881,7 @@ fn build_columns_menu(
 #[allow(clippy::too_many_arguments)]
 fn render_filter_pill_trigger(
     id: &'static str,
-    label_text: String,
+    label_el: Div,
     active: bool,
     is_open: bool,
     on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
@@ -1702,13 +1903,9 @@ fn render_filter_pill_trigger(
         .gap_n(space::_6)
         .items_center()
         .cursor_pointer()
-        .type_style(if active {
-            style::LABEL_MEDIUM
-        } else {
-            style::LABEL
-        })
+        .type_style(style::LABEL)
         .text_color(fg)
-        .child(div().min_w_0().truncate().child(label_text))
+        .child(label_el)
         .child(CellIcon::ChevronDown.el(I::XS, chevron_fg))
         .on_click(move |ev, window, cx| on_click(ev, window, cx))
         .capsule_look(look)
@@ -1792,6 +1989,7 @@ fn render_filter_strip(
 
     let kind_look = base_look.clone();
     let kind_fg = if kind_active { fg_active } else { fg_muted };
+    let kind_label_el = cell_bridge::fade_text(kind_btn_label, style::LABEL, false, kind_fg, cx);
     let kind_dropdown = cell_dropdown(
         "mitm-kind-filter-dd",
         Placement::new(Side::Below, Align::Start).gap(space::_6),
@@ -1800,7 +1998,7 @@ fn render_filter_strip(
         move |is_open, toggle| {
             render_filter_pill_trigger(
                 "mitm-kind-filter-btn",
-                kind_btn_label,
+                kind_label_el,
                 kind_active,
                 is_open,
                 toggle,
@@ -1838,6 +2036,8 @@ fn render_filter_strip(
 
     let method_look = base_look.clone();
     let method_fg = if method_active { fg_active } else { fg_muted };
+    let method_label_el =
+        cell_bridge::fade_text(method_btn_label, style::LABEL, false, method_fg, cx);
     let method_dropdown = cell_dropdown(
         "mitm-method-filter-dd",
         Placement::new(Side::Below, Align::Start).gap(space::_6),
@@ -1846,7 +2046,7 @@ fn render_filter_strip(
         move |is_open, toggle| {
             render_filter_pill_trigger(
                 "mitm-method-filter-btn",
-                method_btn_label,
+                method_label_el,
                 method_active,
                 is_open,
                 toggle,
@@ -1884,6 +2084,8 @@ fn render_filter_strip(
 
     let status_look = base_look;
     let status_fg = if status_active { fg_active } else { fg_muted };
+    let status_label_el =
+        cell_bridge::fade_text(status_btn_label, style::LABEL, false, status_fg, cx);
     let status_dropdown = cell_dropdown(
         "mitm-status-filter-dd",
         Placement::new(Side::Below, Align::Start).gap(space::_6),
@@ -1892,7 +2094,7 @@ fn render_filter_strip(
         move |is_open, toggle| {
             render_filter_pill_trigger(
                 "mitm-status-filter-btn",
-                status_btn_label,
+                status_label_el,
                 status_active,
                 is_open,
                 toggle,
@@ -2138,7 +2340,10 @@ fn render_breakpoints_panel(
     let url_input = state.bp_edit_url.clone();
     let status_input = state.bp_edit_status.clone();
     let body_input = state.bp_edit_body.clone();
+    let bp_list_scroll = state.flows_ui.bp_list_scroll.clone();
     let mono = SharedString::new_static(typeface::MONO);
+    let well_bg = appearance::well_background(cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
 
     let active_bp = active_id
         .as_deref()
@@ -2195,7 +2400,7 @@ fn render_breakpoints_panel(
             div()
                 .px(px(16.))
                 .py(px(14.))
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "mitm.bp.empty"))
                 .into_any_element()
@@ -2204,30 +2409,29 @@ fn render_breakpoints_panel(
                 .w_full()
                 .max_h(px(230.))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .id("mitm-bp-list")
-                        .w(px(240.))
-                        .h_full()
-                        .border_r_1()
-                        .border_color(hairline)
-                        .overflow_y_scrollbar()
-                        .child(v_flex().w_full().children(pending.into_iter().map(|bp| {
-                            let is_active = active_bp
-                                .as_ref()
-                                .is_some_and(|current| current.id == bp.id);
-                            let bp_for_click = bp.clone();
-                            let stage_variant = if bp.stage == "response" {
-                                BadgeVariant::Info
-                            } else {
-                                BadgeVariant::Warning
-                            };
+                .child({
+                    let mut bp_items = v_flex().w_full();
+                    for (idx, bp) in pending.into_iter().enumerate() {
+                        if idx > 0 {
+                            bp_items = bp_items.child(cell_bridge::cell_list_divider(cx));
+                        }
+                        let is_active = active_bp
+                            .as_ref()
+                            .is_some_and(|current| current.id == bp.id);
+                        let bp_for_click = bp.clone();
+                        let stage_variant = if bp.stage == "response" {
+                            BadgeVariant::Info
+                        } else {
+                            BadgeVariant::Warning
+                        };
+                        let url_el =
+                            cell_bridge::fade_text_tail(bp.url, style::CAPTION, true, muted_fg, cx)
+                                .w_full();
+                        bp_items = bp_items.child(
                             div()
                                 .id(SharedString::from(format!("mitm-bp-item-{}", bp.id)))
                                 .px(px(12.))
                                 .py(px(8.))
-                                .border_b_1()
-                                .border_color(hairline.opacity(0.6))
                                 .cursor_pointer()
                                 .when(is_active, |el| el.bg(cx.theme().list_active))
                                 .hover(|el| el.bg(cx.theme().list_hover))
@@ -2269,23 +2473,35 @@ fn render_breakpoints_panel(
                                         )
                                         .child(
                                             div()
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .font_semibold()
+                                                .mono()
+                                                .type_style(style::LABEL)
                                                 .child(bp.method),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .pt_1()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(px(11.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(bp.url),
-                                )
-                        }))),
-                )
+                                .child(div().w_full().pt_1().child(url_el)),
+                        );
+                    }
+                    div()
+                        .relative()
+                        .w(px(240.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(hairline)
+                        .overflow_hidden()
+                        .child(ScrollRims::vertical(
+                            div()
+                                .id("mitm-bp-list")
+                                .size_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&bp_list_scroll)
+                                .child(bp_items),
+                            bp_list_scroll.clone(),
+                            well_bg,
+                        ))
+                        .child(Scrollbar::vertical(&bp_list_scroll))
+                })
                 .when_some(active_bp, |row, bp| {
                     let bp_id_resume = bp.id.clone();
                     let bp_id_abort = bp.id.clone();
@@ -2324,7 +2540,7 @@ fn render_breakpoints_panel(
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .type_style(style::LABEL)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(if !bp.deadline.trim().is_empty() {
                                                 let deadline_local =
@@ -2464,7 +2680,7 @@ fn render_compose_panel(view: &MainView, hairline: Hsla, cx: &mut Context<MainVi
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_style(style::LABEL)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(tr(lang, "mitm.compose.headers_label")),
                                 )
@@ -2481,7 +2697,7 @@ fn render_compose_panel(view: &MainView, hairline: Hsla, cx: &mut Context<MainVi
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_style(style::LABEL)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(tr(lang, "mitm.compose.body_label")),
                                 )
@@ -2490,28 +2706,6 @@ fn render_compose_panel(view: &MainView, hairline: Hsla, cx: &mut Context<MainVi
                 ),
         )
         .into_any_element()
-}
-
-struct VisibleFlowRow {
-    flow_id: i64,
-    active: bool,
-    method: String,
-    status: i32,
-    host: String,
-    path: String,
-    protocol: String,
-    content_type: String,
-    created_at: String,
-    first_rule_group: Option<String>,
-    matched_rule_count: usize,
-    duration_ms: Option<i64>,
-    capture_active: bool,
-    res_size: i64,
-    is_sse: bool,
-    sse_count: i64,
-    is_ws: bool,
-    ws_count: i64,
-    is_matched: bool,
 }
 
 fn render_sort_header(
@@ -2549,7 +2743,7 @@ fn render_sort_header(
         }))
         .child(label)
         .when_some(indicator, |el, arrow| {
-            el.child(div().text_size(px(10.)).child(arrow))
+            el.child(div().type_style(style::CAPTION).child(arrow))
         })
         .into_any_element()
 }
@@ -2562,8 +2756,9 @@ fn render_flow_list(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
+    let reduce_motion = cx.reduce_motion();
     let header_cols_entity = cx.entity().downgrade();
-    let (indices, item_count, sort, columns, scroll_handle) = {
+    let (indices, item_count, sort, columns, scroll_handle, has_active_arrivals, anim_now_ms) = {
         let state = view.mitm_page.read(cx);
         (
             Rc::clone(&state.flows_ui.cached_indices),
@@ -2571,8 +2766,14 @@ fn render_flow_list(
             state.flows_ui.sort,
             state.flows_ui.columns,
             state.flows_ui.flow_list_scroll.clone(),
+            !state.flows_ui.arrival_times.is_empty(),
+            state.flows_ui.now_ms(),
         )
     };
+    let animate_arrivals = has_active_arrivals && !reduce_motion;
+    if animate_arrivals && window.is_window_active() {
+        window.request_animation_frame();
+    }
 
     v_flex()
         .id("mitm-flow-list-pane")
@@ -2599,8 +2800,7 @@ fn render_flow_list(
                         .py(px(6.))
                         .gap_2()
                         .items_center()
-                        .text_size(px(11.))
-                        .font_semibold()
+                        .type_style(style::CAPTION)
                         .text_color(cx.theme().muted_foreground)
                         .when(columns.method, |row| {
                             row.child(
@@ -2623,12 +2823,15 @@ fn render_flow_list(
                             ))
                         })
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(100.))
-                                .truncate()
-                                .whitespace_nowrap()
-                                .child(tr(lang, FlowColumn::Address.label_key())),
+                            cell_bridge::fade_text(
+                                tr(lang, FlowColumn::Address.label_key()),
+                                style::CAPTION,
+                                false,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w(px(100.)),
                         )
                         .when(columns.protocol, |row| {
                             row.child(
@@ -2746,78 +2949,176 @@ fn render_flow_list(
                 .into_any_element()
         } else {
             let list_indices = Rc::clone(&indices);
+            let list_base_scroll = scroll_handle.0.borrow().base_handle.clone();
+            let list_rim_tone = cx.theme().background;
             let list = uniform_list(
                 "mitm-flow-list-scroll",
                 item_count,
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
                     let lang = this.lang();
-                    let mono = SharedString::new_static(typeface::MONO);
                     let list_active = cx.theme().list_active;
                     let list_hover = cx.theme().list_hover;
-                    let primary = cx.theme().primary;
-                    let muted_fg = cx.theme().muted_foreground;
+                    let fg_color = ink(c::FOREGROUND, cx);
+                    let primary = ink(c::PRIMARY, cx);
+                    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+                    let info_color = ink(c::INFO, cx);
+                    let success_color = ink(c::SUCCESS, cx);
+                    let destructive_color = ink(c::DESTRUCTIVE, cx);
+                    let warning_fg = ink(c::WARNING, cx);
+                    let warning_bg = ink_alpha(
+                        c::WARNING,
+                        if cx.theme().is_dark() { 0.16 } else { 0.11 },
+                        cx,
+                    );
+                    let row_border = ink(c::HAIRLINE_SUBTLE, cx);
+                    let rewritten_label = tr(lang, "mitm.badge.rewritten");
+                    let error_label = tr(lang, "mitm.badge.error");
 
-                    let visible_rows: Vec<VisibleFlowRow> = {
+                    let visible_rows: Vec<(Rc<RowDisplay>, bool, Option<f64>)> = {
                         let state = this.mitm_page.read(cx);
                         let selected_id = state.selected_flow_id;
+                        let mut cache = state.flows_ui.row_cache.borrow_mut();
                         range
                             .filter_map(|ix| {
                                 let &flow_idx = list_indices.get(ix)?;
                                 let flow = state.flows.get(flow_idx)?;
-                                Some(VisibleFlowRow {
-                                    flow_id: flow.id,
-                                    active: selected_id == Some(flow.id),
-                                    method: if columns.method {
-                                        flow.method.clone()
-                                    } else {
-                                        String::new()
-                                    },
-                                    status: flow.status,
-                                    host: flow.host.clone(),
-                                    path: flow.path.clone(),
-                                    protocol: if columns.protocol {
-                                        flow.protocol.clone()
-                                    } else {
-                                        String::new()
-                                    },
-                                    content_type: if columns.content_type {
-                                        flow.content_type.clone()
-                                    } else {
-                                        String::new()
-                                    },
-                                    created_at: if columns.started_at {
-                                        flow.created_at.clone()
-                                    } else {
-                                        String::new()
-                                    },
-                                    first_rule_group: if columns.rules {
-                                        flow.matched_rules.first().map(|r| r.group.clone())
-                                    } else {
-                                        None
-                                    },
-                                    matched_rule_count: flow.matched_rules.len(),
-                                    duration_ms: super::timing::total_ms(flow),
-                                    capture_active: flow.diagnostics.capture_active == Some(true),
-                                    res_size: flow.res_size,
-                                    is_sse: flow.is_sse || flow.sse_event_count > 0,
-                                    sse_count: flow.sse_event_count,
-                                    is_ws: flow.is_websocket || flow.ws_frame_count > 0,
-                                    ws_count: flow.ws_frame_count,
-                                    is_matched: !flow.matched_rules.is_empty(),
-                                })
+                                let display = cache.get_or_build(flow, lang);
+                                let arrival_elapsed = if animate_arrivals {
+                                    state
+                                        .flows_ui
+                                        .arrival_times
+                                        .get(&flow.id)
+                                        .map(|&started_ms| (anim_now_ms - started_ms).max(0.0))
+                                        .filter(|&elapsed| elapsed < ARRIVAL_TINT_MS)
+                                } else {
+                                    None
+                                };
+                                Some((display, selected_id == Some(flow.id), arrival_elapsed))
                             })
                             .collect()
                     };
 
                     visible_rows
                         .into_iter()
-                        .map(|row| {
+                        .map(|(row, active, arrival_elapsed)| {
                             let flow_id = row.flow_id;
-                            let active = row.active;
-                            let is_error = row.status >= 400 || row.status == 0;
+                            let (offset_y, row_opacity, wash_alpha, pulse_alpha) =
+                                match arrival_elapsed {
+                                    Some(elapsed) => {
+                                        let motion_t =
+                                            (elapsed / ARRIVAL_MOTION_MS).clamp(0.0, 1.0) as f32;
+                                        let inv_m = 1.0 - motion_t;
+                                        let motion_ease =
+                                            1.0 - inv_m * inv_m * inv_m * inv_m * inv_m;
+                                        let offset_y = -6.0 * (1.0 - motion_ease);
+                                        let row_opacity = 0.22 + 0.78 * motion_ease;
+
+                                        let tint_t =
+                                            (elapsed / ARRIVAL_TINT_MS).clamp(0.0, 1.0) as f32;
+                                        let inv_t = 1.0 - tint_t;
+                                        let tint_ease = 1.0 - inv_t * inv_t * inv_t;
+                                        let wash_alpha = 0.11 * (1.0 - tint_ease);
+                                        let pulse_alpha = 0.85 * (1.0 - tint_ease);
+                                        (offset_y, row_opacity, wash_alpha, pulse_alpha)
+                                    }
+                                    None => (0.0, 1.0, 0.0, 0.0),
+                                };
+                            let s_color = match row.status {
+                                101 => info_color,
+                                200..=299 => success_color,
+                                300..=399 => info_color,
+                                400..=599 | 0 => destructive_color,
+                                _ => muted_fg,
+                            };
+                            let proto_color = if row.is_ws {
+                                info_color
+                            } else if row.is_sse {
+                                primary
+                            } else {
+                                muted_fg
+                            };
+                            let duration_color = if row.capture_active {
+                                primary
+                            } else {
+                                muted_fg
+                            };
+                            let arrival_wash = (!active && wash_alpha > 0.001)
+                                .then(|| ink_alpha(c::PRIMARY, wash_alpha, cx));
+                            let arrival_pulse = (!active && pulse_alpha > 0.005)
+                                .then(|| ink_alpha(c::PRIMARY, pulse_alpha, cx));
+                            let host_el = cell_bridge::fade_text(
+                                row.host.clone(),
+                                style::LABEL,
+                                false,
+                                fg_color,
+                                cx,
+                            );
+                            let path_el = cell_bridge::fade_text_tail(
+                                row.path.clone(),
+                                style::CAPTION,
+                                true,
+                                muted_fg,
+                                cx,
+                            )
+                            .w_full();
+                            let proto_el = columns.protocol.then(|| {
+                                cell_bridge::fade_text(
+                                    row.protocol_short.clone(),
+                                    style::CAPTION,
+                                    true,
+                                    proto_color,
+                                    cx,
+                                )
+                                .w(col_width(FlowColumn::Protocol))
+                                .flex_shrink_0()
+                            });
+                            let ct_el = columns.content_type.then(|| {
+                                cell_bridge::fade_text(
+                                    row.content_type_short.clone(),
+                                    style::CAPTION,
+                                    true,
+                                    muted_fg,
+                                    cx,
+                                )
+                                .w(col_width(FlowColumn::ContentType))
+                                .flex_shrink_0()
+                            });
+                            let rules_el = columns.rules.then(|| {
+                                div()
+                                    .w(col_width(FlowColumn::Rules))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .child(match row.rules_badge.clone() {
+                                        Some(text) => div()
+                                            .min_w_0()
+                                            .max_w_full()
+                                            .flex()
+                                            .items_center()
+                                            .px_n(space::_8)
+                                            .py_n(space::_2)
+                                            .child(cell_bridge::fade_text(
+                                                text,
+                                                style::CAPTION,
+                                                false,
+                                                warning_fg,
+                                                cx,
+                                            ))
+                                            .capsule_look(
+                                                cell_ui::Look::new().fill(warning_bg).clip(),
+                                            )
+                                            .into_any_element(),
+                                        None => div()
+                                            .type_style(style::CAPTION)
+                                            .text_color(muted_fg)
+                                            .child("—")
+                                            .into_any_element(),
+                                    })
+                            });
 
                             div()
-                                .id(SharedString::from(format!("mitm-flow-row-{flow_id}")))
+                                .id(row.row_element_id.clone())
                                 .relative()
                                 .w_full()
                                 .h(px(FLOW_ROW_HEIGHT))
@@ -2827,9 +3128,10 @@ fn render_flow_list(
                                 .flex()
                                 .items_center()
                                 .border_b_1()
-                                .border_color(hairline.opacity(0.65))
+                                .border_color(row_border)
                                 .cursor_pointer()
                                 .when(active, |el| el.bg(list_active))
+                                .when_some(arrival_wash, |el, bg| el.bg(bg))
                                 .when(!active, |el| el.hover(move |h| h.bg(list_hover)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mitm_page
@@ -2846,43 +3148,49 @@ fn render_flow_list(
                                             .bg(primary),
                                     )
                                 })
+                                .when_some(arrival_pulse, |el, bg| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(2.))
+                                            .bg(bg),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .w_full()
                                         .items_center()
                                         .gap_2()
+                                        .when(offset_y.abs() > 0.01, |el| {
+                                            el.mt(px(offset_y)).mb(px(-offset_y))
+                                        })
+                                        .when(row_opacity < 0.999, |el| el.opacity(row_opacity))
                                         .when(columns.method, |r| {
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::Method))
                                                     .flex_shrink_0()
+                                                    .overflow_hidden()
                                                     .flex()
                                                     .items_center()
                                                     .child(
                                                         Badge::new(row.method.clone())
-                                                            .variant(method_badge_variant(
-                                                                &row.method,
-                                                            )),
+                                                            .variant(row.method_variant),
                                                     ),
                                             )
                                         })
                                         .when(columns.status, |r| {
-                                            let s_color = status_color(row.status, cx);
-                                            let status_text = if row.status > 0 {
-                                                SharedString::from(row.status.to_string())
-                                            } else {
-                                                SharedString::from("—")
-                                            };
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::Status))
                                                     .flex_shrink_0()
-                                                    .font_family(mono.clone())
-                                                    .font_features(appearance::tabular_nums())
-                                                    .text_xs()
-                                                    .font_semibold()
+                                                    .mono()
+                                                    .type_style(style::LABEL.tabular())
                                                     .text_color(s_color)
-                                                    .child(status_text),
+                                                    .child(row.status_text.clone()),
                                             )
                                         })
                                         .child(
@@ -2895,188 +3203,94 @@ fn render_flow_list(
                                                         .min_w_0()
                                                         .items_center()
                                                         .gap_1p5()
-                                                        .child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_xs()
-                                                                .font_semibold()
-                                                                .child(row.host),
+                                                        .child(host_el)
+                                                        .when_some(
+                                                            row.sse_badge.clone(),
+                                                            |r, label| {
+                                                                r.child(
+                                                                    Badge::new(label).variant(
+                                                                        BadgeVariant::Tinted,
+                                                                    ),
+                                                                )
+                                                            },
                                                         )
-                                                        .when(row.is_sse, |r| {
-                                                            r.child(
-                                                                Badge::new(format!(
-                                                                    "SSE · {}",
-                                                                    row.sse_count
-                                                                ))
-                                                                .variant(BadgeVariant::Tinted),
-                                                            )
-                                                        })
-                                                        .when(row.is_ws, |r| {
-                                                            r.child(
-                                                                Badge::new(format!(
-                                                                    "WS · {}",
-                                                                    row.ws_count
-                                                                ))
-                                                                .variant(BadgeVariant::Info),
-                                                            )
-                                                        })
+                                                        .when_some(
+                                                            row.ws_badge.clone(),
+                                                            |r, label| {
+                                                                r.child(
+                                                                    Badge::new(label).variant(
+                                                                        BadgeVariant::Info,
+                                                                    ),
+                                                                )
+                                                            },
+                                                        )
                                                         .when(
                                                             row.is_matched && !columns.rules,
                                                             |r| {
                                                                 r.child(
-                                                                    Badge::new(tr(
-                                                                        lang,
-                                                                        "mitm.badge.rewritten",
-                                                                    ))
-                                                                    .variant(BadgeVariant::Warning),
+                                                                    Badge::new(rewritten_label)
+                                                                        .variant(
+                                                                            BadgeVariant::Warning,
+                                                                        ),
                                                                 )
                                                             },
                                                         )
                                                         .when(
-                                                            is_error && !row.is_sse && !row.is_ws,
+                                                            row.is_error
+                                                                && !row.is_sse
+                                                                && !row.is_ws,
                                                             |r| {
                                                                 r.child(
-                                                                    Badge::new(tr(
-                                                                        lang,
-                                                                        "mitm.badge.error",
-                                                                    ))
-                                                                    .variant(BadgeVariant::Danger),
+                                                                    Badge::new(error_label)
+                                                                        .variant(
+                                                                            BadgeVariant::Danger,
+                                                                        ),
                                                                 )
                                                             },
                                                         ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .font_family(mono.clone())
-                                                        .text_size(px(11.))
-                                                        .text_color(muted_fg)
-                                                        .child(row.path),
-                                                ),
+                                                .child(path_el),
                                         )
-                                        .when(columns.protocol, |r| {
-                                            let proto_text = format_protocol_short(
-                                                &row.protocol,
-                                                row.is_ws,
-                                                row.is_sse,
-                                            );
-                                            let proto_color = if row.is_ws {
-                                                ink(c::INFO, cx)
-                                            } else if row.is_sse {
-                                                primary
-                                            } else {
-                                                muted_fg
-                                            };
-                                            r.child(
-                                                div()
-                                                    .w(col_width(FlowColumn::Protocol))
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .truncate()
-                                                    .font_family(mono.clone())
-                                                    .text_size(px(11.))
-                                                    .text_color(proto_color)
-                                                    .child(proto_text),
-                                            )
-                                        })
-                                        .when(columns.content_type, |r| {
-                                            let ct_text =
-                                                format_content_type_short(&row.content_type);
-                                            r.child(
-                                                div()
-                                                    .w(col_width(FlowColumn::ContentType))
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .truncate()
-                                                    .font_family(mono.clone())
-                                                    .text_size(px(11.))
-                                                    .text_color(muted_fg)
-                                                    .child(ct_text),
-                                            )
-                                        })
-                                        .when(columns.rules, |r| {
-                                            let badge = format_rules_badge(
-                                                row.first_rule_group.as_deref(),
-                                                row.matched_rule_count,
-                                            );
-                                            r.child(
-                                                div()
-                                                    .w(col_width(FlowColumn::Rules))
-                                                    .flex_shrink_0()
-                                                    .overflow_hidden()
-                                                    .flex()
-                                                    .items_center()
-                                                    .child(match badge {
-                                                        Some(text) => div()
-                                                            .max_w_full()
-                                                            .overflow_hidden()
-                                                            .child(
-                                                                Badge::new(text)
-                                                                    .variant(BadgeVariant::Warning),
-                                                            )
-                                                            .into_any_element(),
-                                                        None => div()
-                                                            .text_size(px(11.))
-                                                            .text_color(muted_fg)
-                                                            .child("—")
-                                                            .into_any_element(),
-                                                    }),
-                                            )
-                                        })
+                                        .when_some(proto_el, |r, el| r.child(el))
+                                        .when_some(ct_el, |r, el| r.child(el))
+                                        .when_some(rules_el, |r, el| r.child(el))
                                         .when(columns.duration, |r| {
-                                            let duration_text = if row.capture_active {
-                                                tr(lang, "mitm.overview.streaming").to_owned()
-                                            } else {
-                                                row.duration_ms
-                                                    .map(format_duration_ms)
-                                                    .unwrap_or_else(|| "—".into())
-                                            };
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::Duration))
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
                                                     .text_right()
-                                                    .font_family(mono.clone())
-                                                    .font_features(appearance::tabular_nums())
-                                                    .text_size(px(11.))
-                                                    .text_color(muted_fg)
-                                                    .child(duration_text),
+                                                    .mono()
+                                                    .type_style(style::CAPTION.tabular())
+                                                    .text_color(duration_color)
+                                                    .child(row.duration_text.clone()),
                                             )
                                         })
                                         .when(columns.size, |r| {
-                                            let size_text =
-                                                crate::format::bytes(row.res_size.max(0) as u64);
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::Size))
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
                                                     .text_right()
-                                                    .font_family(mono.clone())
-                                                    .font_features(appearance::tabular_nums())
-                                                    .text_size(px(11.))
+                                                    .mono()
+                                                    .type_style(style::CAPTION.tabular())
                                                     .text_color(muted_fg)
-                                                    .child(size_text),
+                                                    .child(row.size_text.clone()),
                                             )
                                         })
                                         .when(columns.started_at, |r| {
-                                            let started_text = SharedString::from(
-                                                format_started_at(&row.created_at),
-                                            );
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::StartedAt))
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
                                                     .text_right()
-                                                    .font_family(mono.clone())
-                                                    .font_features(appearance::tabular_nums())
-                                                    .text_size(px(11.))
+                                                    .mono()
+                                                    .type_style(style::CAPTION.tabular())
                                                     .text_color(muted_fg)
-                                                    .child(started_text),
+                                                    .child(row.started_at_short.clone()),
                                             )
                                         }),
                                 )
@@ -3094,7 +3308,7 @@ fn render_flow_list(
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(list)
+                .child(ScrollRims::vertical(list, list_base_scroll, list_rim_tone))
                 .child(Scrollbar::vertical(&scroll_handle))
                 .into_any_element()
         })
@@ -3108,9 +3322,7 @@ fn inspected_flow(state: &MitmPageState) -> Option<(&TapFlowSummary, Option<&Tap
         .as_ref()
         .filter(|d| d.summary.id == id);
     let summary = state
-        .flows
-        .iter()
-        .find(|flow| flow.id == id)
+        .flow_by_id(id)
         .map(|flow| super::timing::latest(flow, detail))
         .or_else(|| detail.map(|d| &d.summary))?;
     Some((summary, detail))
@@ -3123,6 +3335,8 @@ fn render_inspector(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
+    let inspector_scroll = view.mitm_page.read(cx).flows_ui.inspector_scroll.clone();
+    let inspector_bg = cx.theme().background;
     let state = view.mitm_page.read(cx);
     let reads = if state.inspector_tab == InspectorTab::Overview && state.detail_error.is_none() {
         state
@@ -3146,7 +3360,7 @@ fn render_inspector(
                     .px_6()
                     .child(
                         div()
-                            .text_sm()
+                            .type_style(style::BASE)
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "mitm.inspector.loading")),
                     )
@@ -3174,7 +3388,7 @@ fn render_inspector(
             .px_6()
             .child(
                 div()
-                    .text_sm()
+                    .type_style(style::BASE)
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(lang, "mitm.inspector.empty")),
             )
@@ -3188,7 +3402,6 @@ fn render_inspector(
     let is_ws = summary.is_websocket || summary.ws_frame_count > 0;
     let full_url = format!("{}://{}{}", summary.scheme, summary.host, summary.path);
     let flow_id = summary.id;
-    let mono = SharedString::new_static(typeface::MONO);
 
     let sub_tabs: Vec<(InspectorTab, &'static str, &'static str)> =
         InspectorTab::visible_tabs(is_sse, is_ws)
@@ -3309,9 +3522,8 @@ fn render_inspector(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .font_semibold()
+                                .mono()
+                                .type_style(style::LABEL)
                                 .child(selectable_text(
                                     SharedString::from(format!("mitm-insp-url-{flow_id}")),
                                     full_url,
@@ -3329,12 +3541,12 @@ fn render_inspector(
                             h_flex()
                                 .items_center()
                                 .gap_2()
-                                .text_xs()
+                                .type_style(style::LABEL.tabular())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     div()
-                                        .font_family(mono)
-                                        .font_semibold()
+                                        .mono()
+                                        .type_style(style::LABEL.tabular())
                                         .text_color(status_color(summary.status, cx))
                                         .child(if summary.status > 0 {
                                             summary.status.to_string()
@@ -3503,12 +3715,23 @@ fn render_inspector(
         })
         .child(
             div()
-                .id("mitm-inspector-body-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scrollbar()
-                .child(tab_body),
+                .overflow_hidden()
+                .child(ScrollRims::vertical(
+                    div()
+                        .id("mitm-inspector-body-scroll")
+                        .size_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&inspector_scroll)
+                        .child(tab_body),
+                    inspector_scroll.clone(),
+                    inspector_bg,
+                ))
+                .child(Scrollbar::vertical(&inspector_scroll)),
         )
         .into_any_element()
 }
@@ -3520,8 +3743,14 @@ fn render_overview_tab(
     reads: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
-    let hairline = cx.theme().border;
-    let mono = SharedString::new_static(typeface::MONO);
+    let fg = ink(c::FOREGROUND, cx);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
+    let warning_fg = ink(c::WARNING, cx);
+    let warning_bg = ink_alpha(
+        c::WARNING,
+        if cx.theme().is_dark() { 0.16 } else { 0.11 },
+        cx,
+    );
     let mut rows: Vec<(String, String)> = vec![
         (
             tr(lang, "mitm.overview.url").to_owned(),
@@ -3638,78 +3867,91 @@ fn render_overview_tab(
         ));
     }
 
+    let kv_rows: Vec<AnyElement> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (k, v))| {
+            h_flex()
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_8)
+                .gap_n(space::_12)
+                .items_start()
+                .child(
+                    cell_bridge::fade_text(k, style::LABEL, false, muted_fg, cx)
+                        .w(px(124.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .mono()
+                        .type_style(style::LABEL)
+                        .child(selectable_text(
+                            SharedString::from(format!("mitm-ov-{}-{}", summary.id, idx)),
+                            v,
+                        )),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let rule_rows: Vec<AnyElement> = summary
+        .matched_rules
+        .iter()
+        .map(|hit| {
+            h_flex()
+                .w_full()
+                .px_n(space::_20)
+                .py_n(space::_8)
+                .gap_n(space::_10)
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(140.))
+                        .flex()
+                        .items_center()
+                        .px_n(space::_8)
+                        .py_n(space::_2)
+                        .child(cell_bridge::fade_text(
+                            hit.group.clone(),
+                            style::CAPTION,
+                            false,
+                            warning_fg,
+                            cx,
+                        ))
+                        .capsule_look(cell_ui::Look::new().fill(warning_bg).clip()),
+                )
+                .child(
+                    cell_bridge::fade_text(hit.action.clone(), style::LABEL, true, fg, cx).flex_1(),
+                )
+                .into_any_element()
+        })
+        .collect();
+
     v_flex()
         .w_full()
         .p(px(14.))
-        .gap_3()
+        .gap_n(space::_16)
         .when_some(detail.and_then(|d| d.error.clone()), |col, err| {
             col.child(Alert::error("mitm-flow-error", err))
         })
         .when_some(reads, |col, reads| col.child(reads))
-        .child(
-            v_flex()
-                .w_full()
-                .children(rows.into_iter().enumerate().map(|(idx, (k, v))| {
-                    h_flex()
-                        .w_full()
-                        .py(px(6.))
-                        .gap_3()
-                        .items_start()
-                        .border_b_1()
-                        .border_color(hairline.opacity(0.6))
-                        .child(
-                            div()
-                                .w(px(124.))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(k),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .child(selectable_text(
-                                    SharedString::from(format!("mitm-ov-{}-{}", summary.id, idx)),
-                                    v,
-                                )),
-                        )
-                })),
-        )
-        .when(!summary.matched_rules.is_empty(), |col| {
-            col.child(
-                v_flex()
-                    .gap_1p5()
-                    .pt_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child(tr(lang, "mitm.overview.matched_rules")),
-                    )
-                    .children(summary.matched_rules.iter().map(|hit| {
-                        h_flex()
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .bg(cx.theme().muted)
-                            .border_1()
-                            .border_color(hairline.opacity(0.7))
-                            .gap_2()
-                            .items_center()
-                            .child(Badge::new(hit.group.clone()).variant(BadgeVariant::Warning))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .child(hit.action.clone()),
-                            )
-                    })),
-            )
+        .child(cell_bridge::cell_list_group(
+            Some(tr(lang, "mitm.inspector.overview").into()),
+            None,
+            kv_rows,
+            cx,
+        ))
+        .when(!rule_rows.is_empty(), |col| {
+            col.child(cell_bridge::cell_list_group(
+                Some(tr(lang, "mitm.overview.matched_rules").into()),
+                None,
+                rule_rows,
+                cx,
+            ))
         })
         .into_any_element()
 }
@@ -3742,53 +3984,46 @@ fn render_headers_tab(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let hairline = cx.theme().border;
-    let mono = SharedString::new_static(typeface::MONO);
     let (headers, trailers) = match detail {
         Some(detail) if side == "request" => (&detail.request_headers, &detail.request_trailers),
         Some(detail) => (&detail.response_headers, &detail.response_trailers),
         None => {
             return div()
                 .p(px(14.))
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "mitm.inspector.loading"))
                 .into_any_element();
         }
     };
+    let title = tr(
+        lang,
+        if side == "request" {
+            "mitm.inspector.req_headers"
+        } else {
+            "mitm.inspector.res_headers"
+        },
+    );
 
     v_flex()
         .w_full()
         .p(px(14.))
-        .gap_3()
+        .gap_n(space::_16)
         .child(render_headers_table(
             headers,
+            title,
             &format!("mitm-hdr-{side}-{}", summary.id),
-            hairline,
-            &mono,
             lang,
             cx,
         ))
         .when(!trailers.is_empty(), |col| {
-            col.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child(tr(lang, "mitm.inspector.trailers")),
-                    )
-                    .child(render_headers_table(
-                        trailers,
-                        &format!("mitm-trl-{side}-{}", summary.id),
-                        hairline,
-                        &mono,
-                        lang,
-                        cx,
-                    )),
-            )
+            col.child(render_headers_table(
+                trailers,
+                tr(lang, "mitm.inspector.trailers"),
+                &format!("mitm-trl-{side}-{}", summary.id),
+                lang,
+                cx,
+            ))
         })
         .into_any_element()
 }
@@ -3807,8 +4042,6 @@ fn render_body_tab(
     lang: Lang,
     cx: &Context<MainView>,
 ) -> AnyElement {
-    let hairline = cx.theme().border;
-    let mono = SharedString::new_static(typeface::MONO);
     let dark = cx.theme().is_dark();
     let (captured_size, body_ref_truncated) = match detail {
         Some(detail) if side == "request" => (
@@ -3822,7 +4055,7 @@ fn render_body_tab(
         None => {
             return div()
                 .p(px(14.))
-                .text_xs()
+                .type_style(style::LABEL)
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "mitm.inspector.loading"))
                 .into_any_element();
@@ -3882,7 +4115,7 @@ fn render_body_tab(
                                     .when(total_bytes > 0, |row| {
                                         row.child(
                                             div()
-                                                .text_xs()
+                                                .type_style(style::LABEL.tabular())
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(crate::format::bytes(total_bytes as u64)),
                                         )
@@ -3896,7 +4129,7 @@ fn render_body_tab(
                                     .when(snapshot.pretty_print_skipped, |row| {
                                         row.child(
                                             div()
-                                                .text_size(px(11.))
+                                                .type_style(style::CAPTION)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(tr(lang, "mitm.inspector.pretty_skipped")),
                                         )
@@ -3955,8 +4188,7 @@ fn render_body_tab(
                             .flex_wrap()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_medium()
+                                    .type_style(style::LABEL)
                                     .text_color(cx.theme().foreground)
                                     .child(banner_text),
                             )
@@ -4047,17 +4279,20 @@ fn render_body_tab(
                             .w_full()
                             .px(px(10.))
                             .py(px(6.))
-                            .rounded(px(7.))
-                            .bg(cx.theme().group_box)
-                            .border_1()
-                            .border_color(hairline.opacity(0.8))
+                            .squircle_look(
+                                radius::MD,
+                                cell_ui::Look::new()
+                                    .fill(ink(c::MUTED, cx))
+                                    .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                    .clip(),
+                            )
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .flex_wrap()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_style(style::LABEL.tabular())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(status_text),
                             )
@@ -4126,23 +4361,33 @@ fn render_body_tab(
                 })
                 .child(if !has_body {
                     div()
-                        .p(px(10.))
-                        .rounded(px(7.))
-                        .bg(cx.theme().muted)
-                        .text_xs()
+                        .px_n(space::_20)
+                        .py_n(space::_14)
+                        .squircle_look(
+                            radius::CARD,
+                            cell_ui::Look::new()
+                                .fill(ink(c::CARD, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                .clip(),
+                        )
+                        .type_style(style::LABEL)
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "mitm.inspector.no_body"))
                         .into_any_element()
                 } else {
                     div()
                         .w_full()
-                        .p(px(10.))
-                        .rounded(px(7.))
-                        .bg(cx.theme().muted)
-                        .border_1()
-                        .border_color(hairline.opacity(0.65))
-                        .font_family(mono)
-                        .text_size(px(11.5))
+                        .px_n(space::_16)
+                        .py_n(space::_12)
+                        .squircle_look(
+                            radius::CARD,
+                            cell_ui::Look::new()
+                                .fill(ink(c::CARD, cx))
+                                .border(line::HAIRLINE, ink(c::HAIRLINE_SUBTLE, cx))
+                                .clip(),
+                        )
+                        .mono()
+                        .type_style(style::NOTE)
                         .child(selectable_text(display_element_id, display_text))
                         .into_any_element()
                 })
@@ -4216,47 +4461,54 @@ fn render_body_tab(
 
 fn render_headers_table(
     headers: &BTreeMap<String, Vec<String>>,
+    title: &'static str,
     id_prefix: &str,
-    hairline: Hsla,
-    mono: &SharedString,
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
     if headers.is_empty() {
-        return div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+        let empty = div()
+            .px_n(space::_20)
+            .py_n(space::_12)
+            .type_style(style::LABEL)
+            .text_color(muted_fg)
             .child(tr(lang, "mitm.inspector.no_headers"))
             .into_any_element();
+        return cell_bridge::cell_list_group(Some(title.into()), None, vec![empty], cx)
+            .into_any_element();
     }
-    let mut rows = Vec::new();
-    for (idx, (key, values)) in headers.iter().enumerate() {
-        let joined = values.join(", ");
-        rows.push(
+    let rows: Vec<AnyElement> = headers
+        .iter()
+        .enumerate()
+        .map(|(idx, (key, values))| {
+            let joined = values.join(", ");
             h_flex()
                 .w_full()
-                .py(px(4.))
-                .gap_2()
+                .px_n(space::_20)
+                .py_n(space::_8)
+                .gap_n(space::_12)
                 .items_start()
-                .border_b_1()
-                .border_color(hairline.opacity(0.55))
-                .font_family(mono.clone())
-                .text_size(px(11.5))
+                .child(
+                    cell_bridge::fade_text(key.clone(), style::NOTE, true, muted_fg, cx)
+                        .w(px(140.))
+                        .flex_shrink_0(),
+                )
                 .child(
                     div()
-                        .w(px(140.))
-                        .flex_shrink_0()
-                        .truncate()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(key.clone()),
+                        .flex_1()
+                        .min_w_0()
+                        .mono()
+                        .type_style(style::NOTE)
+                        .child(selectable_text(
+                            SharedString::from(format!("{id_prefix}-{idx}")),
+                            joined,
+                        )),
                 )
-                .child(div().flex_1().min_w_0().child(selectable_text(
-                    SharedString::from(format!("{id_prefix}-{idx}")),
-                    joined,
-                ))),
-        );
-    }
-    v_flex().w_full().children(rows).into_any_element()
+                .into_any_element()
+        })
+        .collect();
+    cell_bridge::cell_list_group(Some(title.into()), None, rows, cx).into_any_element()
 }
 
 fn render_sse_tab(
@@ -4265,13 +4517,12 @@ fn render_sse_tab(
     lang: Lang,
     cx: &App,
 ) -> AnyElement {
-    let hairline = cx.theme().border;
-    let mono = SharedString::new_static(typeface::MONO);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
     let Some(detail) = detail else {
         return div()
             .p(px(14.))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::LABEL)
+            .text_color(muted_fg)
             .child(tr(lang, "mitm.inspector.loading"))
             .into_any_element();
     };
@@ -4279,23 +4530,17 @@ fn render_sse_tab(
     if detail.sse_events.is_empty() {
         return div()
             .p(px(14.))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::LABEL)
+            .text_color(muted_fg)
             .child(tr(lang, "mitm.sse.empty"))
             .into_any_element();
     }
 
-    v_flex()
-        .w_full()
-        .p(px(14.))
-        .gap_2()
-        .when(detail.summary.diagnostics.sse_truncated, |col| {
-            col.child(Alert::info(
-                "mitm-sse-truncated",
-                tr(lang, "mitm.sse.truncated_notice"),
-            ))
-        })
-        .children(detail.sse_events.iter().enumerate().map(|(idx, ev)| {
+    let event_rows: Vec<AnyElement> = detail
+        .sse_events
+        .iter()
+        .enumerate()
+        .map(|(idx, ev)| {
             // A fetched historical snapshot can exceed the live queue bound.
             let formatted = previews
                 .get(idx)
@@ -4308,11 +4553,8 @@ fn render_sse_tab(
             };
             v_flex()
                 .w_full()
-                .p(px(10.))
-                .rounded(px(7.))
-                .bg(cx.theme().group_box)
-                .border_1()
-                .border_color(hairline.opacity(0.75))
+                .px_n(space::_20)
+                .py_n(space::_10)
                 .gap_1()
                 .child(
                     h_flex()
@@ -4320,24 +4562,26 @@ fn render_sse_tab(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION.tabular())
+                        .text_color(muted_fg)
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .child(format!("+{} ms", ev.offset_ms)),
-                                )
+                                .child(div().flex_shrink_0().mono().child(format!("+{} ms", ev.offset_ms)))
                                 .child(
                                     Badge::new(event_name.to_owned()).variant(BadgeVariant::Tinted),
                                 )
                                 .when_some(ev.id.clone(), |row, id| {
-                                    row.child(
-                                        div().font_family(mono.clone()).child(format!("id: {id}")),
-                                    )
+                                    row.child(cell_bridge::fade_text(
+                                        format!("id: {id}"),
+                                        style::CAPTION,
+                                        true,
+                                        muted_fg,
+                                        cx,
+                                    ))
                                 }),
                         )
                         .when(ev.truncated || formatted.truncated, |row| {
@@ -4349,14 +4593,28 @@ fn render_sse_tab(
                 )
                 .child(
                     div()
-                        .font_family(mono.clone())
-                        .text_size(px(11.5))
+                        .mono()
+                        .type_style(style::NOTE)
                         .child(selectable_text(
                             SharedString::from(format!("mitm-sse-ev-{}-{idx}", detail.summary.id)),
                             formatted.text,
                         )),
                 )
-        }))
+                .into_any_element()
+        })
+        .collect();
+
+    v_flex()
+        .w_full()
+        .p(px(14.))
+        .gap_n(space::_12)
+        .when(detail.summary.diagnostics.sse_truncated, |col| {
+            col.child(Alert::info(
+                "mitm-sse-truncated",
+                tr(lang, "mitm.sse.truncated_notice"),
+            ))
+        })
+        .child(cell_bridge::cell_list_group(None, None, event_rows, cx))
         .into_any_element()
 }
 
@@ -4368,29 +4626,20 @@ fn render_ws_tab(
     lang: Lang,
     cx: &Context<MainView>,
 ) -> AnyElement {
-    let hairline = cx.theme().border;
-    let mono = SharedString::new_static(typeface::MONO);
+    let muted_fg = ink(c::MUTED_FOREGROUND, cx);
 
     if frames.is_empty() && !loading {
         return div()
             .p(px(14.))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .type_style(style::LABEL)
+            .text_color(muted_fg)
             .child(tr(lang, "mitm.ws.empty"))
             .into_any_element();
     }
 
-    v_flex()
-        .w_full()
-        .p(px(14.))
-        .gap_2()
-        .when(truncated, |col| {
-            col.child(Alert::info(
-                "mitm-ws-truncated",
-                tr(lang, "mitm.ws.truncated_notice"),
-            ))
-        })
-        .children(frames.iter().map(|frame| {
+    let frame_rows: Vec<AnyElement> = frames
+        .iter()
+        .map(|frame| {
             let is_send = frame.direction.eq_ignore_ascii_case("send")
                 || frame.direction.eq_ignore_ascii_case("outbound")
                 || frame.direction.eq_ignore_ascii_case("client");
@@ -4406,11 +4655,8 @@ fn render_ws_tab(
             };
             v_flex()
                 .w_full()
-                .p(px(9.))
-                .rounded(px(7.))
-                .bg(cx.theme().group_box)
-                .border_1()
-                .border_color(hairline.opacity(0.75))
+                .px_n(space::_20)
+                .py_n(space::_10)
                 .gap_1()
                 .child(
                     h_flex()
@@ -4418,38 +4664,57 @@ fn render_ws_tab(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
+                        .type_style(style::CAPTION.tabular())
+                        .text_color(muted_fg)
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .child(format!("#{}", frame.seq)),
-                                )
+                                .child(div().flex_shrink_0().mono().child(format!("#{}", frame.seq)))
                                 .child(Badge::new(dir_label).variant(dir_variant))
-                                .child(div().font_family(mono.clone()).child(frame.opcode.clone())),
+                                .child(cell_bridge::fade_text(
+                                    frame.opcode.clone(),
+                                    style::CAPTION,
+                                    true,
+                                    muted_fg,
+                                    cx,
+                                )),
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_2()
-                                .font_family(mono.clone())
+                                .mono()
                                 .child(format!("+{} ms", frame.offset_ms))
                                 .child(crate::format::bytes(frame.size.max(0) as u64)),
                         ),
                 )
                 .when(!frame.payload_preview.is_empty(), |card| {
-                    card.child(div().font_family(mono.clone()).text_size(px(11.5)).child(
-                        selectable_text(
-                            SharedString::from(format!("mitm-ws-frame-{}", frame.seq)),
-                            frame.payload_preview.clone(),
-                        ),
-                    ))
+                    card.child(div().mono().type_style(style::NOTE).child(selectable_text(
+                        SharedString::from(format!("mitm-ws-frame-{}", frame.seq)),
+                        frame.payload_preview.clone(),
+                    )))
                 })
-        }))
+                .into_any_element()
+        })
+        .collect();
+
+    v_flex()
+        .w_full()
+        .p(px(14.))
+        .gap_n(space::_12)
+        .when(truncated, |col| {
+            col.child(Alert::info(
+                "mitm-ws-truncated",
+                tr(lang, "mitm.ws.truncated_notice"),
+            ))
+        })
+        .when(!frame_rows.is_empty(), |col| {
+            col.child(cell_bridge::cell_list_group(None, None, frame_rows, cx))
+        })
         .when(has_more, |col| {
             col.child(
                 h_flex().pt_1().child(

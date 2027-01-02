@@ -11,13 +11,13 @@ use crate::{
 };
 use cell_ui::palette as c;
 use cell_ui::prelude::{Look, Rounding, TwExt as _, TwSurfaceExt as _, ink};
-use cell_ui::tokens::{radius, space, style};
+use cell_ui::tokens::{radius, role::line, space, style};
 use cell_ui::{
     Badge as CellBadge, BadgeVariant as CellBadgeVariant, Button as CellButton,
     ButtonVariant as CellButtonVariant, Icon as CellIcon, Input as CellInput,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
@@ -219,7 +219,7 @@ impl MainView {
                         .gap_3()
                         .child(if is_manual {
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "profiles.nodepool.edit.manual_hint"))
                                 .into_any_element()
@@ -271,8 +271,7 @@ impl MainView {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_medium()
+                                                .type_style(style::LABEL)
                                                 .text_color(cx.theme().foreground)
                                                 .child(tr(
                                                     lang,
@@ -310,10 +309,13 @@ impl MainView {
                                         .type_style(style::LABEL)
                                         .child(Editor::new(&editor).readonly(locked).h_full())
                                         .squircle_look(
-                                            radius::CONTROL,
+                                            radius::CARD,
                                             Look::new()
                                                 .fill(ink(c::CARD, cx))
-                                                .border(1., ink(c::HAIRLINE, cx))
+                                                .border(
+                                                    line::HAIRLINE,
+                                                    ink(c::HAIRLINE_SUBTLE, cx),
+                                                )
                                                 .clip(),
                                         ),
                                 ),
@@ -574,7 +576,7 @@ impl MainView {
                         .flex_1()
                         .min_h_0()
                         .font_family(mono)
-                        .text_xs()
+                        .type_style(style::LABEL)
                         .child(Editor::new(&editor).h_full()),
                 )
                 .footer(
@@ -683,10 +685,10 @@ impl MainView {
             dialog
                 .title(tr(lang, "profiles.rules_unavailable"))
                 .width(rems(34.).to_pixels(window.rem_size()))
-                .child(div().text_sm().child(message.clone()))
+                .child(div().type_style(style::BODY).child(message.clone()))
                 .child(
                     div()
-                        .text_sm()
+                        .type_style(style::BODY)
                         .child(tr(lang, "profiles.rules_pending_note")),
                 )
                 .footer(
@@ -871,7 +873,7 @@ impl MainView {
                             .title(tr(lang, "profiles.action.preview_composition"))
                             .width(rems(40.).to_pixels(window.rem_size()))
                             .when(!detail.is_empty(), |d| {
-                                d.child(div().text_sm().child(detail.clone()))
+                                d.child(div().type_style(style::BODY).child(detail.clone()))
                             })
                             .child(
                                 div()
@@ -1428,13 +1430,13 @@ impl MainView {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_style(style::NOTE)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(tr(lang, "sheet.merge.desc")),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_style(style::LABEL)
                                         .font_family(mono.clone())
                                         .text_color(cx.theme().muted_foreground)
                                         .child(tr(lang, "sheet.merge.example_hint")),
@@ -1445,7 +1447,7 @@ impl MainView {
                                 .flex_1()
                                 .min_h_0()
                                 .font_family(mono)
-                                .text_xs()
+                                .type_style(style::LABEL)
                                 .child(Editor::new(&editor).h_full()),
                         ),
                 )
@@ -1819,7 +1821,7 @@ impl MainView {
                         .flex_1()
                         .min_h_0()
                         .font_family(mono)
-                        .text_xs()
+                        .type_style(style::LABEL)
                         .child(Editor::new(&editor).readonly(true).h_full()),
                 )
                 .footer(
@@ -1868,7 +1870,7 @@ impl MainView {
                                 el.child(
                                     div()
                                         .debug_selector(|| "merge-preview-disabled-note".into())
-                                        .text_xs()
+                                        .type_style(style::NOTE)
                                         .text_color(muted)
                                         .child(tr(lang, "sheet.merge.preview_note_disabled")),
                                 )
@@ -2020,13 +2022,13 @@ pub(super) fn render_inline_yaml(
                         .gap_n(space::_8)
                         .child(inline_back_button(lang, cx))
                         .child(div().w(px(1.)).h(px(16.)).bg(hairline))
-                        .child(
-                            div()
-                                .type_style(style::BASE_MEDIUM)
-                                .fg(cx)
-                                .truncate_line()
-                                .child(tr(lang, "profiles.action.yaml_title")),
-                        ),
+                        .child(crate::cell_bridge::fade_text(
+                            tr(lang, "profiles.action.yaml_title"),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        )),
                 )
                 .child(
                     h_flex()
@@ -2142,13 +2144,13 @@ pub(super) fn render_inline_merged(
                         .gap_n(space::_8)
                         .child(inline_back_button(lang, cx))
                         .child(div().w(px(1.)).h(px(16.)).bg(hairline))
-                        .child(
-                            div()
-                                .type_style(style::BASE_MEDIUM)
-                                .fg(cx)
-                                .truncate_line()
-                                .child(tr(lang, "profiles.action.merged_title")),
-                        )
+                        .child(crate::cell_bridge::fade_text(
+                            tr(lang, "profiles.action.merged_title"),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
                         .child(
                             CellBadge::new(tr(lang, "profiles.readonly"))
                                 .variant(CellBadgeVariant::Outline),
@@ -2242,13 +2244,13 @@ pub(super) fn render_inline_runtime(
                         .min_w_0()
                         .items_center()
                         .gap_n(space::_8)
-                        .child(
-                            div()
-                                .type_style(style::BASE_MEDIUM)
-                                .fg(cx)
-                                .truncate_line()
-                                .child(tr(lang, "sheet.runtime.title")),
-                        )
+                        .child(crate::cell_bridge::fade_text(
+                            tr(lang, "sheet.runtime.title"),
+                            style::BASE,
+                            false,
+                            ink(c::FOREGROUND, cx),
+                            cx,
+                        ))
                         .child(
                             CellBadge::new(tr(lang, "profiles.readonly"))
                                 .variant(CellBadgeVariant::Outline),
@@ -2325,24 +2327,34 @@ pub(super) fn render_inline_runtime(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(20.))
-                    .py(px(8.))
-                    .gap_1()
+                    .px_n(space::_20)
+                    .py_n(space::_12)
+                    .gap_n(space::_6)
+                    .bg_card(cx)
                     .border_b_1()
-                    .border_color(hairline)
+                    .border_color(ink(c::HAIRLINE_SUBTLE, cx))
                     .child(
                         h_flex()
-                            .gap_3()
+                            .w_full()
+                            .min_w_0()
+                            .gap_n(space::_12)
+                            .items_center()
                             .flex_wrap()
-                            .text_xs()
-                            .child(div().font_medium().child(format!(
-                                "{}: {profile_text}",
-                                tr(lang, "sheet.runtime.active_profile")
-                            )))
+                            .child(crate::cell_bridge::fade_text(
+                                format!(
+                                    "{}: {profile_text}",
+                                    tr(lang, "sheet.runtime.active_profile")
+                                ),
+                                style::LABEL,
+                                false,
+                                ink(c::FOREGROUND, cx),
+                                cx,
+                            ))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .type_style(style::LABEL.tabular())
                                     .text_color(cx.theme().muted_foreground)
-                                    .font_features(appearance::tabular_nums())
                                     .child(format!(
                                         "{}: {updated_text}",
                                         tr(lang, "sheet.runtime.generated_at")
@@ -2352,19 +2364,23 @@ pub(super) fn render_inline_runtime(
                     .child(
                         div()
                             .id("runtime-meta-path")
-                            .text_xs()
-                            .font_family(mono.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
+                            .w_full()
+                            .min_w_0()
                             .tooltip(move |window, cx| {
                                 Tooltip::new(path_tip.clone()).build(window, cx)
                             })
-                            .child(meta.path),
+                            .child(crate::cell_bridge::fade_text_tail(
+                                meta.path,
+                                style::LABEL,
+                                true,
+                                ink(c::MUTED_FOREGROUND, cx),
+                                cx,
+                            )),
                     )
                     .when(meta.secret_redacted, |box_el| {
                         box_el.child(
                             div()
-                                .text_xs()
+                                .type_style(style::NOTE)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "sheet.runtime.redacted_note")),
                         )
@@ -2383,7 +2399,7 @@ pub(super) fn render_inline_runtime(
                     .child(
                         div()
                             .max_w(px(420.))
-                            .text_sm()
+                            .type_style(style::BODY)
                             .text_center()
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "sheet.runtime.not_generated")),
@@ -2397,7 +2413,7 @@ pub(super) fn render_inline_runtime(
                     .min_h_0()
                     .w_full()
                     .font_family(mono)
-                    .text_xs()
+                    .type_style(style::LABEL)
                     .child(
                         Editor::new(&editor)
                             .bordered(false)
