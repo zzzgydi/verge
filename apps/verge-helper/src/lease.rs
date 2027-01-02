@@ -144,8 +144,11 @@ pub(crate) const MACOS_IPV4_CAPTURE_ROUTES: [&str; 8] = [
 ];
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_IPV6_CAPTURE_ROUTES: [&str; 8] = [
-    "100::/8", "200::/7", "400::/6", "800::/5", "1000::/4", "2000::/3", "4000::/2", "8000::/1",
+// Starting at 100::/8 would leave NAT64 (64:ff9b::/96 and
+// 64:ff9b:1::/48) outside capture. Keep :: itself on the default route.
+pub(crate) const MACOS_IPV6_CAPTURE_ROUTES: [&str; 10] = [
+    "40::/10", "80::/9", "100::/8", "200::/7", "400::/6", "800::/5", "1000::/4", "2000::/3",
+    "4000::/2", "8000::/1",
 ];
 
 #[cfg(any(target_os = "macos", test))]
@@ -255,6 +258,8 @@ pub(crate) fn normalize_macos_capture_prefix(dest: &str, ipv6: bool) -> Option<&
         }
         match (segments[0], prefix_len) {
             (0x0000, "1") => Some("::/1"),
+            (0x0040, "10") => Some("40::/10"),
+            (0x0080, "9") => Some("80::/9"),
             (0x0100, "8") => Some("100::/8"),
             (0x0200, "7") => Some("200::/7"),
             (0x0400, "6") => Some("400::/6"),
@@ -824,7 +829,15 @@ pub(super) fn activate(
         add_macos_route(device, route, v6, batch_deadline)?;
         owned.push((route.into(), v6));
     }
-    Ok(())
+    // A successful route command alone does not prove all prefixes survived.
+    verify_capture_routes(
+        &mut SystemRoutes,
+        RoutePhase::Refresh,
+        device,
+        ipv6,
+        owned_scoped,
+        batch_deadline,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1240,6 +1253,35 @@ mod tests {
         drop(held_guard);
         assert_eq!(response(&mut client), HelperResponse::TunDisabled);
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn macos_capture_keeps_default_lookups_free_and_covers_nat64() {
+        for prefix in MACOS_IPV4_CAPTURE_ROUTES {
+            assert_eq!(normalize_macos_capture_prefix(prefix, false), Some(prefix));
+            assert!(!prefix.starts_with("0."));
+        }
+        let covered = |addr: Ipv6Addr| {
+            MACOS_IPV6_CAPTURE_ROUTES.iter().any(|prefix| {
+                let (network, len) = prefix.split_once('/').unwrap();
+                let shift = 128 - len.parse::<u32>().unwrap();
+                u128::from(addr) >> shift
+                    == u128::from(network.parse::<Ipv6Addr>().unwrap()) >> shift
+            })
+        };
+        assert!(!covered(Ipv6Addr::UNSPECIFIED));
+        assert!(!covered(Ipv6Addr::LOCALHOST));
+        for ip in [
+            "64:ff9b::c000:201",
+            "64:ff9b:1::1",
+            "2001:db8::1",
+            "fd00::1",
+        ] {
+            assert!(covered(ip.parse().unwrap()), "{ip}");
+        }
+        for prefix in MACOS_IPV6_CAPTURE_ROUTES {
+            assert_eq!(normalize_macos_capture_prefix(prefix, true), Some(prefix));
+        }
     }
 
     #[test]
@@ -1834,6 +1876,8 @@ fd7a:115c:a1e0::/48                     link#25                         UCS     
 128.0/1 link#7 USc utun7
 ";
         let all_v6 = "default fe80::1%en1 UGcg en1
+40::/10 link#7 USc utun7
+80::/9 link#7 USc utun7
 100::/8 link#7 USc utun7
 200::/7 link#7 USc utun7
 400::/6 link#7 USc utun7
