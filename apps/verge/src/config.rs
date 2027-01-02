@@ -4718,7 +4718,7 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> 
 fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
-    let suffix = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let suffix = hex::encode(nonce);
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".{suffix}.tmp"));
     let temporary = PathBuf::from(name);
@@ -6285,12 +6285,11 @@ proxies:
         }
 
         // Section truncation message accurately suggests raising max_chars when section is set.
-        let big_rules = format!(
-            "mode: rule\nrules:\n{}",
-            (0..80)
-                .map(|i| format!("  - DOMAIN,host{i}.example.com,DIRECT\n"))
-                .collect::<String>()
-        );
+        use std::fmt::Write as _;
+        let mut big_rules = String::from("mode: rule\nrules:\n");
+        for i in 0..80 {
+            writeln!(big_rules, "  - DOMAIN,host{i}.example.com,DIRECT").unwrap();
+        }
         let (yaml, truncated, total, _) =
             redact_yaml_str(&big_rules, "", &[], Some("rules"), 200).unwrap();
         assert!(truncated);

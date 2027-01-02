@@ -1541,7 +1541,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), AppError> {
 fn write_staged_private(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
-    let suffix = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let suffix = hex::encode(nonce);
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".{suffix}.tmp"));
     let temporary = PathBuf::from(name);

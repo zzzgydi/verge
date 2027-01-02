@@ -165,10 +165,7 @@ impl FileProfileStore {
                                 "could not generate keychain account",
                             )
                         })?;
-                        let account = format!(
-                            "controller-{}",
-                            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                        );
+                        let account = format!("controller-{}", hex::encode(nonce));
                         crate::platform::MacKeychain::new(crate::platform::ProcessRunner, service)?
                             .set(&account, secret)?;
                         file.secret_account = Some(account);

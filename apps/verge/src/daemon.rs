@@ -8080,7 +8080,7 @@ fn generate_secret() -> Result<String, AppError> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|error| AppError::new(ErrorCode::PlatformFailed, error.to_string()))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hex::encode(bytes))
 }
 
 pub(crate) fn sidecar_target() -> Result<&'static str, AppError> {
@@ -8233,7 +8233,7 @@ mod tests {
     fn log_app_redacts_secrets_and_subscription_urls_before_buffering() {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).unwrap();
-        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = hex::encode(nonce);
         let dir = temp_socket_dir().join(format!("verge-log-redact-{}-{hex}", std::process::id()));
         let config = BackendConfig {
             channel: crate::identity::AppChannel::Stable,
