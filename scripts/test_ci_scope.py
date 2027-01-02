@@ -37,6 +37,11 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(self.scope(self.tree("scripts/test-windows-setup.ps1")), "desktop")
         self.assertEqual(self.scope(self.tree("apps/verge/src/platform/tray.rs")), "full")
 
+    def test_nix_changes_skip_native_builds(self):
+        self.tree("flake.lock")
+        self.assertEqual(self.scope(self.tree("nix/package.nix"), "main"), "docs")
+        self.assertEqual(self.scope(self.tree("apps/verge/src/config.rs", "fn parse() {}")), "desktop")
+
     def test_shared_code_and_removed_guards(self):
         module = "apps/verge/src/daemon.rs"
         head = self.tree(module, '#[cfg(target_os = "macos")] fn test() {}')

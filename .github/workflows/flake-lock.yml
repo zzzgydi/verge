@@ -1,0 +1,58 @@
+name: Update flake.lock
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    name: Refresh flake inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Update inputs
+        id: lock
+        run: |
+          nix flake update
+          if git diff --quiet flake.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Check before opening the pull request: one created with GITHUB_TOKEN
+      # does not trigger other workflows.
+      - name: Check the flake
+        if: steps.lock.outputs.changed == 'true'
+        run: nix flake check -L
+
+      - name: Open or refresh the pull request
+        if: steps.lock.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git switch -C automation/flake-lock
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'chore(nix): update flake.lock' flake.lock
+          git push --force origin automation/flake-lock
+          open=$(gh pr list --head automation/flake-lock --state open --json number --jq length)
+          if [ "$open" = 0 ]; then
+            gh pr create --base "$GITHUB_REF_NAME" --head automation/flake-lock \
+              --title 'chore(nix): update flake.lock' \
+              --body "Weekly flake input update. \`nix flake check\` passed in $RUN_URL."
+          fi

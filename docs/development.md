@@ -29,6 +29,12 @@ Use a native GNU/Linux Rust `1.100+` toolchain and Python 3. On Ubuntu 24.04, ru
 
 Install Rust `1.100+` for MSVC, Visual Studio C++ Build Tools, the Windows SDK, PowerShell 5.1+ and Python 3. For ARM64, install **C++ Clang Compiler for Windows** in Visual Studio Build Tools and make `clang.exe` and `clang-cl.exe` available on `PATH`. Add Inno Setup 6.3+ to `PATH` so the packaging script can find `ISCC.exe`.
 
+### Nix (Linux)
+
+With flakes enabled, `nix develop` provides the toolchain that `rust-toolchain.toml` names, the GPUI libraries, Python 3 and `jq`. With [direnv](https://direnv.net), run `direnv allow` once and the shell loads whenever you enter the checkout.
+
+`flake.lock` records which release `stable` means. Run `nix flake update rust-overlay` to move to a newer one.
+
 ---
 
 ## Running in Development (macOS)
